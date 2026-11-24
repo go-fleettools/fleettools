@@ -296,7 +296,7 @@ func RootCmd() *cobra.Command {
 	f.StringVar(&o.SGName, "sg-name", "", "name of the dedicated security group to create (default <name>-ssh)")
 	f.IntVar(&o.VolumeGB, "volume-gb", 0, "create and attach a data volume of this many GB (0: none)")
 	f.BoolVar(&o.DryRun, "dry-run", false, "resolve everything, create nothing")
-	serverVerbs = append(serverVerbs, create, hostKeysCmd(&cloud), resizeCmd(&cloud), deleteCmd(&cloud),
+	serverVerbs = append(serverVerbs, create, hostKeysCmd(&cloud), consoleCmd(&cloud), resizeCmd(&cloud), deleteCmd(&cloud),
 		rebootCmd(&cloud), shelveCmd(&cloud), unshelveCmd(&cloud), backupCmd(&cloud), restoreCmd(&cloud),
 		serverVolumesCmd(&cloud), resourceGroup("screen", "a server's console screen: capture", screenTimelineCmd(&cloud)),
 		serverListCmd(&cloud), serverTagCmd(&cloud))
@@ -308,7 +308,7 @@ func RootCmd() *cobra.Command {
 	build.AddCommand(buildWindows)
 
 	root.AddCommand(
-		resourceGroup("server", "Nova servers: list, tag, create, delete, reboot, resize, shelve, unshelve, backup, restore, hostkeys, volumes, screen capture", serverVerbs...),
+		resourceGroup("server", "Nova servers: list, tag, create, delete, reboot, resize, shelve, unshelve, backup, restore, hostkeys, console, volumes, screen capture", serverVerbs...),
 		resourceGroup("secgroup", "Neutron security groups: create, allow, revoke, rules, attach", secgroupVerbs...),
 		resourceGroup("image", "Glance images: list, build, upload, download, delete", imageListCmd(&cloud), build, imageCmd(&cloud), imageDownloadCmd(&cloud), imageDeleteCmd(&cloud)),
 		floatingGroupCmd(&cloud),
