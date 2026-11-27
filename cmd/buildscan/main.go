@@ -578,6 +578,9 @@ func vetAll(f finding, dir string) []vetFailure {
 				continue
 			}
 		}
+		if c.external {
+			continue
+		}
 		for _, m := range modulesOf(c.dir, mods) {
 			var exempt map[string][]string
 			var exclude []*regexp.Regexp
@@ -673,8 +676,17 @@ func vetOnce(c config, modDir string, exempt map[string][]string, exclude []*reg
 	// ("relocation target __tsan_free not defined") on every host. The lane ran
 	// `-race`, so compile with the flag: it needs cgo, and a foreign target without
 	// its C toolchain is then excused by cgoCrossBlocked like any other cgo build.
-	tags := make([]string, 0, len(c.tags))
-	for _, tg := range c.tags {
+	//
+	// ⛔ goexperiment.X is not a build tag to pass either: the toolchain derives it
+	// from GOEXPERIMENT, and `-tags=goexperiment.simd` compiles the runtime
+	// inconsistently ("relocation target simd/archsimd.Uint64x2.SetElem not
+	// defined"). The CI sets it in the environment, so the vet does too.
+	realTags, exps := splitExperiments(c.tags)
+	if len(exps) > 0 {
+		env = append(env, "GOEXPERIMENT="+strings.Join(exps, ","))
+	}
+	tags := make([]string, 0, len(realTags))
+	for _, tg := range realTags {
 		if tg == "race" {
 			base = append(base, "-race")
 			continue
@@ -738,6 +750,19 @@ func vetOnce(c config, modDir string, exempt map[string][]string, exclude []*reg
 		}
 	}
 	return all, firstErr
+}
+
+// splitExperiments separates the goexperiment.X tags from the real build tags,
+// returning the experiment names (sorted order kept) for GOEXPERIMENT.
+func splitExperiments(tags []string) (plain, exps []string) {
+	for _, t := range tags {
+		if name, ok := strings.CutPrefix(t, "goexperiment."); ok && name != "" {
+			exps = append(exps, name)
+			continue
+		}
+		plain = append(plain, t)
+	}
+	return plain, exps
 }
 
 // modules are the directories of the checkout holding a go.mod, relative to
