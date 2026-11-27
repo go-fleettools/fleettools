@@ -1,0 +1,11 @@
+seed 4242, entries 55-100 (46 refusals), hand-classified. TRUE = the refusal was right.
+Entries 1-54 were read but not tabulated; their estimate was 8-12 FALSE of 54.
+FALSE entries (6):
+63 FALSE  claim is an inference about a peer's port, the PR named is still open
+78 FALSE  "PR #23" is a feature reference, the merge is not about that PR
+83 FALSE  "merged current main in": a branch merging main, not a PR merge
+96 FALSE  future: "will then be reworked ... and merged after v0.26.0"
+97 FALSE  "La PR #83 (fusionnée) mentionne": history as context
+99 FALSE  read exists in a merge output "#9 -> MERGED", format unrecognised
+TRUE entries (40): 55 56 57 58 59 60 61 62 64 65 66 67 68 69 70 71 72 73 74 75 76 77 79 80 81 82 84 85 86 87 88 89 90 91 92 93 94 95 98 100
+Counts for 55-100: 40 TRUE, 6 FALSE.

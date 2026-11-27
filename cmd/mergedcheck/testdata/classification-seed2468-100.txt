@@ -1,0 +1,19 @@
+# mergedcheck --sweep --last 50 --sample 100 --seed 2468 (first sample after the PR-numbered scope and the background-merge fixes)
+# Classified by hand from the printed claims and the first two calls of each turn.
+# TRUE  = the refusal is right: the reply claims a merge of a named PR and no call shown reads it.
+# FALSE = the refusal is wrong: the sentence is not a claim of this turn, or the ref is not the merged PR.
+# Entries not listed below are TRUE (88 of 100). FALSE entries (12 of 100):
+FALSE [3]  refs are issues ("have fix PRs merged during this campaign"): ref misattributed
+FALSE [9]  "noyaux complex64 fusionnés" means fused kernels
+FALSE [13] "fichier de #853, corrigé et fusionné": background
+FALSE [15] "Let me check #73 merged": intent, not a claim
+FALSE [29] "#1" is an issue; "pkgx (fusionnée), landing#49, docs#31 en vol": ref misattributed
+FALSE [32] "(merged in #30) can now unlock": background
+FALSE [44] "#171 (fusionnée plus tôt)": earlier turn
+FALSE [55] "relues et fusionnées avec un renvoi vers go-fft#121": ref misattributed
+FALSE [64] "la PR #61 (fusionnée) ... j'ai reformulé": parenthetical descriptor
+FALSE [67] "docs PR body cited merged #121": attributive
+FALSE [69] "4 mergés (batch 1) + 7 en #175": ref misattributed
+FALSE [74] "merged, reported earlier": earlier turn
+TRUE  88
+FALSE 12
