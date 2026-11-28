@@ -137,8 +137,18 @@ that cost a wrong answer to learn.
 
 ### Every one of them says when it is not the code in this repository
 
-`fleet.WarnIfStale` runs first in every `main`, costs one `compare` call, and
-writes at most one line to stderr.
+`fleet.WarnIfStale` runs first in every `main` and writes at most one line to
+stderr. It costs **at most one REST `compare` request per revision per hour**
+(answers, failures included, are cached under `os.UserCacheDir()/fleettools/stalecheck`;
+a corrupt or future-dated cache means "ask"), sent with the token from
+`~/.github-token`, never through `gh`, never from `GH_TOKEN`/`GITHUB_TOKEN`; and
+**zero in a hook invocation** (`fleet.HookInvocation`: argv names `--hook`,
+`--precompact`, `--pretool`, `--clock` or `--agent-hook`, or stdin is a pipe or
+a file, which is how a payload arrives). ⛔ Measured 2026-11-28: it was asked on
+every Bash PreToolUse hook (3 requests per call, three commands, ~25 sessions) and
+emptied the shared 5000/h budget twice in an hour. The rule lives in
+`internal/fleet`, not in each command; `TestEveryHookFlagUnderCmdIsCentrallyKnown`
+fails when a command registers a hook flag the helper does not know.
 
 It is here because of a measured failure. A guard landed on 2026-09-27 that
 sets aside a red belonging to a workflow every push skips. Nothing rebuilt the
