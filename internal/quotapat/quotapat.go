@@ -1,0 +1,110 @@
+// Package quotapat holds the words of a Claude usage limit, in English and
+// French, shared by the gates that refuse an unprobed claim of one: modelgate
+// (a model-waiver that cites a limit) and quotaclaim (a reply that does).
+package quotapat
+
+import (
+	"regexp"
+	"strings"
+
+	"github.com/go-fleettools/fleettools/internal/textprose"
+)
+
+// Loose finds a text that cites a limit, a quota, a 429, a reset or an
+// unavailable thing. It is deliberately wide: modelgate applies it to a short
+// waiver reason, where every hit is worth a probe line.
+var Loose = regexp.MustCompile(`(?i)\b(limit\w*|quota\w*|429|resets?|unavailable|indisponible\w*)\b`)
+
+// word wraps alternatives so they match whole words, accented endings included
+// (\b is ASCII-only in RE2).
+func word(alts string) *regexp.Regexp {
+	return regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])(?:` + alts + `)(?:$|[^\p{L}\p{N}])`)
+}
+
+var (
+	// strong: only a Claude usage limit is spelled like this.
+	strong = []*regexp.Regexp{
+		word(`(?:5|five|cinq)[- ]?(?:hours?|heures?|h)\s+(?:usage\s+)?(?:limit|limite|quota)\w*`),
+		word(`(?:weekly|hebdomadaire)\s+(?:usage\s+)?(?:limit|limite|quota|cap)\w*`),
+		word(`(?:limit|limite|quota)\w*\s+(?:hebdo\w*|hebdomadaire\w*|weekly)`),
+		word(`hit\s+your\s+[^.\n]{0,40}limit`),
+		word(`usage[- ]limit\w*|limite\s+d['’]usage|quota\s+d['’]usage`),
+		word(`(?:sonnet|opus|haiku|fable)\b[^.\n]{0,50}\b(?:limit\w*|quota\w*|unavailable|indisponible\w*|plafon\w*)`),
+		word(`(?:limit\w*|quota\w*|limite\w*)\b[^.\n]{0,30}\b(?:sonnet|opus|haiku|fable)`),
+	}
+	// weak: spelled the same for GitHub, a disk or a RAM; a claim only when the
+	// sentence names none of those.
+	weak = []*regexp.Regexp{
+		word(`rate[- ]limit\w*`),
+		// an HTTP status, not a PR number (#429) or a rate (429 Ko/s)
+		word(`(?:error|erreur|http|status|code|got|returned|hit|a|the|un|une|le|la)\s+429|429\s+(?:error|erreur|response|from|too|status)|\(429\b`),
+		word(`resets?\s+(?:at|on|in|le|à|\d)\w*|se\s+réinitialise\w*|réinitialisation`),
+		word(`(?:indisponible|unavailable)\s+(?:jusqu\w*|until|till)`),
+		word(`plafon\w*[^.\n]{0,60}(?:quota|limite|limit)\w*`),
+		word(`(?:à cause|because|due to|en raison)\s+(?:of\s+|de\s+)?(?:du|the|a|le|la|ce|this|that)?\s*(?:quota|rate[- ]limit|limite)\w*`),
+	}
+	// claudeCtx: what a weak pattern needs beside it to be about Claude. On
+	// this fleet "the quota" and "resets at" are GitHub's budget nine times in
+	// ten (measured over 67 transcripts), so a bare one is not a claim.
+	claudeCtx = word(`agents?|sub-?agents?|sonnet|opus|haiku|fable|claude|anthropic|session|weekly|hebdo\w*|5-hour|5 ?h|7-day|7 jours|plan|compte|account|team|modèle|model`)
+	// other: the sentence is about something else that has a quota or a limit.
+	other = word(`github|gh|rest|graphql|api\.github\.com|secondary|renovate|prwait|ghmerge|ghrelease|ghrun|ghscopes|disk|disque|ram|mémoire|memory|cpu|storage|stockage|inode|fd|ulimit|goroutines?|context|contexte|token|tokens|jetons?|upload|bande passante|bandwidth|proxy|docker|registry|cluster|namespace|vm|runner|runners|connectors?|connecteurs?|oauth|mcp|aws|vllm|gateway|passerelle|retry|retries|backoff|requests?|requêtes?|terms of use`)
+	// excuse: a sentence that is not a claim about now.
+	excuse = word(`si|if|whether|unless|would|could|might|maybe|perhaps|peut-être|probablement|probably|devrait|pourrait|serait|supposons|suppose|hypoth\w+|non vérifié\w*|pas vérifié\w*|pas (?:encore )?(?:testé|sondé)\w*|not (?:yet )?(?:verified|checked|probed|tested)|unverified|untested|mon erreur|my mistake|i was wrong|j['’]avais|i had|sans (?:la |le )?(?:mesurer|revérifier|vérifier|tester)|without (?:re)?(?:measuring|checking|probing|testing)|refus\w*|quotaclaim|modelgate|statecheck|replystamp|gates?|hooks?|regex\w*|waivers?|probe[sd]?|sond\w+|detect\w*|détect\w*`)
+)
+
+// Claim is a sentence that states a Claude usage limit.
+type Claim struct {
+	Sentence string
+	Pattern  string
+}
+
+// Claims returns the sentences of text, outside code and quotations, that
+// state a Claude usage limit as a fact.
+func Claims(text string) []Claim {
+	var out []Claim
+	for _, s := range textprose.Sentences(textprose.Prose(text)) {
+		if strings.HasSuffix(s, "?") || excuse.MatchString(s) {
+			continue
+		}
+		if p := match(strong, s); p != "" {
+			out = append(out, Claim{s, p})
+			continue
+		}
+		if other.MatchString(s) || !claudeCtx.MatchString(s) {
+			continue
+		}
+		if p := match(weak, s); p != "" {
+			out = append(out, Claim{s, p})
+		}
+	}
+	return out
+}
+
+func match(res []*regexp.Regexp, s string) string {
+	for _, re := range res {
+		if re.MatchString(s) {
+			return re.String()
+		}
+	}
+	return ""
+}
+
+var (
+	// hard: the words an Anthropic usage-limit error is written in.
+	hard = regexp.MustCompile(`(?i)hit\s+your\s+[^.\n]{0,40}limit|usage_limit_reached|rate_limit_error|(?:weekly|5-hour|five-hour|usage)\s+limit`)
+	// soft: spelled the same for GitHub.
+	soft = regexp.MustCompile(`(?i)\b429\b|too many requests|rate[- ]limit`)
+	// github: what makes a soft marker GitHub's.
+	github = regexp.MustCompile(`(?i)api rate limit exceeded|secondary rate limit|github|api\.github\.com|\bgh:|\bgh api\b|x-ratelimit`)
+)
+
+// Evidence reports whether text, a tool result or a task notification, carries
+// a usage-limit error of the model provider. A GitHub rate limit is another
+// subject and is not one.
+func Evidence(text string) bool {
+	if hard.MatchString(text) {
+		return true
+	}
+	return soft.MatchString(text) && !github.MatchString(text)
+}
