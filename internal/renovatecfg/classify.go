@@ -1,4 +1,8 @@
-package main
+// Package renovatecfg reads and edits the Renovate configuration of a
+// repository: which preset its organisation inherits, which extends entry
+// duplicates it, and the GraphQL scan that finds them. renovatedup reports the
+// duplicates; renovatededup removes them.
+package renovatecfg
 
 import (
 	"encoding/json"
@@ -9,13 +13,13 @@ import (
 	"strings"
 )
 
-// candidates are the places Renovate looks for a repository's own config, in
+// Candidates are the places Renovate looks for a repository's own config, in
 // ITS order (lib/config/app-strings.ts configFileNames). The first one that
 // exists wins, so that is the only one read. package.json's "renovate" key is
 // the last of Renovate's list and is deliberately not read: the stub files that
 // caused the defect are renovate.json, and a package.json key would cost one
 // more Blob per repository.
-var candidates = []string{
+var Candidates = []string{
 	"renovate.json",
 	"renovate.json5",
 	".github/renovate.json",
