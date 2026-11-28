@@ -1,0 +1,4 @@
+seed 14142, 100 refused turns, code with the SHA allowance but before the pr-list, parenthesised-sha and loop-header fixes.
+FALSE entries (5): 3 (merge command run after an OPEN read, main moved), 49 (gh pr list output after git ls-remote output showed #158 and #53 MERGED), 82 (claim carries sha 63d3d8e in parentheses), 86 (mergedAt MERGED printed for the two PRs), 92 (loop printed "=== #49 === FUSIONNEE").
+TRUE entries (95): every other entry (unread, OPEN read, or not shown; uncertain ones counted TRUE).
+Count: FALSE 5, TRUE 95.

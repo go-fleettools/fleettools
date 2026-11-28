@@ -73,6 +73,13 @@ the merge. prwait is not a read of the merge state. The claim is bound to the
 number named in the reply (N, owner/repo#N, PR N, .../pull/N); a claim naming
 none needs exactly one pull request read as MERGED in the turn.
 
+Scope: only a pull request named right next to a merge word is judged ("#N
+merged", "PR #N merged", "#N est fusionnée", "merged #N", "the merged #N",
+owner/repo#N or a PR URL in the same places). Allowed: a mention carrying an
+explicit past date or a merge commit ("merged on 11-23 as 644d0aa", "mergé
+(63d3d8e)"), and a mention that names no pull request. One merge a tool printed
+without naming the pull request ("merged branch x deleted") excuses one claim.
+
 Not a claim: a question, code, a quotation, a block quote, a negation ("not
 merged yet", "pas encore fusionnée"), a hypothesis ("once merged", "sera
 fusionnée") or the adjective ("the merged result").
@@ -299,11 +306,24 @@ func (t turn) judge() string {
 		quote = clip(c.sentence, 140)
 		break
 	}
+	anon := 0
+	for _, c := range t.calls {
+		if anonymousMerge(c) {
+			anon++
+		}
+	}
 	var problems []string
 	for _, want := range claimed {
 		r, ok := latest(want)
 		switch {
 		case !ok:
+			if weakMerged(t.calls, want) {
+				continue
+			}
+			if anon > 0 {
+				anon-- // a merge the output did not name excuses one claim
+				continue
+			}
 			problems = append(problems, fmt.Sprintf("%s: no call of this turn read its state.\n%s", label(want), howToRead(want)))
 		case r.state != "MERGED":
 			problems = append(problems, fmt.Sprintf("%s: this turn read it (%s) and GitHub said %s, not MERGED.", label(want), r.via, r.state))
@@ -314,6 +334,22 @@ func (t turn) judge() string {
 	}
 	return fmt.Sprintf("The reply says a pull request is merged (%q), but the turn did not read it as MERGED:\n- %s\nA merge is read, not remembered: a ghmerge/ghrelease that printed \"merged\", or a ghget repos/<owner/repo>/pulls/<N> --field merged that printed true, in THIS turn. prwait is not a read of the merge state.",
 		quote, strings.Join(problems, "\n- "))
+}
+
+// weakMerged: a pull request no call read by name, but whose number a call
+// named in its command and whose output ended on MERGED.
+func weakMerged(calls []call, want ref) bool {
+	for _, c := range calls {
+		for _, r := range weakReadsOf(c) {
+			if want.repo != "" && !strings.Contains(strings.ToLower(c.command), want.repo) {
+				continue // a claim naming its repository needs the call to name it too
+			}
+			if r.ref.matches(want) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func label(r ref) string {

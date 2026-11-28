@@ -64,6 +64,8 @@ var textMergedRes = []*regexp.Regexp{
 	regexp.MustCompile(`(?mi)#(\d+) (?:fusionnée?|mergée?)\b`),
 	// a checker loop's verdict: "go-xrkit/desk#45: pass=14 fail=0 fusionnée".
 	regexp.MustCompile(`(?mi)#(\d+): [^\n]{0,40}\bfusionnée\s*$`),
+	// a loop's own header and verdict: "=== #49 === FUSIONNÉE au tour 2".
+	regexp.MustCompile(`(?mi)#(\d+) =+ (?:fusionnée?|merged)\b`),
 	// a glued echo: "MERGED117 + cleaned".
 	regexp.MustCompile(`\bMERGED_?(\d+)\b`),
 	// GitHub's own upper-case state, a few words after the number:
@@ -77,6 +79,86 @@ var textMergedRes = []*regexp.Regexp{
 	regexp.MustCompile(`(?m)\bpulls?/(\d+)\s+merged=true\b`),
 	// the merge commit itself: "Merge pull request #2 from wasmdesk/brand".
 	regexp.MustCompile(`(?m)\bMerge pull request #(\d+) from\b`),
+	// a loop's own verdicts: "135 [MERGED] merged=2026-11-15", "PR#505 merged=true",
+	// "#586 merged 2026-09-06 21:07".
+	regexp.MustCompile(`(?m)(?:^|\s)#?(\d+) \[MERGED\]`),
+	regexp.MustCompile(`(?m)\bPR#?(\d+) merged=true\b`),
+	regexp.MustCompile(`(?m)#(\d+) merged \d{4}-\d{2}-\d{2}`),
+	// the merge API's own answer, named by the loop that printed it:
+	// "go-crdt/collab#37: Pull Request successfully merged" and
+	// "Pull Request successfully merged 6f46e2c <subject> (#46)".
+	regexp.MustCompile(`(?m)#(\d+): Pull Request successfully merged`),
+	regexp.MustCompile(`(?m)successfully merged [0-9a-f]{7,40} [^\n]*\(#(\d+)\)`),
+	// ghrelease's tag line: "tagged v0.19.0 at 6bbc40dd, the merge commit of go-opentype/opentype#64".
+	regexp.MustCompile(`(?m)\bthe merge commit of [A-Za-z0-9._-]+/[A-Za-z0-9._-]+#(\d+)\b`),
+}
+
+var (
+	// a number the command itself names as a pull request.
+	cmdNumberRe = regexp.MustCompile(`#(\d+)\b|\bpulls?/(\d+)\b|\b(?:pr|view|merge|ghmerge|ghrelease|checks)\s+(?:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\s+)?(\d+)\b`)
+	// words in an output that say a pull request got merged, and GitHub's state words.
+	weakMergedRe = regexp.MustCompile(`\bMERGED\b|\bmerged=true\b|"merged":\s*true|Pull Request successfully merged`)
+	stateWordRe  = regexp.MustCompile(`\b(MERGED|OPEN|CLOSED)\b`)
+)
+
+// anonymousMergeRes: output that shows a merge happened without saying which
+// pull request ("merged branch x deleted", "Deleted branch x", the merge API's
+// "Pull Request successfully merged", ghmerge's "merged (o/r#N: 2 check(s)",
+// "merged (merge-commit)", "MERGED 2026-09-08").
+var anonymousMergeRes = []*regexp.Regexp{
+	regexp.MustCompile(`\bmerged branch \S+ deleted`),
+	regexp.MustCompile(`\bDeleted branch \S+`),
+	regexp.MustCompile(`Pull Request successfully merged`),
+	regexp.MustCompile(`\bmerged \([^)]*check\(s\)`),
+	regexp.MustCompile(`\bmerged \((?:merge-commit|squash|rebase)\)`),
+	regexp.MustCompile(`\bMERGED \d{4}-\d{2}-\d{2}`),
+}
+
+// anonymousMerge: the call is no read of any pull request, its output shows a
+// merge, and the command did not print the words itself. One such event
+// excuses ONE claim no call read by number (see judge).
+func anonymousMerge(c call) bool {
+	if strings.Contains(c.command, "prwait") || len(readsOf(c)) > 0 || len(weakReadsOf(c)) > 0 {
+		return false
+	}
+	if w := stateWordRe.FindAllString(c.output, -1); len(w) > 0 && w[len(w)-1] != "MERGED" {
+		return false
+	}
+	for _, re := range anonymousMergeRes {
+		if m := re.FindString(c.output); m != "" && !strings.Contains(c.command, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// weakReadsOf is the fallback for a call whose output says MERGED (upper case,
+// merged=true, "successfully merged") without naming the pull request: the
+// number is the one the COMMAND names, and the LAST state word of the output
+// must be MERGED ("OPEN … -> MERGED" is a merge, "MERGED … OPEN" is not). It
+// is used only for a pull request no other call read, and never when the
+// command printed the words itself or is prwait.
+func weakReadsOf(c call) []read {
+	if strings.Contains(c.command, "prwait") || !weakMergedRe.MatchString(c.output) {
+		return nil
+	}
+	for _, m := range weakMergedRe.FindAllString(c.output, -1) {
+		if strings.Contains(c.command, m) {
+			return nil
+		}
+	}
+	if w := stateWordRe.FindAllString(c.output, -1); len(w) > 0 && w[len(w)-1] != "MERGED" {
+		return nil
+	}
+	var out []read
+	for _, m := range cmdNumberRe.FindAllStringSubmatch(c.command, -1) {
+		for _, g := range m[1:] {
+			if n := atoi(g); n > 0 {
+				out = append(out, read{ref{"", n}, "MERGED", "tool output naming it in the command"})
+			}
+		}
+	}
+	return out
 }
 
 // ghmergeDoneRe: what ghmerge and ghrelease print once they have merged:
@@ -242,12 +324,26 @@ func listRead(args []string, out string) []read {
 		State  string `json:"state"`
 	}
 	var reads []read
-	if json.Unmarshal([]byte(strings.TrimSpace(out)), &rows) == nil {
+	// The array may follow another command's output, and a command line may
+	// print several arrays one after the other: decode each "[{" in turn.
+	for s := out; ; {
+		i := strings.Index(s, "[{")
+		if i < 0 {
+			break
+		}
+		dec := json.NewDecoder(strings.NewReader(s[i:]))
+		rows = nil
+		if dec.Decode(&rows) != nil {
+			break
+		}
 		for _, x := range rows {
 			if x.Number > 0 && x.State != "" {
 				reads = append(reads, read{ref{repo, x.Number}, normState(x.State), "gh pr list"})
 			}
 		}
+		s = s[i+int(dec.InputOffset()):]
+	}
+	if len(reads) > 0 || strings.TrimSpace(out) == "[]" {
 		return reads
 	}
 	for _, m := range tsvRowRe.FindAllStringSubmatch(out, -1) {

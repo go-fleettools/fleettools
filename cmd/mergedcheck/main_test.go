@@ -119,6 +119,41 @@ func TestJudge(t *testing.T) {
 		{"claim naming #12 while the turn read #13", []step{
 			{command: "gh pr view 13 --json state", output: `{"state":"MERGED"}`},
 			{text: "PR #12 is merged."}}, true, "#12"},
+		{"weak read: the command names #12, the output ends on MERGED", []step{
+			{command: "bash watch.sh pr 12", output: "state: OPEN -> MERGED 2026-07-03T05:24:07Z"},
+			{text: "xfs #12 MERGED."}}, false, ""},
+		{"weak read: the last state word is OPEN", []step{
+			{command: "bash watch.sh pr 12", output: "MERGED 2026-07-03 then reopened: OPEN"},
+			{text: "xfs #12 is merged."}}, true, "no call"},
+		{"weak read: another number in the command", []step{
+			{command: "bash watch.sh pr 13", output: "state: OPEN -> MERGED 2026-07-03T05:24:07Z"},
+			{text: "xfs #12 is merged."}}, true, "no call"},
+		{"weak read: the command printed the word itself", []step{
+			{command: "echo 'MERGED' 12", output: "MERGED"},
+			{text: "xfs #12 is merged."}}, true, "no call"},
+		{"weak read never overrides a read of OPEN", []step{
+			{command: "gh pr view 12 --json state", output: `{"state":"OPEN"}`},
+			{command: "bash watch.sh pr 12", output: "-> MERGED"},
+			{text: "PR #12 is merged."}}, true, "OPEN"},
+		{"a loop's verdicts name the number", []step{
+			{command: "bash loop.sh", output: "135 [MERGED] merged=2026-11-15T17:28:19Z\n"},
+			{text: "gitsafe #135 est fusionnée"}}, false, ""},
+		{"the merge API's answer under its number", []step{
+			{command: "bash loop.sh", output: "go-crdt/collab#37: Pull Request successfully merged\n"},
+			{text: "collab #37 est fusionnée"}}, false, ""},
+		{"ghrelease's tag line", []step{
+			{command: "go test . ; ghrelease x", output: "tagged v0.19.0 at 6bbc40dd, the merge commit of go-opentype/opentype#64\n"},
+			{text: "opentype #64 fusionné"}}, false, ""},
+		{"a merge the output did not name excuses one claim", []step{
+			{command: "tail -n 6 saved.txt", output: "merged branch ci/x deleted waiting up to 30m0s\n"},
+			{text: "PR #43 is merged."}}, false, ""},
+		{"a merge the output did not name excuses only one claim", []step{
+			{command: "tail -n 6 saved.txt", output: "merged branch ci/x deleted waiting up to 30m0s\n"},
+			{text: "PR #43 is merged. PR #44 is merged."}}, true, "#44"},
+		{"an unnamed merge never excuses a PR read as OPEN", []step{
+			{command: "gh pr view 43 --json state", output: `{"state":"OPEN"}`},
+			{command: "tail saved.txt", output: "merged branch ci/x deleted\n"},
+			{text: "PR #43 is merged."}}, true, "OPEN"},
 		{"wrong repo", []step{
 			{command: "gh pr view 12 -R go-x/other --json state", output: `{"state":"MERGED"}`},
 			{text: "go-x/y#12 is merged."}}, true, "go-x/y#12"},
@@ -187,6 +222,13 @@ func TestJudge(t *testing.T) {
 		{"a stamp before the claim is not history", []step{{text: "**[2026-11-23 00:21 CET]** PR #61 is merged"}}, true, "#61"},
 		{"a bare short sha is still a claim", []step{{text: "#379 mergé (5bbac9b)"}}, true, "#379"},
 		{"no PRs merged", []step{{text: "No PRs have been opened or merged yet"}}, false, ""},
+		{"history with a commit in parentheses", []step{{text: "#373 mergé (63d3d8e)"}}, false, ""},
+		{"a pr list after another command's output", []step{
+			{command: "git ls-remote x v1; gh pr list -R a/b --state all --json number,state", output: "7ef9c5f refs/tags/v1\n[{\"number\":158,\"state\":\"MERGED\"}] [{\"number\":53,\"state\":\"MERGED\"}]"},
+			{text: "#158 est fusionnée et #53 aussi"}}, false, ""},
+		{"a loop header and verdict", []step{
+			{command: "tail -3 log", output: "=== #49 === FUSIONNÉE au tour 2\n"},
+			{text: "#49 fusionnée"}}, false, ""},
 		{"a rule about when a PR is merged", []step{{text: "Une PR n'est fusionnée qu'après des tests verts"}}, false, ""},
 		{"git auto-merge is not a PR merge", []step{{text: "Only primitives.go conflicts (the driver files auto-merged the cases)"}}, false, ""},
 		{"a general statement about everything merged", []step{{text: "Everything merged through a squash PR is fine"}}, false, ""},

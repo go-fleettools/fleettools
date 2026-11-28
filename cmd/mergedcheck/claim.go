@@ -48,7 +48,8 @@ var notAClaimRe = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])(?:` +
 // on 11-23 as 644d0aa", "merged 2026-10-19") is a record, not a report. A date
 // BEFORE the participle is the reply's own stamp and does not count.
 var historyRe = regexp.MustCompile(`(?i)(?:merged|mergée?s?|fusionnée?s?)(?:\W+(?:on|le|the|sur|depuis|since))*\W+(?:\d{4}-\d{2}-\d{2}|\d{1,2}[-/]\d{1,2}\b)|` +
-	`(?:merged|mergée?s?|fusionnée?s?)\b[^.;\n]{0,40}?\b(?:as|at|commit|au commit|sous)\s+[0-9a-f]{2,37}[0-9][0-9a-f]{2,37}\b`)
+	`(?:merged|mergée?s?|fusionnée?s?)\b[^.;\n]{0,40}?\b(?:as|at|commit|au commit|sous)\s+[0-9a-f]{2,37}[0-9][0-9a-f]{2,37}\b|` +
+	`(?:merged|mergée?s?|fusionnée?s?)[^.;\n]{0,40}?\(\s*[0-9a-f]{2,37}[0-9][0-9a-f]{2,37}\s*\)`)
 
 // otherStateRe removes the pull requests and issues a sentence names with
 // another state ("#910 open", "#799 closed", "#83 retargeted", "issue #424"):
