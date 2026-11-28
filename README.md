@@ -140,7 +140,8 @@ that cost a wrong answer to learn.
 `fleet.WarnIfStale` runs first in every `main` and writes at most one line to
 stderr. It costs **at most one REST `compare` request per revision per hour**
 (answers, failures included, are cached under `os.UserCacheDir()/fleettools/stalecheck`;
-a corrupt or future-dated cache means "ask"), sent with the token from
+a corrupt or future-dated cache means "ask"; a remembered failure still says
+"could not tell … (last answer N old)", never silence), sent with the token from
 `~/.github-token`, never through `gh`, never from `GH_TOKEN`/`GITHUB_TOKEN`; and
 **zero in a hook invocation** (`fleet.HookInvocation`: argv names `--hook`,
 `--precompact`, `--pretool`, `--clock` or `--agent-hook`, or stdin is a pipe or

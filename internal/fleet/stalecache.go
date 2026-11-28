@@ -117,7 +117,8 @@ func cachedCompare(ref string, ask func(string) (comparison, error)) (comparison
 				age := now().Sub(time.Unix(e.Checked, 0))
 				if age >= 0 && age < CacheTTL {
 					if e.Err != "" {
-						return comparison{}, errors.New(e.Err)
+						// ⛔ never silence: a remembered failure says so, with its age
+						return comparison{}, fmt.Errorf("%s (last answer %s old)", e.Err, age.Round(time.Second))
 					}
 					return e.Cmp, nil
 				}

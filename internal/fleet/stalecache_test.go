@@ -244,8 +244,13 @@ func TestAFailureIsCachedToo(t *testing.T) {
 	n := 0
 	ask := func(string) (comparison, error) { n++; return comparison{}, errString("HTTP 403") }
 	for i := 0; i < 3; i++ {
-		if _, err := cachedCompare("abc", ask); err == nil || err.Error() != "HTTP 403" {
+		_, err := cachedCompare("abc", ask)
+		if err == nil || !strings.HasPrefix(err.Error(), "HTTP 403") {
 			t.Fatalf("call %d gave %v", i, err)
+		}
+		// ⛔ a remembered failure is never silent and says how old it is
+		if i > 0 && !strings.Contains(err.Error(), "(last answer ") {
+			t.Errorf("call %d: a remembered failure does not say its age: %v", i, err)
 		}
 	}
 	if n != 1 {
