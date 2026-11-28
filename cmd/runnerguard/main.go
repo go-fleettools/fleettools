@@ -57,6 +57,7 @@ const (
 	wantApproval = "all_external_contributors"
 	maxWorkflows = 200
 	maxRepos     = 2000
+	maxPages     = 50
 )
 
 const longHelp = `Audits who can run code on an organisation's self-hosted runners.
@@ -102,9 +103,6 @@ func RootCmd() *cobra.Command {
 	cmd := cli.New("runnerguard <org>...", "Flag runner groups open to strangers' code", longHelp)
 	cmd.Args = cobra.MinimumNArgs(1)
 	cmd.RunE = func(cmd *cobra.Command, args []string) error {
-		if cli.HelpRequested(cmd) {
-			return nil
-		}
 		return run(cmd, args, o)
 	}
 	f := cmd.Flags()
@@ -210,7 +208,7 @@ type repo struct {
 
 func listGroups(ctx context.Context, a *api, org string) ([]group, error) {
 	var all []group
-	for page := 1; ; page++ {
+	for page := 1; page <= maxPages; page++ {
 		var r struct {
 			Total  int     `json:"total_count"`
 			Groups []group `json:"runner_groups"`
@@ -223,6 +221,7 @@ func listGroups(ctx context.Context, a *api, org string) ([]group, error) {
 			return all, nil
 		}
 	}
+	return nil, fmt.Errorf("runner groups: more than %d pages, not read", maxPages)
 }
 
 func groupRepos(ctx context.Context, a *api, org string, g group) ([]repo, error) {

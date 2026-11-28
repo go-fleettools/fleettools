@@ -160,12 +160,23 @@ func TestJSONThatIsNotJSONIsUnread(t *testing.T) {
 
 func TestGroupsArePagedUntilTotal(t *testing.T) {
 	f := world("all_external_contributors", "on: pull_request_target\njobs:\n  b:\n    runs-on: x\n")
+	delete(f, "/orgs/o/actions/runner-groups")
 	f["/orgs/o/actions/runner-groups?per_page=100&page=1"] = resp{200, `{"total_count":2,"runner_groups":[{"id":3,"name":"first","visibility":"selected","allows_public_repositories":true}]}`}
 	f["/orgs/o/actions/runner-groups?per_page=100&page=2"] = resp{200, `{"total_count":2,"runner_groups":[{"id":4,"name":"second","visibility":"selected","allows_public_repositories":true}]}`}
 	f["/orgs/o/actions/runner-groups/4/repositories"] = resp{200, reposOne}
 	s := f.serve(t)
 	out, code := drive(t, s.URL, "o")
 	if code != 1 || !strings.Contains(out, `group "first"`) || !strings.Contains(out, `group "second"`) {
+		t.Fatalf("code %d\n%s", code, out)
+	}
+}
+
+func TestGroupsThatNeverEndAreUnread(t *testing.T) {
+	f := world("all_external_contributors", "on: push\n")
+	f["/orgs/o/actions/runner-groups"] = resp{200, `{"total_count":9999,"runner_groups":[{"id":3,"name":"g","visibility":"selected","allows_public_repositories":false}]}`}
+	s := f.serve(t)
+	out, code := drive(t, s.URL, "o")
+	if code != 2 || !strings.Contains(out, "more than 50 pages") {
 		t.Fatalf("code %d\n%s", code, out)
 	}
 }
@@ -200,6 +211,10 @@ func TestWorkflowListingFailuresAreUnread(t *testing.T) {
 		out, code := drive(t, s.URL, "o")
 		if code != 2 || !strings.Contains(out, "o/pub: workflows") {
 			t.Errorf("%s: code %d\n%s", name, code, out)
+		}
+		want := map[string]string{"500": "HTTP 500", "dropped": "EOF", "notjson": "unexpected end of JSON"}[name]
+		if !strings.Contains(out, want) || strings.Contains(out, "HTTP 0") {
+			t.Errorf("%s: want %q, not HTTP 0:\n%s", name, want, out)
 		}
 	}
 }
