@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -235,7 +236,7 @@ func turnsOf(r io.Reader) ([]turn, error) {
 		}
 	})
 	if err != nil {
-		return nil, err
+		return []turn{{}}, err
 	}
 	flush()
 	return turns, nil
@@ -280,23 +281,35 @@ func (t turn) judge(skip map[string]bool) []finding {
 	return t.claims(skip)
 }
 
+// fstat is the seam a test uses to make a stat fail.
+var fstat = (*os.File).Stat
+
 func lastTurnOfFile(path string) (turn, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return turn{}, err
 	}
 	defer f.Close()
-	st, err := f.Stat()
+	st, err := fstat(f)
 	if err != nil {
 		return turn{}, err
 	}
+	return lastTurn(f, st.Size())
+}
+
+// firstWindow is the size of the first tail read; it grows fourfold.
+var firstWindow = int64(1 << 20)
+
+func lastTurn(f io.ReaderAt, size int64) (turn, error) {
 	// Read a tail and grow it until the turn's opening entry is inside it.
-	for window := int64(1 << 20); ; window *= 4 {
-		off := st.Size() - window
+	window := firstWindow
+	for try := 0; try < maxWindows; try++ {
+		off := size - window
+		window *= 4
 		if off < 0 {
 			off = 0
 		}
-		buf := make([]byte, st.Size()-off)
+		buf := make([]byte, size-off)
 		if _, err := f.ReadAt(buf, off); err != nil && err != io.EOF {
 			return turn{}, err
 		}
@@ -320,7 +333,11 @@ func lastTurnOfFile(path string) (turn, error) {
 			return last, nil
 		}
 	}
+	return turn{}, errors.New("the last turn does not open inside any window")
 }
+
+// maxWindows bounds the growth: 1 MiB * 4^11 is 4 TiB.
+const maxWindows = 12
 
 // reason is the text sent back to the model.
 func reason(fs []finding) string {
@@ -338,11 +355,10 @@ func reason(fs []finding) string {
 }
 
 func clip(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
+	if r := []rune(s); len(r) > n {
+		return string(r[:n]) + "…"
 	}
-	return string(r[:n]) + "…"
+	return s
 }
 
 // ------------------------------------------------------------ the hook
@@ -473,39 +489,45 @@ type denyRecord struct {
 	Patterns   []string `json:"patterns"`
 }
 
-func denyLogPath() (string, bool) {
+// denyLogPath is "" when there is no state directory.
+func denyLogPath() string {
 	dir, err := stateDir()
 	if err != nil {
-		return "", false
+		return ""
 	}
-	return filepath.Join(dir, "denials.jsonl"), true
+	return filepath.Join(dir, "denials.jsonl")
 }
 
 // recordDeny appends a record to the log; it never fails the caller.
 func recordDeny(session, transcript string, fs []finding) {
-	path, ok := denyLogPath()
-	if !ok {
-		return
-	}
-	rec := denyRecord{Time: now().Format(time.RFC3339), Session: session, Transcript: transcript, UUID: fs[0].uuid}
+	_ = appendLine(denyLogPath(), denyLine(session, transcript, fs))
+}
+
+func denyLine(session, transcript string, fs []finding) []byte {
+	rec := denyRecord{Time: now().Format(time.RFC3339), Session: session, Transcript: transcript}
 	for _, f := range fs {
+		if rec.UUID == "" {
+			rec.UUID = f.uuid
+		}
 		rec.Sentences = append(rec.Sentences, clip(f.Sentence, 300))
 		rec.Patterns = append(rec.Patterns, f.Pattern)
 	}
 	b, _ := json.Marshal(rec)
-	b = append(b, '\n')
-	if os.MkdirAll(filepath.Dir(path), 0o755) != nil {
-		return
-	}
+	return append(b, '\n')
+}
+
+// appendLine appends b to the file at path, rotating it at maxLogBytes.
+func appendLine(path string, b []byte) error {
+	_ = os.MkdirAll(filepath.Dir(path), 0o755) // OpenFile reports what is still missing
 	if fi, err := os.Stat(path); err == nil && fi.Size() >= maxLogBytes {
 		_ = os.Rename(path, path+".1")
 	}
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
-		return
+		return err
 	}
-	_, _ = f.Write(b)
-	_ = f.Close()
+	_, err = f.Write(b)
+	return errors.Join(err, f.Close())
 }
 
 func whyCmd() *cobra.Command {
@@ -519,8 +541,8 @@ func whyCmd() *cobra.Command {
 	}
 	c.Flags().IntVarP(&n, "n", "n", 5, "how many records")
 	c.RunE = func(cmd *cobra.Command, args []string) error {
-		path, ok := denyLogPath()
-		if !ok {
+		path := denyLogPath()
+		if path == "" {
 			return cli.Unanswerable("no state directory to read the log from")
 		}
 		b, err := os.ReadFile(path)
