@@ -347,9 +347,6 @@ func (t turn) judge() string {
 // mentioned reports whether any call names pull request n: "#n" or
 // "pulls/n" in its command or output, or n as an argument of a PR tool.
 func mentioned(calls []call, n int) bool {
-	if n <= 0 {
-		return false
-	}
 	s := strconv.Itoa(n)
 	text := regexp.MustCompile(`#` + s + `\b|\bpulls?/` + s + `\b`)
 	arg := regexp.MustCompile(`\b(?:ghmerge|ghrelease|ghget|prwait|ghpr|gh pr \w+)\b[^\n|;&]*\b` + s + `\b`)

@@ -167,6 +167,19 @@ func TestJudge(t *testing.T) {
 		{"zero evidence: calls name another PR only", []step{
 			{command: "gh pr view 13 -R go-x/y --json state", output: `{"state":"MERGED"}`},
 			{text: "PR #12 is merged."}}, true, "#12"},
+		{"anonymous merge beside a call naming another number", []step{
+			{command: "gh pr checks 7", output: "merged branch x deleted"},
+			{text: "PR #5 is merged."}}, false, ""},
+		{"anonymous dated MERGED, command echoed the word", []step{
+			{command: "echo MERGED; gh pr checks 7", output: "MERGED 2026-01-01"},
+			{text: "PR #5 is merged."}}, false, ""},
+		{"prwait output cannot turn an OPEN read into MERGED", []step{
+			{command: "gh pr view 20 --json state", output: `{"state":"OPEN"}`},
+			{command: "prwait -repo a/b 20", output: "MERGED #20\n"},
+			{text: "PR #20 merged"}}, true, "OPEN"},
+		{"gh api with unparseable output reads nothing", []step{
+			{command: "gh api repos/a/b/pulls/9", output: "garbage"},
+			{text: "PR #9 is merged."}}, false, ""},
 		{"zero evidence: no call at all", []step{{text: "PR #12 is merged."}}, true, "#12"},
 		{"zero evidence: number as argument of a PR tool", []step{
 			{command: "ghpr go-x/y 12 ready", output: "ok"},

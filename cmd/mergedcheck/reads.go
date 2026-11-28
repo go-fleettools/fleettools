@@ -343,9 +343,7 @@ func listRead(args []string, out string) []read {
 		}
 		s = s[i+int(dec.InputOffset()):]
 	}
-	if len(reads) > 0 || strings.TrimSpace(out) == "[]" {
-		return reads
-	}
+	// the tab-separated form of `gh pr list` (no --json) carries its own rows.
 	for _, m := range tsvRowRe.FindAllStringSubmatch(out, -1) {
 		n, _ := strconv.Atoi(m[1])
 		reads = append(reads, read{ref{repo, n}, normState(m[2]), "gh pr list"})
@@ -377,8 +375,8 @@ func apiRead(args []string, out string) []read {
 	if json.Unmarshal([]byte(body), &pr) != nil {
 		// a `date;` before the call prints a timestamp ahead of the object.
 		i, j := strings.Index(body, "{"), strings.LastIndex(body, "}")
-		if i < 0 || j < i || json.Unmarshal([]byte(body[i:j+1]), &pr) != nil {
-			return nil
+		if i >= 0 && j >= i {
+			_ = json.Unmarshal([]byte(body[i:j+1]), &pr) // an unreadable body leaves pr empty: no read below
 		}
 	}
 	switch {
