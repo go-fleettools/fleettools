@@ -25,7 +25,7 @@ type Finding struct {
 
 var exposure = map[string]int{
 	"unit-env": 4, "unit-flag": 4,
-	"flag": 3, "url-userinfo": 3,
+	"flag": 3, "url-userinfo": 3, "persisted-field": 4,
 	"env": 2, "config-field": 2, "env-const": 2, "env-implicit": 2,
 	"sample": 1, "doc": 1,
 }
@@ -202,7 +202,21 @@ func ScanGo(rel string, src []byte) (GoScan, error) {
 		}
 		kept = append(kept, fd)
 	}
-	gs.Findings = kept
+	// a stored secret field is reported once, as persisted, and a field with a
+	// reasoned waiver is not reported at all.
+	persisted, waived := persistedFields(fset, f, rel)
+	onLine := map[int]bool{}
+	for _, p := range persisted {
+		onLine[p.Line] = true
+	}
+	final := make([]Finding, 0, len(kept)+len(persisted))
+	for _, fd := range kept {
+		if fd.Source == "config-field" && (onLine[fd.Line] || waived[fd.Line]) {
+			continue
+		}
+		final = append(final, fd)
+	}
+	gs.Findings = append(final, persisted...)
 	return gs, nil
 }
 

@@ -194,7 +194,7 @@ func ScanRepo(root string, all bool) (Repo, error) {
 func (r Repo) Plaintext() []Finding {
 	var out []Finding
 	for _, f := range r.Findings {
-		if f.Kind == "input" && f.Class == Plaintext {
+		if (f.Kind == "input" || f.Kind == "persisted") && f.Class == Plaintext {
 			out = append(out, f)
 		}
 	}
