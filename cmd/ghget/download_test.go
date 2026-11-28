@@ -3,10 +3,12 @@ package main
 import (
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // twoHosts returns an API server that redirects to a second server (a
@@ -173,6 +175,7 @@ func TestDownloadTruncatedBodyLeavesNoFile(t *testing.T) {
 	s, _ := server(t, func(w http.ResponseWriter, q *http.Request) {
 		w.Header().Set("Content-Length", "100")
 		fmt.Fprint(w, "only ten b")
+		w.(http.Flusher).Flush()
 		panic(http.ErrAbortHandler)
 	})
 	dir := t.TempDir()
@@ -196,5 +199,117 @@ func TestOutputExcludesPaginate(t *testing.T) {
 	code, _, _ := do(t, "--base", s.URL, "--token-file", tokFile(t, 0o600), "--output", filepath.Join(t.TempDir(), "o"), "--paginate", "x")
 	if code != 2 {
 		t.Fatalf("code %d", code)
+	}
+}
+
+func TestDownloadBadFlagValues(t *testing.T) {
+	s, r := server(t, func(w http.ResponseWriter, q *http.Request) {})
+	f := tokFile(t, 0o600)
+	out := filepath.Join(t.TempDir(), "o")
+	for _, a := range [][]string{{"--max-bytes", "0"}, {"--max-hops", "-1"}} {
+		args := append([]string{"--base", s.URL, "--token-file", f, "--output", out, "x"}, a...)
+		if code, _, _ := do(t, args...); code != 2 {
+			t.Fatalf("%v: code %d", a, code)
+		}
+	}
+	if len(r.auths) != 0 {
+		t.Fatal("request sent")
+	}
+}
+
+func TestDownloadConnectionFailure(t *testing.T) {
+	s, _ := server(t, func(w http.ResponseWriter, q *http.Request) {})
+	s.Close()
+	code, _, e := do(t, "--base", s.URL, "--token-file", tokFile(t, 0o600), "--output", filepath.Join(t.TempDir(), "o"), "x")
+	if code != 2 || !strings.Contains(e, "GET 127.0.0.1") {
+		t.Fatalf("%d %q", code, e)
+	}
+}
+
+func TestDownloadBadLocation(t *testing.T) {
+	for _, loc := range []string{"https:///nohost", "ftp://example.com/x", "file:///etc/passwd"} {
+		s, _ := server(t, func(w http.ResponseWriter, q *http.Request) { w.Header().Set("Location", loc); w.WriteHeader(302) })
+		code, _, e := do(t, "--base", s.URL, "--token-file", tokFile(t, 0o600), "--output", filepath.Join(t.TempDir(), "o"), "x")
+		if code != exitRedirect {
+			t.Fatalf("%s: %d %q", loc, code, e)
+		}
+	}
+}
+
+func TestDownloadFollowsHTTPSRedirect(t *testing.T) {
+	var got []string
+	tls := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		got = append(got, q.Header.Get("Authorization"))
+		fmt.Fprint(w, "TLS BODY")
+	}))
+	t.Cleanup(tls.Close)
+	old := newClient
+	newClient = func(d time.Duration) *http.Client {
+		c := tls.Client()
+		c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		return c
+	}
+	t.Cleanup(func() { newClient = old })
+	a, _ := server(t, func(w http.ResponseWriter, q *http.Request) { http.Redirect(w, q, tls.URL+"/x", 302) })
+	out := filepath.Join(t.TempDir(), "o")
+	code, _, e := do(t, "--base", a.URL, "--token-file", tokFile(t, 0o600), "--output", out, "x")
+	if b, _ := os.ReadFile(out); code != 0 || string(b) != "TLS BODY" || len(got) != 1 || got[0] != "" {
+		t.Fatalf("%d %q %q %v", code, e, b, got)
+	}
+}
+
+func TestDownloadTempFileFailure(t *testing.T) {
+	s, _ := server(t, func(w http.ResponseWriter, q *http.Request) { fmt.Fprint(w, "x") })
+	code, _, _ := do(t, "--base", s.URL, "--token-file", tokFile(t, 0o600), "--output", filepath.Join(t.TempDir(), "no", "such", "o"), "x")
+	if code != 2 {
+		t.Fatalf("code %d", code)
+	}
+}
+
+func TestDownloadCloseFailureLeavesNoFile(t *testing.T) {
+	s, _ := server(t, func(w http.ResponseWriter, q *http.Request) { fmt.Fprint(w, "x") })
+	closeFile = func(f *os.File) error { f.Close(); return fmt.Errorf("disk full") }
+	t.Cleanup(func() { closeFile = func(f *os.File) error { return f.Close() } })
+	dir := t.TempDir()
+	code, _, e := do(t, "--base", s.URL, "--token-file", tokFile(t, 0o600), "--output", filepath.Join(dir, "o"), "x")
+	if code != 2 || !strings.Contains(e, "disk full") || len(entries(t, dir)) != 0 {
+		t.Fatalf("%d %q %v", code, e, entries(t, dir))
+	}
+}
+
+func TestDownloadNameAppearsDuringCopy(t *testing.T) {
+	s, _ := server(t, func(w http.ResponseWriter, q *http.Request) { fmt.Fprint(w, "new") })
+	dir := t.TempDir()
+	out := filepath.Join(dir, "o")
+	beforePlace = func() { os.WriteFile(out, []byte("raced"), 0o644) }
+	t.Cleanup(func() { beforePlace = func() {} })
+	code, _, _ := do(t, "--base", s.URL, "--token-file", tokFile(t, 0o600), "--output", out, "x")
+	if b, _ := os.ReadFile(out); code != exitExists || string(b) != "raced" || len(entries(t, dir)) != 1 {
+		t.Fatalf("%d %q %v", code, b, entries(t, dir))
+	}
+}
+
+func TestDownloadPlaceFailureLeavesNoFile(t *testing.T) {
+	s, _ := server(t, func(w http.ResponseWriter, q *http.Request) { fmt.Fprint(w, "x") })
+	f := tokFile(t, 0o600)
+	dir := t.TempDir()
+	// no --force: the temp file vanishes before the link
+	beforePlace = func() {
+		for _, e := range entries(t, dir) {
+			os.Remove(filepath.Join(dir, e))
+		}
+	}
+	t.Cleanup(func() { beforePlace = func() {} })
+	if code, _, _ := do(t, "--base", s.URL, "--token-file", f, "--output", filepath.Join(dir, "o"), "x"); code != 2 {
+		t.Fatalf("link: code %d", code)
+	}
+	beforePlace = func() {}
+	// --force onto a directory: the rename fails, the temp file goes
+	d := filepath.Join(dir, "d")
+	if err := os.Mkdir(d, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := do(t, "--base", s.URL, "--token-file", f, "--output", d, "--force", "x"); code != 2 || len(entries(t, dir)) != 1 {
+		t.Fatalf("rename: code %d %v", code, entries(t, dir))
 	}
 }
