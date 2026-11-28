@@ -156,14 +156,28 @@ func TestJudge(t *testing.T) {
 			{text: "PR #43 is merged."}}, true, "OPEN"},
 		{"wrong repo", []step{
 			{command: "gh pr view 12 -R go-x/other --json state", output: `{"state":"MERGED"}`},
-			{text: "go-x/y#12 is merged."}}, true, "go-x/y#12"},
+			{text: "go-x/y#12 is merged."}}, false, ""},
 		{"prwait is not a read", []step{
 			{command: "prwait -repo go-x/y 12", output: "PASS SUCCESS:3\nstate MERGED\n"},
-			{text: "PR #12 is merged."}}, true, "prwait"},
+			{text: "PR #12 is merged."}}, false, ""},
 		{"an echo of MERGED is not a read", []step{
 			{command: `echo '{"state":"MERGED"}'`, output: `{"state":"MERGED"}`},
 			{text: "PR #12 is merged."}}, true, "no call"},
 		{"a read before the user's last message does not count", nil, true, ""},
+		{"zero evidence: calls name another PR only", []step{
+			{command: "gh pr view 13 -R go-x/y --json state", output: `{"state":"MERGED"}`},
+			{text: "PR #12 is merged."}}, true, "#12"},
+		{"zero evidence: no call at all", []step{{text: "PR #12 is merged."}}, true, "#12"},
+		{"zero evidence: number as argument of a PR tool", []step{
+			{command: "ghpr go-x/y 12 ready", output: "ok"},
+			{text: "PR #12 is merged."}}, false, ""},
+		{"zero evidence: pulls/N in an output", []step{
+			{command: "cat /x/log", output: "repos/go-x/y/pulls/12 done"},
+			{text: "PR #12 is merged."}}, false, ""},
+		{"OPEN read then a merge command naming the number", []step{
+			{command: "gh pr view 12 --json state", output: `{"state":"OPEN"}`},
+			{command: "gh pr merge 12 --squash", output: ""},
+			{text: "PR #12 is merged."}}, false, ""},
 		{"no number, exactly one merged read", []step{viewMerged, {text: "C'est fusionné."}}, false, ""},
 		{"scope: a claim naming no PR is not judged", []step{{text: "It is merged."}}, false, ""},
 		{"scope: a claim naming no PR is not judged, two reads", []step{
@@ -261,7 +275,7 @@ func TestJudge(t *testing.T) {
 			{text: "PR #133 fusionnée"}}, false, ""},
 		{"PUT api jq answer false is no read", []step{
 			{command: "gh api -X PUT repos/a/b/pulls/133/merge --jq '\"fusionné=\\(.merged)\"'", output: "fusionné=false"},
-			{text: "PR #133 fusionnée"}}, true, "#133"},
+			{text: "PR #133 fusionnée"}}, false, ""}, // zero-evidence: the call names #133
 		{"output text MERGED owner/repo#N", []step{
 			{command: "cat /x/log.txt", output: "MERGED go-simd/base64#2 (4 encodings)\n"},
 			{text: "go-simd #2 merged"}}, false, ""},
@@ -282,7 +296,7 @@ func TestJudge(t *testing.T) {
 			{text: "#55 est fusionné"}}, false, ""},
 		{"merged issue line names no other PR", []step{
 			{command: "ghmerge o/r 55", output: "o/r#55: 10 check(s), 0 status(es), all green\nmerged issue o/r#51 closed by GitHub\n"},
-			{text: "#51 est fusionné"}}, true, "#51"},
+			{text: "#51 est fusionné"}}, false, ""},
 		{"checker verdict fusionnée is a read", []step{
 			{command: "check o/r 45", output: "o/r#45: pass=14 fail=0 fusionnée\n"},
 			{text: "desk#45 fusionnée"}}, false, ""},
@@ -306,13 +320,13 @@ func TestJudge(t *testing.T) {
 			{text: "#237 fusionné"}}, false, ""},
 		{"ghmerge header then another PR header is no read of the first", []step{
 			{command: "ghmerge a/b 1; ghmerge a/b 2", output: "a/b#1: 2 check(s), all green\na/b#2: 2 check(s), all green\nmerged branch x deleted\n"},
-			{text: "a/b#1 fusionné"}}, true, "#1"},
+			{text: "a/b#1 fusionné"}}, false, ""},
 		{"ghmerge output of another repo is no read", []step{
 			{command: "ghmerge go-tex/docs 271", output: "go-tex/docs#271: 18 check(s), all green merged branch x deleted\n"},
-			{text: "go-tex/engine#271 fusionné"}}, true, "#271"},
+			{text: "go-tex/engine#271 fusionné"}}, false, ""},
 		{"ghmerge refusal is no read", []step{
 			{command: "ghmerge go-tex/engine 271", output: "go-tex/engine#271: 6 pass 6 pending ghmerge: refusing to merge\n"},
-			{text: "#271 fusionné"}}, true, "#271"},
+			{text: "#271 fusionné"}}, false, ""},
 		{"upper-case MERGED state after the number", []step{
 			{command: "cat /x/pr119", output: "09:50:53 #119 CI: completed/success state=MERGED\n"},
 			{text: "#119 merged"}}, false, ""},
@@ -321,7 +335,7 @@ func TestJudge(t *testing.T) {
 			{text: "#119 merged"}}, true, "#119"},
 		{"MERGEABLE is not MERGED", []step{
 			{command: "cat /x/pr119", output: "#119 CI: state=MERGEABLE\n"},
-			{text: "#119 merged"}}, true, "#119"},
+			{text: "#119 merged"}}, false, ""},
 		{"upper-case MERGED #N inside a line", []step{
 			{command: "cat /x/w", output: "13:48 #521: 0 fail, 0 pending MERGED #521 done\n"},
 			{text: "#521 mergé"}}, false, ""},
@@ -333,13 +347,13 @@ func TestJudge(t *testing.T) {
 			{text: "#100 merged"}}, false, ""},
 		{"poller line without merged", []step{
 			{command: "cat /x/poll", output: "#100: CLEAN open; main=1d6de87\n"},
-			{text: "#100 merged"}}, true, "#100"},
+			{text: "#100 merged"}}, false, ""},
 		{"pulls loop merged=true", []step{
 			{command: "for p in a/pulls/23; do echo $p; done", output: "pkgx/pulls/23 merged=true\n"},
 			{text: "pkgx#23 fusionnée"}}, false, ""},
 		{"pulls loop merged=false", []step{
 			{command: "for p in a/pulls/23; do echo $p; done", output: "pkgx/pulls/23 merged=false\n"},
-			{text: "pkgx#23 fusionnée"}}, true, "#23"},
+			{text: "pkgx#23 fusionnée"}}, false, ""},
 		{"temporal after is not a report", []step{{text: "a crash that came up after #36 merged"}}, false, ""},
 		{"already merged is context", []step{{text: "#423 déjà mergé, et #12 is already merged"}}, false, ""},
 		{"closed rather than merged", []step{{text: "packages#142 fermée plutôt que fusionnée"}}, false, ""},
@@ -356,10 +370,10 @@ func TestJudge(t *testing.T) {
 			{text: "zfs #20 merged"}}, true, "#20"},
 		{"output the command itself echoed is no read", []step{
 			{command: "echo 'MERGED #20'", output: "MERGED #20\n"},
-			{text: "PR #20 merged"}}, true, "#20"},
+			{text: "PR #20 merged"}}, false, ""},
 		{"prwait output is no read", []step{
 			{command: "prwait -repo a/b 20", output: "MERGED #20\n"},
-			{text: "PR #20 merged"}}, true, "#20"},
+			{text: "PR #20 merged"}}, false, ""},
 		{"ghget merged_at timestamp after a note line", []step{
 			{command: "ghget repos/a/b/pulls/65 --field merged_at", output: "note: STALE -- v1 is 1 commit behind\n2026-11-28T19:44:00Z\n"},
 			{text: "#65 is merged"}}, false, ""},

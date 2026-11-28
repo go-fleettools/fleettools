@@ -50,6 +50,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -79,6 +80,11 @@ owner/repo#N or a PR URL in the same places). Allowed: a mention carrying an
 explicit past date or a merge commit ("merged on 11-23 as 644d0aa", "mergé
 (63d3d8e)"), and a mention that names no pull request. One merge a tool printed
 without naming the pull request ("merged branch x deleted") excuses one claim.
+
+Zero-evidence rule: a claim about #N is refused only when NO call of the turn
+mentions that pull request (#N or pulls/N in a command or output, or N as an
+argument of ghmerge, ghrelease, ghget, prwait, ghpr, gh pr). A pull request read
+as OPEN is still refused, unless a merge command ran with N as an argument.
 
 Not a claim: a question, code, a quotation, a block quote, a negation ("not
 merged yet", "pas encore fusionnée"), a hypothesis ("once merged", "sera
@@ -317,14 +323,16 @@ func (t turn) judge() string {
 		r, ok := latest(want)
 		switch {
 		case !ok:
-			if weakMerged(t.calls, want) {
-				continue
+			if weakMerged(t.calls, want) || mentioned(t.calls, want.number) {
+				continue // zero-evidence rule: any call naming the PR allows the claim
 			}
 			if anon > 0 {
 				anon-- // a merge the output did not name excuses one claim
 				continue
 			}
 			problems = append(problems, fmt.Sprintf("%s: no call of this turn read its state.\n%s", label(want), howToRead(want)))
+		case r.state != "MERGED" && mergeCommandNames(t.calls, want.number):
+			// read OPEN, then a merge command for the same number ran
 		case r.state != "MERGED":
 			problems = append(problems, fmt.Sprintf("%s: this turn read it (%s) and GitHub said %s, not MERGED.", label(want), r.via, r.state))
 		}
@@ -332,8 +340,37 @@ func (t turn) judge() string {
 	if len(problems) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("The reply says a pull request is merged (%q), but the turn did not read it as MERGED:\n- %s\nA merge is read, not remembered: a ghmerge/ghrelease that printed \"merged\", or a ghget repos/<owner/repo>/pulls/<N> --field merged that printed true, in THIS turn. prwait is not a read of the merge state.",
+	return fmt.Sprintf("The reply says a pull request is merged (%q), but no call of this turn mentions it as merged (the gate refuses only a claim with zero evidence: any call naming the pull request, by #N, pulls/N or as an argument of a PR tool, allows it; an OPEN read refuses unless a merge command named it):\n- %s\nA merge is read, not remembered: a ghmerge/ghrelease that printed \"merged\", or a ghget repos/<owner/repo>/pulls/<N> --field merged that printed true, in THIS turn. prwait is not a read of the merge state.",
 		quote, strings.Join(problems, "\n- "))
+}
+
+// mentioned reports whether any call names pull request n: "#n" or
+// "pulls/n" in its command or output, or n as an argument of a PR tool.
+func mentioned(calls []call, n int) bool {
+	if n <= 0 {
+		return false
+	}
+	s := strconv.Itoa(n)
+	text := regexp.MustCompile(`#` + s + `\b|\bpulls?/` + s + `\b`)
+	arg := regexp.MustCompile(`\b(?:ghmerge|ghrelease|ghget|prwait|ghpr|gh pr \w+)\b[^\n|;&]*\b` + s + `\b`)
+	for _, c := range calls {
+		if text.MatchString(c.command) || text.MatchString(c.output) || arg.MatchString(c.command) {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeCommandNames: a merge command (ghmerge, ghrelease, gh pr merge) ran
+// with n as an argument.
+func mergeCommandNames(calls []call, n int) bool {
+	re := regexp.MustCompile(`\b(?:ghmerge|ghrelease|gh pr merge)\b[^\n|;&]*\b` + strconv.Itoa(n) + `\b`)
+	for _, c := range calls {
+		if re.MatchString(c.command) {
+			return true
+		}
+	}
+	return false
 }
 
 // weakMerged: a pull request no call read by name, but whose number a call
