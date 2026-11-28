@@ -19,6 +19,13 @@
 //	4  401/403: UNREAD, not empty; the missing scope is printed
 //	5  rate limited; the reset time is printed
 //	2  usage or any other failure
+//	6  redirect refused (default mode), 3xx without Location, or leaving https
+//	7  more than --max-hops redirects (download mode)
+//	8  body over --max-bytes (download mode)
+//	9  --output exists and --force was not given
+//
+// Download mode (--output) follows redirects with the Authorization header
+// dropped, https only; see the help text.
 //
 // References (read 2026-11-28):
 //
@@ -65,7 +72,20 @@ are concatenated and the other fields come from the first page).
 
 Exit status: 0 answer read; 3 404 absent; 4 401/403 UNREAD (the missing scope
 is printed); 5 rate limited (the reset is printed); 2 usage or other failure.
-The token is read only from a file (default ~/.github-token, owner-only).`
+The token is read only from a file (default ~/.github-token, owner-only).
+
+Download mode, for endpoints that answer 302 (job logs, artifact zips):
+
+  ghget --output job.log repos/o/r/actions/jobs/ID/logs
+  ghget --output a.zip --max-bytes 50000000 repos/o/r/actions/artifacts/ID/zip
+
+--output alone follows redirects: at most --max-hops (default 5), only to https,
+and the Authorization header is NOT sent on any redirected request. The body is
+capped by --max-bytes (default 256 MiB), written to a temp file beside the
+output and renamed; an existing file is refused unless --force. Any error
+removes the partial file. The default mode refuses every redirect.
+More exit codes: 6 redirect refused / without Location / leaving https;
+7 too many hops; 8 size cap hit; 9 output exists.`
 
 var newClient = func(d time.Duration) *http.Client {
 	return &http.Client{
@@ -85,7 +105,10 @@ func main() {
 
 type opts struct {
 	base, tokFile, field string
-	paginate             bool
+	output               string
+	paginate, force      bool
+	maxBytes             int64
+	maxHops              int
 }
 
 // RootCmd builds the command; tests drive it with SetArgs/SetOut/SetErr.
@@ -106,6 +129,10 @@ func RootCmd() *cobra.Command {
 	f.StringVar(&o.tokFile, "token-file", "", "file holding the token (default ~/.github-token)")
 	f.BoolVar(&o.paginate, "paginate", false, "follow Link rel=next and concatenate arrays")
 	f.StringVar(&o.field, "field", "", "print only this dotted member of the answer")
+	f.StringVar(&o.output, "output", "", "download mode: follow redirects (token dropped on them) and write the body to this file")
+	f.BoolVar(&o.force, "force", false, "with --output: overwrite an existing file")
+	f.Int64Var(&o.maxBytes, "max-bytes", defaultMaxBytes, "with --output: refuse a body larger than this")
+	f.IntVar(&o.maxHops, "max-hops", defaultMaxHops, "with --output: refuse more redirect hops than this")
 	return cmd
 }
 
@@ -177,6 +204,12 @@ func run(cmd *cobra.Command, path string, o opts) error {
 		return cli.Unanswerable("%v", err)
 	}
 	rd := redactor{tok}
+	if o.output != "" {
+		if o.paginate || o.field != "" {
+			return cli.Unanswerable("--output cannot be combined with --paginate or --field")
+		}
+		return download(cmd, u, tok, o, rd)
+	}
 	c := newClient(timeout)
 
 	var pages []json.RawMessage
@@ -247,6 +280,8 @@ func get(c *http.Client, u, tok string) ([]byte, http.Header, int, error) {
 func statusExit(errw io.Writer, rd redactor, u string, code int, h http.Header, body []byte) error {
 	msg := apiMessage(body)
 	switch {
+	case code >= 300 && code <= 399:
+		return redirectRefused(rd, u, code, h)
 	case code == 404:
 		return &cli.Exit{Code: 3, Err: fmt.Errorf("404 absent: %s", rd.s(u))}
 	case code == 429 || ((code == 403 || code == 401) && (h.Get("X-RateLimit-Remaining") == "0" || h.Get("Retry-After") != "")) ||
