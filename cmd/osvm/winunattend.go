@@ -29,7 +29,11 @@ const firstLogonCommand = `powershell.exe -NoProfile -ExecutionPolicy Bypass -Wi
 	`function Com($m) { Write-Host $m; $m = $m -replace '[&amp;|&lt;&gt;^%]', ' '; try { cmd.exe /c ('echo OSVM: ' + $m + '&gt;\\.\COM1') | Out-Null } catch { } }; ` +
 	`Com 'firstlogon command started'; $found = $false; ` +
 	`foreach ($d in Get-PSDrive -PSProvider FileSystem) { Com ('drive ' + $d.Root); $p = Join-Path $d.Root '` + provisionName + `'; ` +
-	`if (Test-Path $p) { $found = $true; Com ('running ' + $p); try { &amp; $p } catch { Com ('FAILED: provisioning script threw: ' + $_) }; break } }; ` +
+	`if (Test-Path $p) { $found = $true; Com ('running ' + $p); ` +
+	`try { Copy-Item $p C:\` + provisionName + ` -Force; $o = (&amp; powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\` + provisionName + ` 2&gt;&amp;1 | Out-String); $rc = $LASTEXITCODE; ` +
+	`Com ('provisioning script exit code ' + $rc); foreach ($l in (($o -split [char]10) | Select-Object -Last 12)) { Com ('script: ' + $l.Trim()) }; ` +
+	`if (Test-Path C:\osvm-provision.log) { foreach ($l in (Get-Content C:\osvm-provision.log -Tail 6)) { Com ('log: ' + $l) } } else { Com 'no C:\osvm-provision.log: the script never reached its first line' } } ` +
+	`catch { Com ('FAILED: provisioning script threw: ' + $_) }; break } }; ` +
 	`if (-not $found) { Com ('FAILED: ` + provisionName + ` is on no drive') } else { Com 'provisioning script returned' }"`
 
 // firstLogonMarker is the first FirstLogonCommands entry: one cmd.exe line on

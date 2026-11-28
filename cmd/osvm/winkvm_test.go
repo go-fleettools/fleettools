@@ -290,6 +290,17 @@ func TestDiskBytes(t *testing.T) {
 	}
 }
 
+func TestGuestQuiet(t *testing.T) {
+	for _, c := range []struct {
+		ticks, last int
+		want        bool
+	}{{9999, 0, false}, {100 + quietTicks - 1, 100, false}, {100 + quietTicks, 100, true}} {
+		if got := guestQuiet(c.ticks, c.last); got != c.want {
+			t.Errorf("guestQuiet(%d, %d) = %t", c.ticks, c.last, got)
+		}
+	}
+}
+
 func TestConsoleSilence(t *testing.T) {
 	cases := []struct {
 		name           string

@@ -171,7 +171,19 @@ const (
 	provisionTicks = 360
 	noConsoleTicks = 480
 	provisionLine  = "provision start"
+	// quietTicks (20 min): once the guest has said anything, a console that
+	// gets no NEW line for this long fails the build with the last line. Run
+	// 46151100380 printed "provisioning script returned" at 15:02 and then
+	// nothing for 28 minutes until the 100 min job bound; "provision start"
+	// never came, and the 60 min bound above counts from the first line.
+	quietTicks = 120
 )
+
+// guestQuiet reports whether the guest has been silent for quietTicks since its
+// last new line (last = tick of that line, 0 = none yet).
+func guestQuiet(ticks, last int) bool {
+	return last != 0 && ticks-last >= quietTicks
+}
 
 // consoleSilence returns why the build must fail, or "" while it may go on:
 // ticks is the current tick, first the tick of the first "OSVM:" line (0 =
@@ -477,7 +489,7 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 	}
 	ticks, shots := 0, 0
 	var lastSize int64
-	lastTick, firstLine := 0, 0
+	lastTick, firstLine, lastNew, lastCount := 0, 0, 0, 0
 	lastReset, resets := 0, 0
 	for {
 		select {
@@ -536,6 +548,15 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 			}
 			if len(seen) > 0 && firstLine == 0 {
 				firstLine = ticks
+			}
+			if len(seen) != lastCount {
+				lastCount, lastNew = len(seen), ticks
+			}
+			if !marker && guestQuiet(ticks, lastNew) {
+				snapshot(p, 995, w)
+				_ = cmd.Process.Kill()
+				<-done
+				return fmt.Errorf("the guest console has been silent for %d minutes without %s (%d lines seen): the provisioning script is not progressing", quietTicks/6, buildMarker, len(seen))
 			}
 			if why := consoleSilence(ticks, firstLine, started); why != "" {
 				snapshot(p, 996, w)
