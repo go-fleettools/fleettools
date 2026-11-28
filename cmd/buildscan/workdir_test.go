@@ -232,3 +232,45 @@ jobs:
 		t.Errorf("an external lane was vetted: %v", got)
 	}
 }
+
+// ⛔ A lane the CI runs only as `go test` is judged by go test's own vet subset.
+// go-simd/highway's goat lane has an assembly file asmdecl flags, which no CI
+// step vets: buildscan refused the push for it. A lane that runs `go vet` on the
+// same package must still be refused.
+func TestGoTestOnlyLaneIsJudgedByGoTestsVetSubset(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "go.mod", "module example.test\n\ngo 1.21\n")
+	write(t, dir, "a.go", "package a\n\nfunc f(x byte) int\n")
+	write(t, dir, "a_amd64.s", "#include \"textflag.h\"\n\nTEXT ·f(SB), NOSPLIT, $0-16\n\tMOVQ x+0(FP), AX\n\tMOVQ AX, ret+8(FP)\n\tRET\n")
+	lane := func(run string) config {
+		cfgs, _ := configsOfWorkflow("ci.yml", []byte("jobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - run: "+run+"\n"))
+		if len(cfgs) != 1 {
+			t.Fatalf("want 1 configuration for %q, got %v", run, cfgs)
+		}
+		c := cfgs[0]
+		c.goos, c.goarch = "linux", "amd64"
+		return c
+	}
+	if _, err := vetOnce(lane("go test ./..."), dir, nil, nil); err != nil {
+		t.Errorf("a go-test-only lane was refused for an analyzer go test does not run: %v", err)
+	}
+	for _, run := range []string{"go vet ./...", "go vet ./... && go test ./..."} {
+		if _, err := vetOnce(lane(run), dir, nil, nil); err == nil {
+			t.Errorf("%q: the CI vets this package in full and the asmdecl finding was not reported", run)
+		}
+	}
+}
+
+func TestParseTestVet(t *testing.T) {
+	help := "binary. Only a high-confidence subset of the default go vet checks are\nused. That subset is: atomic, bools, buildtag, directive, errorsas,\nifaceassert, and tests.\nYou can see"
+	got := strings.Join(parseTestVet(help), " ")
+	if want := "atomic bools buildtag directive errorsas ifaceassert tests"; got != want {
+		t.Errorf("parseTestVet = %q, want %q", got, want)
+	}
+	if parseTestVet("nothing here") != nil {
+		t.Error("text without the list parsed to something")
+	}
+	if len(testVetFlags()) == 0 || testVetFlags()[0][0] != '-' {
+		t.Errorf("testVetFlags = %v", testVetFlags())
+	}
+}

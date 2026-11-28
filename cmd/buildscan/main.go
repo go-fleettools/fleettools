@@ -696,6 +696,9 @@ func vetOnce(c config, modDir string, exempt map[string][]string, exclude []*reg
 	if len(tags) > 0 {
 		base = append(base, "-tags="+strings.Join(tags, ","))
 	}
+	if c.testOnly && base[0] == "vet" {
+		base = append(base, testVetFlags()...)
+	}
 	run := func(args ...string) ([]byte, error) {
 		cmd := exec.Command("go", args...)
 		cmd.Dir = modDir

@@ -51,6 +51,18 @@ type config struct {
 	// back to the root as before, but there is nothing of this tree to vet:
 	// vetting "." at the root said "no Go files" on go-simd/highway.
 	external bool
+	// testOnly: the CI compiles this only through `go test`, whose built-in vet
+	// runs a high-confidence subset (see testVetFlags), not the full `go vet`.
+	testOnly bool
+}
+
+// vetVerbRE finds a `go vet` command among a step's commands.
+var vetVerbRE = regexp.MustCompile(`(?:^|[\s;&|(])go\s+vet\b`)
+
+// goTestOnly reports whether the command compiles tests through `go test` and
+// no `go vet` is run beside it.
+func goTestOnly(run string, tests bool) bool {
+	return tests && !vetVerbRE.MatchString(run)
 }
 
 // goVerbRE finds a go command that compiles, capturing its verb.
@@ -237,7 +249,7 @@ func (c config) key() string {
 // which packages a command names are compiled together, over the union.
 func (c config) vetKey() string {
 	return c.goos + "/" + c.goarch + " " + strings.Join(c.tags, ",") + " @" + c.dir + " " + strings.Join(c.files, " ") +
-		fmt.Sprintf(" t=%v n=%v c=%d x=%v", c.tests, c.native, c.cgo, c.external)
+		fmt.Sprintf(" t=%v n=%v c=%d x=%v o=%v", c.tests, c.native, c.cgo, c.external, c.testOnly)
 }
 
 // mergeVet folds configurations that differ only in their packages into one,
@@ -532,6 +544,7 @@ func configsOfJob(where, wfName string, wfEnv map[string]string, j job, m map[st
 			tests, pkgs := goCommandsOf(run)
 			for i := first; i < len(cfgs); i++ {
 				cfgs[i].tests = tests
+				cfgs[i].testOnly = goTestOnly(run, tests)
 				cfgs[i].pkgs = pkgs
 				cfgs[i].native = nativeOn(cfgs[i].goos, cfgs[i].goarch, host)
 				cfgs[i].external = cfgs[i].dir == "." && cdLeavesTree(run)
