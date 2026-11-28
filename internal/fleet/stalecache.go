@@ -139,13 +139,9 @@ func cachedCompare(ref string, ask func(string) (comparison, error)) (comparison
 
 // writeCache stores atomically: a temp file in the same directory, renamed.
 func writeCache(p string, e cacheEntry) {
-	b, err := json.Marshal(e)
-	if err != nil {
-		return
-	}
-	if os.MkdirAll(filepath.Dir(p), 0o700) != nil {
-		return
-	}
+	b, _ := json.Marshal(e) // strings and integers only: it cannot fail
+	// a directory that cannot be made makes CreateTemp fail just below
+	_ = os.MkdirAll(filepath.Dir(p), 0o700)
 	f, err := os.CreateTemp(filepath.Dir(p), ".tmp-*")
 	if err != nil {
 		return
