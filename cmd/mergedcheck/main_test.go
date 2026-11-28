@@ -214,6 +214,90 @@ func TestJudge(t *testing.T) {
 		{"merge by PUT api is a read", []step{
 			{command: "gh api -X PUT repos/a/b/pulls/420/merge -f merge_method=squash", output: `{"merged":true,"message":"Pull Request successfully merged"}`},
 			{text: "#420 mergé"}}, false, ""},
+		{"merge by PUT api shaped by jq (French)", []step{
+			{command: "gh api -X PUT repos/a/b/pulls/133/merge --jq '\"fusionné=\\(.merged)\"'", output: "fusionné=true Pull Request successfully merged"},
+			{text: "PR #133 fusionnée"}}, false, ""},
+		{"PUT api jq answer false is no read", []step{
+			{command: "gh api -X PUT repos/a/b/pulls/133/merge --jq '\"fusionné=\\(.merged)\"'", output: "fusionné=false"},
+			{text: "PR #133 fusionnée"}}, true, "#133"},
+		{"output text MERGED owner/repo#N", []step{
+			{command: "cat /x/log.txt", output: "MERGED go-simd/base64#2 (4 encodings)\n"},
+			{text: "go-simd #2 merged"}}, false, ""},
+		{"output text MERGED owner/repo#N names another PR", []step{
+			{command: "cat /x/log.txt", output: "MERGED go-simd/base64#3 (x)\n"},
+			{text: "go-simd #2 merged"}}, true, "#2"},
+		{"ghmerge output is a read", []step{
+			{command: "ghmerge go-tex/engine 271 2>&1 | tail -6", output: "go-tex/engine#271: 18 check(s), all green\nmerged branch x deleted\n"},
+			{text: "#271 fusionné"}}, false, ""},
+		{"ghmerge output on one line is a read", []step{
+			{command: "cat /x/m271", output: "go-tex/engine#271: 18 check(s), all green merged branch x deleted\n"},
+			{text: "#271 fusionné"}}, false, ""},
+		{"gh api object after a timestamp is a read", []step{
+			{command: "date; gh api repos/o/r/pulls/213 --jq '{merged:.merged}'", output: "09:07:52 {\"mergeable\":null,\"merged\":true,\"state\":\"closed\"}\n"},
+			{text: "#213 merged"}}, false, ""},
+		{"merged issue line of ghmerge is a read", []step{
+			{command: "ghmerge o/r 55", output: "o/r#55: 10 check(s), 0 status(es), all green\nmerged issue o/r#51 closed by GitHub\nbranch x deleted\n"},
+			{text: "#55 est fusionné"}}, false, ""},
+		{"merged issue line names no other PR", []step{
+			{command: "ghmerge o/r 55", output: "o/r#55: 10 check(s), 0 status(es), all green\nmerged issue o/r#51 closed by GitHub\n"},
+			{text: "#51 est fusionné"}}, true, "#51"},
+		{"checker verdict fusionnée is a read", []step{
+			{command: "check o/r 45", output: "o/r#45: pass=14 fail=0 fusionnée\n"},
+			{text: "desk#45 fusionnée"}}, false, ""},
+		{"was already merged is a read", []step{
+			{command: "gh pr merge 101 --squash", output: "! Pull request go-tex/engine#101 was already merged\n"},
+			{text: "PR #101 fusionnée"}}, false, ""},
+		{"was already merged names another PR", []step{
+			{command: "gh pr merge 101 --squash", output: "! Pull request go-tex/engine#101 was already merged\n"},
+			{text: "PR #102 fusionnée"}}, true, "#102"},
+		{"fusionnée echo in output is a read", []step{
+			{command: "cat /x/log", output: "bk#73 fusionnée\n"},
+			{text: "bk#73 fusionnée"}}, false, ""},
+		{"glued MERGED117 is a read", []step{
+			{command: "cat /x/log", output: "Deleted branch x\nMERGED117 + cleaned\n"},
+			{text: "#117 is merged"}}, false, ""},
+		{"state on the next line is a read", []step{
+			{command: "cat /tmp/pr119_merge", output: "#119 CI: completed/success\nstate=MERGED\n"},
+			{text: "#119 merged"}}, false, ""},
+		{"ghmerge output with merged and branch on two lines is a read", []step{
+			{command: "cat /x/ft237.txt", output: "go-fleettools/fleettools#237: 6 check(s), 0 status(es), all green\nmerged\nbranch cli/x deleted\n"},
+			{text: "#237 fusionné"}}, false, ""},
+		{"ghmerge header then another PR header is no read of the first", []step{
+			{command: "ghmerge a/b 1; ghmerge a/b 2", output: "a/b#1: 2 check(s), all green\na/b#2: 2 check(s), all green\nmerged branch x deleted\n"},
+			{text: "a/b#1 fusionné"}}, true, "#1"},
+		{"ghmerge output of another repo is no read", []step{
+			{command: "ghmerge go-tex/docs 271", output: "go-tex/docs#271: 18 check(s), all green merged branch x deleted\n"},
+			{text: "go-tex/engine#271 fusionné"}}, true, "#271"},
+		{"ghmerge refusal is no read", []step{
+			{command: "ghmerge go-tex/engine 271", output: "go-tex/engine#271: 6 pass 6 pending ghmerge: refusing to merge\n"},
+			{text: "#271 fusionné"}}, true, "#271"},
+		{"upper-case MERGED state after the number", []step{
+			{command: "cat /x/pr119", output: "09:50:53 #119 CI: completed/success state=MERGED\n"},
+			{text: "#119 merged"}}, false, ""},
+		{"upper-case MERGED of another number", []step{
+			{command: "cat /x/pr119", output: "#118 CI: state=MERGED\n"},
+			{text: "#119 merged"}}, true, "#119"},
+		{"MERGEABLE is not MERGED", []step{
+			{command: "cat /x/pr119", output: "#119 CI: state=MERGEABLE\n"},
+			{text: "#119 merged"}}, true, "#119"},
+		{"upper-case MERGED #N inside a line", []step{
+			{command: "cat /x/w", output: "13:48 #521: 0 fail, 0 pending MERGED #521 done\n"},
+			{text: "#521 mergé"}}, false, ""},
+		{"upper-case MERGED #N of another number", []step{
+			{command: "cat /x/w", output: "0 pending MERGED #520 done\n"},
+			{text: "#521 mergé"}}, true, "#521"},
+		{"poller line CLEAN merged", []step{
+			{command: "cat /x/poll", output: "== live PR states == #100: CLEAN merged; main=1d6de87\n"},
+			{text: "#100 merged"}}, false, ""},
+		{"poller line without merged", []step{
+			{command: "cat /x/poll", output: "#100: CLEAN open; main=1d6de87\n"},
+			{text: "#100 merged"}}, true, "#100"},
+		{"pulls loop merged=true", []step{
+			{command: "for p in a/pulls/23; do echo $p; done", output: "pkgx/pulls/23 merged=true\n"},
+			{text: "pkgx#23 fusionnée"}}, false, ""},
+		{"pulls loop merged=false", []step{
+			{command: "for p in a/pulls/23; do echo $p; done", output: "pkgx/pulls/23 merged=false\n"},
+			{text: "pkgx#23 fusionnée"}}, true, "#23"},
 		{"temporal after is not a report", []step{{text: "a crash that came up after #36 merged"}}, false, ""},
 		{"already merged is context", []step{{text: "#423 déjà mergé, et #12 is already merged"}}, false, ""},
 		{"closed rather than merged", []step{{text: "packages#142 fermée plutôt que fusionnée"}}, false, ""},

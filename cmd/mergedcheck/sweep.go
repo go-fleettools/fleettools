@@ -67,12 +67,18 @@ func sweep(cmd *cobra.Command, dir string, last int, show bool, sample int, seed
 						fmt.Fprintf(&b, "  CLAIM %q refs=%v\n", clip(c.sentence, 200), c.refs)
 					}
 					fmt.Fprintf(&b, "  CALLS %d\n", len(t.calls))
-					tail := t.calls
-					if len(tail) > 2 {
-						tail = tail[len(tail)-2:]
+					for _, l := range strings.Split(why, "\n") {
+						if strings.HasPrefix(l, "- ") {
+							fmt.Fprintf(&b, "  UNREAD %s\n", clip(l[2:], 70))
+						}
 					}
-					for _, c := range tail {
-						fmt.Fprintf(&b, "  CALL %q -> %q\n", clip(c.command, 70), clip(strings.Join(strings.Fields(c.output), " "), 40))
+					// Every call whose output speaks of a merge: the evidence a
+					// refusal may have missed, for the hand classification.
+					for _, c := range t.calls {
+						o := strings.ToLower(c.output)
+						if strings.Contains(o, "merge") || strings.Contains(o, "fusion") {
+							fmt.Fprintf(&b, "  CALL %q -> %q\n", clip(c.command, 90), clip(strings.Join(strings.Fields(c.output), " "), 120))
+						}
 					}
 					refusals = append(refusals, b.String())
 				}

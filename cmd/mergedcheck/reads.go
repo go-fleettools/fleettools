@@ -57,12 +57,38 @@ func readsOf(c call) []read {
 // It is evidence read from the output, so it is refused when the command only
 // echoed the same words, and when the command is prwait (not a merge read).
 var textMergedRes = []*regexp.Regexp{
-	regexp.MustCompile(`(?mi)^\W*merged\W+(?:[A-Za-z0-9._/-]+\s+)?#(\d+)\b`),
+	regexp.MustCompile(`(?mi)^\W*merged\W+(?:[A-Za-z0-9._/-]+\s+)?(?:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#(\d+)\b`),
 	regexp.MustCompile(`(?mi)#(\d+)\s*(?:->|=>|:)\s*merged\b`),
-	regexp.MustCompile(`(?mi)#(\d+) is (?:already )?merged\b`),
+	regexp.MustCompile(`(?mi)#(\d+) (?:is|was) (?:already )?merged\b`),
+	// the Frenchmen's own output: "bk#73 fusionnée", "PR#63 mergé".
+	regexp.MustCompile(`(?mi)#(\d+) (?:fusionnée?|mergée?)\b`),
+	// a checker loop's verdict: "go-xrkit/desk#45: pass=14 fail=0 fusionnée".
+	regexp.MustCompile(`(?mi)#(\d+): [^\n]{0,40}\bfusionnée\s*$`),
+	// a glued echo: "MERGED117 + cleaned".
+	regexp.MustCompile(`\bMERGED_?(\d+)\b`),
+	// GitHub's own upper-case state, a few words after the number:
+	// "#119 CI: completed/success state=MERGED", "tray #9 MERGED 2026-08-30".
+	regexp.MustCompile(`#(\d+)\b[^#]{0,60}\bMERGED\b`),
+	// the same upper-case word in the middle of a line: "0 pending MERGED #521".
+	regexp.MustCompile(`\bMERGED\s+(?:[A-Za-z0-9._/-]+\s+)?#(\d+)\b`),
+	// a poller's line: "#100: CLEAN merged; main=1d6de87".
+	regexp.MustCompile(`#(\d+): [A-Z/]+ merged\b`),
+	// a loop over the REST pulls: "pkgx/pulls/23 merged=true".
+	regexp.MustCompile(`(?m)\bpulls?/(\d+)\s+merged=true\b`),
+	// the merge commit itself: "Merge pull request #2 from wasmdesk/brand".
+	regexp.MustCompile(`(?m)\bMerge pull request #(\d+) from\b`),
 }
 
+// ghmergeDoneRe: what ghmerge and ghrelease print once they have merged:
+// "go-tex/engine#271: 18 check(s), all green" and, on the next line,
+// "merged branch x deleted".
+var ghmergeDoneRe = regexp.MustCompile(`(?m)([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#(\d+): [^\n]*\s*merged\s+(?:branch|issue)\b`)
+
 var putMergeRe = regexp.MustCompile(`pulls/(\d+)/merge`)
+
+// mergedTrueRe: the PUT answer, raw ({"merged":true}) or shaped by --jq
+// ("merged=true", "fusionné=true").
+var mergedTrueRe = regexp.MustCompile(`(?i)"merged":\s*true|\b(?:merged|fusionné)=true\b`)
 
 func textRead(c call) []read {
 	if strings.Contains(c.command, "prwait") {
@@ -70,7 +96,7 @@ func textRead(c call) []read {
 	}
 	var out []read
 	// `gh api -X PUT repos/o/r/pulls/N/merge` answers {"merged":true,...}.
-	if m := putMergeRe.FindStringSubmatch(c.command); m != nil && strings.Contains(c.output, `"merged":true`) {
+	if m := putMergeRe.FindStringSubmatch(c.command); m != nil && mergedTrueRe.MatchString(c.output) {
 		out = append(out, read{ref{"", atoi(m[1])}, "MERGED", "api merge"})
 	}
 	for _, re := range textMergedRes {
@@ -78,8 +104,15 @@ func textRead(c call) []read {
 			if strings.Contains(c.command, m[0]) {
 				continue // the command printed it: not an observation
 			}
+			// ghmerge's "merged issue o/r#51 closed by GitHub" names the issue it closed.
+			if l := strings.ToLower(strings.TrimLeft(m[0], " \t\n-*:>")); strings.HasPrefix(l, "merged issue") {
+				continue
+			}
 			out = append(out, read{ref{"", atoi(m[1])}, "MERGED", "tool output"})
 		}
+	}
+	for _, m := range ghmergeDoneRe.FindAllStringSubmatch(c.output, -1) {
+		out = append(out, read{ref{m[1], atoi(m[2])}, "MERGED", "ghmerge output"})
 	}
 	return out
 }
@@ -244,8 +277,13 @@ func apiRead(args []string, out string) []read {
 		Merged *bool  `json:"merged"`
 		State  string `json:"state"`
 	}
-	if json.Unmarshal([]byte(strings.TrimSpace(out)), &pr) != nil {
-		return nil
+	body := strings.TrimSpace(out)
+	if json.Unmarshal([]byte(body), &pr) != nil {
+		// a `date;` before the call prints a timestamp ahead of the object.
+		i, j := strings.Index(body, "{"), strings.LastIndex(body, "}")
+		if i < 0 || j < i || json.Unmarshal([]byte(body[i:j+1]), &pr) != nil {
+			return nil
+		}
 	}
 	switch {
 	case pr.Merged != nil && *pr.Merged:
