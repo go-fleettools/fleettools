@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,6 +21,7 @@ type fake map[string]struct {
 
 func (f fake) serve(t *testing.T) *httptest.Server {
 	t.Helper()
+	f = maps.Clone(f) // a test may edit its map after serving; the handler reads a snapshot
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer tok" {
 			t.Errorf("no token on %s", r.URL)
