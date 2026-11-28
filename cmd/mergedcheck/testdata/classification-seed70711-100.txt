@@ -1,0 +1,5 @@
+seed 70711, 100 refused turns, current code (all fixes of this PR).
+FALSE = the turn's own output shows the claimed PR merged; TRUE = unread, OPEN, or not shown.
+FALSE entries (6, uncertain ones counted FALSE): 18 (gh pr merge 314 and a #313 merge loop), 19 (merge command run after an OPEN read, main moved), 28 (gpu2d-checks merged released), 31 (poller printed "#572 ... merged"), 33 (gh pr merge 51 then main shows "(#51)"), 96 (ghmerge go-pkgx/bottle 62 printed "branch overlay-by-default deleted").
+TRUE entries (94): every other entry (unread, OPEN read, or not shown; uncertain ones in 52-100 counted TRUE).
+Count: FALSE 6, TRUE 94. The bar (<= 2 of 100) is NOT met.
