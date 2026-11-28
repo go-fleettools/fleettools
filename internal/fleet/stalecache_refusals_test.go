@@ -71,6 +71,34 @@ func TestAReadOnlyCacheDirectoryStillAnswers(t *testing.T) {
 	}
 }
 
+// An entry that cannot be put in place (its name is taken by a directory) costs
+// the next request, and leaves no temporary file behind.
+func TestAnEntryThatCannotBeRenamedLeavesNoTemporaryFile(t *testing.T) {
+	isolate(t)
+	d := t.TempDir()
+	cacheDir = func() (string, error) { return d, nil }
+	p, err := cachePath("abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(p, "inside"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var c counter
+	for i := 0; i < 2; i++ {
+		if got, err := cachedCompare("abc", c.compare); err != nil || got.Status != "identical" {
+			t.Fatalf("call %d: %+v, %v", i, got, err)
+		}
+	}
+	if c.n != 2 {
+		t.Errorf("nothing could be cached, so %d asks, want 2", c.n)
+	}
+	left, _ := filepath.Glob(filepath.Join(d, ".tmp-*"))
+	if len(left) != 0 {
+		t.Errorf("temporary files left behind: %v", left)
+	}
+}
+
 // A base URL that is not a URL, and a server that is not there, are errors
 // that name no token.
 func TestHTTPCompareRefusesWhatCannotBeSent(t *testing.T) {
