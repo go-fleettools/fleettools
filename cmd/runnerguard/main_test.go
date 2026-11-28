@@ -24,9 +24,21 @@ func (f fake) serve(t *testing.T) *httptest.Server {
 		if r.Header.Get("Authorization") != "Bearer tok" {
 			t.Errorf("no token on %s", r.URL)
 		}
-		e, ok := f[r.URL.Path]
+		e, ok := f[r.URL.Path+"?"+r.URL.RawQuery]
+		if !ok {
+			e, ok = f[r.URL.Path]
+		}
 		if !ok {
 			e.st = 404
+		}
+		switch e.st {
+		case -1: // drop the connection
+			panic(http.ErrAbortHandler)
+		case -2: // promise more bytes than are sent
+			w.Header().Set("Content-Length", "100")
+			fmt.Fprint(w, e.body)
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
 		}
 		w.WriteHeader(e.st)
 		fmt.Fprint(w, e.body)
@@ -37,9 +49,19 @@ func (f fake) serve(t *testing.T) *httptest.Server {
 
 func drive(t *testing.T, base string, args ...string) (string, int) {
 	t.Helper()
+	out, code, _ := driveErr(t, base, args...)
+	return out, code
+}
+
+func driveErr(t *testing.T, base string, args ...string) (string, int, error) {
+	t.Helper()
 	old := readToken
 	readToken = func(string) (string, error) { return "tok", nil }
 	t.Cleanup(func() { readToken = old })
+	return driveWith(base, args...)
+}
+
+func driveWith(base string, args ...string) (string, int, error) {
 	var out bytes.Buffer
 	cmd := RootCmd()
 	cmd.SetOut(&out)
@@ -53,7 +75,168 @@ func drive(t *testing.T, base string, args ...string) (string, int) {
 	} else if err != nil {
 		code = 2
 	}
-	return out.String(), code
+	return out.String(), code, err
+}
+
+type resp = struct {
+	st   int
+	body string
+}
+
+func TestRefusalsSayWhy(t *testing.T) {
+	_, _, err := driveErr(t, "http://example.com", "o")
+	if err == nil || !strings.Contains(err.Error(), "https only") {
+		t.Errorf("plain http: %v", err)
+	}
+	_, _, err = driveErr(t, "https://api.github.com", "a/b")
+	if err == nil || !strings.Contains(err.Error(), "plain name") {
+		t.Errorf("bad org: %v", err)
+	}
+	_, _, err = driveErr(t, "https://api.github.com", "")
+	if err == nil || !strings.Contains(err.Error(), "plain name") {
+		t.Errorf("empty org: %v", err)
+	}
+}
+
+func TestTokenFailureIsUnanswerable(t *testing.T) {
+	old := readToken
+	readToken = func(string) (string, error) { return "", errors.New("no token file") }
+	t.Cleanup(func() { readToken = old })
+	_, code, err := driveWith("https://api.github.com", "o")
+	if code != 2 || err == nil || !strings.Contains(err.Error(), "no token file") {
+		t.Fatalf("code %d err %v", code, err)
+	}
+}
+
+func TestHelpDoesNotWork(t *testing.T) {
+	out, code := drive(t, "https://api.github.com", "--help")
+	if code != 0 || strings.Contains(out, "summary:") || !strings.Contains(out, "runnerguard") {
+		t.Fatalf("code %d\n%s", code, out)
+	}
+}
+
+func TestTransportFailuresAreNamedNotHTTP0(t *testing.T) {
+	// bad URL: the request cannot even be built
+	out, code := drive(t, "http://127.0.0.1:1%zz", "o")
+	if code != 2 || strings.Contains(out, "HTTP 0") || !strings.Contains(out, "UNREAD") {
+		t.Errorf("unbuildable: code %d\n%s", code, out)
+	}
+	// nothing listening
+	s := fake{}.serve(t)
+	s.Close()
+	out, code = drive(t, s.URL, "o")
+	if code != 2 || strings.Contains(out, "HTTP 0") || !strings.Contains(out, "refused") {
+		t.Errorf("closed: code %d\n%s", code, out)
+	}
+	// body cut short
+	f := world("all_external_contributors", "on: push\n")
+	f["/orgs/o/actions/permissions/fork-pr-contributor-approval"] = resp{-2, `{"approval`}
+	s2 := f.serve(t)
+	out, code = drive(t, s2.URL, "o")
+	if code != 2 || !strings.Contains(out, "unexpected EOF") {
+		t.Errorf("cut: code %d\n%s", code, out)
+	}
+}
+
+func TestOversizedAnswerIsUnread(t *testing.T) {
+	f := world("all_external_contributors", "on: push\n")
+	f["/orgs/o/actions/permissions/fork-pr-contributor-approval"] = resp{200, strings.Repeat("x", maxResponse+10)}
+	s := f.serve(t)
+	out, code := drive(t, s.URL, "o")
+	if code != 2 || !strings.Contains(out, "answer over") {
+		t.Fatalf("code %d\n%s", code, out[:min(len(out), 400)])
+	}
+}
+
+func TestJSONThatIsNotJSONIsUnread(t *testing.T) {
+	f := world("all_external_contributors", "on: push\n")
+	f["/orgs/o/actions/permissions/fork-pr-contributor-approval"] = resp{200, `not json`}
+	s := f.serve(t)
+	out, code := drive(t, s.URL, "o")
+	if code != 2 || !strings.Contains(out, "invalid character") {
+		t.Fatalf("code %d\n%s", code, out)
+	}
+}
+
+func TestGroupsArePagedUntilTotal(t *testing.T) {
+	f := world("all_external_contributors", "on: pull_request_target\njobs:\n  b:\n    runs-on: x\n")
+	f["/orgs/o/actions/runner-groups?per_page=100&page=1"] = resp{200, `{"total_count":2,"runner_groups":[{"id":3,"name":"first","visibility":"selected","allows_public_repositories":true}]}`}
+	f["/orgs/o/actions/runner-groups?per_page=100&page=2"] = resp{200, `{"total_count":2,"runner_groups":[{"id":4,"name":"second","visibility":"selected","allows_public_repositories":true}]}`}
+	f["/orgs/o/actions/runner-groups/4/repositories"] = resp{200, reposOne}
+	s := f.serve(t)
+	out, code := drive(t, s.URL, "o")
+	if code != 1 || !strings.Contains(out, `group "first"`) || !strings.Contains(out, `group "second"`) {
+		t.Fatalf("code %d\n%s", code, out)
+	}
+}
+
+func TestGroupRepositoriesUnreadIsNamed(t *testing.T) {
+	f := world("all_external_contributors", "on: push\n")
+	f["/orgs/o/actions/runner-groups/3/repositories"] = resp{500, ``}
+	s := f.serve(t)
+	out, code := drive(t, s.URL, "o")
+	if code != 2 || !strings.Contains(out, `group "o-linux": repositories`) {
+		t.Fatalf("selected: code %d\n%s", code, out)
+	}
+	f["/orgs/o/actions/runner-groups"] = resp{200, `{"total_count":1,"runner_groups":[{"id":1,"name":"Default","visibility":"all","allows_public_repositories":true}]}`}
+	f["/orgs/o/repos"] = resp{500, ``}
+	s2 := f.serve(t)
+	out, code = drive(t, s2.URL, "o")
+	if code != 2 || !strings.Contains(out, `group "Default": repositories`) {
+		t.Fatalf("all: code %d\n%s", code, out)
+	}
+}
+
+func TestWorkflowListingFailuresAreUnread(t *testing.T) {
+	dir := "/repos/o/pub/contents/.github/workflows"
+	for name, r := range map[string]resp{
+		"500":     {500, ``},
+		"dropped": {-1, ``},
+		"notjson": {200, `{`},
+	} {
+		f := world("all_external_contributors", "on: push\n")
+		f[dir] = r
+		s := f.serve(t)
+		out, code := drive(t, s.URL, "o")
+		if code != 2 || !strings.Contains(out, "o/pub: workflows") {
+			t.Errorf("%s: code %d\n%s", name, code, out)
+		}
+	}
+}
+
+func TestWorkflowFileNotReadIsUnread(t *testing.T) {
+	f := world("all_external_contributors", "on: push\n")
+	f["/repos/o/pub/contents/.github/workflows/ci.yml"] = resp{-1, ``}
+	s := f.serve(t)
+	out, code := drive(t, s.URL, "o")
+	if code != 2 || !strings.Contains(out, "file not read") {
+		t.Errorf("dropped: code %d\n%s", code, out)
+	}
+	f["/repos/o/pub/contents/.github/workflows/ci.yml"] = resp{500, ``}
+	s2 := f.serve(t)
+	out, code = drive(t, s2.URL, "o")
+	if code != 2 || !strings.Contains(out, "file not read") {
+		t.Errorf("500: code %d\n%s", code, out)
+	}
+}
+
+func TestTooManyWorkflowsIsUnread(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("[")
+	for i := 0; i <= maxWorkflows; i++ {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		fmt.Fprintf(&sb, `{"name":"w%d.yml","type":"file"}`, i)
+	}
+	sb.WriteString("]")
+	f := world("all_external_contributors", "on: push\n")
+	f["/repos/o/pub/contents/.github/workflows"] = resp{200, sb.String()}
+	s := f.serve(t)
+	out, code := drive(t, s.URL, "o")
+	if code != 2 || !strings.Contains(out, "more than 200 workflows") {
+		t.Fatalf("code %d\n%s", code, out[:min(len(out), 600)])
+	}
 }
 
 const groupsOne = `{"total_count":1,"runner_groups":[{"id":3,"name":"o-linux","visibility":"selected","allows_public_repositories":true,"restricted_to_workflows":false,"selected_workflows":[]}]}`
