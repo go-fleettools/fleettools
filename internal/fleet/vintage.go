@@ -1,9 +1,9 @@
 package fleet
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"runtime/debug"
 	"strings"
 
@@ -195,16 +195,11 @@ func reachesCommand(files []string, self string) bool {
 // and five attempts with the shared backoff is five minutes spent on a line of
 // advice. A sweep that cannot reach GitHub has worse problems than a stale
 // binary, and will say so on its own.
+//
+// It goes through the fleet's own token file and a cache (stalecache.go), never
+// gh: see the comment there for the measured budget exhaustion.
 var compareWithHead = func(rev string) (comparison, error) {
-	out, msg, err := run([]string{"api", "repos/" + Repository + "/compare/" + rev + "...HEAD"})
-	if err != nil {
-		return comparison{}, fmt.Errorf("%s", firstLine(msg))
-	}
-	var c comparison
-	if err := json.Unmarshal(out, &c); err != nil {
-		return comparison{}, err
-	}
-	return c, nil
+	return cachedCompare(rev, httpCompare)
 }
 
 // WarnIfStale writes at most one line to w when the binary that is running is
@@ -221,7 +216,21 @@ var compareWithHead = func(rev string) (comparison, error) {
 // the default branch, from a clean tree. Every other case says something,
 // including "I could not tell", because a check that fails open teaches you to
 // trust a silence it did not earn.
-func WarnIfStale(w io.Writer) { warnStale(w, BuildVintage(), compareWithHead) }
+//
+// ⛔ In a hook invocation (HookInvocation) it does nothing at all: a hook runs
+// before every tool call, in every session, against one shared API budget.
+func WarnIfStale(w io.Writer) {
+	warnIfStale(w, os.Args[1:], os.Stdin, BuildVintage(), compareWithHead)
+}
+
+// warnIfStale is WarnIfStale with the process facts passed in, so a test can
+// drive a hook invocation without being one.
+func warnIfStale(w io.Writer, args []string, stdin *os.File, v Vintage, compare func(string) (comparison, error)) {
+	if HookInvocation(args, stdin) {
+		return
+	}
+	warnStale(w, v, compare)
+}
 
 // warnStale is the whole decision, with both facts passed in.
 //
