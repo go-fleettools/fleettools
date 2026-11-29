@@ -332,7 +332,15 @@ func findingID(uuid, sentence string) string {
 // in skip (already refused).
 func (t turn) claims(skip map[string]bool) []finding {
 	var out []finding
-	for _, x := range t.texts {
+	// Only the last maxTurnBytes of the turn are judged (the newest texts, the
+	// oldest cut), so that a 64 MiB turn cannot outlast the hook's timeout.
+	budget := maxTurnBytes
+	first := len(t.texts)
+	for first > 0 && budget > 0 {
+		first--
+		budget -= len(t.texts[first].s)
+	}
+	for _, x := range t.texts[first:] {
 		for _, c := range quotapat.Claims(x.s) {
 			if skip[findingID(x.uuid, c.Sentence)] {
 				continue
@@ -342,6 +350,10 @@ func (t turn) claims(skip map[string]bool) []finding {
 	}
 	return out
 }
+
+// maxTurnBytes is how much of a turn's text is judged: 4 x quotapat.MaxText,
+// which measured well under the hook's 60 s timeout (see round9_test.go).
+var maxTurnBytes = 4 * quotapat.MaxText
 
 // judge is the verdict: nothing when a usage-limit error came back in the turn.
 func (t turn) judge(skip map[string]bool) []finding {
@@ -554,8 +566,27 @@ func runHook(cmd *cobra.Command, maxBlocks int) error {
 	if os.MkdirAll(filepath.Dir(path), 0o755) != nil || os.WriteFile(path, b, 0o600) != nil {
 		return allow(cmd, "cannot record the refusal, so cannot bound it")
 	}
+	pruneSessions(filepath.Dir(path), sessionMaxAge)
 	recordDeny(p.SessionID, p.TranscriptPath, fs)
 	return answer(cmd, hookAnswer{Decision: "block", Reason: reason(fs)})
+}
+
+// sessionMaxAge is how long the state file of a session is kept: a turn's state
+// matters for minutes, and one file per session would otherwise pile up.
+const sessionMaxAge = 30 * 24 * time.Hour
+
+// pruneSessions removes the *.json state files of dir not modified for maxAge.
+// It never fails the caller.
+func pruneSessions(dir string, maxAge time.Duration) {
+	es, _ := os.ReadDir(dir) // a directory that cannot be read has nothing to prune
+	for _, e := range es {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		if info, err := e.Info(); err == nil && now().Sub(info.ModTime()) > maxAge {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
 }
 
 // ------------------------------------------------------------ the deny log

@@ -1,6 +1,7 @@
 // Package textprose cuts what an assistant wrote into the part it SAYS and the
-// sentences of that part. It was statecheck's own pair of functions; the Stop
-// hooks that judge a reply's claims (statecheck, quotaclaim) share this one.
+// sentences of that part. It started as a copy of statecheck's own pair of
+// functions; statecheck still keeps its own copy (cmd/statecheck/main.go), and
+// only quotaclaim (through internal/quotapat) uses this one.
 package textprose
 
 import (
@@ -12,7 +13,7 @@ import (
 var (
 	fence      = regexp.MustCompile("(?s)```.*?```")
 	inlineCode = regexp.MustCompile("`[^`\n]*`")
-	quoted     = regexp.MustCompile(`«[^»]*»|“[^”]*”|"[^"\n]*"`)
+	quoted     = regexp.MustCompile(`«[^»]*»|“[^”]*”|(^|\D)"[^"\n]*"`)
 )
 
 // Prose strips what is not the assistant speaking for itself: fenced and inline
@@ -28,7 +29,9 @@ func Prose(text string) string {
 	}
 	text = strings.Join(keep, "\n")
 	text = inlineCode.ReplaceAllString(text, " ")
-	return quoted.ReplaceAllString(text, " ")
+	// $1 keeps the character before a straight quote: a `"` after a digit is an
+	// inch mark (27" screen) and opens nothing.
+	return quoted.ReplaceAllString(text, "$1 ")
 }
 
 // Sentences splits on . ! ? ; followed by space, and on newlines, keeping the
@@ -63,12 +66,16 @@ func Sentences(text string) []string {
 // SentencesStrict is the splitter of the claim gates (quotaclaim): sentences
 // end at ! ? newline and at a dot, never at ;. A dot ends a sentence only at
 // the end of the text, before a newline, or before whitespace followed by an
-// uppercase letter or a digit, so "e.g. the" and "the U.S. is" do not split and
-// a dot between digits never does.
+// uppercase letter, a digit, or a lowercase word that is not the continuation
+// of an abbreviation ("e.g. the", "the U.S. is", "etc. and" do not split, and a
+// dot between digits never does). Closing and opening markup (** _ " ) around
+// the dot and the next word is looked through. A newline ends a sentence,
+// except a soft wrap: a line that stops short of a terminator, is not a heading
+// and is followed by a line that starts in lowercase continues.
 func SentencesStrict(text string) []string {
 	var out []string
 	var cur []rune
-	rs := []rune(text)
+	rs := softWrap([]rune(text))
 	emit := func() {
 		if s := strings.TrimSpace(string(cur)); s != "" {
 			out = append(out, s)
@@ -86,7 +93,7 @@ func SentencesStrict(text string) []string {
 			}
 		case '.':
 			cur = append(cur, r)
-			if dotEnds(rs, i+1) {
+			if dotEnds(rs, i) {
 				emit()
 			}
 		default:
@@ -97,8 +104,66 @@ func SentencesStrict(text string) []string {
 	return out
 }
 
-// dotEnds reports whether the text from j (just after a dot) ends a sentence.
-func dotEnds(rs []rune, j int) bool {
+// softWrap replaces by a space the newline of a paragraph that is only wrapped.
+func softWrap(rs []rune) []rune {
+	out := make([]rune, len(rs))
+	copy(out, rs)
+	lineStart := 0
+	for i, r := range rs {
+		if r != '\n' {
+			continue
+		}
+		if wrapped(rs, lineStart, i) {
+			out[i] = ' '
+		} else {
+			lineStart = i + 1
+		}
+	}
+	return out
+}
+
+// wrapped: the line rs[start:nl] continues on the next line.
+func wrapped(rs []rune, start, nl int) bool {
+	e := nl
+	for e > start && (rs[e-1] == ' ' || rs[e-1] == '\t' || rs[e-1] == '\r') {
+		e--
+	}
+	if e == start {
+		return false
+	}
+	if strings.ContainsRune(".!?:;|", rs[e-1]) {
+		return false
+	}
+	s := start
+	for s < e && (rs[s] == ' ' || rs[s] == '\t') {
+		s++
+	}
+	if s < e && rs[s] == '#' {
+		return false
+	}
+	k := nl + 1
+	for k < len(rs) && (rs[k] == ' ' || rs[k] == '\t' || rs[k] == '\r') {
+		k++
+	}
+	return k < len(rs) && unicode.IsLower(rs[k])
+}
+
+// abbreviations whose dot does not end a sentence.
+var abbreviations = map[string]bool{
+	"etc": true, "vs": true, "cf": true, "approx": true, "incl": true, "resp": true,
+	"fig": true, "no": true, "nr": true, "pp": true, "st": true, "mr": true,
+	"mrs": true, "dr": true, "ca": true, "ex": true, "est": true, "env": true,
+}
+
+// markup are the characters that close or open a span around a dot or a word.
+const markup = "*_\"“”«»’'()[]"
+
+// dotEnds reports whether the dot at rs[i] ends a sentence.
+func dotEnds(rs []rune, i int) bool {
+	j := i + 1
+	for j < len(rs) && strings.ContainsRune(markup, rs[j]) {
+		j++
+	}
 	if j >= len(rs) {
 		return true
 	}
@@ -106,10 +171,40 @@ func dotEnds(rs []rune, j int) bool {
 		return false
 	}
 	// a newline ends the sentence by itself, in the caller's loop
+	newline := false
 	for ; j < len(rs); j++ {
-		if !unicode.IsSpace(rs[j]) {
-			return unicode.IsUpper(rs[j]) || unicode.IsDigit(rs[j])
+		if rs[j] == '\n' {
+			newline = true
 		}
+		if unicode.IsSpace(rs[j]) {
+			continue
+		}
+		if strings.ContainsRune(markup, rs[j]) {
+			continue
+		}
+		break
 	}
-	return true
+	if j >= len(rs) || newline {
+		return true
+	}
+	if unicode.IsUpper(rs[j]) || unicode.IsDigit(rs[j]) {
+		return true
+	}
+	if !unicode.IsLower(rs[j]) {
+		return false
+	}
+	return !abbreviation(rs, i)
+}
+
+// abbreviation: the token that ends at the dot rs[i] is one that continues.
+func abbreviation(rs []rune, i int) bool {
+	k := i
+	for k > 0 && !unicode.IsSpace(rs[k-1]) && !strings.ContainsRune(markup, rs[k-1]) {
+		k--
+	}
+	tok := strings.ToLower(string(rs[k:i]))
+	if tok == "" || strings.ContainsRune(tok, '.') || len([]rune(tok)) == 1 {
+		return true
+	}
+	return abbreviations[tok]
 }
