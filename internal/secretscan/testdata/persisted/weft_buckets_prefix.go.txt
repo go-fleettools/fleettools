@@ -1,0 +1,37 @@
+package weft
+
+// Reduced from openweft/weft buckets.go at 4b77bb0f2^ (the parent of PR #44,
+// "stop storing the S3 secret"): the registry marshals the Bucket and hands the
+// blob to Storage.Save, which writes it to etcd. SecretAccessKey is the true
+// positive this detector was written against.
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+)
+
+type Bucket struct {
+	UUID            string    `json:"uuid"`
+	Endpoint        string    `json:"endpoint"`
+	AccessKeyID     string    `json:"access_key_id,omitempty"`
+	SecretAccessKey string    `json:"secret_access_key,omitempty"`
+	Policy          string    `json:"policy,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+type bucketsDoc struct {
+	Buckets []Bucket `json:"buckets"`
+}
+
+type Storage interface {
+	Save(ctx context.Context, blob []byte) error
+}
+
+func save(s Storage, doc bucketsDoc) error {
+	blob, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	return s.Save(context.Background(), blob)
+}
