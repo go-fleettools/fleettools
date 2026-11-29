@@ -23,7 +23,14 @@ type repoSpec struct {
 	archived bool
 	fork     bool
 	trunc    bool
+	wf       any // the answer to .github/workflows: nil = the scan did not ask; noWF = no directory
 }
+
+// noWF is the answer for a repository with no .github/workflows directory.
+var noWF = struct{ none bool }{true}
+
+// wfYml is a tree holding one workflow.
+var wfYml = map[string]any{"entries": []map[string]string{{"name": "ci.yml"}}}
 
 type call struct {
 	method, path string
@@ -61,6 +68,11 @@ func (f *fake) GraphQL(query string, vars map[string]any) ([]byte, error) {
 			"defaultBranchRef": map[string]any{"name": "main", "target": map[string]any{"oid": "head-" + r.name}}}
 		if r.text != "" || r.trunc {
 			n["f0"] = map[string]any{"text": r.text, "isTruncated": r.trunc}
+		}
+		if r.wf == noWF {
+			n["wf"] = nil
+		} else if r.wf != nil {
+			n["wf"] = r.wf
 		}
 		b, _ := json.Marshal(n)
 		nodes = append(nodes, string(b))
@@ -268,8 +280,12 @@ func TestSkips(t *testing.T) {
 	}{
 		"archived": {spec: repoSpec{name: "a", text: stub, archived: true}, want: "SKIP  archived"},
 		"fork":     {spec: repoSpec{name: "a", text: stub, fork: true}, want: "SKIP  fork"},
-		"json5":    {spec: repoSpec{name: "a", text: `{"extends":["github>acme/.github",]}`}, want: "is not strict JSON, never rewritten"},
-		"moved":    {spec: repoSpec{name: "a", text: stub}, moved: true, code: 1, want: "default branch main moved since the scan (head-a -> other)"},
+		"no workflow": {spec: repoSpec{name: "a", text: stub, wf: noWF},
+			want: "SKIP  no workflow (no CI to gate a merge; the duplicate matches nothing)"},
+		"workflows dir without a yaml": {spec: repoSpec{name: "a", text: stub, wf: map[string]any{"entries": []map[string]string{{"name": "README.md"}}}},
+			want: "SKIP  no workflow"},
+		"json5": {spec: repoSpec{name: "a", text: `{"extends":["github>acme/.github",]}`}, want: "is not strict JSON, never rewritten"},
+		"moved": {spec: repoSpec{name: "a", text: stub}, moved: true, code: 1, want: "default branch main moved since the scan (head-a -> other)"},
 		"open pr": {spec: repoSpec{name: "a", text: stub}, over: map[string]func() (*ghclient.Response, error){
 			"GET /pulls?": func() (*ghclient.Response, error) {
 				return resp(200, `[{"html_url":"https://github.com/acme/a/pull/3"}]`)
@@ -299,6 +315,14 @@ func TestSkips(t *testing.T) {
 				t.Errorf("%s: wrote %s", name, w)
 			}
 		}
+	}
+}
+
+func TestARepositoryWithAWorkflowIsStillOpened(t *testing.T) {
+	f := &fake{repos: []repoSpec{{name: "a", text: stub, wf: wfYml}}}
+	code, out, _ := runCmd(f, "--orgs", "acme", "--max", "5")
+	if code != 0 || !strings.Contains(out, "acme/a  OPENED") || strings.Contains(out, "no workflow") {
+		t.Errorf("code %d\n%s", code, out)
 	}
 }
 

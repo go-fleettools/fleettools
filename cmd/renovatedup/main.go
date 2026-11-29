@@ -176,6 +176,7 @@ func fetchGraphQL(org, cursor string, first int) ([]byte, error) {
 type tally struct {
 	orgsRead, orgsUnread, orgsInherit int
 	repos, stub, mixed, unread        int
+	noWorkflow                        int // STUB or MIXED with no workflow file: harmless, not counted above
 }
 
 func run(orgs []string, stdout, stderr io.Writer, fetch fetchFunc) int {
@@ -193,8 +194,8 @@ func run(orgs []string, stdout, stderr io.Writer, fetch fetchFunc) int {
 		}
 		t.orgsRead++
 	}
-	fmt.Fprintf(stdout, "\n%d org(s) read, %d unread, %d with inheritConfig, %d repo(s) read, %d STUB, %d MIXED, %d UNREAD\n",
-		t.orgsRead, t.orgsUnread, t.orgsInherit, t.repos, t.stub, t.mixed, t.unread)
+	fmt.Fprintf(stdout, "\n%d org(s) read, %d unread, %d with inheritConfig, %d repo(s) read, %d STUB, %d MIXED, %d UNREAD, %d more STUB or MIXED with no workflow (harmless)\n",
+		t.orgsRead, t.orgsUnread, t.orgsInherit, t.repos, t.stub, t.mixed, t.unread, t.noWorkflow)
 	switch {
 	case t.orgsUnread > 0 || t.unread > 0:
 		return 2
@@ -266,8 +267,19 @@ func scanOrg(org string, stdout io.Writer, t *tally, fetch fetchFunc) error {
 	t.repos += local.repos
 	t.stub += local.stub
 	t.mixed += local.mixed
+	t.noWorkflow += local.noWorkflow
 	t.unread += local.unread
 	return nil
+}
+
+// tag is the label of a finding. A repository with no workflow file keeps it
+// but says so: the duplicate costs nothing there (no customManager has a file
+// to match) and renovatededup skips it, so it is not actionable.
+func tag(kind string, r renovatecfg.Repo) string {
+	if r.NoWorkflow {
+		return kind + " (no workflow)"
+	}
+	return kind
 }
 
 func scanRepo(org string, n map[string]json.RawMessage, in Inherited, t *tally, lines *[]string) {
@@ -289,11 +301,19 @@ func scanRepo(org string, n map[string]json.RawMessage, in Inherited, t *tally, 
 		t.repos++
 		switch r.Kind {
 		case Stub:
-			t.stub++
-			*lines = append(*lines, fmt.Sprintf("%s  STUB  %s: extends %q duplicates the inherited %s -- remove the entry, keep the file (requireConfig)", full, r.Path, r.Entry, in.File))
+			if r.NoWorkflow {
+				t.noWorkflow++
+			} else {
+				t.stub++
+			}
+			*lines = append(*lines, fmt.Sprintf("%s  %s  %s: extends %q duplicates the inherited %s -- remove the entry, keep the file (requireConfig)", full, tag("STUB", r), r.Path, r.Entry, in.File))
 		case Mixed:
-			t.mixed++
-			*lines = append(*lines, fmt.Sprintf("%s  MIXED  %s: extends %q duplicates the inherited %s -- remove that entry only (by hand if a preset precedes it: precedence)", full, r.Path, r.Entry, in.File))
+			if r.NoWorkflow {
+				t.noWorkflow++
+			} else {
+				t.mixed++
+			}
+			*lines = append(*lines, fmt.Sprintf("%s  %s  %s: extends %q duplicates the inherited %s -- remove that entry only (by hand if a preset precedes it: precedence)", full, tag("MIXED", r), r.Path, r.Entry, in.File))
 		}
 	}
 }

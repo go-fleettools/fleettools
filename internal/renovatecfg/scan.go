@@ -63,8 +63,32 @@ func BuildQuery(withHead bool) string {
 	for i, p := range Candidates {
 		fmt.Fprintf(&b, "\n   f%d: object(expression: \"HEAD:%s\") { ...B }", i, p)
 	}
+	b.WriteString("\n   wf: object(expression: \"HEAD:.github/workflows\") { ... on Tree { entries { name } } }")
 	b.WriteString("\n  } } } }\n" + fileFragment)
 	return b.String()
+}
+
+// hasWorkflow reads the wf alias of a node: true when .github/workflows holds
+// at least one *.yml or *.yaml entry. A node without the alias (an answer that
+// was not asked for it) says nothing, and is taken to have one.
+func hasWorkflow(raw json.RawMessage, asked bool) bool {
+	if !asked {
+		return true
+	}
+	var t *struct {
+		Entries []struct {
+			Name string `json:"name"`
+		} `json:"entries"`
+	}
+	if json.Unmarshal(raw, &t) != nil || t == nil {
+		return false
+	}
+	for _, e := range t.Entries {
+		if strings.HasSuffix(e.Name, ".yml") || strings.HasSuffix(e.Name, ".yaml") {
+			return true
+		}
+	}
+	return false
 }
 
 // Blob is a file object of the query.
@@ -138,6 +162,7 @@ type Repo struct {
 	Kind          Kind
 	Entry         string // the first extends entry that duplicates the inherited preset
 	Truncated     bool   // the file is truncated or binary: unread
+	NoWorkflow    bool   // .github/workflows holds no *.yml/*.yaml: no CI, and the duplicate matches nothing
 	Err           error  // Classify could not read the file (not strict JSON, ...)
 }
 
@@ -157,6 +182,8 @@ func ParseRepo(n map[string]json.RawMessage, in Inherited) Repo {
 	if json.Unmarshal(n["defaultBranchRef"], &ref) == nil && ref != nil {
 		r.DefaultBranch, r.Head = ref.Name, ref.Target.Oid
 	}
+	wf, asked := n["wf"]
+	r.NoWorkflow = !hasWorkflow(wf, asked)
 	for i, path := range Candidates {
 		var b *Blob
 		if json.Unmarshal(n[fmt.Sprintf("f%d", i)], &b) != nil || b == nil {
