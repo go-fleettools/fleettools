@@ -290,7 +290,7 @@ func scanRepo(org string, n map[string]json.RawMessage, in Inherited, t *tally, 
 		switch r.Kind {
 		case Stub:
 			t.stub++
-			*lines = append(*lines, fmt.Sprintf("%s  STUB  %s: extends %q duplicates the inherited %s -- remove the file", full, r.Path, r.Entry, in.File))
+			*lines = append(*lines, fmt.Sprintf("%s  STUB  %s: extends %q duplicates the inherited %s -- remove the entry, keep the file (requireConfig)", full, r.Path, r.Entry, in.File))
 		case Mixed:
 			t.mixed++
 			*lines = append(*lines, fmt.Sprintf("%s  MIXED  %s: extends %q duplicates the inherited %s -- remove that entry only", full, r.Path, r.Entry, in.File))
