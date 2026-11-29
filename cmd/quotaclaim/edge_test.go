@@ -329,6 +329,15 @@ func TestLastTurnLineTooLong(t *testing.T) {
 	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// the scanner's own bound, below the cap: raise the cap to reach it
+	old := maxTailBytes
+	maxTailBytes = 1 << 30
+	defer func() { maxTailBytes = old }()
+	if _, err := lastTurnOfFile(p); err == nil || !strings.Contains(err.Error(), "too long") {
+		t.Fatalf("a line over the scanner bound must be reported, not skipped: %v", err)
+	}
+	// and under the real cap the same file is refused for its size
+	maxTailBytes = old
 	if _, err := lastTurnOfFile(p); err == nil || !strings.Contains(err.Error(), "does not open within") {
 		t.Fatalf("a line over the cap must be reported, not skipped: %v", err)
 	}

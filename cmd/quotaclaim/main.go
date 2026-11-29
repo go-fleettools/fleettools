@@ -171,11 +171,11 @@ func isProbe(name string, input json.RawMessage) bool {
 	if json.Unmarshal(input, &in) != nil {
 		return false
 	}
-	f := strings.Fields(in.Command)
-	if len(f) == 0 {
-		return false
+	first := strings.TrimSpace(in.Command)
+	if i := strings.IndexAny(first, " \t\n;&|"); i >= 0 {
+		first = first[:i]
 	}
-	switch filepath.Base(f[0]) {
+	switch filepath.Base(first) {
 	case "aiquota", "quotapace":
 		return true
 	}
