@@ -215,6 +215,11 @@ func TestRound3ProbeAndNotificationForgeries(t *testing.T) {
 	if !probeAnswered("aiquota", aiquotaOK, testNow.Add(time.Minute)) || probeAnswered("aiquota", aiquotaOK, testNow.Add(2*time.Minute)) {
 		t.Error("a measurement of 11:59 is fresh at 12:01 and stale at 12:02")
 	}
+	if probeAnswered("aiquota", "verdict: AVAILABLE", time.Time{}) ||
+		probeAnswered("aiquota", "measured 0001-01-01 00:00 UTC\nverdict: AVAILABLE", time.Time{}) ||
+		probeAnswered("aiquota", "measured 0001-01-01 00:00 UTC\nverdict: AVAILABLE", testNow) {
+		t.Error("no measured time, or the zero one, proves nothing")
+	}
 	if probeAnswered("aiquota", aiquotaOK, testNow.Add(-4*time.Minute)) || probeAnswered("aiquota", aiquotaOK, time.Time{}) {
 		t.Error("a result recorded before the measurement, or with no time, proves nothing")
 	}

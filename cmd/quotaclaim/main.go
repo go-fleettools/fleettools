@@ -237,10 +237,7 @@ func turnsOf(r io.Reader) ([]turn, error) {
 
 // entryTime is when an entry was recorded, or the zero time.
 func entryTime(e transcript.Entry) time.Time {
-	t, err := time.Parse(time.RFC3339Nano, e.Timestamp)
-	if err != nil {
-		return time.Time{}
-	}
+	t, _ := time.Parse(time.RFC3339Nano, e.Timestamp) // the zero time on error
 	return t
 }
 

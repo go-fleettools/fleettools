@@ -13,11 +13,6 @@ import (
 // What counts as evidence of a usage limit, and nothing else: an observation
 // THIS turn produced, never a text that relays one.
 
-// shellMeta is every character that lets a command do something else than the
-// one program named: a sequence, a pipe, a redirection, a substitution, a
-// subshell, a quote or an escape.
-const shellMeta = ";&|<>`$()\n\r\\\"'{}*?"
-
 // probeProgram returns "aiquota" or "quotapace" when a tool_use is EXACTLY a
 // live measurement of the quota: a Bash whose whole command is `aiquota status`
 // or `quotapace <words>`, with no sequence, pipe or redirection around it. A
@@ -34,12 +29,11 @@ func probeProgram(name string, input json.RawMessage) string {
 	if json.Unmarshal(input, &in) != nil {
 		return ""
 	}
-	cmd := strings.TrimSpace(in.Command)
-	if strings.ContainsAny(cmd, shellMeta) {
-		return ""
-	}
+	// Whole words, exactly: a sequence, a pipe, a redirection or a substitution
+	// is an extra word or a glued one, and neither equals `status`, `pace` or
+	// `--json`.
 	prog, args := "", []string(nil)
-	if f := strings.Fields(cmd); len(f) > 0 {
+	if f := strings.Fields(in.Command); len(f) > 0 {
 		prog, args = f[0], f[1:]
 	}
 	// The program is the bare name or the installed one, never a path that could
@@ -84,13 +78,13 @@ func probeAnswered(prog, out string, at time.Time) bool {
 	out = strings.TrimSpace(out)
 	switch prog {
 	case "aiquota":
-		m := aiquotaMeasured.FindStringSubmatch(out)
-		v := aiquotaVerdict.FindStringSubmatch(out)
-		if m == nil || v == nil || strings.EqualFold(v[1], "UNKNOWN") || at.IsZero() {
-			return false
-		}
-		t, err := time.ParseInLocation("2006-01-02 15:04", m[1], time.Local)
-		if err != nil {
+		// the padding makes [1] exist when nothing matched: "" is then no
+		// verdict and no time, and a time that does not parse is the zero
+		// time, years away from `at` (the zero `at` too).
+		m := append(aiquotaMeasured.FindStringSubmatch(out), "", "")
+		v := append(aiquotaVerdict.FindStringSubmatch(out), "", "")
+		t, _ := time.ParseInLocation("2006-01-02 15:04", m[1], time.Local)
+		if v[1] == "" || strings.EqualFold(v[1], "UNKNOWN") || t.Year() < 2000 || at.Year() < 2000 {
 			return false
 		}
 		d := at.Sub(t)
