@@ -179,6 +179,26 @@ const (
 	quietTicks = 120
 )
 
+// diskStalled reports whether the Windows disk has stopped growing for
+// stallTicks. It guards the Setup copy only: once the guest has said anything
+// (firstLine != 0) specialize, OOBE and first logon write little, and
+// guestQuiet watches the console instead (run 46237295757 was killed here at
+// 08:38, 18 min into specialize).
+func diskStalled(ticks, lastTick, firstLine int) bool {
+	return firstLine == 0 && ticks-lastTick >= stallTicks
+}
+
+// lastGuestLine returns the text of the last "OSVM:" line of the console.
+func lastGuestLine(out string) string {
+	last := ""
+	for _, line := range strings.Split(out, "\n") {
+		if i := strings.Index(line, "OSVM: "); i >= 0 {
+			last = strings.TrimSpace(line[i+len("OSVM: "):])
+		}
+	}
+	return last
+}
+
 // guestQuiet reports whether the guest has been silent for quietTicks since its
 // last new line (last = tick of that line, 0 = none yet).
 func guestQuiet(ticks, last int) bool {
@@ -526,7 +546,7 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 				}
 				if size != lastSize {
 					lastSize, lastTick = size, ticks
-				} else if ticks-lastTick >= stallTicks {
+				} else if diskStalled(ticks, lastTick, firstLine) {
 					snapshot(p, 997, w)
 					_ = cmd.Process.Kill()
 					<-done
@@ -556,7 +576,9 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 				snapshot(p, 995, w)
 				_ = cmd.Process.Kill()
 				<-done
-				return fmt.Errorf("the guest console has been silent for %d minutes without %s (%d lines seen): the provisioning script is not progressing", quietTicks/6, buildMarker, len(seen))
+				b, _ := os.ReadFile(p.console)
+				sz, _ := diskBytes(p.root)
+				return fmt.Errorf("the guest console has been silent for %d minutes without %s (%d lines seen, last %q, disk %d MiB): the guest is not progressing", quietTicks/6, buildMarker, len(seen), lastGuestLine(string(b)), sz>>20)
 			}
 			if why := consoleSilence(ticks, firstLine, started); why != "" {
 				snapshot(p, 996, w)

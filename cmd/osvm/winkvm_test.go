@@ -290,6 +290,31 @@ func TestDiskBytes(t *testing.T) {
 	}
 }
 
+func TestDiskStalled(t *testing.T) {
+	for _, c := range []struct {
+		name                  string
+		ticks, lastTick, line int
+		want                  bool
+	}{
+		{"before any guest line, not yet", 100 + stallTicks - 1, 100, 0, false},
+		{"before any guest line, stalled", 100 + stallTicks, 100, 0, true},
+		{"after the first line, same stall", 100 + stallTicks*3, 100, 50, false},
+	} {
+		if got := diskStalled(c.ticks, c.lastTick, c.line); got != c.want {
+			t.Errorf("%s: diskStalled = %t", c.name, got)
+		}
+	}
+}
+
+func TestLastGuestLine(t *testing.T) {
+	if got := lastGuestLine("x\r\nOSVM: specialize pass\r\nnoise\r\nOSVM: setupcomplete\r\n"); got != "setupcomplete" {
+		t.Errorf("got %q", got)
+	}
+	if got := lastGuestLine("none"); got != "" {
+		t.Errorf("got %q", got)
+	}
+}
+
 func TestGuestQuiet(t *testing.T) {
 	for _, c := range []struct {
 		ticks, last int
