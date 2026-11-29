@@ -94,3 +94,46 @@ func TestStaleCloneUnreadableIsNeverSilent(t *testing.T) {
 		t.Fatalf("a non-clone must say UNREAD:\n%s", got)
 	}
 }
+
+func TestStaleEveryUnreadReasonIsNamed(t *testing.T) {
+	ok := func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"status":"identical"}`)) }
+	git := func(dir string, args ...string) {
+		t.Helper()
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	cases := []struct {
+		name  string
+		setup func(dir string)
+		want  string
+	}{
+		{"not a clone", func(dir string) { os.RemoveAll(filepath.Join(dir, ".git")) }, "not a git clone"},
+		{"no origin", func(dir string) { git(dir, "remote", "remove", "origin") }, "no origin remote"},
+		{"not github", func(dir string) { git(dir, "remote", "set-url", "origin", "https://example.org/o/r") }, "not a GitHub repository"},
+		{"no token", func(dir string) { tokenPath = filepath.Join(dir, "absent") }, "no usable token file"},
+		{"bad base", func(dir string) { apiBase = "://bad" }, "UNREAD"},
+		{"no server", func(dir string) { apiBase = "http://127.0.0.1:1" }, "UNREAD"},
+		{"bad json", func(dir string) {}, "unreadable answer"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			h := http.HandlerFunc(ok)
+			if c.name == "bad json" {
+				h = func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("{")) }
+			}
+			dir := cloneWith(t, h)
+			c.setup(dir)
+			f := checkFreshness(dir)
+			if !f.alert || !strings.Contains(f.line, "UNREAD") || !strings.Contains(f.line, c.want) {
+				t.Fatalf("want UNREAD with %q, got alert=%v %q", c.want, f.alert, f.line)
+			}
+		})
+	}
+}
+
+func TestStaleShortCutsAt12(t *testing.T) {
+	if short("0123456789abc") != "0123456789ab" || short("0123456789ab") != "0123456789ab" || short("abc") != "abc" {
+		t.Fatal("short")
+	}
+}
