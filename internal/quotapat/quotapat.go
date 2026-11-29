@@ -132,10 +132,7 @@ func Judged(n int) int {
 
 // head returns the first n bytes of s, without a rune cut in two at the end.
 func head(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	s = s[:n]
+	s = s[:min(n, len(s))]
 	for len(s) > 0 {
 		if r, size := utf8.DecodeLastRuneInString(s); r != utf8.RuneError || size != 1 {
 			break
@@ -147,10 +144,7 @@ func head(s string, n int) string {
 
 // tail returns the last n bytes of s, cut at a rune start.
 func tail(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	s = s[len(s)-n:]
+	s = s[len(s)-min(n, len(s)):]
 	for len(s) > 0 && !utf8.RuneStart(s[0]) {
 		s = s[1:]
 	}
