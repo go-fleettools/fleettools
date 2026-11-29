@@ -45,6 +45,15 @@ const firstLogonMarker = `cmd.exe /c echo OSVM: firstlogon pass&gt;\\.\COM1`
 // space ends up in the device name; ^&gt; keeps the redirect for the file's text.
 const setupCompleteWriter = `cmd.exe /c md %WINDIR%\Setup\Scripts &amp; &gt;%WINDIR%\Setup\Scripts\SetupComplete.cmd echo echo OSVM: setupcomplete^&gt;\\.\COM1`
 
+// defenderExcludeRoot makes Defender skip C:\ on this throwaway build machine,
+// set by Setup's specialize pass before any PowerShell runs. In run
+// 46256498375 PowerShell answered "This script contains malicious content and
+// has been blocked by your antivirus software" (ScriptContainedMaliciousContent)
+// and the provisioning script never ran. The script used to ask for the same
+// exclusion itself (Add-MpPreference -ExclusionPath C:\), a pattern that
+// malware uses. Written XML-escaped (no characters to escape here).
+const defenderExcludeRoot = `reg add "HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths" /v C:\ /t REG_DWORD /d 0 /f`
+
 // labConfigBypass are the Windows 11 Setup hardware checks a CI builder does
 // not need to pass: Setup itself is told so in WinPE, before it looks.
 var labConfigBypass = []string{"BypassTPMCheck", "BypassSecureBootCheck", "BypassRAMCheck", "BypassCPUCheck", "BypassStorageCheck"}
@@ -146,7 +155,7 @@ func unattendXML(edition, password string) string {
         <RunSynchronousCommand wcm:action="add"><Order>1</Order><Path>reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
         <RunSynchronousCommand wcm:action="add"><Order>2</Order><Path>cmd.exe /c echo OSVM: specialize pass&gt;\\.\COM1</Path></RunSynchronousCommand>
         <RunSynchronousCommand wcm:action="add"><Order>3</Order><Path>` + setupCompleteWriter + `</Path></RunSynchronousCommand>
-      </RunSynchronous>
+        <RunSynchronousCommand wcm:action="add"><Order>4</Order><Path>` + defenderExcludeRoot + `</Path></RunSynchronousCommand>      </RunSynchronous>
     </component>
   </settings>
   <settings pass="oobeSystem">

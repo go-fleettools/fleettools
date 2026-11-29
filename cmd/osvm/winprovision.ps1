@@ -46,7 +46,8 @@ try {
     powercfg /change monitor-timeout-ac 0 | Out-Null
     reg add 'HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' /v NoAutoUpdate /t REG_DWORD /d 1 /f | Out-Null
     reg add 'HKLM\SOFTWARE\Policies\Microsoft\WindowsStore' /v AutoDownload /t REG_DWORD /d 2 /f | Out-Null
-    try { Add-MpPreference -ExclusionPath 'C:\' } catch { Say "defender exclusion refused: $_" }
+    # (the Defender exclusion and policy are set by the answer file's specialize
+    # pass: asking for them from here is what AMSI blocked the script for)
 
     Say 'git'
     $rel = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/git-for-windows/git/releases/latest' -Headers @{ 'User-Agent' = 'osvm' }

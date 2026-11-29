@@ -230,3 +230,14 @@ func TestFirstLogonWrapperIsOnTheMedia(t *testing.T) {
 		}
 	}
 }
+
+// Run 46256498375: AMSI blocked the provisioning script as malicious content.
+// The Defender exclusion is Setup's job (specialize), not the script's.
+func TestDefenderExclusionIsSetBySetupNotByTheScript(t *testing.T) {
+	if strings.Contains(provisionScript, "Add-MpPreference") {
+		t.Error("the provisioning script asks Defender for an exclusion itself: AMSI blocked it for that")
+	}
+	if !strings.Contains(unattendXML("Windows 11 Pro", "pw"), `Windows Defender\Exclusions\Paths`) {
+		t.Error("the answer file does not set the Defender exclusion")
+	}
+}
