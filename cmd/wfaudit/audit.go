@@ -158,6 +158,9 @@ func Audit(file string, src []byte) ([]Finding, error) {
 					unpersisted = append(unpersisted, step)
 				}
 			}
+			if run != nil && run.Kind == yaml.ScalarNode {
+				checkGoRun(run, name, add)
+			}
 			if run != nil && prCheckoutRunRE.MatchString(run.Value) {
 				checksOutPR = true
 				if firstPRCheckout == 0 {
