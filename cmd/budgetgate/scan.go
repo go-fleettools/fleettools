@@ -85,7 +85,8 @@ type pkgInfo struct {
 	names map[*ast.File]string
 	// budgets: type name -> true when it also has a charge-like method.
 	budgets map[string]bool
-	funcs   map[string]int // FuncDecl name -> count, to refuse an ambiguous name
+	funcs   map[string]int      // FuncDecl key (f:Name, m:Type.Name) -> count, to refuse an ambiguous name
+	byName  map[string][]string // method name -> the keys of the methods so named
 }
 
 // Options selects the rules.
@@ -168,7 +169,70 @@ func budgetEvidence(fd *ast.FuncDecl) bool {
 }
 
 // boundName: what a budget's bound or remainder is called.
-var boundName = regexp.MustCompile(`(?i)(max|limit|cap|budget|remain|left|quota|allow|fuel)`)
+// A name is a bound when one of its identifier WORDS (camelCase and snake_case
+// split) is a bound word: bufCap, capacity-of-a-reader and the substrings in
+// "decap" or "leftover" are not.
+var boundWordSet = map[string]bool{"max": true, "limit": true, "limits": true, "budget": true,
+	"remain": true, "remaining": true, "remains": true, "left": true, "quota": true, "allow": true,
+	"allowed": true, "allowance": true, "fuel": true}
+
+type boundMatcher struct{}
+
+// MatchString reports whether a word of the identifier is a bound word.
+func (boundMatcher) MatchString(name string) bool {
+	if name == "cap" { // alone it is the builtin; inside bufCap or capacity it is a buffer
+		return true
+	}
+	for _, w := range identWords(name) {
+		if boundWordSet[w] {
+			return true
+		}
+	}
+	return false
+}
+
+var boundName boundMatcher
+
+// identWords splits an identifier at underscores and at lower-to-upper and
+// letter-digit changes (an ALLCAPS run ends before a capital that starts a
+// lower-case word: HTTPLimit is http, limit); the words are lower-cased.
+func identWords(name string) []string {
+	rs := []rune(name)
+	var out []string
+	start := 0
+	flush := func(end int) {
+		if end > start {
+			out = append(out, strings.ToLower(string(rs[start:end])))
+		}
+	}
+	for i, r := range rs {
+		if r == '_' {
+			flush(i)
+			start = i + 1
+			continue
+		}
+		if i == 0 || i == start {
+			continue
+		}
+		prev := rs[i-1]
+		upper := func(c rune) bool { return c >= 'A' && c <= 'Z' }
+		lower := func(c rune) bool { return c >= 'a' && c <= 'z' }
+		digit := func(c rune) bool { return c >= '0' && c <= '9' }
+		switch {
+		case upper(r) && (lower(prev) || digit(prev)):
+			flush(i)
+			start = i
+		case upper(r) && upper(prev) && i+1 < len(rs) && lower(rs[i+1]):
+			flush(i)
+			start = i
+		case digit(r) != digit(prev) && (digit(r) || digit(prev)):
+			flush(i)
+			start = i
+		}
+	}
+	flush(len(rs))
+	return out
+}
 
 // namesBound: the operand is an identifier or a field named like a bound
 // (b.left, max, limit): a bounds check of a cursor against len(src) is not one.
@@ -195,7 +259,7 @@ func loadFrom(dir string, src source) (*pkgInfo, error) {
 		return nil, err
 	}
 	p := &pkgInfo{fset: token.NewFileSet(), names: map[*ast.File]string{},
-		budgets: map[string]bool{}, funcs: map[string]int{}}
+		budgets: map[string]bool{}, funcs: map[string]int{}, byName: map[string][]string{}}
 	for _, n := range names {
 		b, err := src.read(n)
 		if err != nil {
@@ -224,7 +288,10 @@ func loadFrom(dir string, src source) (*pkgInfo, error) {
 					}
 				}
 			case *ast.FuncDecl:
-				p.funcs[fnKey(d)]++
+				k := fnKey(d)
+				if p.funcs[k]++; d.Recv != nil && p.funcs[k] == 1 {
+					p.byName[d.Name.Name] = append(p.byName[d.Name.Name], k)
+				}
 			}
 		}
 	}
@@ -277,10 +344,11 @@ func (p *pkgInfo) configLiteral(e ast.Expr) bool {
 }
 
 // fnKey tells a method from a function of the same name: `Eval(x)` and
-// `t.Eval(x)` are different callees, and only the first is a plain call.
+// `t.Eval(x)` are different callees, and only the first is a plain call; a
+// method is keyed by its receiver type, so two types' Decode are two functions.
 func fnKey(fd *ast.FuncDecl) string {
 	if fd.Recv != nil {
-		return "m:" + fd.Name.Name
+		return "m:" + recvName(fd) + "." + fd.Name.Name
 	}
 	return "f:" + fd.Name.Name
 }
@@ -333,9 +401,10 @@ type site struct {
 
 // callSite is one call, with whether it sits in a loop or a callback.
 type callSite struct {
-	callee string
+	callee string // f:Name, or m:Name for a method call on a value of unknown type
 	pos    token.Pos
 	repeat bool
+	exact  string // m:Type.Name when the receiver is the enclosing method's own receiver
 }
 
 type fnInfo struct {
@@ -589,15 +658,19 @@ func (p *pkgInfo) collect() []*fnInfo {
 							fn.sites = append(fn.sites, site{pos: n.Pos(), what: exprText(sel) + "(...)", lexical: why, soft: soft})
 						}
 					}
-					name := ""
+					name, exact := "", ""
 					switch fun := n.Fun.(type) {
 					case *ast.Ident:
 						name = "f:" + fun.Name
 					case *ast.SelectorExpr:
 						name = "m:" + fun.Sel.Name
+						if id, ok := fun.X.(*ast.Ident); ok && fd.Recv != nil && len(fd.Recv.List) > 0 &&
+							len(fd.Recv.List[0].Names) > 0 && fd.Recv.List[0].Names[0].Name == id.Name && recvName(fd) != "" {
+							exact = "m:" + recvName(fd) + "." + fun.Sel.Name
+						}
 					}
 					if name != "" {
-						fn.calls = append(fn.calls, callSite{name, n.Pos(), rep})
+						fn.calls = append(fn.calls, callSite{name, n.Pos(), rep, exact})
 					}
 					if id, ok := n.Fun.(*ast.Ident); ok {
 						switch {
@@ -665,6 +738,23 @@ func (p *pkgInfo) collect() []*fnInfo {
 	return fns
 }
 
+// resolve names the declaration a call goes to: a function by name, a method on
+// the caller's own receiver by (type, name), a method on a value of unknown type
+// by its name alone and only when one method here bears it. exact says the
+// receiver is known. A call to an ambiguous name is not followed.
+func (p *pkgInfo) resolve(c callSite) (key string, exact, ok bool) {
+	switch {
+	case c.exact != "":
+		return c.exact, true, p.funcs[c.exact] == 1
+	case strings.HasPrefix(c.callee, "f:"):
+		return c.callee, true, p.funcs[c.callee] == 1
+	}
+	if ks := p.byName[strings.TrimPrefix(c.callee, "m:")]; len(ks) == 1 {
+		return ks[0], false, p.funcs[ks[0]] == 1
+	}
+	return "", false, false
+}
+
 func (p *pkgInfo) perItem() []Finding {
 	fns := p.collect()
 	// reach: a function whose name is unique here, called from a loop or a
@@ -681,18 +771,20 @@ func (p *pkgInfo) perItem() []Finding {
 		for _, fn := range fns {
 			caller := fnKey(fn.decl)
 			for _, c := range fn.calls {
-				if p.funcs[c.callee] != 1 {
+				callee, exact, ok := p.resolve(c)
+				if !ok {
 					continue
 				}
-				if c.callee == caller {
+				self := exact && callee == caller // only a call on the receiver itself is recursion
+				if self {
 					recursive[caller] = true
 				}
-				if _, done := reached[c.callee]; done {
+				if _, done := reached[callee]; done {
 					continue
 				}
 				_, callerReached := reached[caller]
-				if c.repeat || c.callee == caller || (callerReached && p.funcs[caller] == 1) {
-					reached[c.callee] = via{c.pos, caller}
+				if c.repeat || self || (callerReached && p.funcs[caller] == 1) {
+					reached[callee] = via{c.pos, caller}
 					changed = true
 				}
 			}
@@ -703,8 +795,10 @@ func (p *pkgInfo) perItem() []Finding {
 	for _, fn := range fns {
 		caller := fnKey(fn.decl)
 		for _, c := range fn.calls {
-			if p.funcs[c.callee] == 1 {
-				edges[caller] = append(edges[caller], c.callee)
+			// a method called on a value of unknown type is not an edge of the
+			// recursion graph: it may be another type's method of that name
+			if callee, exact, ok := p.resolve(c); ok && (exact || strings.HasPrefix(callee, "f:")) {
+				edges[caller] = append(edges[caller], callee)
 			}
 		}
 	}

@@ -60,11 +60,17 @@ made in a goto loop. A loop over sub-messages of ONE document, named like docume
 a collection of documents. A function that calls ITSELF and makes a counted budget (a
 recursive parser with one budget per node) is refused.
 
---hook judges the commit a push sends (HEAD), not the working tree. It reads
-gitpush, git push and git -C dir push behind env, sudo, command, time, exec, bash -c,
-if/then, for/do and ( ); BUDGETGATE_SKIP=1 waives only the simple command it
-prefixes. A command that mentions git and push in a shape it does not read (xargs,
-timeout, ssh) prints a NOT JUDGED notice on stderr and is allowed.
+--hook DENIES ONLY WHEN IT IS CERTAIN. It judges the commits a push sends, not the
+working tree, and only for a command that is ONE simple command: no ; & && || | ( )
+$ backtick { } heredoc, quote, backslash or newline; whose program is literally git
+or gitpush (bare, or the ~/.local/bin path) and whose first argument is literally
+push; with no -C, --git-dir, --work-tree or -c option, no GIT_DIR or GIT_WORK_TREE,
+and no env prefix but BUDGETGATE_SKIP=1. The directory is the cwd of the hook
+payload. Everything else that mentions push is NOT JUDGED: a stderr notice, exit 0,
+an empty stdout (so cd dir && git push, git -C dir push, bash -c, env, sudo, xargs,
+ssh, pushd, aliases, variables and the like are not judged; there is no shell
+tracking to get wrong). Each (repo, ref) is judged once per command. The package
+filter is the command line's: testdata, vendor, _ and dot directories are skipped.
 
 Exit status: 0 nothing refused (warnings may be printed), 1 something refused,
 2 nothing could be read.`
@@ -117,6 +123,23 @@ func parseRules(s string) (map[string]bool, error) {
 	return sel, nil
 }
 
+// skippedDirName is THE directory filter, shared by the command line and the
+// hook: the go tool does not build testdata, vendor, `_` and dot directories.
+func skippedDirName(base string) bool {
+	return base == "testdata" || base == "vendor" || strings.HasPrefix(base, ".") || strings.HasPrefix(base, "_")
+}
+
+// skippedPath: a slash-separated directory below the repository root has a
+// component the filter skips ("." is the root itself).
+func skippedPath(dir string) bool {
+	for _, c := range strings.Split(filepath.ToSlash(dir), "/") {
+		if c != "." && skippedDirName(c) {
+			return true
+		}
+	}
+	return false
+}
+
 // packageDirs lists dir and, when recursive, every directory below it that
 // holds Go files, skipping what the go tool does not build.
 func packageDirs(root string) ([]string, error) {
@@ -133,8 +156,7 @@ func packageDirs(root string) ([]string, error) {
 			}
 			return nil
 		}
-		base := d.Name()
-		if p != root && (base == "testdata" || base == "vendor" || strings.HasPrefix(base, ".") || strings.HasPrefix(base, "_")) {
+		if p != root && skippedDirName(d.Name()) {
 			return filepath.SkipDir
 		}
 		return nil

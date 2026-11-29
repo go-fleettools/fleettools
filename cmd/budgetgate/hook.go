@@ -32,39 +32,6 @@ func gitIn(dir string, args ...string) (string, error) {
 	return string(out), nil
 }
 
-// moveTo is dir after `cd arg` or `git -C arg`.
-func moveTo(dir, arg string) string {
-	a := strings.Trim(arg, `"'`)
-	if filepath.IsAbs(a) {
-		return a
-	}
-	return filepath.Join(dir, a)
-}
-
-// gitSub reads the arguments after `git`: global options (-C dir, -c k=v,
-// --git-dir=..., --no-pager...) come before the subcommand. It reports the
-// directory, the subcommand ("" if none), the arguments after it, and whether
-// a -c defines an alias (`git -c alias.p=push p`: the subcommand is not what it says).
-func gitSub(args []string, dir string) (d, sub string, rest []string, alias bool) {
-	for i := 0; i < len(args); i++ {
-		switch a := args[i]; {
-		case a == "-C" && i+1 < len(args):
-			dir = moveTo(dir, args[i+1])
-			i++
-		case a == "-c" && i+1 < len(args):
-			alias = alias || strings.HasPrefix(args[i+1], "alias.")
-			i++
-		case (a == "--git-dir" || a == "--work-tree" || a == "--namespace") && i+1 < len(args):
-			i++
-		case strings.HasPrefix(a, "-"):
-			alias = alias || strings.HasPrefix(a, "-calias.")
-		default:
-			return dir, a, args[i+1:], alias
-		}
-	}
-	return dir, "", nil, alias
-}
-
 // judge returns (refusal, notice) for pushing HEAD from dir.
 func judge(dir string, skip bool) (string, string) { return judgeRef(dir, "HEAD", skip) }
 
@@ -119,8 +86,8 @@ func judgeRef(dir, ref string, skip bool) (string, string) {
 	}
 	seen := map[string]bool{}
 	for _, f := range strings.Split(list, "\x00") {
-		if f != "" {
-			seen[filepath.Dir(f)] = true
+		if d := filepath.Dir(f); f != "" && !skippedPath(d) {
+			seen[d] = true
 		}
 	}
 	var dirs []string
@@ -186,16 +153,14 @@ func hookMode(out, errOut io.Writer, stdin io.Reader) (code int) {
 	if p.ToolName != "" && p.ToolName != "Bash" {
 		return 0
 	}
-	ps, unsure := pushes(p.ToolInput.Command, p.Cwd)
+	pu, certain, mentions := readPush(p.ToolInput.Command, p.Cwd)
 	var deny, notes []string
-	for _, u := range unsure {
-		notes = append(notes, "budgetgate: NOT JUDGED `"+u+"`: it may push in a shape this reader does not follow; allowed")
-	}
-	for _, pu := range ps {
-		if pu.why != "" {
-			notes = append(notes, "budgetgate: NOT JUDGED push from "+pu.dir+" ("+pu.why+"); allowed")
-			continue
-		}
+	switch {
+	case !certain && mentions:
+		notes = append(notes, "budgetgate: NOT JUDGED `"+short(p.ToolInput.Command)+"`: the hook denies only a command that is one plain git/gitpush push; allowed")
+	case certain && pu.why != "":
+		notes = append(notes, "budgetgate: NOT JUDGED push from "+pu.dir+" ("+pu.why+"); allowed")
+	case certain:
 		for _, ref := range pu.refs {
 			r, n := judgeFn(pu.dir, ref, pu.skip)
 			if r != "" {
@@ -217,6 +182,14 @@ func hookMode(out, errOut io.Writer, stdin io.Reader) (code int) {
 		fmt.Fprintln(errOut, strings.Join(notes, "\n"))
 	}
 	return 0
+}
+
+// short bounds a command echoed in a notice.
+func short(s string) string {
+	if r := []rune(s); len(r) > 120 {
+		return string(r[:120]) + "..."
+	}
+	return s
 }
 
 func writeDecision(w io.Writer, decision, reason string) {

@@ -153,32 +153,24 @@ func TestAPushIsJudgedOnTheRefsItSends(t *testing.T) {
 		{"git push origin --force-with-lease feature", "feature", false},
 		{"git push -o ci.skip origin feature", "feature", false},
 		{"git push --repo r origin feature", "feature", false},
-		{"git push origin feature > out.txt", "feature", false},
 		{"git push 2>&1", "HEAD", false},
 		{"git push --all", "", true},
 		{"git push --mirror", "", true},
 		{"git push --tags", "", true},
-		{"git push origin $b", "", true},
-		{"git push origin refs/heads/*:refs/heads/*", "", true},
 		{"gitpush -u origin feature", "feature", false},
-		{"pushd /x && git push", "HEAD", true},
-		{"popd; git push", "HEAD", true},
-		{"cd - && git push", "HEAD", true},
-		{"cd $d && git push", "HEAD", true},
-		{"git -C $d push", "HEAD", true},
-		{"cd /x && git push origin feature", "feature", false},
+		{"git push origin a a HEAD a", "a,HEAD", false}, // a (repo, ref) once per command
 	} {
-		ps, _ := pushes(tc.cmd, "/w")
-		if len(ps) != 1 {
-			t.Errorf("%q: %v", tc.cmd, ps)
+		p, certain, _ := readPush(tc.cmd, "/w")
+		if !certain {
+			t.Errorf("%q: not certain", tc.cmd)
 			continue
 		}
-		got := strings.Join(ps[0].refs, ",")
+		got := strings.Join(p.refs, ",")
 		if tc.why {
 			got = tc.refs // not judged: the refs are not read
 		}
-		if got != tc.refs || (ps[0].why != "") != tc.why {
-			t.Errorf("%q: refs %q why %q, want %q why=%v", tc.cmd, got, ps[0].why, tc.refs, tc.why)
+		if got != tc.refs || (p.why != "") != tc.why {
+			t.Errorf("%q: refs %q why %q, want %q why=%v", tc.cmd, got, p.why, tc.refs, tc.why)
 		}
 	}
 }
@@ -215,7 +207,10 @@ func TestThePushedBranchIsJudgedNotHEAD(t *testing.T) {
 		{"git push origin HEAD:bad", false, ""},
 		{"git push origin nosuch", false, "NOT JUDGED"},
 		{"git push origin $b", false, "NOT JUDGED"},
+		{"git push --tags", false, "NOT JUDGED"},
 		{"pushd " + repo + " && git push origin bad", false, "NOT JUDGED"},
+		{"cd " + repo + " && git push origin bad", false, "NOT JUDGED"},
+		{"git push origin bad bad bad", true, ""},
 	} {
 		var out, errOut strings.Builder
 		code := hookMode(&out, &errOut, strings.NewReader(hookJSON(t, repo, tc.cmd)))

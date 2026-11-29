@@ -1,42 +1,43 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 )
 
-// push is one push found in a Bash line: where it runs, and whether ITS OWN
-// simple command carries BUDGETGATE_SKIP=1 (a waiver never reaches another push).
+// The hook denies ONLY WHEN IT IS CERTAIN. Four rounds of review found shell
+// shapes a text reader misjudges (a cd in a subshell, a replace loop, a -C in an
+// alias...), and every patch opened the next: so the reader is not a shell. It
+// understands exactly one shape, and anything else that mentions push is NOT
+// JUDGED (a stderr notice, exit 0, an empty stdout).
 //
-// refs are the commits it sends ("HEAD" for a bare push, the source of each
-// refspec otherwise; none for a pure deletion). why, when set, says the push
-// cannot be located (a variable in a refspec, a pushd): it is NOT JUDGED, never
-// judged on the wrong tree.
+// Certain means: the whole command is ONE simple command, with no shell syntax
+// at all; its program is literally git or gitpush (bare, or the ~/.local/bin
+// path); its first argument is literally push; there is no -C, --git-dir,
+// --work-tree or -c, no GIT_DIR or GIT_WORK_TREE, no env prefix but the waiver;
+// and the directory is the cwd of the hook payload.
+
+// push is the one push the hook is certain about.
 type push struct {
 	dir  string
 	skip bool
 	refs []string
-	why  string
+	why  string // when set, the push is read but its refs cannot be known: NOT JUDGED
 }
 
-var redirect = regexp.MustCompile(`^[0-9]*(>>?|<|&>)`)
-
 // dynamic: the word holds something the shell expands.
-func dynamic(s string) bool { return strings.ContainsAny(s, "$`*") }
+func dynamic(s string) bool { return strings.ContainsAny(s, "$`*?[~") }
 
 // pushRefs reads the arguments after `push`: options, the remote, then
 // refspecs. It returns the commits to judge, or why they cannot be known.
+// Duplicates are dropped: a (repo, ref) is judged once per command.
 func pushRefs(args []string) (refs []string, why string) {
 	var pos []string
 	deleting, tags := false, false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
-		case redirect.MatchString(a):
-			if len(redirect.FindString(a)) == len(a) {
-				i++ // `> file`: the next word is the target
-			}
 		case a == "--":
 			pos = append(pos, args[i+1:]...)
 			i = len(args)
@@ -62,6 +63,7 @@ func pushRefs(args []string) (refs []string, why string) {
 		}
 		return []string{"HEAD"}, ""
 	}
+	seen := map[string]bool{}
 	for _, spec := range pos[1:] {
 		if dynamic(spec) {
 			return nil, "a variable or a pattern in the refspec `" + spec + "`"
@@ -70,239 +72,103 @@ func pushRefs(args []string) (refs []string, why string) {
 		if i := strings.Index(spec, ":"); i >= 0 {
 			spec = spec[:i]
 		}
-		if spec != "" { // `:dst` deletes dst: nothing is sent
+		if spec != "" && !seen[spec] { // `:dst` deletes dst: nothing is sent
+			seen[spec] = true
 			refs = append(refs, spec)
 		}
 	}
 	return refs, ""
 }
 
-// splitCommands cuts a line into simple commands at the shell's separators
-// (; & | newline, parentheses, backticks) outside quotes.
-func splitCommands(s string) []string {
-	var out []string
-	var cur strings.Builder
-	quote := rune(0)
-	flush := func() {
-		if strings.TrimSpace(cur.String()) != "" {
-			out = append(out, cur.String())
-		}
-		cur.Reset()
-	}
-	rs := []rune(s)
-	for i := 0; i < len(rs); i++ {
-		r := rs[i]
-		switch {
-		case quote != 0:
-			cur.WriteRune(r)
-			if r == '\\' && quote == '"' && i+1 < len(rs) {
-				i++
-				cur.WriteRune(rs[i])
-			} else if r == quote {
-				quote = 0
-			}
-		case r == '\\' && i+1 < len(rs):
-			cur.WriteRune(r)
-			i++
-			cur.WriteRune(rs[i])
-		case r == '"' || r == '\'':
-			quote = r
-			cur.WriteRune(r)
-		case strings.ContainsRune(";&|\n()`", r):
-			flush()
-		default:
-			cur.WriteRune(r)
-		}
-	}
-	flush()
-	return out
+// quietRedirects are the redirections a push line may carry without being
+// anything but a simple command.
+var quietRedirects = map[string]bool{"</dev/null": true, ">/dev/null": true, "2>/dev/null": true, "2>&1": true, ">/dev/null 2>&1": true}
+
+// plainWord: no character with a meaning to a shell. `=` is allowed inside a
+// word (--force-with-lease=x) and `:` (a refspec); the program word is checked
+// apart.
+func plainWord(w string) bool {
+	return w != "" && !strings.ContainsAny(w, ";&|()`${}\"'\\<>*?[]~!#\n\r\t\v\f")
 }
 
-// shellFields splits a simple command into words and removes the quotes:
-// `"git" 'push'` is git push.
-func shellFields(s string) []string {
-	var out []string
-	var cur strings.Builder
-	has := false
-	quote := rune(0)
-	rs := []rune(s)
-	for i := 0; i < len(rs); i++ {
-		r := rs[i]
-		switch {
-		case quote != 0:
-			if r == '\\' && quote == '"' && i+1 < len(rs) {
-				i++
-				cur.WriteRune(rs[i])
-			} else if r == quote {
-				quote = 0
-			} else {
-				cur.WriteRune(r)
-			}
-		case r == '\\' && i+1 < len(rs):
-			i++
-			cur.WriteRune(rs[i])
-			has = true
-		case r == '"' || r == '\'':
-			quote = r
-			has = true
-		case r == ' ' || r == '\t':
-			if has {
-				out = append(out, cur.String())
-				cur.Reset()
-				has = false
-			}
-		default:
-			cur.WriteRune(r)
-			has = true
+// programs the reader knows: git, gitpush, bare or by the ~/.local/bin path.
+func knownProgram(w string) (name string, ok bool) {
+	for _, n := range []string{"git", "gitpush"} {
+		if w == n || w == "~/.local/bin/"+n {
+			return n, true
 		}
-	}
-	if has {
-		out = append(out, cur.String())
-	}
-	return out
-}
-
-var assignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
-
-// keywords that precede a command without changing it.
-var leadWords = map[string]bool{"then": true, "do": true, "else": true, "elif": true, "if": true, "while": true,
-	"until": true, "!": true, "time": true, "command": true, "exec": true, "nohup": true, "builtin": true,
-	"{": true, "}": true, "done": true, "fi": true}
-
-// wrappers run the rest of their line as a command; the option set holds the
-// options that take an argument.
-var wrappers = map[string]map[string]bool{
-	"env":  {"-u": true, "-C": true, "-S": true},
-	"sudo": {"-u": true, "-g": true, "-h": true, "-p": true, "-C": true, "-D": true, "-R": true, "-T": true, "-U": true},
-	"doas": {"-u": true, "-C": true},
-}
-
-var shells = map[string]bool{"bash": true, "sh": true, "zsh": true, "dash": true, "ksh": true}
-
-// pushes finds the pushes of a Bash line. It reads text, not a shell: a push it
-// recognises is judged, a command that mentions git and push in a shape it does
-// not read is returned in unsure (a NOT JUDGED notice), and anything else is a
-// command that is not a push.
-func pushes(command, cwd string) (ps []push, unsure []string) {
-	dir := cwd
-	known := true // false after a pushd, `cd -`, or a cd to a variable
-	var walk func(cmd string, inheritSkip bool)
-	walk = func(cmd string, inheritSkip bool) {
-		// cleared are the simple commands this reader understood. What is left of
-		// the line is searched for a push in a shape it does not follow.
-		var cleared []string
-		add := func(args []string, d string, skip bool) {
-			refs, why := pushRefs(args)
-			switch {
-			case !known:
-				why = "the directory is not known after pushd, popd, `cd -` or a variable"
-			case dynamic(d):
-				why = "the directory holds a variable"
-			}
-			ps = append(ps, push{dir: d, skip: skip, refs: refs, why: why})
-		}
-		for _, seg := range splitCommands(cmd) {
-			f, skip := stripLead(shellFields(seg), inheritSkip)
-			if len(f) == 0 {
-				// `env -S 'git push'` strips to nothing and still pushes.
-				if !pushish(seg) {
-					cleared = append(cleared, seg)
-				}
-				continue
-			}
-			switch prog := filepath.Base(f[0]); {
-			case prog == "cd":
-				switch {
-				case len(f) == 1:
-				case f[1] == "-" || dynamic(f[1]):
-					known = false
-				default:
-					dir = moveTo(dir, f[1])
-				}
-				cleared = append(cleared, seg)
-			case prog == "pushd" || prog == "popd":
-				known = false
-				cleared = append(cleared, seg)
-			case prog == "gitpush":
-				add(f[1:], dir, skip)
-				cleared = append(cleared, seg)
-			case prog == "git":
-				d, sub, rest, alias := gitSub(f[1:], dir)
-				switch {
-				case alias:
-				case sub == "push":
-					add(rest, d, skip)
-					cleared = append(cleared, seg)
-				default:
-					cleared = append(cleared, seg)
-				}
-			case shells[prog] || prog == "eval":
-				if arg, ok := shellScript(prog, f[1:]); ok {
-					walk(arg, skip)
-					cleared = append(cleared, seg)
-				}
-			}
-		}
-		rest := cmd
-		for _, c := range cleared {
-			rest = strings.Replace(rest, c, "", 1)
-		}
-		if pushish(rest) {
-			unsure = append(unsure, strings.TrimSpace(rest))
-		}
-	}
-	walk(command, false)
-	return ps, unsure
-}
-
-// stripLead drops what stands before the command proper: assignments (one of
-// them may be the waiver, which is read), keywords (then, do, if...) and
-// wrappers (env, sudo) with their options.
-func stripLead(f []string, skip bool) ([]string, bool) {
-	for len(f) > 0 {
-		w := f[0]
-		switch {
-		case assignment.MatchString(w):
-			if w == skipEnv+"=1" {
-				skip = true
-			}
-			f = f[1:]
-		case leadWords[w]:
-			f = f[1:]
-		case wrappers[filepath.Base(w)] != nil:
-			takes := wrappers[filepath.Base(w)]
-			f = f[1:]
-			for len(f) > 0 && strings.HasPrefix(f[0], "-") {
-				n := 1
-				if takes[f[0]] && len(f) > 1 {
-					n = 2
-				}
-				f = f[n:]
-			}
-		default:
-			return f, skip
-		}
-	}
-	return f, skip
-}
-
-// shellScript is the script a shell runs: bash -c 'script', or what eval joins.
-func shellScript(prog string, args []string) (string, bool) {
-	if prog == "eval" {
-		return strings.Join(args, " "), len(args) > 0
-	}
-	for i, a := range args {
-		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "c") && i+1 < len(args) {
-			return args[i+1], true
+		if h, err := os.UserHomeDir(); err == nil && h != "" && w == filepath.Join(h, ".local", "bin", n) {
+			return n, true
 		}
 	}
 	return "", false
 }
 
-// pushish: what remains of a line, after the commands this reader understood
-// are taken out, still says push next to git or a variable: it may push through
-// a wrapper or an expansion this reader does not follow (xargs, ssh, env -S,
-// a here-string, an alias, $g push).
-func pushish(rest string) bool {
-	return strings.Contains(rest, "push") && (strings.Contains(rest, "git") || strings.Contains(rest, "$"))
+// readPush reads a Bash command. certain reports a push this reader is sure of.
+// mentions reports a command that is not certain but says push next to git: it
+// is NOT JUDGED, and the notice says so.
+func readPush(command, cwd string) (p push, certain, mentions bool) {
+	mentions = strings.Contains(command, "push") && (strings.Contains(command, "git") || strings.Contains(command, "$"))
+	words, ok := simpleWords(command)
+	if !ok || cwd == "" {
+		return p, false, mentions
+	}
+	for len(words) > 0 && words[0] == skipEnv+"=1" {
+		p.skip = true
+		words = words[1:]
+	}
+	if len(words) < 1 {
+		return p, false, mentions
+	}
+	prog, ok := knownProgram(words[0])
+	if !ok {
+		return p, false, mentions
+	}
+	args := words[1:]
+	if prog == "git" {
+		// the only option tolerated before the subcommand takes no argument and
+		// moves nothing; -C, -c, --git-dir, --work-tree and anything else make the
+		// directory or the verb something this reader does not follow.
+		for len(args) > 0 && (args[0] == "--no-pager" || args[0] == "-P") {
+			args = args[1:]
+		}
+		if len(args) == 0 || args[0] != "push" {
+			return p, false, mentions
+		}
+		args = args[1:]
+	}
+	p.dir = cwd
+	p.refs, p.why = pushRefs(args)
+	return p, true, mentions
+}
+
+// simpleWords returns the words of a command that is ONE simple command and
+// nothing else, or false. Nothing is unquoted, expanded or interpreted: a word
+// with any shell-significant character makes the whole line not simple.
+func simpleWords(command string) ([]string, bool) {
+	var words []string
+	for _, w := range strings.Split(command, " ") {
+		if w == "" {
+			continue
+		}
+		words = append(words, w)
+	}
+	// whitelisted redirections, whole words, at the end only
+	for len(words) > 0 && quietRedirects[words[len(words)-1]] {
+		words = words[:len(words)-1]
+	}
+	for i, w := range words {
+		if i == 0 && w == skipEnv+"=1" {
+			continue
+		}
+		if i == 0 || (i == 1 && words[0] == skipEnv+"=1") {
+			// the program word is judged whole by knownProgram: git or gitpush,
+			// bare or by the ~/.local/bin path, and nothing else
+			continue
+		}
+		if !plainWord(w) {
+			return nil, false
+		}
+	}
+	return words, len(words) > 0
 }

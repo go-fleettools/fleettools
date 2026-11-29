@@ -398,51 +398,6 @@ func TestWarningsDoNotFailTheRun(t *testing.T) {
 
 // ---- the hook
 
-func TestPushDirsReadsGlobalOptionsAndShellShapes(t *testing.T) {
-	for _, tc := range []struct {
-		cmd  string
-		want []string
-		skip bool
-	}{
-		{"git -C /x push", []string{"/x"}, false},
-		{"git -C sub push origin b", []string{"/w/sub"}, false},
-		{"git -C /x -C y push", []string{"/x/y"}, false},
-		{"git -c core.x=1 -C /x push --force", []string{"/x"}, false},
-		{"git --no-pager push", []string{"/w"}, false},
-		{"git --git-dir /g push", []string{"/w"}, false},
-		{"git --work-tree /t --namespace n push", []string{"/w"}, false},
-		{"git -c push", nil, false}, // -c takes its argument: nothing follows
-		{"git -C", nil, false},
-		{"git status", nil, false},
-		{"git commit -m push", nil, false},
-		{"git", nil, false},
-		{"git --version", nil, false},
-		{"BUDGETGATE_SKIP=1 git push --force", []string{"/w"}, true},
-		{"FOO=bar git push", []string{"/w"}, false},
-		{"FOO=bar", nil, false},
-		{"BUDGETGATE_SKIP=1", nil, false},
-		{"", nil, false},
-		{"cd sub && gitpush", []string{"/w/sub"}, false},
-		{"cd /a; cd b; gitpush", []string{"/a/b"}, false},
-		{"cd; gitpush", []string{"/w"}, false},
-		{"cd \"/q\" && git push", []string{"/q"}, false},
-		{"/usr/bin/git push", []string{"/w"}, false},
-		{"~/.local/bin/gitpush -u origin b", []string{"/w"}, false},
-		{"git push && git -C /y push", []string{"/w", "/y"}, false},
-	} {
-		ps, _ := pushes(tc.cmd, "/w")
-		var dirs []string
-		skip := false
-		for _, p := range ps {
-			dirs = append(dirs, p.dir)
-			skip = skip || p.skip
-		}
-		if strings.Join(dirs, ",") != strings.Join(tc.want, ",") || skip != tc.skip {
-			t.Errorf("%q: dirs %v skip %v, want %v %v", tc.cmd, dirs, skip, tc.want, tc.skip)
-		}
-	}
-}
-
 func hookJSON(t *testing.T, cwd, cmd string) string {
 	t.Helper()
 	b, err := json.Marshal(map[string]any{"tool_name": "Bash", "cwd": cwd, "tool_input": map[string]string{"command": cmd}})
@@ -509,7 +464,7 @@ func TestNoPathOfTheHookEmitsAllow(t *testing.T) {
 		wantStderr     string
 	}{
 		{"refused", bad, "gitpush origin main", true, ""},
-		{"refused through git -C", norepo, "git -C " + bad + " push", true, ""},
+		{"git -C is not judged", norepo, "git -C " + bad + " push", false, "NOT JUDGED"},
 		{"waived force push", bad, "BUDGETGATE_SKIP=1 git push --force", false, "WAIVED"},
 		{"warnings only", warn, "git push", false, "warnings (not refused)"},
 		{"a package that does not parse", broken, "gitpush", false, "NOT JUDGED package"},
