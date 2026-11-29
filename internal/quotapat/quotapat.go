@@ -5,6 +5,7 @@ package quotapat
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -30,11 +31,11 @@ var (
 	// A model name may be glued to its version ("Opus4.5") and may be plural
 	// ("the sonnets").
 	modelTok = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])(?:claude|opus(?:es)?|sonnets?|haikus?|fable)(?:$|[^\p{L}\p{N}]|\d)`)
-	capTok   = word(`limits?|limites?|límites?|limited|quotas?|cuotas?|429|caps?|capped|rate[- ]limited|throttled|exhausted|agotad\p{L}*|maxed|max\s+out|out\s+of\s+(?:usage|quota|credits?)|credits?|crédits?|unavailable|indisponible\p{L}*|plafon\p{L}*|épuisé\p{L}*|quota\s+dépassé|limite\s+de\s+débit`)
+	capTok   = word(`limits?|limites?|límites?|limited|quotas?|cuotas?|429|caps?|capped|rate-limit\p{L}*|rate\s+limit(?:ed|é\p{L}*|ait|aient)|throttled|exhausted|agotad\p{L}*|maxed|max\s+out|out\s+of\s+(?:usage|quota|credits?)|credits?|crédits?|unavailable|indisponible\p{L}*|plafon\p{L}*|épuisé\p{L}*|quota\s+dépassé|limite\s+de\s+débit`)
 	// capVerb: the words that STATE a cap is reached. A measured reading ("Fable
 	// at 9% of its weekly limit") has none: it is evidence, not a claim.
 	capVerb = word(`hit|hits|reached|reaches|reaching|capped|exhausted|exceeded|over|blocked|stopped|throttled|maxed|limited|rate[- ]limited|out\s+of|used\s+up|depleted|429|unavailable|indisponible\p{L}*|atteint\p{L}*|épuisé\p{L}*|dépassé\p{L}*|bloqué\p{L}*|plafonné\p{L}*|agotad\p{L}*|100\s?%|at\s+(?:its|his|her|their|the)\s+(?:weekly\s+)?limit`)
-	reading = regexp.MustCompile(`\d\s?%`)
+	reading = regexp.MustCompile(`(?:^|[^\d.,])(\d{1,3})(?:[.,]\d+)?\s?%`)
 
 	// strong: only a Claude usage limit is spelled like this.
 	strong = []*regexp.Regexp{
@@ -51,8 +52,9 @@ var (
 	// weak: spelled the same for GitHub, a disk or a RAM; a claim only when the
 	// sentence names none of those.
 	weak = []*regexp.Regexp{
-		// "rate limiting" is a feature being built, "rate limited" a state
-		word(`rate[- ]limit(?:s|ed)?`),
+		// "rate limiting" (a space) is a feature being built, "rate limited" a
+		// state; the hyphenated forms and the French inflections are states.
+		word(`rate-limit\p{L}*|rate\s+limit(?:s|ed|é\p{L}*|ait|aient)?`),
 		// an HTTP status, not a PR number (#429) or a rate (429 Ko/s)
 		word(`(?:error|erreur|http|status|code|got|returned|hit|a|the|un|une|le|la)\s+429|429\s+(?:error|erreur|response|from|too|status)|\(429\b`),
 		word(`resets?\s+(?:at|on|in|le|à|\d)[\p{L}\p{N}]*|se\s+réinitialise\p{L}*|réinitialisation`),
@@ -107,10 +109,41 @@ func stripRefs(text string) string {
 	return ceiling.ReplaceAllString(text, "$1 ")
 }
 
-// MaxText bounds what Claims judges: the LAST MaxText bytes of a text. A claim
-// is made at the end of a long reply as much as at its start, and the cost of
-// the judgement must not grow with a 64 MiB turn (the hook has 60 s).
+// MaxText bounds what Claims judges: the FIRST MaxText bytes and the LAST
+// MaxText bytes of a text (the whole of it when it is shorter than twice that).
+// A claim is made at the start of a long reply as much as at its end, and the
+// cost of the judgement must not grow with a 64 MiB turn (the hook has 60 s).
 const MaxText = 256 << 10
+
+// headTail returns s when it is at most 2*MaxText bytes, else its first and its
+// last MaxText bytes, each cut at a rune start and separated by a blank line so
+// that no sentence runs from one into the other.
+func headTail(s string) string {
+	if len(s) <= 2*MaxText {
+		return s
+	}
+	return head(s, MaxText) + "\n\n" + tail(s, MaxText)
+}
+
+// Judged is how many bytes of a text of n bytes Claims judges.
+func Judged(n int) int {
+	return min(n, 2*MaxText)
+}
+
+// head returns the first n bytes of s, without a rune cut in two at the end.
+func head(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	s = s[:n]
+	for len(s) > 0 {
+		if r, size := utf8.DecodeLastRuneInString(s); r != utf8.RuneError || size != 1 {
+			break
+		}
+		s = s[:len(s)-1]
+	}
+	return s
+}
 
 // tail returns the last n bytes of s, cut at a rune start.
 func tail(s string, n int) string {
@@ -124,6 +157,25 @@ func tail(s string, n int) string {
 	return s
 }
 
+// nearCap is the percentage from which a reading is no longer a measurement: a
+// session at 96 % of its weekly limit that "is not launching agents" is a cap
+// being acted on, and a stale reading used to decide ("the quota is at 98 %")
+// is the claim this gate exists for. The strong patterns then judge the sentence.
+const nearCap = 90
+
+// lowReading reports whether s carries percentages and every one is below
+// nearCap.
+func lowReading(s string) bool {
+	ms := reading.FindAllStringSubmatch(s, -1)
+	for _, m := range ms {
+		n, err := strconv.Atoi(m[1])
+		if err != nil || n >= nearCap {
+			return false
+		}
+	}
+	return len(ms) > 0
+}
+
 // Claim is a sentence that states a Claude usage limit.
 type Claim struct {
 	Sentence string
@@ -132,11 +184,30 @@ type Claim struct {
 
 // Claims returns the sentences of text, outside code and quotations, that
 // state a Claude usage limit as a fact.
+//
+// The text is read twice: with its soft-wrapped lines joined, so that a claim
+// split by a newline is found, and line by line, so that the join cannot hand a
+// claim the subject of the next line that exempts it.
 func Claims(text string) []Claim {
+	prose := textprose.Prose(unquoteAsserted(stripRefs(headTail(text))))
+	out := claimsOf(textprose.SentencesStrict(prose))
+	seen := map[string]bool{}
+	for _, c := range out {
+		seen[c.Sentence] = true
+	}
+	for _, c := range claimsOf(textprose.SentencesLines(prose)) {
+		if !seen[c.Sentence] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func claimsOf(sentences []string) []Claim {
 	var out []Claim
-	for _, s := range textprose.SentencesStrict(textprose.Prose(unquoteAsserted(stripRefs(tail(text, MaxText))))) {
-		// A measured reading ("Fable at 9% of its weekly limit") states no cap.
-		if reading.MatchString(s) && !capVerb.MatchString(s) {
+	for _, s := range sentences {
+		// A low reading ("Fable at 9% of its weekly limit") states no cap.
+		if lowReading(s) && !capVerb.MatchString(s) {
 			continue
 		}
 		// Purely lexical, per SENTENCE: conditions, questions, negations and

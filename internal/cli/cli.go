@@ -207,7 +207,18 @@ func Run(c *cobra.Command) {
 // 2: for a Stop hook that status means BLOCK, and an invocation error then
 // blocks every reply of the machine in a loop (2026-11-29 19:20). A status of 2
 // is reported as 1; the message on stderr is unchanged.
+//
+// A panic is not a returned status: the Go runtime would exit 2 itself. It is
+// recovered, printed to stderr, and reported as 1, so the stop is ALLOWED. What
+// no recover can catch (a runtime fatal error such as an out-of-memory or a
+// concurrent map write, a SIGQUIT, a panic in another goroutine) still exits 2.
 func RunStopHook(c *cobra.Command) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "%s: panic: %v\n", c.Name(), r)
+			OsExit(1)
+		}
+	}()
 	if code := StopHookStatus(Drive(c, os.Args[1:], os.Stdout, os.Stderr)); code != 0 {
 		OsExit(code)
 	}

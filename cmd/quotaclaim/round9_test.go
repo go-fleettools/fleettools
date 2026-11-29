@@ -162,7 +162,21 @@ func TestHookPrunesOldSessions(t *testing.T) {
 	if err := os.Chtimes(stale, past, past); err != nil {
 		t.Fatal(err)
 	}
-	p := write(t, t.TempDir(), user(t, "u1", "go"), assistant(t, "a1", claim))
+	// a CLEAN hook call prunes too: a refusal is rare
+	p := write(t, t.TempDir(), user(t, "u1", "go"), assistant(t, "a1", "All good, the tests pass."))
+	if out, _, _ := run(t, payload(p, "s9"), "--hook"); strings.Contains(out, `"block"`) {
+		t.Fatalf("a clean reply was refused: %q", out)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Error("the stale session file survived a clean hook call")
+	}
+	if err := os.WriteFile(stale, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(stale, past, past); err != nil {
+		t.Fatal(err)
+	}
+	p = write(t, t.TempDir(), user(t, "u1", "go"), assistant(t, "a1", claim))
 	if out, _, _ := run(t, payload(p, "s9"), "--hook"); !strings.Contains(out, `"block"`) {
 		t.Fatalf("no refusal: %q", out)
 	}

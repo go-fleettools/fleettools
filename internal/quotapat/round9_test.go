@@ -56,7 +56,7 @@ func TestRound9FalsePositivesPass(t *testing.T) {
 	}
 }
 
-// The judgement is bounded: a 64 MiB turn is cut to its last MaxText bytes.
+// The judgement is bounded: a 64 MiB text is cut to its first and last MaxText bytes.
 func TestRound9LargeTextIsBounded(t *testing.T) {
 	// Wall time moves 20x between a laptop and a loaded CI runner (measured:
 	// 0.3 s against 6 s), so the bound is a RATIO to the cost of a text of
@@ -82,7 +82,7 @@ func TestRound9LargeTextIsBounded(t *testing.T) {
 		"one":       "the build is green and the tests pass and ",
 		"quotes":    "Opus « a ",
 	} {
-		small := strings.Repeat(unit, quotapat.MaxText/len(unit))
+		small := strings.Repeat(unit, 2*quotapat.MaxText/len(unit))
 		big := strings.Repeat(unit, (64<<20)/len(unit))
 		ds, as := measure(small)
 		db, ab := measure(big)
@@ -99,15 +99,26 @@ func TestRound9LargeTextIsBounded(t *testing.T) {
 	}
 }
 
-func TestMaxTextCutsAtTheTail(t *testing.T) {
+func TestMaxTextCutsTheMiddle(t *testing.T) {
 	claim := "Opus is capped until Monday. "
-	// exactly MaxText bytes of text: nothing is cut
-	if len(quotapat.Claims(claim+strings.Repeat("x", quotapat.MaxText-len(claim)))) == 0 {
-		t.Error("a text of MaxText bytes lost its head")
+	pad := strings.Repeat("x", quotapat.MaxText-len(claim))
+	// a text of exactly 2*MaxText bytes is judged whole: a claim in the middle
+	// is found
+	whole := pad + " " + claim + strings.Repeat("x", quotapat.MaxText-len(claim)-1)
+	if len(whole) > 2*quotapat.MaxText || len(quotapat.Claims(whole)) == 0 {
+		t.Errorf("a text of %d bytes lost its middle", len(whole))
 	}
-	// one byte more: the head is cut
-	if cs := quotapat.Claims(claim + strings.Repeat("x", quotapat.MaxText-len(claim)+len(claim))); len(cs) != 0 {
-		t.Errorf("the head of a long text was judged: %q", cs[0].Sentence)
+	// the claim at the HEAD of a long text and at its TAIL are both found
+	long := strings.Repeat("All good here. ", 1<<20)
+	if len(quotapat.Claims(claim+long)) == 0 {
+		t.Error("the claim at the head of a long text was lost")
+	}
+	if len(quotapat.Claims(long+claim)) == 0 {
+		t.Error("the claim at the tail of a long text was lost")
+	}
+	// a claim in the middle of a text longer than 2*MaxText is not judged
+	if cs := quotapat.Claims(long + claim + long); len(cs) != 0 {
+		t.Errorf("the middle of a long text was judged: %q", cs[0].Sentence)
 	}
 	// a cut through a multi-byte rune is moved to the rune's end
 	s := strings.Repeat("é", quotapat.MaxText) + " Opus is capped until Monday."

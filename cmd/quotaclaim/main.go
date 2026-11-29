@@ -76,7 +76,9 @@ NOT read, so a claim written there passes. Negations, hedges, conditions and
 questions are not parsed either: a false refusal costs one aiquota status. It allows whenever it cannot read or cannot count, refuses at most
 --max-blocks times a turn, and is always status 0 under --hook.
 Exit status otherwise: 0 clean, 1 a finding OR a question that could not be put
-(never 2: a Stop hook that exits 2 BLOCKS the reply).`
+(never 2: a Stop hook that exits 2 BLOCKS the reply). A panic is recovered and
+allows; a runtime fatal error (out of memory, a concurrent map write) and
+SIGQUIT cannot be recovered and still exit 2.`
 
 func main() {
 	fleet.WarnIfStale(os.Stderr)
@@ -339,7 +341,7 @@ func (t turn) claims(skip map[string]bool) []finding {
 	first := len(t.texts)
 	for first > 0 && budget > 0 {
 		first--
-		budget -= len(t.texts[first].s)
+		budget -= quotapat.Judged(len(t.texts[first].s))
 	}
 	for _, x := range t.texts[first:] {
 		for _, c := range quotapat.Claims(x.s) {
@@ -353,7 +355,8 @@ func (t turn) claims(skip map[string]bool) []finding {
 }
 
 // maxTurnBytes is how much of a turn's text is judged: 4 x quotapat.MaxText,
-// which measured well under the hook's 60 s timeout (see round9_test.go).
+// counted as the head plus the tail a text yields (quotapat.Judged), which
+// measured well under the hook's 60 s timeout (see round9_test.go).
 var maxTurnBytes = 4 * quotapat.MaxText
 
 // judge is the verdict: nothing when a usage-limit error came back in the turn.
@@ -507,6 +510,11 @@ func statePath(session string) (string, bool) {
 }
 
 func runHook(cmd *cobra.Command, maxBlocks int) error {
+	// On every call, not only on a refusal: a refusal is rare, a session file is
+	// written on each one, and the listing of one small directory is cheap.
+	if dir, err := stateDir(); err == nil {
+		pruneSessions(filepath.Join(dir, "sessions"), sessionMaxAge)
+	}
 	raw, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), 1<<20))
 	if err != nil {
 		return allow(cmd, "cannot read the hook payload: %v", err)
@@ -567,7 +575,6 @@ func runHook(cmd *cobra.Command, maxBlocks int) error {
 	if os.MkdirAll(filepath.Dir(path), 0o755) != nil || os.WriteFile(path, b, 0o600) != nil {
 		return allow(cmd, "cannot record the refusal, so cannot bound it")
 	}
-	pruneSessions(filepath.Dir(path), sessionMaxAge)
 	recordDeny(p.SessionID, p.TranscriptPath, fs)
 	return answer(cmd, hookAnswer{Decision: "block", Reason: reason(fs)})
 }

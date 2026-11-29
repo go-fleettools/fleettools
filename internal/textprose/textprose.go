@@ -73,9 +73,20 @@ func Sentences(text string) []string {
 // except a soft wrap: a line that stops short of a terminator, is not a heading
 // and is followed by a line that starts in lowercase continues.
 func SentencesStrict(text string) []string {
+	return split(softWrap([]rune(text)))
+}
+
+// SentencesLines is SentencesStrict without the soft-wrap join: every newline
+// ends a sentence. A gate that joins wrapped lines also reads these, because a
+// join can hand a claim a subject that exempts it ("…the usage limit" + "while
+// the GitHub sweep ran").
+func SentencesLines(text string) []string {
+	return split([]rune(text))
+}
+
+func split(rs []rune) []string {
 	var out []string
 	var cur []rune
-	rs := softWrap([]rune(text))
 	emit := func() {
 		if s := strings.TrimSpace(string(cur)); s != "" {
 			out = append(out, s)
