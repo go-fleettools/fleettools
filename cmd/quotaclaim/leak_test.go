@@ -18,12 +18,16 @@ func TestMain(m *testing.M) {
 	os.Exit(runMain(m))
 }
 
+// packageDir is the source directory, captured before the chdir.
+var packageDir string
+
 func runMain(m *testing.M) int {
 	pkg, err := os.Getwd()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "getwd:", err)
 		return 2
 	}
+	packageDir = pkg
 	scratch, err := os.MkdirTemp("", "quotaclaim-cwd-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "mkdtemp:", err)

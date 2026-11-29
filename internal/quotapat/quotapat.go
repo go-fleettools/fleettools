@@ -21,6 +21,10 @@ func word(alts string) *regexp.Regexp {
 	return regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])(?:` + alts + `)(?:$|[^\p{L}\p{N}])`)
 }
 
+// usageNoun spells a usage limit: a qualified limit, a quota, credits, an
+// unavailability. A bare "limit" is not one.
+const usageNoun = `(?:weekly|hebdo\w*|5-hour|five-hour|session|usage|rate)[- ]+(?:limit\w*|quota\w*|limite\w*)|(?:limit\w*|limite\w*)\s+(?:(?:of|des?)\s+)?(?:5|five|cinq)[- ]?(?:hours?|heures?|h)|quota\w*|credits?|crédits?|unavailable|indisponible\w*|plafon\w*`
+
 var (
 	// strong: only a Claude usage limit is spelled like this.
 	strong = []*regexp.Regexp{
@@ -36,9 +40,11 @@ var (
 	// strongModel: a model's name beside a limit word. "Opus: its context limit
 	// is larger" and "the Haiku checker hit GitHub's rate limit" name a model and
 	// a limit and are about something else, so these skip `other`.
+	// The limit must be a USAGE one: "the 350-word limit" or "Haiku's output
+	// limit is 8k" name a model and a limit and are about something else.
 	strongModel = []*regexp.Regexp{
-		word(`(?:sonnet|opus|haiku|fable)\b[^.\n]{0,50}\b(?:limit\w*|quota\w*|unavailable|indisponible\w*|plafon\w*)`),
-		word(`(?:limit\w*|quota\w*|limite\w*)\b[^.\n]{0,30}\b(?:sonnet|opus|haiku|fable)`),
+		word(`(?:sonnet|opus|haiku|fable)\b[^.\n]{0,50}\b(?:` + usageNoun + `)`),
+		word(`(?:` + usageNoun + `)\b[^.\n]{0,30}\b(?:sonnet|opus|haiku|fable)`),
 	}
 	// weak: spelled the same for GitHub, a disk or a RAM; a claim only when the
 	// sentence names none of those.
@@ -54,7 +60,11 @@ var (
 	// claudeCtx: what a weak pattern needs beside it to be about Claude. On
 	// this fleet "the quota" and "resets at" are GitHub's budget nine times in
 	// ten (measured over 67 transcripts), so a bare one is not a claim.
-	claudeCtx = word(`agents?|sub-?agents?|sonnet|opus|haiku|fable|claude|anthropic|session|weekly|hebdo\w*|5-hour|5 ?h|7-day|7 jours|plan|compte|account|team|modèle|model`)
+	// weakNoun: a weak pattern ("resets at") is a claim only beside a usage noun.
+	weakNoun = word(`usage|weekly|hebdo\w*|5-hour|five-hour|quota\w*|credits?|crédits?|limit\w*|limite\w*|plafon\w*|plafond|429|unavailable|indisponible\w*`)
+	// numericCap: "a weekly limit of 10 PRs" is someone's budget, not Claude's.
+	numericCap = regexp.MustCompile(`(?i)\b(?:limit|quota|cap|limite|plafond)\w*\s+(?:of|de)\s+\d`)
+	claudeCtx  = word(`agents?|sub-?agents?|sonnet|opus|haiku|fable|claude|anthropic|session|weekly|hebdo\w*|5-hour|5 ?h|7-day|7 jours|plan|compte|account|team|modèle|model`)
 	// other: the sentence is about something else that has a quota or a limit.
 	other = word(`github|gh|rest|graphql|api\.github\.com|secondary|renovate|prwait|ghmerge|ghrelease|ghrun|ghscopes|disk|disque|ram|mémoire|memory|cpu|storage|stockage|inode|fd|ulimit|goroutines?|context|contexte|token|tokens|jetons?|upload|bande passante|bandwidth|proxy|docker|registry|cluster|namespace|vm|runner|runners|connectors?|connecteurs?|oauth|mcp|aws|vllm|gateway|passerelle|retry|retries|backoff|requests?|requêtes?|terms of use`)
 	// excuse: a sentence that is not a claim about now.
@@ -72,30 +82,29 @@ type Claim struct {
 func Claims(text string) []Claim {
 	var out []Claim
 	for _, s := range textprose.Sentences(textprose.Prose(unquoteAsserted(text))) {
-		cond := false
 		for _, c := range clauses(s) {
-			// A question, a hedge or a remark about the gates drops the CLAUSE
-			// that carries it, not the whole sentence: "Opus is at its weekly
-			// limit, should I switch?" asserts the limit and asks the rest.
-			// A condition ("if", "si") covers what follows it in the sentence.
-			if conditional.MatchString(c) {
-				cond = true
+			// A question, a hedge, a condition or a remark about the gates
+			// drops the CLAUSE that carries it, and only that one: "Opus is at
+			// its weekly limit, should I switch?" asserts the limit and asks
+			// the rest; "Even if X, Sonnet is at its weekly limit" asserts it.
+			if conditional.MatchString(c) || isQuestion(c) || excuse.MatchString(c) {
+				continue
 			}
-			if cond || isQuestion(c) || excuse.MatchString(c) {
+			// Another subject's limit goes first: "Renovate's weekly limit of
+			// 10 PRs" and "the GitHub Actions weekly quota" match a strong
+			// pattern and are not Claude's.
+			if other.MatchString(c) || numericCap.MatchString(c) {
 				continue
 			}
 			if p := match(strong, c); p != "" {
 				out = append(out, Claim{c, p})
 				continue
 			}
-			if other.MatchString(c) {
-				continue
-			}
 			if p := match(strongModel, c); p != "" {
 				out = append(out, Claim{c, p})
 				continue
 			}
-			if !claudeCtx.MatchString(c) {
+			if !claudeCtx.MatchString(c) || !weakNoun.MatchString(c) {
 				continue
 			}
 			if p := match(weak, c); p != "" {
@@ -107,9 +116,11 @@ func Claims(text string) []Claim {
 }
 
 var (
-	clauseSplit  = regexp.MustCompile(`\s*(?:,|\s[—–-]\s)\s*`)
+	// A clause ends at a comma, a dash, a semicolon, a colon, a bracket or a
+	// coordinating word, so that an excuse word governs only its own clause.
+	clauseSplit  = regexp.MustCompile(`(?i)\s*(?:[,;:()]|\s[—–-]\s|\s(?:and|but|so|then|while|whereas|et|mais|donc|puis)\s)\s*`)
 	conditional  = word(`si|if|whether|unless|supposons|suppose|assuming`)
-	questionLead = regexp.MustCompile(`(?i)^(?:is|are|was|were|does|do|did|has|have|had|can|could|should|would|will|shall|may|what|which|who|why|how|when|where|est-ce|quel\w*|pourquoi|comment|combien|doit|dois|dois-je|faut-il)\b`)
+	questionLead = regexp.MustCompile(`(?i)^(?:is|are|was|were|does|do|did|has|have|had|can|could|should|would|will|shall|may|what|which|who|why|how|est-ce|quel\w*|pourquoi|comment|combien|doit|dois|dois-je|faut-il)\b`)
 	// assertedQuote: a quotation that is the PREDICATE of the sentence, as in
 	// `Opus is "at its weekly limit"`. Scare quotes assert; a quotation after a
 	// colon or a verb of saying (the usual way to quote a message) does not.
@@ -151,7 +162,9 @@ var (
 	// hard: the words an Anthropic usage-limit error is written in.
 	hard = regexp.MustCompile(`(?i)hit\s+your\s+[^.\n]{0,40}limit|usage_limit_reached|rate_limit_error|(?:weekly|5-hour|five-hour|usage)\s+limit`)
 	// soft: spelled the same for GitHub.
-	soft = regexp.MustCompile(`(?i)\b429\b|too many requests|rate[- ]limit`)
+	// A bare "429" is a PR number ("Merged fleettools#429") as often as a
+	// status, so it counts only spelled as one.
+	soft = regexp.MustCompile(`(?i)\b(?:http|status|error|code)[:\s]+429\b|\b429\s+(?:too many|error|response)|too many requests|rate[- ]limit`)
 	// github: what makes a soft marker GitHub's.
 	github = regexp.MustCompile(`(?i)api rate limit exceeded|secondary rate limit|github|api\.github\.com|\bgh:|\bgh api\b|x-ratelimit`)
 )

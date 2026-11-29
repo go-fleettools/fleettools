@@ -13,11 +13,13 @@
 //
 // The turn is everything after the last real user message. The evidence is only
 // what THIS turn observed: an API error entry that carries a usage-limit error,
-// an is_error result of a launch (Agent, SendMessage, Task*, Workflow, Monitor)
-// that carries one, a task notification that does, or a Bash whose first word is
-// aiquota/quotapace and whose result is not an error. Relayed or quoted text (a
-// note read, an agent's old report) is never evidence. A GitHub rate limit is
-// another subject and is not evidence, nor a claim.
+// an is_error result of a launch (Agent, SendMessage, Workflow) that carries
+// one, a harness-written task notification whose status is failed and whose
+// ERROR (not its result text) is one, or a Bash that is exactly `aiquota status`
+// or `quotapace ...` (no sequence, pipe or redirection) whose result is not an
+// error and has the program's success shape. Relayed or quoted text (a note
+// read, an agent's old report, a pasted notification) is never evidence. A
+// GitHub rate limit is another subject and is not evidence, nor a claim.
 package main
 
 import (
@@ -158,64 +160,23 @@ type turn struct {
 	evidence bool
 }
 
-// isProbe reports whether a tool_use is a live measurement of the quota: a Bash
-// whose command's FIRST word is aiquota or quotapace. A mention (a `cat` of a
-// note about aiquota, an Agent prompt saying "do not run aiquota") is not one.
-func isProbe(name string, input json.RawMessage) bool {
-	if name != "Bash" {
-		return false
-	}
-	var in struct {
-		Command string `json:"command"`
-	}
-	if json.Unmarshal(input, &in) != nil {
-		return false
-	}
-	first := strings.TrimSpace(in.Command)
-	if i := strings.IndexAny(first, " \t\n;&|"); i >= 0 {
-		first = first[:i]
-	}
-	switch filepath.Base(first) {
-	case "aiquota", "quotapace":
-		return true
-	}
-	return false
-}
-
-// failedLaunch is a tool whose own call can FAIL with a usage-limit error: a
-// launch of work (a subagent, a message to one, a workflow, a task). Only an
-// is_error result counts, never a result that relays an agent's old text
-// ("agent stopped at 09:00: 429"), which is the very case this gate exists for.
-// Read, Grep, Bash and the rest report the content of files, not the account.
-func failedLaunch(name string) bool {
-	switch name {
-	case "Agent", "SendMessage", "Workflow", "Monitor":
-		return true
-	}
-	return strings.HasPrefix(name, "Task")
-}
-
-func isNotification(e transcript.Entry, s string) bool {
-	return e.TurnOrigin == "task_notification" || strings.Contains(s, "<task-notification")
-}
-
 // turnsOf scans a transcript and returns its turns in order.
 func turnsOf(r io.Reader) ([]turn, error) {
 	var turns []turn
 	cur := &turn{}
 	flush := func() { turns = append(turns, *cur) }
 	names := map[string]string{}
-	probes := map[string]bool{}
+	probes := map[string]string{}
 	err := transcript.Scan(r, func(e transcript.Entry, m transcript.Message) {
 		switch {
 		case e.Type == "user" && transcript.IsUserTurn(e, m):
 			flush()
 			cur = &turn{anchor: e.UUID, opened: true}
-			if all := allText(m); isNotification(e, all) && quotapat.Evidence(all) {
+			if harnessNotification(e) && notificationLimit(allText(m)) {
 				cur.evidence = true
 			}
 		case e.Type == "attachment":
-			if s := string(e.Attachment); isNotification(e, s) && quotapat.Evidence(s) {
+			if notificationLimit(attachmentPrompt(e)) {
 				cur.evidence = true
 			}
 		case e.Type == "user":
@@ -224,14 +185,11 @@ func turnsOf(r io.Reader) ([]turn, error) {
 				case "tool_result":
 					s := transcript.ResultText(b)
 					switch {
-					case probes[b.ToolUseID] && !b.IsError:
-						// the probe ran and answered: the claim is then read.
+					case probes[b.ToolUseID] != "" && !b.IsError && probeAnswered(probes[b.ToolUseID], s):
+						// the probe ran and answered in its own shape: the claim
+						// is then read.
 						cur.evidence = true
 					case b.IsError && failedLaunch(names[b.ToolUseID]) && quotapat.Evidence(s):
-						cur.evidence = true
-					}
-				case "text":
-					if isNotification(e, b.Text) && quotapat.Evidence(b.Text) {
 						cur.evidence = true
 					}
 				}
@@ -254,8 +212,10 @@ func turnsOf(r io.Reader) ([]turn, error) {
 					}
 					// A fresh MEASUREMENT of the quota (aiquota, quotapace) is
 					// the probe too, once its result comes back without an error.
-					if b.ID != "" && isProbe(b.Name, b.Input) {
-						probes[b.ID] = true
+					if b.ID != "" {
+						if prog := probeProgram(b.Name, b.Input); prog != "" {
+							probes[b.ID] = prog
+						}
 					}
 				case "text":
 					if strings.TrimSpace(b.Text) != "" {

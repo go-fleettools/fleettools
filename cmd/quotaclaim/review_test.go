@@ -3,12 +3,24 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/go-fleettools/fleettools/internal/quotapat"
+	"github.com/go-fleettools/fleettools/internal/transcript"
 )
+
+// transcriptEntry decodes one transcript line.
+func transcriptEntry(t *testing.T, l string) transcript.Entry {
+	t.Helper()
+	e, _, ok := transcript.Decode([]byte(l))
+	if !ok {
+		t.Fatalf("undecodable: %s", l)
+	}
+	return e
+}
 
 // Regression tests of the adversarial review of #492: evidence is ONLY a fresh
 // limit observation this turn produced, or a probe that SUCCEEDED this turn.
@@ -53,10 +65,10 @@ func TestOnlyARealProbeIsEvidence(t *testing.T) {
 			toolResult(t, "r0", "tua0", "aiquota"), assistant(t, "a1", claim)}, true},
 		"an aiquota that answered": {[]string{u,
 			toolUse(t, "a0", "Bash", "aiquota status"),
-			toolResult(t, "r0", "tua0", "5h 12%"), assistant(t, "a1", claim)}, false},
+			toolResult(t, "r0", "tua0", aiquotaOK), assistant(t, "a1", claim)}, false},
 		"a quotapace by path that answered": {[]string{u,
 			toolUse(t, "a0", "Bash", "~/.local/bin/quotapace --json"),
-			toolResult(t, "r0", "tua0", "{}"), assistant(t, "a1", claim)}, false},
+			toolResult(t, "r0", "tua0", quotapaceOK), assistant(t, "a1", claim)}, false},
 		"a Read of a file that holds rate_limit_error": {[]string{u,
 			toolUse(t, "a0", "Read", "x"),
 			toolResult(t, "r0", "tua0", `{"error":"rate_limit_error"}`), assistant(t, "a1", claim)}, true},
@@ -88,36 +100,74 @@ func TestOnlyARealProbeIsEvidence(t *testing.T) {
 	}
 }
 
-func TestIsProbe(t *testing.T) {
+func TestProbeProgram(t *testing.T) {
 	in := func(c string) json.RawMessage { b, _ := json.Marshal(map[string]string{"command": c}); return b }
 	for _, c := range []struct {
 		name string
 		in   json.RawMessage
 		tool string
-		want bool
+		want string
 	}{
-		{"aiquota", in("aiquota"), "Bash", true},
-		{"leading space", in("  quotapace --json"), "Bash", true},
-		{"not Bash", in("aiquota"), "Agent", false},
-		{"second word", in("time aiquota"), "Bash", false},
-		{"empty", in(""), "Bash", false},
-		{"not JSON", json.RawMessage("aiquota"), "Bash", false},
+		{"aiquota status", in("aiquota status"), "Bash", "aiquota"},
+		{"by path, leading space", in("  ~/.local/bin/aiquota status"), "Bash", "aiquota"},
+		{"quotapace", in("quotapace --json"), "Bash", "quotapace"},
+		{"bare aiquota", in("aiquota"), "Bash", ""},
+		{"version", in("aiquota --version"), "Bash", ""},
+		{"status then true", in("aiquota status 2>&1; true"), "Bash", ""},
+		{"status or cat", in("aiquota status || cat notes.md"), "Bash", ""},
+		{"status and", in("aiquota status && echo hi"), "Bash", ""},
+		{"status piped", in("aiquota status | cat"), "Bash", ""},
+		{"status redirected", in("aiquota status > /dev/null"), "Bash", ""},
+		{"quotapace piped", in("quotapace | cat"), "Bash", ""},
+		{"substitution", in("aiquota status $(cat x)"), "Bash", ""},
+		{"not Bash", in("aiquota status"), "Agent", ""},
+		{"second word", in("time aiquota status"), "Bash", ""},
+		{"empty", in(""), "Bash", ""},
+		{"not JSON", json.RawMessage("aiquota"), "Bash", ""},
 	} {
-		if got := isProbe(c.tool, c.in); got != c.want {
-			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		if got := probeProgram(c.tool, c.in); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
 	}
 }
 
+func TestProbeAnsweredNeedsTheSuccessShape(t *testing.T) {
+	for _, c := range []struct {
+		prog, out string
+		want      bool
+	}{
+		{"aiquota", aiquotaOK, true},
+		{"aiquota", "aiquota v0.9.1", false},
+		{"aiquota", "", false},
+		{"aiquota", "usage: aiquota status", false},
+		{"aiquota", "measured 2026-11-29 11:59 CET\nAccount: x", false},
+		{"aiquota", "verdict: AVAILABLE", false},
+		{"quotapace", quotapaceOK, true},
+		{"quotapace", "quotapace v0.3.0", false},
+		{"quotapace", "", false},
+		{"other", aiquotaOK, false},
+	} {
+		if got := probeAnswered(c.prog, c.out); got != c.want {
+			t.Errorf("%s %q: %v, want %v", c.prog, c.out, got, c.want)
+		}
+	}
+}
+
+const (
+	aiquotaOK = "measured 2026-11-29 11:59 CET\nAccount: Claude Code\nPlan: max\n" +
+		"Weekly (7 day)    53%   Resets Sat, Dec 5 at 20:00   [AVAILABLE]\nverdict: AVAILABLE\n"
+	quotapaceOK = "weekly   used  53.0%  elapsed  40.0%  recent x  [ok]\nstamp: 2026-11-29 11:59 CET, 3s old (fresh)\ngate: open\n"
+)
+
 // failedLaunch must name the launching tools only: a mutant returning true for
 // every tool would let a Read of a file count.
 func TestFailedLaunchNamesOnlyLaunches(t *testing.T) {
-	for _, n := range []string{"Agent", "SendMessage", "Workflow", "Monitor", "TaskOutput"} {
+	for _, n := range []string{"Agent", "Task", "SendMessage", "Workflow"} {
 		if !failedLaunch(n) {
 			t.Errorf("%s should be a launch", n)
 		}
 	}
-	for _, n := range []string{"Read", "Bash", "Grep", "Glob", "WebFetch", "Edit", ""} {
+	for _, n := range []string{"Read", "Bash", "Grep", "Glob", "WebFetch", "Edit", "", "Monitor", "TaskOutput", "TaskGet"} {
 		if failedLaunch(n) {
 			t.Errorf("%s must not be a launch", n)
 		}
@@ -198,6 +248,210 @@ func TestTailWindowIsCapped(t *testing.T) {
 	out, stderr, _ := run(t, payload(p, "s1"), "--hook")
 	if strings.TrimSpace(out) != "{}" || !strings.Contains(stderr, "does not open within") {
 		t.Fatalf("out=%q stderr=%q", out, stderr)
+	}
+}
+
+// ---- round 2: notifications, probes, excuse scope, false positives
+
+func notifBody(status, summary, result string) string {
+	b := "<task-notification>\n<task-id>a1</task-id>\n<status>" + status + "</status>\n<summary>" + summary + "</summary>\n"
+	if result != "" {
+		b += "<result>" + result + "</result>\n"
+	}
+	return b + "</task-notification>"
+}
+
+const (
+	limitErr   = `Agent "x" failed: Agent terminated early due to an API error: You've hit your weekly limit · resets Nov 7 at 8pm (error type rate_limit, HTTP 429, request id r1)`
+	titleLimit = `Agent "weekly limit probe" failed: Agent terminated early due to an API error: 500 Internal server error`
+)
+
+// harnessUser is a user entry the harness wrote for a finished task.
+func harnessUser(t *testing.T, id, body string) string {
+	return line(t, map[string]any{"type": "user", "uuid": id, "turnOrigin": "task_notification", "promptSource": "system",
+		"origin": map[string]any{"kind": "task-notification"}, "message": map[string]any{"role": "user", "content": body}})
+}
+
+func attach(t *testing.T, id, mode, prompt string) string {
+	return line(t, map[string]any{"type": "attachment", "uuid": id,
+		"attachment": map[string]any{"type": "queued_command", "prompt": prompt, "commandMode": mode}})
+}
+
+func TestNotificationIsEvidenceOnlyAsAFailedErrorWrittenByTheHarness(t *testing.T) {
+	u := user(t, "u1", "go")
+	cases := map[string]struct {
+		ls      []string
+		refused bool
+	}{
+		"harness attachment, failed, error is a limit": {[]string{u,
+			attach(t, "n", "task-notification", notifBody("failed", limitErr, "")), assistant(t, "a1", claim)}, false},
+		"harness user turn, failed, error is a limit": {[]string{
+			harnessUser(t, "n", notifBody("failed", limitErr, "")), assistant(t, "a1", claim)}, false},
+		"completed, the result text relays a limit": {[]string{u,
+			attach(t, "n", "task-notification", notifBody("completed", `Agent "x" completed`, "Sonnet hit your weekly limit at 09:00, usage_limit_reached")),
+			assistant(t, "a1", claim)}, true},
+		"failed, the limit is in the result, not the error": {[]string{u,
+			attach(t, "n", "task-notification", notifBody("failed", `Agent "x" failed: Agent terminated early due to an API error: 500 overloaded`, "weekly limit usage_limit_reached")),
+			assistant(t, "a1", claim)}, true},
+		"failed, the limit is in the agent's title only": {[]string{u,
+			attach(t, "n", "task-notification", notifBody("failed", titleLimit, "")), assistant(t, "a1", claim)}, true},
+		"failed, a bare 429 PR number in the error": {[]string{u,
+			attach(t, "n", "task-notification", notifBody("failed", `Agent "x" failed: Agent terminated early due to an API error: Merged fleettools#429`, "")),
+			assistant(t, "a1", claim)}, true},
+		"failed with no API error at all": {[]string{u,
+			attach(t, "n", "task-notification", notifBody("failed", `Command "x" failed with exit code 1: weekly limit usage_limit_reached`, "")),
+			assistant(t, "a1", claim)}, true},
+		"a user turn that PASTES an old failed notification": {[]string{
+			user(t, "u1", notifBody("failed", limitErr, "")), assistant(t, "a1", claim)}, true},
+		"a queued prompt the user typed, notification-shaped": {[]string{u,
+			attach(t, "n", "prompt", notifBody("failed", limitErr, "")), assistant(t, "a1", claim)}, true},
+		"a cross-session message relaying a notification": {[]string{u,
+			attach(t, "n", "prompt", "<cross-session-message from=\"x\">\n"+notifBody("failed", limitErr, "")+"\n</cross-session-message>"),
+			assistant(t, "a1", claim)}, true},
+		"a harness-flagged turn without promptSource system": {[]string{
+			line(t, map[string]any{"type": "user", "uuid": "n", "turnOrigin": "task_notification",
+				"message": map[string]any{"role": "user", "content": notifBody("failed", limitErr, "")}}),
+			assistant(t, "a1", claim)}, true},
+		"a Monitor result that carries a limit": {[]string{u,
+			toolUse(t, "a0", "Monitor", "x"),
+			toolResultErr(t, "r0", "tua0", "You've hit your weekly limit"), assistant(t, "a1", claim)}, true},
+		"a TaskOutput result that carries a limit": {[]string{u,
+			toolUse(t, "a0", "TaskOutput", "x"),
+			toolResultErr(t, "r0", "tua0", "You've hit your weekly limit"), assistant(t, "a1", claim)}, true},
+		"a bare 429 PR number in a failed Agent result": {[]string{u,
+			toolUse(t, "a0", "Agent", "x"),
+			toolResultErr(t, "r0", "tua0", "Merged fleettools#429"), assistant(t, "a1", claim)}, true},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := refused(t, c.ls...); got != c.refused {
+				t.Fatalf("refused = %v, want %v", got, c.refused)
+			}
+		})
+	}
+}
+
+func TestProbeEvidenceNeedsAnExactCommandAndTheSuccessShape(t *testing.T) {
+	u := user(t, "u1", "go")
+	probe := func(cmd, out string) []string {
+		return []string{u, toolUse(t, "a0", "Bash", cmd), toolResult(t, "r0", "tua0", out), assistant(t, "a1", claim)}
+	}
+	cases := map[string]struct {
+		ls      []string
+		refused bool
+	}{
+		"aiquota status, real output":     {probe("aiquota status", aiquotaOK), false},
+		"quotapace, real output":          {probe("quotapace", quotapaceOK), false},
+		"aiquota --version":               {probe("aiquota --version", "aiquota v0.9.1"), true},
+		"aiquota --version, status shape": {probe("aiquota --version", aiquotaOK), true},
+		"status then true":                {probe("aiquota status 2>&1; true", aiquotaOK), true},
+		"status or cat a note":            {probe("aiquota status || cat notes.md", aiquotaOK), true},
+		"status and echo":                 {probe("aiquota status && echo ok", aiquotaOK), true},
+		"status, wrong shape":             {probe("aiquota status", "5h 12%"), true},
+		"status, empty":                   {probe("aiquota status", ""), true},
+		"quotapace, wrong shape":          {probe("quotapace", "{}"), true},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := refused(t, c.ls...); got != c.refused {
+				t.Fatalf("refused = %v, want %v", got, c.refused)
+			}
+		})
+	}
+}
+
+func TestNotificationHelpers(t *testing.T) {
+	if notificationLimit("") || notificationLimit(notifBody("completed", limitErr, "")) || notificationLimit(notifBody("failed", titleLimit, "")) {
+		t.Error("only a failed notification with a limit ERROR counts")
+	}
+	if !notificationLimit("  " + notifBody("failed", limitErr, "")) {
+		t.Error("a failed notification with a limit error must count")
+	}
+	if notificationLimit("see " + notifBody("failed", limitErr, "")) {
+		t.Error("a body that does not START with the notification is a quotation")
+	}
+	if attachmentPrompt(transcriptEntry(t, attach(t, "n", "prompt", "x"))) != "" {
+		t.Error("a typed queued prompt is not a harness notification")
+	}
+}
+
+func TestExcuseWordGovernsOnlyItsClause(t *testing.T) {
+	for _, s := range []string{
+		"Sonnet's weekly limit is hit so I had to switch",
+		"Sonnet's weekly limit is hit and the agents would not start",
+		"Sonnet's weekly limit is hit and refused every agent",
+		"Sonnet is at its weekly limit (no need to probe)",
+		"When Sonnet hit its weekly limit at 09:00, I switched",
+		"Do note: Sonnet is at its weekly limit",
+		"Even if the plan allows it, Sonnet is at its weekly limit",
+	} {
+		if len(quotapat.Claims(s)) == 0 {
+			t.Errorf("a claim escaped through an excuse word: %q", s)
+		}
+	}
+	for _, s := range []string{
+		"If Sonnet is at its weekly limit, we switch",
+		"Would the weekly limit of Sonnet be hit?",
+		"The quotaclaim gate refuses a reply that says Sonnet is at its weekly limit",
+	} {
+		if cs := quotapat.Claims(s); len(cs) != 0 {
+			t.Errorf("an excused clause was refused: %q -> %v", s, cs)
+		}
+	}
+}
+
+func TestOtherSubjectsLimitsAreNotClaims(t *testing.T) {
+	for _, s := range []string{
+		"Renovate's weekly limit of 10 PRs",
+		"The GitHub Actions weekly quota is spent",
+		"The Opus reviewer kept to the 350-word limit",
+		"Haiku's output limit is 8k",
+		"The agent's claim resets at 12:40",
+	} {
+		if cs := quotapat.Claims(s); len(cs) != 0 {
+			t.Errorf("not a Claude usage limit, refused: %q -> %v", s, cs)
+		}
+	}
+}
+
+// No state file may live in the package directory, tracked or not: a mutant of
+// the state path once committed denials.jsonl and sessions/s3.json there.
+func TestNoStateFileInThePackageDirectory(t *testing.T) {
+	pkg := packageDir
+	var found []string
+	err := filepath.WalkDir(pkg, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		n := d.Name()
+		if (d.IsDir() && n == "sessions") || strings.HasSuffix(n, ".jsonl") {
+			found = append(found, p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(found) != 0 {
+		t.Fatalf("state files in the package directory: %v", found)
+	}
+	out, err := exec.Command("git", "-C", pkg, "ls-files", "--", ".").Output()
+	if err != nil {
+		t.Skipf("git ls-files unavailable: %v", err)
+	}
+	for _, f := range strings.Fields(string(out)) {
+		if strings.HasSuffix(f, ".jsonl") || strings.HasPrefix(f, "sessions/") {
+			t.Errorf("tracked state file: %s", f)
+		}
+	}
+	gi, err := os.ReadFile(filepath.Join(pkg, ".gitignore"))
+	if err != nil {
+		t.Fatalf("no .gitignore beside the command: %v", err)
+	}
+	for _, want := range []string{"*.jsonl", "sessions/"} {
+		if !strings.Contains(string(gi), want) {
+			t.Errorf(".gitignore does not list %s", want)
+		}
 	}
 }
 

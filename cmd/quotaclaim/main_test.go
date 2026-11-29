@@ -104,8 +104,8 @@ func TestEvidenceSources(t *testing.T) {
 		},
 		"live measurement": {
 			user(t, "u1", "go"),
-			toolUse(t, "a0", "Bash", "aiquota --json"),
-			toolResult(t, "r0", "tua0", "ok"),
+			toolUse(t, "a0", "Bash", "aiquota status"),
+			toolResult(t, "r0", "tua0", aiquotaOK),
 			assistant(t, "a1", claim),
 		},
 	}
