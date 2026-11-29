@@ -11,10 +11,13 @@
 // cites a limit without `probe: <HH:MM> <result>`; this guards the PROSE, where
 // the same belief went through the message instead of the waiver.
 //
-// The turn is everything after the last real user message. The evidence is a
-// tool result of an agent tool (Agent, SendMessage, Task*, Workflow, Monitor), a
-// task notification, or an API error entry that carries a usage-limit error. A
-// GitHub rate limit is another subject and is not evidence, nor a claim.
+// The turn is everything after the last real user message. The evidence is only
+// what THIS turn observed: an API error entry that carries a usage-limit error,
+// an is_error result of a launch (Agent, SendMessage, Task*, Workflow, Monitor)
+// that carries one, a task notification that does, or a Bash whose first word is
+// aiquota/quotapace and whose result is not an error. Relayed or quoted text (a
+// note read, an agent's old report) is never evidence. A GitHub rate limit is
+// another subject and is not evidence, nor a claim.
 package main
 
 import (
@@ -155,14 +158,36 @@ type turn struct {
 	evidence bool
 }
 
-// measureRE names the programs that read the account's quota live.
-var measureRE = regexp.MustCompile(`\b(?:aiquota|quotapace)\b`)
+// isProbe reports whether a tool_use is a live measurement of the quota: a Bash
+// whose command's FIRST word is aiquota or quotapace. A mention (a `cat` of a
+// note about aiquota, an Agent prompt saying "do not run aiquota") is not one.
+func isProbe(name string, input json.RawMessage) bool {
+	if name != "Bash" {
+		return false
+	}
+	var in struct {
+		Command string `json:"command"`
+	}
+	if json.Unmarshal(input, &in) != nil {
+		return false
+	}
+	f := strings.Fields(in.Command)
+	if len(f) == 0 {
+		return false
+	}
+	switch filepath.Base(f[0]) {
+	case "aiquota", "quotapace":
+		return true
+	}
+	return false
+}
 
-var jsonMarker = regexp.MustCompile(`usage_limit_reached|rate_limit_error`)
-
-// evidenceTool is a tool whose result can carry a sub-agent's 429. A Read or a
-// Bash of a note that QUOTES one is not evidence: it reads the stale text.
-func evidenceTool(name string) bool {
+// failedLaunch is a tool whose own call can FAIL with a usage-limit error: a
+// launch of work (a subagent, a message to one, a workflow, a task). Only an
+// is_error result counts, never a result that relays an agent's old text
+// ("agent stopped at 09:00: 429"), which is the very case this gate exists for.
+// Read, Grep, Bash and the rest report the content of files, not the account.
+func failedLaunch(name string) bool {
 	switch name {
 	case "Agent", "SendMessage", "Workflow", "Monitor":
 		return true
@@ -180,6 +205,7 @@ func turnsOf(r io.Reader) ([]turn, error) {
 	cur := &turn{}
 	flush := func() { turns = append(turns, *cur) }
 	names := map[string]string{}
+	probes := map[string]bool{}
 	err := transcript.Scan(r, func(e transcript.Entry, m transcript.Message) {
 		switch {
 		case e.Type == "user" && transcript.IsUserTurn(e, m):
@@ -197,7 +223,11 @@ func turnsOf(r io.Reader) ([]turn, error) {
 				switch b.Type {
 				case "tool_result":
 					s := transcript.ResultText(b)
-					if jsonMarker.MatchString(s) || (evidenceTool(names[b.ToolUseID]) && quotapat.Evidence(s)) {
+					switch {
+					case probes[b.ToolUseID] && !b.IsError:
+						// the probe ran and answered: the claim is then read.
+						cur.evidence = true
+					case b.IsError && failedLaunch(names[b.ToolUseID]) && quotapat.Evidence(s):
 						cur.evidence = true
 					}
 				case "text":
@@ -208,8 +238,11 @@ func turnsOf(r io.Reader) ([]turn, error) {
 			}
 		case e.Type == "assistant":
 			if e.IsAPIErrorMessage {
-				// The API itself answered with a limit: the strongest evidence.
-				cur.evidence = true
+				// The API itself answered; only a USAGE-limit answer counts,
+				// not a 500 or an overload.
+				if quotapat.Evidence(allText(m)) {
+					cur.evidence = true
+				}
 				return
 			}
 			var parts []string
@@ -220,9 +253,9 @@ func turnsOf(r io.Reader) ([]turn, error) {
 						names[b.ID] = b.Name
 					}
 					// A fresh MEASUREMENT of the quota (aiquota, quotapace) is
-					// the probe too: the claim is then read, not remembered.
-					if measureRE.Match(b.Input) {
-						cur.evidence = true
+					// the probe too, once its result comes back without an error.
+					if b.ID != "" && isProbe(b.Name, b.Input) {
+						probes[b.ID] = true
 					}
 				case "text":
 					if strings.TrimSpace(b.Text) != "" {
@@ -309,6 +342,9 @@ func lastTurn(f io.ReaderAt, size int64) (turn, error) {
 		if off < 0 {
 			off = 0
 		}
+		if size-off > maxTailBytes {
+			return turn{}, fmt.Errorf("the last turn does not open within %d bytes of the transcript", maxTailBytes)
+		}
 		buf := make([]byte, size-off)
 		if _, err := f.ReadAt(buf, off); err != nil && err != io.EOF {
 			return turn{}, err
@@ -336,8 +372,12 @@ func lastTurn(f io.ReaderAt, size int64) (turn, error) {
 	return turn{}, errors.New("the last turn does not open inside any window")
 }
 
-// maxWindows bounds the growth: 1 MiB * 4^11 is 4 TiB.
+// maxWindows bounds the number of growths.
 const maxWindows = 12
+
+// maxTailBytes caps what is read into memory, as statecheck does (64 MiB): a
+// turn that does not open inside it is not judged, and the hook allows.
+var maxTailBytes = int64(64 << 20)
 
 // reason is the text sent back to the model.
 func reason(fs []finding) string {
@@ -390,8 +430,11 @@ func answer(cmd *cobra.Command, a hookAnswer) error {
 
 // turnState is what is kept between two Stops of one turn.
 type turnState struct {
-	Anchor  string   `json:"anchor"`
-	Blocked []string `json:"blocked"`
+	Anchor string `json:"anchor"`
+	// Refusals counts the refusals of the turn, one per refusal however many
+	// sentences it quoted; Blocked holds the entries already refused.
+	Refusals int      `json:"refusals"`
+	Blocked  []string `json:"blocked"`
 }
 
 var sessionRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,100}$`)
@@ -457,9 +500,10 @@ func runHook(cmd *cobra.Command, maxBlocks int) error {
 	if len(fs) == 0 {
 		return allow(cmd, "")
 	}
-	if len(st.Blocked) >= maxBlocks {
-		return allow(cmd, "already refused %d times this turn: standing down", len(st.Blocked))
+	if st.Refusals >= maxBlocks {
+		return allow(cmd, "already refused %d times this turn: standing down", st.Refusals)
 	}
+	st.Refusals++
 	for _, f := range fs {
 		id := f.uuid
 		if id == "" {

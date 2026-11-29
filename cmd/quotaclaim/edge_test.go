@@ -35,7 +35,7 @@ func TestHookSaysWhyItAllows(t *testing.T) {
 		t.Errorf("clean reply, bad session: %q", stderr)
 	}
 	ev := write(t, t.TempDir(), user(t, "u1", "go"), toolUse(t, "a0", "Agent", "x"),
-		toolResult(t, "r0", "tua0", "429 usage_limit_reached"), assistant(t, "a1", claim))
+		toolResultErr(t, "r0", "tua0", "429 usage_limit_reached"), assistant(t, "a1", claim))
 	if _, stderr, _ := run(t, payload(ev, "../x"), "--hook"); stderr != "" {
 		t.Errorf("excused reply, bad session: %q", stderr)
 	}
@@ -329,8 +329,8 @@ func TestLastTurnLineTooLong(t *testing.T) {
 	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := lastTurnOfFile(p); err == nil || !strings.Contains(err.Error(), "too long") {
-		t.Fatalf("a line over the scanner bound must be reported, not skipped: %v", err)
+	if _, err := lastTurnOfFile(p); err == nil || !strings.Contains(err.Error(), "does not open within") {
+		t.Fatalf("a line over the cap must be reported, not skipped: %v", err)
 	}
 }
 
@@ -373,7 +373,7 @@ func TestSweepCountsExcusedAndUnreadable(t *testing.T) {
 	}
 	if err := os.WriteFile(filepath.Join(proj, "a.jsonl"), []byte(strings.Join([]string{
 		user(t, "u1", "go"), toolUse(t, "x", "Agent", "x"),
-		toolResult(t, "r", "tux", "429 usage_limit_reached"), assistant(t, "a1", claim)}, "\n")+"\n"), 0o600); err != nil {
+		toolResultErr(t, "r", "tux", "429 usage_limit_reached"), assistant(t, "a1", claim)}, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// a directory named like a transcript cannot be read as one

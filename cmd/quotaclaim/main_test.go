@@ -87,13 +87,13 @@ func TestEvidenceSources(t *testing.T) {
 		"agent result": {
 			user(t, "u1", "go"),
 			toolUse(t, "a0", "Agent", "x"),
-			toolResult(t, "r0", "tua0", "API Error: 429 You've hit your weekly limit"),
+			toolResultErr(t, "r0", "tua0", "API Error: 429 You've hit your weekly limit"),
 			assistant(t, "a1", claim),
 		},
-		"json marker in any tool": {
+		"json marker in a failed launch": {
 			user(t, "u1", "go"),
-			toolUse(t, "a0", "Bash", "x"),
-			toolResult(t, "r0", "tua0", `{"error":"rate_limit_error"}`),
+			toolUse(t, "a0", "SendMessage", "x"),
+			toolResultErr(t, "r0", "tua0", `{"error":"rate_limit_error"}`),
 			assistant(t, "a1", claim),
 		},
 		"api error entry": {

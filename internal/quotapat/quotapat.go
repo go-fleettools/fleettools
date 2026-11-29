@@ -29,6 +29,14 @@ var (
 		word(`(?:limit|limite|quota)\w*\s+(?:hebdo\w*|hebdomadaire\w*|weekly)`),
 		word(`hit\s+your\s+[^.\n]{0,40}limit`),
 		word(`usage[- ]limit\w*|limite\s+d['’]usage|quota\s+d['’]usage`),
+		word(`plafon\w*\s+(?:hebdo\w*|weekly)`),
+		word(`out\s+of\s+(?:claude\s+)?(?:credits?|usage|quota)\w*`),
+		word(`claude\s+(?:usage|credits?|quota)\s+(?:is\s+|are\s+|est\s+)?(?:exhausted|used\s+up|depleted|épuisé\w*)`),
+	}
+	// strongModel: a model's name beside a limit word. "Opus: its context limit
+	// is larger" and "the Haiku checker hit GitHub's rate limit" name a model and
+	// a limit and are about something else, so these skip `other`.
+	strongModel = []*regexp.Regexp{
 		word(`(?:sonnet|opus|haiku|fable)\b[^.\n]{0,50}\b(?:limit\w*|quota\w*|unavailable|indisponible\w*|plafon\w*)`),
 		word(`(?:limit\w*|quota\w*|limite\w*)\b[^.\n]{0,30}\b(?:sonnet|opus|haiku|fable)`),
 	}
@@ -63,22 +71,71 @@ type Claim struct {
 // state a Claude usage limit as a fact.
 func Claims(text string) []Claim {
 	var out []Claim
-	for _, s := range textprose.Sentences(textprose.Prose(text)) {
-		if strings.HasSuffix(s, "?") || excuse.MatchString(s) {
-			continue
-		}
-		if p := match(strong, s); p != "" {
-			out = append(out, Claim{s, p})
-			continue
-		}
-		if other.MatchString(s) || !claudeCtx.MatchString(s) {
-			continue
-		}
-		if p := match(weak, s); p != "" {
-			out = append(out, Claim{s, p})
+	for _, s := range textprose.Sentences(textprose.Prose(unquoteAsserted(text))) {
+		cond := false
+		for _, c := range clauses(s) {
+			// A question, a hedge or a remark about the gates drops the CLAUSE
+			// that carries it, not the whole sentence: "Opus is at its weekly
+			// limit, should I switch?" asserts the limit and asks the rest.
+			// A condition ("if", "si") covers what follows it in the sentence.
+			if conditional.MatchString(c) {
+				cond = true
+			}
+			if cond || isQuestion(c) || excuse.MatchString(c) {
+				continue
+			}
+			if p := match(strong, c); p != "" {
+				out = append(out, Claim{c, p})
+				continue
+			}
+			if other.MatchString(c) {
+				continue
+			}
+			if p := match(strongModel, c); p != "" {
+				out = append(out, Claim{c, p})
+				continue
+			}
+			if !claudeCtx.MatchString(c) {
+				continue
+			}
+			if p := match(weak, c); p != "" {
+				out = append(out, Claim{c, p})
+			}
 		}
 	}
 	return out
+}
+
+var (
+	clauseSplit  = regexp.MustCompile(`\s*(?:,|\s[—–-]\s)\s*`)
+	conditional  = word(`si|if|whether|unless|supposons|suppose|assuming`)
+	questionLead = regexp.MustCompile(`(?i)^(?:is|are|was|were|does|do|did|has|have|had|can|could|should|would|will|shall|may|what|which|who|why|how|when|where|est-ce|quel\w*|pourquoi|comment|combien|doit|dois|dois-je|faut-il)\b`)
+	// assertedQuote: a quotation that is the PREDICATE of the sentence, as in
+	// `Opus is "at its weekly limit"`. Scare quotes assert; a quotation after a
+	// colon or a verb of saying (the usual way to quote a message) does not.
+	assertedQuote = regexp.MustCompile(`(?i)\b(is|are|was|were|est|sont|reste|remains|now)\s+["“«]\s*((?:at|à|over|out\s+of|hit|reached|capped|exhausted|atteint|épuisé)\b[^"”»\n]{0,80}?)\s*["”»]`)
+)
+
+// unquoteAsserted removes the quotation marks around a quotation that is a
+// sentence's predicate, so that what it says is judged as prose.
+func unquoteAsserted(text string) string {
+	return assertedQuote.ReplaceAllString(text, "$1 $2")
+}
+
+// clauses cuts a sentence at commas and dashes; a question mark stays on the
+// last clause only.
+func clauses(s string) []string {
+	var out []string
+	for _, c := range clauseSplit.Split(s, -1) {
+		if c = strings.TrimSpace(c); c != "" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func isQuestion(c string) bool {
+	return strings.HasSuffix(c, "?") || questionLead.MatchString(c)
 }
 
 func match(res []*regexp.Regexp, s string) string {

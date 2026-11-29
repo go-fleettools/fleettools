@@ -7,15 +7,32 @@ import (
 	"testing"
 )
 
-// TestMain runs every test with a throw-away working directory and fails the
-// package if the source directory changed. A denial log written to a relative
-// path (as a mutant of denyLogPath does) lands in the cwd: this once committed
-// cmd/quotaclaim/denials.jsonl. Tests must redirect stateDir to t.TempDir().
+// TestMain runs every test in a throw-away working directory, so that a path
+// written relative to the cwd (as a mutant of denyLogPath or statePath does when
+// it drops the "no state directory" refusal) lands there and is deleted with it,
+// and cannot be committed from the source tree: it once committed
+// cmd/quotaclaim/denials.jsonl and sessions/s3.json. It also compares the
+// package directory before and after, and fails the package if it changed.
+// Tests must still redirect stateDir to t.TempDir().
 func TestMain(m *testing.M) {
+	os.Exit(runMain(m))
+}
+
+func runMain(m *testing.M) int {
 	pkg, err := os.Getwd()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "getwd:", err)
-		os.Exit(2)
+		return 2
+	}
+	scratch, err := os.MkdirTemp("", "quotaclaim-cwd-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mkdtemp:", err)
+		return 2
+	}
+	defer os.RemoveAll(scratch)
+	if err := os.Chdir(scratch); err != nil {
+		fmt.Fprintln(os.Stderr, "chdir:", err)
+		return 2
 	}
 	before := listDir(pkg)
 	code := m.Run()
@@ -23,7 +40,11 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "FAIL: the run left files in the package directory: before %v, after %v\n", before, after)
 		code = 1
 	}
-	os.Exit(code)
+	if left := listDir(scratch); len(left) != 0 {
+		fmt.Fprintf(os.Stderr, "FAIL: the run wrote relative paths (into the cwd): %v\n", left)
+		code = 1
+	}
+	return code
 }
 
 func listDir(dir string) []string {
