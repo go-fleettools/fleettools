@@ -1,0 +1,42 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+// A settings line `quotaclaim` with no flag is a Stop hook too: a usage error
+// there exits non-zero and Claude Code re-opens the turn, on every stop.
+
+func TestFlaglessStopPayloadActsAsHook(t *testing.T) {
+	redirectState(t)
+	p := write(t, t.TempDir(), user(t, "u1", "go"), assistant(t, "a1", claim))
+	in := `{"hook_event_name":"Stop",` + payload(p, "sf1")[1:]
+	out, _, err := run(t, in)
+	if err != nil || !strings.Contains(out, `"block"`) {
+		t.Fatalf("flagless Stop payload must behave as --hook: %q %v", out, err)
+	}
+}
+
+func TestFlaglessEmptyStdinAllowsWithUsageNote(t *testing.T) {
+	out, errs, err := run(t, "")
+	if err != nil {
+		t.Fatalf("a usage error must not block a hook: %v", err)
+	}
+	if !strings.Contains(out+errs, "--transcript") || strings.Contains(out, `"block"`) {
+		t.Fatalf("want the usage note, no block: %q %q", out, errs)
+	}
+}
+
+func TestFlaglessGarbageStdinAllows(t *testing.T) {
+	for name, in := range map[string]string{
+		"text":         "nope",
+		"json array":   `[1,2]`,
+		"other object": `{"foo":1}`,
+	} {
+		out, _, err := run(t, in)
+		if err != nil || strings.Contains(out, `"block"`) {
+			t.Fatalf("%s: out=%q err=%v", name, out, err)
+		}
+	}
+}

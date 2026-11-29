@@ -156,8 +156,8 @@ func TestQuotationAndCodeAreNotClaims(t *testing.T) {
 }
 
 func TestMissingArgsAndFile(t *testing.T) {
-	if _, _, err := run(t, ""); err == nil {
-		t.Fatal("no transcript must be unanswerable")
+	if _, _, err := run(t, ""); err != nil {
+		t.Fatalf("no transcript and no payload must allow, not block: %v", err)
 	}
 	if _, _, err := run(t, "", "--transcript", filepath.Join(t.TempDir(), "none")); err == nil {
 		t.Fatal("missing file must be unanswerable")
