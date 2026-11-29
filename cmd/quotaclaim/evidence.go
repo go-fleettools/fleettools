@@ -59,12 +59,11 @@ var (
 	// quotapace pace prints a "used N% elapsed N%" line per window, then a stamp
 	// line ending "(fresh)" or "(STALE, the hook allows)" (cmd/quotapace/report.go
 	// of go-aiquota/tray). Only a fresh stamp is a measurement of now.
-	// A window whose state is "exhausted" is a cap reached; "ok" or "over-pace"
-	// is not.
-	quotapaceUsed  = regexp.MustCompile(`(?m)\bused\s+[\d.]+%\s+elapsed\s+[\d.]+%.*\[exhausted\]`)
+	// Whatever the state of the windows: the report is a live consultation.
+	quotapaceUsed  = regexp.MustCompile(`(?m)\bused\s+[\d.]+%\s+elapsed\s+[\d.]+%`)
 	quotapaceFresh = regexp.MustCompile(`(?m)^stamp: .*\(fresh\)\s*$`)
 	// `pace --json`: the same two facts as fields.
-	quotapaceJSONUsed  = regexp.MustCompile(`"state"\s*:\s*"exhausted"`)
+	quotapaceJSONUsed  = regexp.MustCompile(`"state"\s*:\s*"\w+"`)
 	quotapaceJSONFresh = regexp.MustCompile(`"stamp_fresh"\s*:\s*true`)
 )
 
@@ -86,9 +85,9 @@ func probeAnswered(prog, out string, at time.Time) bool {
 		m := append(aiquotaMeasured.FindStringSubmatch(out), "", "")
 		v := append(aiquotaVerdict.FindStringSubmatch(out), "", "")
 		t, _ := time.ParseInLocation("2006-01-02 15:04", m[1], time.Local)
-		// Only EXHAUSTED backs a claim that a limit is hit: AVAILABLE and UNKNOWN
-		// say the opposite or nothing.
-		if !strings.EqualFold(v[1], "EXHAUSTED") || t.Year() < 2000 || at.Year() < 2000 {
+		// Any reading counts, EXHAUSTED or AVAILABLE: live state was consulted.
+		// UNKNOWN is no reading and a zero time is no measurement.
+		if !strings.EqualFold(v[1], "EXHAUSTED") && !strings.EqualFold(v[1], "AVAILABLE") || t.Year() < 2000 || at.Year() < 2000 {
 			return false
 		}
 		d := at.Sub(t)
@@ -101,14 +100,15 @@ func probeAnswered(prog, out string, at time.Time) bool {
 }
 
 // failedLaunch is a tool whose own call can FAIL with a usage-limit error: a
-// launch of work (a subagent, a message to one, a workflow). Only an is_error
+// launch of work (a subagent, a message to one; not a Workflow, whose is_error can
+// carry text its own script threw). Only an is_error
 // result counts, never a result that relays an agent's old text ("agent stopped
 // at 09:00: 429"), which is the very case this gate exists for. TaskOutput and
 // Monitor relay what ran earlier; Read, Grep, Bash and the rest report the
 // content of files, not the account.
 func failedLaunch(name string) bool {
 	switch name {
-	case "Agent", "Task", "SendMessage", "Workflow":
+	case "Agent", "Task", "SendMessage":
 		return true
 	}
 	return false

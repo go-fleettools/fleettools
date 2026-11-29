@@ -245,12 +245,12 @@ func TestRound3ExclusionWordsDoNotClearAnAssertedLimit(t *testing.T) {
 // failedLaunch must name the launching tools only: a mutant returning true for
 // every tool would let a Read of a file count.
 func TestFailedLaunchNamesOnlyLaunches(t *testing.T) {
-	for _, n := range []string{"Agent", "Task", "SendMessage", "Workflow"} {
+	for _, n := range []string{"Agent", "Task", "SendMessage"} {
 		if !failedLaunch(n) {
 			t.Errorf("%s should be a launch", n)
 		}
 	}
-	for _, n := range []string{"Read", "Bash", "Grep", "Glob", "WebFetch", "Edit", "", "Monitor", "TaskOutput", "TaskGet"} {
+	for _, n := range []string{"Read", "Bash", "Grep", "Glob", "WebFetch", "Edit", "", "Monitor", "TaskOutput", "TaskGet", "Workflow"} {
 		if failedLaunch(n) {
 			t.Errorf("%s must not be a launch", n)
 		}
@@ -461,7 +461,9 @@ func TestNotificationHelpers(t *testing.T) {
 	}
 }
 
-func TestExcuseWordGovernsOnlyItsClause(t *testing.T) {
+// The gate parses no negation and no hedge: a mention of a cap without
+// evidence is refused, whatever the sentence says of it (round 5).
+func TestNoNegationOrHedgeParsing(t *testing.T) {
 	for _, s := range []string{
 		"Sonnet's weekly limit is hit so I had to switch",
 		"Sonnet's weekly limit is hit and the agents would not start",
@@ -470,15 +472,29 @@ func TestExcuseWordGovernsOnlyItsClause(t *testing.T) {
 		"When Sonnet hit its weekly limit at 09:00, I switched",
 		"Do note: Sonnet is at its weekly limit",
 		"Even if the plan allows it, Sonnet is at its weekly limit",
+		"The quotaclaim gate refuses a reply that says Sonnet is at its weekly limit",
+		"No weekly limit was hit: all three Sonnet agents finished.",
+		"Sonnet is not at its weekly limit.",
+		"Aucun agent n'a atteint la limite hebdomadaire.",
+		"Not only did Sonnet hit its weekly limit, Opus did too.",
+		"I can't launch Sonnet agents until the weekly limit resets.",
+		"Sonnet won't be back before its weekly limit resets on Thursday.",
+		"Opus never came back after its weekly limit at 09:00.",
+		"We are without Sonnet until the weekly limit resets.",
+		"Sonnet n'est plus disponible jusqu'à la remise à zéro de la limite hebdomadaire.",
+		"Je ne peux pas relancer Sonnet avant la fin de la limite hebdomadaire.",
+		"Every Sonnet launch is refused by the weekly limit.",
+		"Sonnet is no longer available: weekly limit reached.",
+		"Je ne peux plus lancer d'agent Sonnet à cause de la limite hebdomadaire.",
+		"Sonnet hit its weekly limit, no agent can start.",
 	} {
 		if len(quotapat.Claims(s)) == 0 {
-			t.Errorf("a claim escaped through an excuse word: %q", s)
+			t.Errorf("a cap mention PASSED: %q", s)
 		}
 	}
 	for _, s := range []string{
 		"If Sonnet is at its weekly limit, we switch",
 		"Would the weekly limit of Sonnet be hit?",
-		"The quotaclaim gate refuses a reply that says Sonnet is at its weekly limit",
 	} {
 		if cs := quotapat.Claims(s); len(cs) != 0 {
 			t.Errorf("an excused clause was refused: %q -> %v", s, cs)
@@ -567,7 +583,7 @@ func TestR4FalsePass(t *testing.T) {
 			toolResultErr(t, "r0", "tua0", `PreToolUse:Agent hook error: Refused: the prompt says "Sonnet hit your weekly limit earlier" and names no model`), assistant(t, "a1", claim)},
 		"user rejection of a launch": {u, toolUse(t, "a0", "Agent", "x"),
 			toolResultErr(t, "r0", "tua0", "The user doesn't want to proceed with this tool use. The tool use was rejected. To tell you how to proceed, the user said:\nwait, I think we hit the weekly limit yesterday"), assistant(t, "a1", claim)},
-		"probe says AVAILABLE, reply says limit hit": {u, toolUse(t, "a0", "Bash", "aiquota status"), toolResult(t, "r0", "tua0", aiquotaAvailable), assistant(t, "a1", "Sonnet is at its weekly limit.")},
+		"UNKNOWN probe is no reading": {u, toolUse(t, "a0", "Bash", "aiquota status"), toolResult(t, "r0", "tua0", strings.Replace(aiquotaOK, "verdict: EXHAUSTED", "verdict: UNKNOWN", 1)), assistant(t, "a1", "Sonnet is at its weekly limit.")},
 	}
 	for name, ls := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -599,12 +615,8 @@ func TestR4FalseRefuse(t *testing.T) {
 
 func TestR4NotClaims(t *testing.T) {
 	for _, s := range []string{
-		"No weekly limit was hit: all three Sonnet agents finished.",
-		"Sonnet is not at its weekly limit.",
-		"Aucun agent n'a atteint la limite hebdomadaire.",
 		"See [the 429 lesson](sonnet-weekly-limit-2026-11-28.md) in memory.",
 		"Memory sonnet-weekly-limit-2026-11-28.md is now indexed.",
-		"The new test covers Sonnet's weekly limit wording in French.",
 		"Renamed weeklyLimitRE to weeklyLimit in quotapat.go for Opus.",
 	} {
 		if cs := quotapat.Claims(s); len(cs) != 0 {
@@ -613,6 +625,89 @@ func TestR4NotClaims(t *testing.T) {
 	}
 	if len(quotapat.Claims("Sonnet is at its weekly limit.")) == 0 {
 		t.Errorf("a plain claim must stay a claim")
+	}
+}
+
+// Round 5 of the review of #492: the gate stops RELAYED or STALE cap claims, it
+// does not judge whether a claim is true. Evidence is a probe of any verdict.
+
+// realExhausted is the shape Claude Code records for `aiquota status` when the
+// verdict is EXHAUSTED: the program exits 1, so the Bash result is is_error
+// with the content "Exit code 1\n" + the output.
+func realExhausted(t *testing.T, id, use, body string) string {
+	return line(t, map[string]any{"type": "user", "uuid": id, "timestamp": testNow.Format(time.RFC3339), "message": map[string]any{"role": "user",
+		"content": []map[string]any{{"type": "tool_result", "tool_use_id": use, "is_error": true, "content": "Exit code 1\n" + body}}}})
+}
+
+func TestR5ProbeOfAnyVerdictIsEvidence(t *testing.T) {
+	u, p := user(t, "u1", "go"), toolUse(t, "a0", "Bash", "aiquota status")
+	c := assistant(t, "a1", claim)
+	ok := map[string][]string{
+		"real EXHAUSTED exits 1 (is_error, Exit code line)": {u, p, realExhausted(t, "r0", "tua0", aiquotaOK), c},
+		"AVAILABLE": {u, p, toolResult(t, "r0", "tua0", aiquotaAvailable), c},
+	}
+	for name, ls := range ok {
+		t.Run(name, func(t *testing.T) {
+			if refused(t, ls...) {
+				t.Errorf("REFUSED a claim backed by a live probe of this turn")
+			}
+		})
+	}
+	bad := map[string][]string{
+		"is_error without the success shape": {u, p, realExhausted(t, "r0", "tua0", "aiquota: no such host"), c},
+		"is_error, shape after other lines":  {u, p, realExhausted(t, "r0", "tua0", "noise\n"+aiquotaOK), c},
+	}
+	for name, ls := range bad {
+		t.Run(name, func(t *testing.T) {
+			if !refused(t, ls...) {
+				t.Errorf("PASSED a claim on a failed probe")
+			}
+		})
+	}
+}
+
+func TestProbeBodyDropsOnlyTheExitLineOfAnError(t *testing.T) {
+	if got := probeBody("Exit code 1\nmeasured x", true); got != "measured x" {
+		t.Errorf("error body = %q", got)
+	}
+	if got := probeBody("Exit code 1\nmeasured x", false); got != "Exit code 1\nmeasured x" {
+		t.Errorf("a success body is kept as is: %q", got)
+	}
+	if got := probeBody("measured x\nExit code 1\ny", true); got != "measured x\nExit code 1\ny" {
+		t.Errorf("only a LEADING exit line goes: %q", got)
+	}
+}
+
+func TestR5WorkflowErrorIsNotEvidence(t *testing.T) {
+	ls := []string{user(t, "u1", "go"), toolUse(t, "a0", "Workflow", "x"), toolResultErr(t, "r0", "tua0", apiLimit), assistant(t, "a1", claim)}
+	if !refused(t, ls...) {
+		t.Errorf("PASSED on the is_error text of a Workflow script")
+	}
+}
+
+// A user turn made of an image only opens a turn: the 429 of the PREVIOUS turn
+// does not back this one.
+func TestR5ImageOnlyUserTurnLeaksOldEvidence(t *testing.T) {
+	img := line(t, map[string]any{"type": "user", "uuid": "u2", "message": map[string]any{"role": "user",
+		"content": []map[string]any{{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "AA=="}}}}})
+	ls := []string{user(t, "u1", "go"), apiError(t, "e", "You've hit your weekly limit"), assistant(t, "a0", "stopped"),
+		img, assistant(t, "a1", claim)}
+	if !refused(t, ls...) {
+		t.Errorf("PASSED on a 429 of the previous user turn")
+	}
+	// an image beside a tool result is a tool result, not a turn
+	res := line(t, map[string]any{"type": "user", "uuid": "r9", "message": map[string]any{"role": "user",
+		"content": []map[string]any{{"type": "tool_result", "tool_use_id": "tua0", "content": "x"}, {"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "AA=="}}}}})
+	ls = []string{user(t, "u1", "go"), apiError(t, "e", "You've hit your weekly limit"), res, assistant(t, "a1", claim)}
+	if refused(t, ls...) {
+		t.Errorf("REFUSED: a tool result with an image opened a turn")
+	}
+	// a meta entry is not a turn either
+	meta := line(t, map[string]any{"type": "user", "uuid": "m1", "isMeta": true, "message": map[string]any{"role": "user",
+		"content": []map[string]any{{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "AA=="}}}}})
+	ls = []string{user(t, "u1", "go"), apiError(t, "e", "You've hit your weekly limit"), meta, assistant(t, "a1", claim)}
+	if refused(t, ls...) {
+		t.Errorf("REFUSED: a meta image opened a turn")
 	}
 }
 

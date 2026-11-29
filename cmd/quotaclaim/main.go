@@ -13,13 +13,18 @@
 //
 // The turn is everything after the last real user message. The evidence is only
 // what THIS turn observed: an API error entry that carries a usage-limit error,
-// an is_error result of a launch (Agent, SendMessage, Workflow) worded as an API
+// an is_error result of a launch (Agent, Task, SendMessage) worded as an API
 // error that carries one (a hook denial or a user rejection is not one), a
 // harness-written task notification whose status is failed and whose ERROR (not
 // its result text) is one, or a Bash that is exactly `aiquota status` or
-// `quotapace ...` (no sequence, pipe or redirection) whose fresh result says the
-// cap is reached (EXHAUSTED). Harness notifications and compaction summaries do
-// not split the turn. Relayed or quoted text (a note
+// `quotapace ...` (no sequence, pipe or redirection) whose fresh result has the
+// program's shape, WHATEVER its verdict (live state was consulted; a real
+// EXHAUSTED exits 1 and is recorded is_error, with a leading "Exit code 1"
+// line). The gate does not judge whether a claim is true and parses no negation:
+// a cap mention without evidence is refused, and a false refusal costs one
+// probe. A deliberate forgery by the model is out of scope. Harness
+// notifications and compaction summaries do not split the turn; an image-only
+// user message does. Relayed or quoted text (a note
 // read, an agent's old report, a pasted notification) is never evidence. A
 // GitHub rate limit is another subject and is not evidence, nor a claim.
 package main
@@ -48,8 +53,10 @@ import (
 )
 
 const longHelp = `Refuses a reply that cites a Claude usage limit or quota (5-hour, weekly, rate
-limit, "Sonnet unavailable", "resets at", a 429) when no usage-limit error came
-back in the same turn.
+limit, "Sonnet unavailable", "resets at", a 429) when the turn holds no fresh
+evidence: a probe of any verdict (aiquota status, quotapace pace), a launch
+that failed with the API wording, or a failed task notification. It does not
+judge whether the claim is true and parses no negation.
 
   quotaclaim --transcript <file>   judge the last turn of a transcript
   quotaclaim --hook                answer a Stop payload read on stdin
@@ -182,14 +189,14 @@ func turnsOf(r io.Reader) ([]turn, error) {
 	probes := map[string]string{}
 	err := transcript.Scan(r, func(e transcript.Entry, m transcript.Message) {
 		switch {
-		case e.Type == "user" && transcript.IsUserTurn(e, m) && (harnessNotification(e) || e.IsCompactSummary):
+		case e.Type == "user" && userTurn(e, m) && (harnessNotification(e) || e.IsCompactSummary):
 			// A task notification and the resume after a compaction are written by
 			// the harness INSIDE the user's turn: they do not open one, and the 429
 			// an earlier entry of the turn brought stays evidence.
 			if harnessNotification(e) && notificationLimit(allText(m)) {
 				cur.evidence = true
 			}
-		case e.Type == "user" && transcript.IsUserTurn(e, m):
+		case e.Type == "user" && userTurn(e, m):
 			flush()
 			cur = &turn{anchor: e.UUID, opened: true}
 		case e.Type == "attachment":
@@ -202,9 +209,11 @@ func turnsOf(r io.Reader) ([]turn, error) {
 				case "tool_result":
 					s := transcript.ResultText(b)
 					switch {
-					case probes[b.ToolUseID] != "" && !b.IsError && probeAnswered(probes[b.ToolUseID], s, entryTime(e)):
-						// the probe ran and answered in its own shape: the claim
-						// is then read.
+					case probes[b.ToolUseID] != "" && probeAnswered(probes[b.ToolUseID], probeBody(s, b.IsError), entryTime(e)):
+						// the probe ran and answered in its own shape, whatever its
+						// verdict: live state was consulted and the reply is then
+						// written from it. A real EXHAUSTED aiquota exits 1, which
+						// Claude Code records as an is_error result.
 						cur.evidence = true
 					case b.IsError && failedLaunch(names[b.ToolUseID]) && launchLimit(s):
 						cur.evidence = true
@@ -250,6 +259,40 @@ func turnsOf(r io.Reader) ([]turn, error) {
 	}
 	flush()
 	return turns, nil
+}
+
+// userTurn is transcript.IsUserTurn, plus a message made of an image only: the
+// user spoke, and the evidence of the turn before is not this turn's.
+func userTurn(e transcript.Entry, m transcript.Message) bool {
+	if transcript.IsUserTurn(e, m) {
+		return true
+	}
+	if e.IsMeta || m.Role != "user" {
+		return false
+	}
+	image := false
+	for _, b := range transcript.Blocks(m.Content) {
+		switch b.Type {
+		case "tool_result":
+			return false
+		case "image":
+			image = true
+		}
+	}
+	return image
+}
+
+// exitLine is the line Claude Code puts before the output of a command that
+// exited with a status other than 0.
+var exitLine = regexp.MustCompile(`\A\s*Exit code \d+\n`)
+
+// probeBody is the output of a probe: the result of a failed command carries a
+// leading "Exit code N" line that is not the program's.
+func probeBody(s string, isError bool) string {
+	if isError {
+		return exitLine.ReplaceAllString(s, "")
+	}
+	return s
 }
 
 // entryTime is when an entry was recorded, or the zero time.
@@ -379,7 +422,7 @@ func reason(fs []finding) string {
 		}
 		fmt.Fprintf(&b, "- %q\n", clip(f.Sentence, 200))
 	}
-	b.WriteString("Probe first: SendMessage the stopped agent, or launch the work -- a fresh 429 IS the test -- then restate with what came back. Do not turn the old limit into a ceiling (fewer agents, a different model). Say it in your NEXT turn; the text already written cannot be edited.")
+	b.WriteString("Probe first: run `aiquota status` (any verdict clears this), or SendMessage the stopped agent, or launch the work -- a fresh 429 IS the test -- then restate with what came back. Do not turn the old limit into a ceiling (fewer agents, a different model). Say it in your NEXT turn; the text already written cannot be edited.")
 	return b.String()
 }
 

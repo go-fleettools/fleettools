@@ -67,14 +67,13 @@ var (
 	claudeCtx  = word(`agents?|sub-?agents?|sonnet|opus|haiku|fable|claude|anthropic|session|weekly|hebdo\w*|5-hour|5 ?h|7-day|7 jours|plan|compte|account|team|modèle|model`)
 	// other: the sentence is about something else that has a quota or a limit.
 	other = word(`github|gh|rest|graphql|api\.github\.com|secondary|renovate|prwait|ghmerge|ghrelease|ghrun|ghscopes|disk|disque|ram|mémoire|memory|cpu|storage|stockage|inode|fd|ulimit|goroutines?|context|contexte|upload|bande passante|bandwidth|proxy|docker|registry|cluster|namespace|vm|runner|runners|connectors?|connecteurs?|oauth|mcp|aws|vllm|gateway|passerelle|retry|retries|backoff|terms of use`)
-	// excuse: a sentence that is not a claim about now.
-	excuse = word(`si|if|whether|unless|would|could|might|maybe|perhaps|peut-être|probablement|probably|devrait|pourrait|serait|supposons|suppose|hypoth\w+|non vérifié\w*|pas vérifié\w*|pas (?:encore )?(?:testé|sondé)\w*|not (?:yet )?(?:verified|checked|probed|tested)|unverified|untested|mon erreur|my mistake|i was wrong|j['’]avais|i had|sans (?:la |le )?(?:mesurer|revérifier|vérifier|tester)|without (?:re)?(?:measuring|checking|probing|testing)|refus\w*|quotaclaim|modelgate|statecheck|replystamp|gates?|hooks?|regex\w*|waivers?|wording|phrasing|renam\w+|tests? (?:cover|assert|check)\w*|covers`)
 )
 
 var (
-	// negation: the clause says the limit is NOT hit ("No weekly limit was hit",
-	// "Sonnet is not at its weekly limit", "Aucun agent n'a atteint la limite").
-	negation = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])(?:no|not|never|none|nobody|neither|nor|without|aucun\w*|jamais|pas|ni)(?:$|[^\p{L}\p{N}])|\w+n['’]t\b|\bn['’](?:a|est|ont|avait)\b`)
+	// The gate does not judge whether a claim is TRUE, nor parse its negation or
+	// its hedges (that never converges: "Not only did Sonnet hit its limit"); it
+	// stops a cap claim that no live evidence backs. A false refusal costs one
+	// `aiquota status`.
 	// refs: a link target, a file name or an identifier names a thing; the words
 	// inside it are not prose ("sonnet-weekly-limit-2026-11-28.md"). Code spans
 	// are already dropped by textprose.Prose.
@@ -104,11 +103,10 @@ func Claims(text string) []Claim {
 	var out []Claim
 	for _, s := range textprose.Sentences(textprose.Prose(unquoteAsserted(stripRefs(text)))) {
 		for _, c := range clauses(s) {
-			// A question, a hedge, a condition or a remark about the gates
-			// drops the CLAUSE that carries it, and only that one: "Opus is at
-			// its weekly limit, should I switch?" asserts the limit and asks
-			// the rest; "Even if X, Sonnet is at its weekly limit" asserts it.
-			if conditional.MatchString(c) || isQuestion(c) || excuse.MatchString(c) || negation.MatchString(c) {
+			// A question or a condition drops the CLAUSE that carries it, and
+			// only that one: "Opus is at its weekly limit, should I switch?"
+			// asserts the limit and asks the rest.
+			if conditional.MatchString(c) || isQuestion(c) {
 				continue
 			}
 			// Another subject's limit goes first: "Renovate's weekly limit of
