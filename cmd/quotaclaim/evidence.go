@@ -35,16 +35,17 @@ func probeProgram(name string, input json.RawMessage) string {
 		return ""
 	}
 	cmd := strings.TrimSpace(in.Command)
-	if cmd == "" || strings.ContainsAny(cmd, shellMeta) {
+	if strings.ContainsAny(cmd, shellMeta) {
 		return ""
 	}
-	f := strings.Fields(cmd)
-	switch prog := filepath.Base(f[0]); prog {
-	case "aiquota":
-		if len(f) == 2 && f[1] == "status" {
-			return prog
-		}
-	case "quotapace":
+	prog, args := "", []string(nil)
+	if f := strings.Fields(cmd); len(f) > 0 {
+		prog, args = filepath.Base(f[0]), f[1:]
+	}
+	switch {
+	case prog == "aiquota" && len(args) == 1 && args[0] == "status":
+		return prog
+	case prog == "quotapace":
 		return prog
 	}
 	return ""
@@ -133,13 +134,13 @@ func notificationLimit(body string) bool {
 	if st == nil || st[1] != "failed" {
 		return false
 	}
-	sm := notifSummary.FindStringSubmatch(body)
-	if sm == nil {
-		return false
+	summary := ""
+	if sm := notifSummary.FindStringSubmatch(body); len(sm) > 1 {
+		summary = sm[1]
 	}
-	i := strings.LastIndex(sm[1], apiErrorMarker)
+	i := strings.LastIndex(summary, apiErrorMarker)
 	if i < 0 {
 		return false
 	}
-	return quotapat.Evidence(sm[1][i+len(apiErrorMarker):])
+	return quotapat.Evidence(summary[i+len(apiErrorMarker):])
 }

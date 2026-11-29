@@ -364,6 +364,9 @@ func TestNotificationHelpers(t *testing.T) {
 	if notificationLimit("") || notificationLimit(notifBody("completed", limitErr, "")) || notificationLimit(notifBody("failed", titleLimit, "")) {
 		t.Error("only a failed notification with a limit ERROR counts")
 	}
+	if notificationLimit("<task-notification>\n<status>failed</status>\n</task-notification>") {
+		t.Error("a failed notification with no summary holds no error")
+	}
 	if !notificationLimit("  " + notifBody("failed", limitErr, "")) {
 		t.Error("a failed notification with a limit error must count")
 	}
