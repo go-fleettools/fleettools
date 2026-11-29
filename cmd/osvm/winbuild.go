@@ -136,7 +136,7 @@ func prepareBootDisk(ctx context.Context, o winOpts, dst string, w io.Writer) (s
 	}
 	answer := answerISOPath(dst)
 	fmt.Fprintf(w, "building answer ISO %s\n", answer)
-	files := map[string][]byte{"autounattend.xml": []byte(unattendXML(o.Edition, pw)), provisionName: []byte(provisionScript)}
+	files := map[string][]byte{"autounattend.xml": []byte(unattendXML(o.Edition, pw)), provisionName: []byte(provisionScript), firstLogonName: []byte(firstLogonScript)}
 	if err := buildAnswerISO(answer, files); err != nil {
 		os.Remove(dst)
 		os.Remove(answer)

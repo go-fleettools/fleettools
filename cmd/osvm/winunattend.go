@@ -16,25 +16,23 @@ var provisionScript string
 // root of the boot disk, whichever drive letter Windows gives that disk.
 const provisionName = "osvm-provision.ps1"
 
+//go:embed winfirstlogon.ps1
+var firstLogonScript string
+
+// firstLogonName is the wrapper's name on the provisioning media.
+const firstLogonName = "osvm-firstlogon.ps1"
+
 // firstLogonCommand is what Windows runs at the first logon (Microsoft's
 // FirstLogonCommands reference: it runs after logon, before the desktop, as
-// the elevated administrator, and a command's window is the command's own).
-// It opens a visible console (-WindowStyle Normal) and writes every step to
-// COM1 through `cmd /c echo ...>\\.\COM1`, the form that reached the host from
-// the specialize pass in run 46121232483 (PowerShell's own COM1 write is not
-// used: it was never shown to work). A first command (firstLogonMarker) does
-// the same before PowerShell starts, so a PowerShell that fails to launch is
-// told apart from a first-logon pass that never ran. Written XML-escaped.
+// the elevated administrator). The CommandLine is capped at 1024 characters
+// (microsoft-windows-shell-setup-firstlogoncommands-synchronouscommand-
+// commandline: "a string with a maximum length of 1024 characters"); the
+// 1.5 KB inline wrapper of 980dfa3 exceeded it and Setup refused the answer
+// file ("Windows could not complete the installation"). So it only finds
+// the wrapper script on the media (winfirstlogon.ps1) and runs it. Written
+// XML-escaped.
 const firstLogonCommand = `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Normal -Command "` +
-	`function Com($m) { Write-Host $m; $m = $m -replace '[&amp;|&lt;&gt;^%]', ' '; try { cmd.exe /c ('echo OSVM: ' + $m + '&gt;\\.\COM1') | Out-Null } catch { } }; ` +
-	`Com 'firstlogon command started'; $found = $false; ` +
-	`foreach ($d in Get-PSDrive -PSProvider FileSystem) { Com ('drive ' + $d.Root); $p = Join-Path $d.Root '` + provisionName + `'; ` +
-	`if (Test-Path $p) { $found = $true; Com ('running ' + $p); ` +
-	`try { Copy-Item $p C:\` + provisionName + ` -Force; $o = (&amp; powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\` + provisionName + ` 2&gt;&amp;1 | Out-String); $rc = $LASTEXITCODE; ` +
-	`Com ('provisioning script exit code ' + $rc); foreach ($l in (($o -split [char]10) | Select-Object -Last 12)) { Com ('script: ' + $l.Trim()) }; ` +
-	`if (Test-Path C:\osvm-provision.log) { foreach ($l in (Get-Content C:\osvm-provision.log -Tail 6)) { Com ('log: ' + $l) } } else { Com 'no C:\osvm-provision.log: the script never reached its first line' } } ` +
-	`catch { Com ('FAILED: provisioning script threw: ' + $_) }; break } }; ` +
-	`if (-not $found) { Com ('FAILED: ` + provisionName + ` is on no drive') } else { Com 'provisioning script returned' }"`
+	`foreach ($d in Get-PSDrive -PSProvider FileSystem) { $p = Join-Path $d.Root '` + firstLogonName + `'; if (Test-Path $p) { &amp; $p; break } }"`
 
 // firstLogonMarker is the first FirstLogonCommands entry: one cmd.exe line on
 // COM1, no PowerShell involved.

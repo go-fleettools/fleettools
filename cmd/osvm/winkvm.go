@@ -278,7 +278,7 @@ func writeAnswerISO(path, edition string, w io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(w, "building answer ISO %s\n", path)
-	files := map[string][]byte{"autounattend.xml": []byte(unattendXML(edition, pw)), provisionName: []byte(provisionScript)}
+	files := map[string][]byte{"autounattend.xml": []byte(unattendXML(edition, pw)), provisionName: []byte(provisionScript), firstLogonName: []byte(firstLogonScript)}
 	if err := buildAnswerISO(path, files); err != nil {
 		os.Remove(path)
 		return err

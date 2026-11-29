@@ -28,7 +28,7 @@ func TestUnattendXMLContent(t *testing.T) {
 			t.Errorf("missing LabConfig bypass %s", k)
 		}
 	}
-	for _, want := range []string{genericProKeyValue, "<Value>Windows 11 Pro</Value>", provisionName, "<Value>s3cret</Value>"} {
+	for _, want := range []string{genericProKeyValue, "<Value>Windows 11 Pro</Value>", firstLogonName, "<Value>s3cret</Value>"} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("answer file lacks %q", want)
 		}
@@ -149,7 +149,7 @@ func TestValidate(t *testing.T) {
 // from one whose command never ran.
 func TestUnattendXMLReportsOnCOM1(t *testing.T) {
 	doc := unattendXML("Windows 11 Pro", "pw")
-	for _, want := range []string{"-WindowStyle Normal", `\\.\COM1`, "firstlogon command started", "OSVM: specialize pass", "<Description>", "is on no drive"} {
+	for _, want := range []string{"-WindowStyle Normal", `\\.\COM1`, "OSVM: specialize pass", "<Description>", firstLogonName} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("answer file lacks %q", want)
 		}
@@ -183,5 +183,50 @@ func TestUnattendXMLMarkers(t *testing.T) {
 	}
 	if strings.Contains(doc, "pass>\\") {
 		t.Error("an unescaped > in the answer file")
+	}
+}
+
+// maxCommandLine is Microsoft's documented limit for a FirstLogonCommands or
+// RunSynchronous command: "a string with a maximum length of 1024 characters"
+// (microsoft-windows-shell-setup-firstlogoncommands-synchronouscommand-
+// commandline). 980dfa3 shipped a ~1.5 KB line and Setup refused the answer
+// file.
+const maxCommandLine = 1024
+
+func TestEveryCommandLineFitsTheDocumentedLimit(t *testing.T) {
+	doc := unattendXML("Windows 11 Pro", "pw")
+	dec := xml.NewDecoder(strings.NewReader(doc))
+	n := 0
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok || (se.Name.Local != "CommandLine" && se.Name.Local != "Path") {
+			continue
+		}
+		var s string
+		if err := dec.DecodeElement(&s, &se); err != nil {
+			t.Fatal(err)
+		}
+		n++
+		if len(s) > maxCommandLine {
+			t.Errorf("%s of %d characters exceeds %d: %.80s...", se.Name.Local, len(s), maxCommandLine, s)
+		}
+	}
+	if n < 4 {
+		t.Fatalf("only %d command lines found: the test reads nothing", n)
+	}
+}
+
+func TestFirstLogonWrapperIsOnTheMedia(t *testing.T) {
+	for _, want := range []string{"osvm-provision.ps1", "provisioning script exit code", `\\.\COM1`, "Select-Object -Last 12"} {
+		if !strings.Contains(firstLogonScript, want) {
+			t.Errorf("first-logon wrapper lacks %q", want)
+		}
 	}
 }
