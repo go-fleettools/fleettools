@@ -500,7 +500,9 @@ func denyLogPath() string {
 
 // recordDeny appends a record to the log; it never fails the caller.
 func recordDeny(session, transcript string, fs []finding) {
-	_ = appendLine(denyLogPath(), denyLine(session, transcript, fs))
+	if path := denyLogPath(); path != "" {
+		_ = appendLine(path, denyLine(session, transcript, fs))
+	}
 }
 
 func denyLine(session, transcript string, fs []finding) []byte {
