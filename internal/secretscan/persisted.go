@@ -30,11 +30,53 @@ var marshalPkgs = map[string]bool{
 	"msgpack": true, "cbor": true, "xml": true, "hcl": true,
 }
 
-// storeSinks are calls that hand bytes to a store. Set, Store and Write are
-// absent on purpose: `w.Header().Set` and `sync.Map.Store` are not storage.
+// storeSinks are calls that hand bytes to a store whatever the file imports.
+// Set, Store and Write are absent on purpose: `w.Header().Set` and
+// `sync.Map.Store` are not storage.
 var storeSinks = map[string]bool{
-	"WriteFile": true, "Save": true, "Put": true, "Persist": true,
-	"Insert": true, "InsertOne": true, "PutObject": true,
+	"WriteFile": true, "Persist": true, "InsertOne": true, "PutObject": true,
+}
+
+// ambiguousSinks are names a router (`m.Put("/x", h)`), a sync.Pool or a cache
+// also carry. They count only when the file proves a store is in play: it
+// imports a storage package, or it declares the method itself (a Storage
+// interface of its own, the weft shape).
+var ambiguousSinks = map[string]bool{"Save": true, "Put": true, "Insert": true}
+
+// storagePkgs are the import paths (prefixes) of a persistence layer.
+var storagePkgs = []string{
+	"database/sql", "go.etcd.io/etcd", "go.etcd.io/bbolt", "github.com/etcd-io/bbolt",
+	"github.com/boltdb/bolt", "github.com/dgraph-io/badger", "github.com/redis/go-redis",
+	"github.com/go-redis/redis", "github.com/gomodule/redigo", "github.com/jmoiron/sqlx",
+	"gorm.io/gorm", "go.mongodb.org/mongo-driver", "github.com/aws/aws-sdk-go",
+	"github.com/jackc/pgx", "github.com/hashicorp/consul/api", "k8s.io/client-go",
+	"github.com/syndtr/goleveldb", "github.com/cockroachdb/pebble", "github.com/nats-io/nats.go",
+	"github.com/rqlite/", "modernc.org/sqlite", "github.com/mattn/go-sqlite3",
+}
+
+func importsStorage(f *ast.File) bool {
+	for _, im := range f.Imports {
+		p, _ := strconv.Unquote(im.Path.Value)
+		for _, s := range storagePkgs {
+			if strings.HasPrefix(p, s) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// routeCall: `m.Put("/x", h)` registers a route, it stores nothing.
+func routeCall(c *ast.CallExpr) bool {
+	if len(c.Args) == 0 {
+		return false
+	}
+	lit, ok := c.Args[0].(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return false
+	}
+	s, _ := strconv.Unquote(lit.Value)
+	return strings.HasPrefix(s, "/")
 }
 
 // sealedWords: a name that says the value is not the plain secret.
@@ -59,6 +101,23 @@ const MinWaiverReason = 12
 // persistedEvidence: the file marshals something AND hands bytes to a store.
 func persistedEvidence(f *ast.File) bool {
 	marshals, stores := false, false
+	storage := importsStorage(f)
+	declared := map[string]bool{} // methods the file declares: its own store abstraction
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.InterfaceType:
+			for _, m := range x.Methods.List {
+				for _, nm := range m.Names {
+					declared[nm.Name] = true
+				}
+			}
+		case *ast.FuncDecl:
+			if x.Recv != nil {
+				declared[x.Name.Name] = true
+			}
+		}
+		return true
+	})
 	ast.Inspect(f, func(n ast.Node) bool {
 		c, ok := n.(*ast.CallExpr)
 		if !ok {
@@ -72,7 +131,8 @@ func persistedEvidence(f *ast.File) bool {
 			(strings.HasPrefix(sel.Sel.Name, "Marshal") || sel.Sel.Name == "NewEncoder") {
 			marshals = true
 		}
-		if storeSinks[sel.Sel.Name] {
+		if storeSinks[sel.Sel.Name] ||
+			(ambiguousSinks[sel.Sel.Name] && (storage || declared[sel.Sel.Name]) && !routeCall(c)) {
 			stores = true
 		}
 		return true
@@ -125,9 +185,14 @@ func sealedName(name string) bool {
 }
 
 // persistedName returns the name a persisted secret goes by, or "": the tag
-// name when it denotes a secret, else the Go name.
-func persistedName(fld *ast.Field, tagName string) string {
-	for _, cand := range []string{tagName, fld.Names[0].Name} {
+// name when it denotes a secret, else the Go name. A tag name that says the
+// value is hashed or encrypted wins over a secret-looking Go name. A shared
+// tag of a multi-name field names no single name, so only the Go name counts.
+func persistedName(goName, tagName string, sealedTag bool) string {
+	if sealedTag {
+		return ""
+	}
+	for _, cand := range []string{tagName, goName} {
 		if cand != "" && Classify(cand) == Plaintext && !sealedName(cand) {
 			return cand
 		}
@@ -135,58 +200,88 @@ func persistedName(fld *ast.Field, tagName string) string {
 	return ""
 }
 
-// persistedFields finds the stored plaintext secret fields of one file. waived
-// lists the lines of fields a reasoned waiver clears.
-func persistedFields(fset *token.FileSet, f *ast.File, rel string) (found []Finding, waived map[int]bool) {
-	waived = map[int]bool{}
+// Waiver is a reasoned in-source `secretscan:waive` that cleared one field. It
+// is printed by the repo gate, never silent.
+type Waiver struct {
+	File   string `json:"file"`
+	Line   int    `json:"line"`
+	Field  string `json:"field"`
+	Reason string `json:"reason"`
+}
+
+// persistedFields finds the stored plaintext secret fields of one file. waivers
+// lists the fields a reasoned waiver cleared, one name each.
+func persistedFields(fset *token.FileSet, f *ast.File, rel string) (found []Finding, waivers []Waiver) {
 	evidence := persistedEvidence(f)
 	visit := func(st *ast.StructType, typeName string) {
+		wire := false
 		for _, w := range wireSuffixes {
 			if strings.HasSuffix(typeName, w) && typeName != "" {
-				return
+				wire = true
 			}
 		}
 		for _, fld := range st.Fields.List {
-			// a reasoned waiver clears every finding on its field, a config
-			// input as much as a stored value.
-			if waiverReason(fld) != "" {
-				waived[fset.Position(fld.Pos()).Line] = true
-				continue
+			line := fset.Position(fld.Pos()).Line
+			stored, tagName, sealedTag := false, "", false
+			if fld.Tag != nil && plainBytes(fld.Type) {
+				raw, _ := strconv.Unquote(fld.Tag.Value)
+				tag := reflect.StructTag(raw)
+				for _, k := range append(append([]string{}, storageTags...), serialTags...) {
+					v, ok := tag.Lookup(k)
+					if !ok {
+						continue
+					}
+					n, _, _ := strings.Cut(v, ",")
+					if n == "-" {
+						continue // excluded from this encoder
+					}
+					// gorm, sql and xorm tags are a DSL (`index:idx_x;type:...`), not a name.
+					if !contains(dslTags, k) && k != "protobuf" {
+						if tagName == "" {
+							tagName = n
+						}
+						sealedTag = sealedTag || sealedName(n)
+					}
+					// an anonymous struct is a decode target or a one-off message,
+					// and a wire type is a message: only a storage tag makes
+					// either a record.
+					if contains(storageTags, k) || (evidence && typeName != "" && !wire) {
+						stored = true
+					}
+				}
 			}
-			if fld.Tag == nil || len(fld.Names) == 0 || !plainBytes(fld.Type) {
-				continue
-			}
-			raw, _ := strconv.Unquote(fld.Tag.Value)
-			tag := reflect.StructTag(raw)
-			stored, tagName := false, ""
-			for _, k := range append(append([]string{}, storageTags...), serialTags...) {
-				v, ok := tag.Lookup(k)
-				if !ok {
-					continue
+			// a reasoned waiver clears exactly one name of its field: the first
+			// that is secret-named. It clears the field's config input too.
+			reason := waiverReason(fld)
+			waivedName := ""
+			if reason != "" {
+				for _, id := range fld.Names {
+					if plainBytes(fld.Type) && persistedName(id.Name, tagFor(tagName, len(fld.Names)), sealedTag) != "" {
+						waivedName = id.Name
+						break
+					}
 				}
-				n, _, _ := strings.Cut(v, ",")
-				if n == "-" {
-					continue // excluded from this encoder
+				field := waivedName
+				if field == "" {
+					field = fieldName(fld)
 				}
-				// gorm, sql and xorm tags are a DSL (`index:idx_x;type:...`), not a name.
-				if tagName == "" && !contains(dslTags, k) && k != "protobuf" {
-					tagName = n
-				}
-				// an anonymous struct is a decode target or a one-off message,
-				// not a record: only a storage tag makes it one.
-				if contains(storageTags, k) || (evidence && typeName != "") {
-					stored = true
+				if field != "" {
+					waivers = append(waivers, Waiver{File: rel, Line: line, Field: field, Reason: reason})
 				}
 			}
 			if !stored {
 				continue
 			}
-			name := persistedName(fld, tagName)
-			if name == "" {
-				continue
+			for _, id := range fld.Names {
+				if id.Name == waivedName {
+					continue
+				}
+				name := persistedName(id.Name, tagFor(tagName, len(fld.Names)), sealedTag)
+				if name == "" {
+					continue
+				}
+				found = append(found, newFinding("persisted", "persisted-field", Plaintext, name, rel, line))
 			}
-			line := fset.Position(fld.Pos()).Line
-			found = append(found, newFinding("persisted", "persisted-field", Plaintext, name, rel, line))
 		}
 	}
 	seen := map[*ast.StructType]bool{}
@@ -204,7 +299,15 @@ func persistedFields(fset *token.FileSet, f *ast.File, rel string) (found []Find
 		}
 		return true
 	})
-	return found, waived
+	return found, waivers
+}
+
+// tagFor: a tag shared by several names says nothing about any one of them.
+func tagFor(tagName string, names int) string {
+	if names > 1 {
+		return ""
+	}
+	return tagName
 }
 
 func contains(list []string, s string) bool {

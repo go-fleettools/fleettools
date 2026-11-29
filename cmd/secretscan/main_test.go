@@ -225,3 +225,19 @@ func TestDefaultRootIsTheFleetsClonesDirectory(t *testing.T) {
 		t.Errorf("defaultRoot() without HOME = %q", got)
 	}
 }
+
+func TestRepoPrintsAndCountsAnInSourceWaiver(t *testing.T) {
+	withFakes(t)
+	src := "package c\ntype C struct {\n\t// secretscan:waive read from the operator's file only\n\tPassword string `toml:\"password\"`\n}\n"
+	root := repoOf(t, map[string]string{"cmd/d/main.go": serverMain, "c/c.go": src})
+	code, out, _ := drive("repo", root)
+	want := "WAIVED 2026-11-22T15:00:00Z c/c.go:4: field `Password` in source: read from the operator's file only"
+	if code != 0 || !strings.Contains(out, want) || !strings.Contains(out, "1 in-source waiver(s)") {
+		t.Fatalf("%d %q", code, out)
+	}
+	// no waiver, no line about one.
+	root = repoOf(t, map[string]string{"cmd/d/main.go": serverMain, "c/c.go": referenceCfg})
+	if _, out, _ = drive("repo", root); strings.Contains(out, "WAIVED") || strings.Contains(out, "in-source") {
+		t.Errorf("%q", out)
+	}
+}

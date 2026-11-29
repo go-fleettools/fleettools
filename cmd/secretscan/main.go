@@ -169,6 +169,13 @@ func repoCmd() *cobra.Command {
 		for _, f := range hits {
 			fmt.Fprintf(out, "%s:%d: plaintext secret input `%s` (%s)\n", f.File, f.Line, f.Name, f.Source)
 		}
+		// an in-source waiver is stamped and printed like --waive: never silent.
+		for _, w := range repo.Waivers {
+			fmt.Fprintf(out, "WAIVED %s %s:%d: field `%s` in source: %s\n", now().Format(time.RFC3339), w.File, w.Line, w.Field, w.Reason)
+		}
+		if len(repo.Waivers) > 0 {
+			fmt.Fprintf(out, "%d in-source waiver(s)\n", len(repo.Waivers))
+		}
 		switch {
 		case len(hits) == 0:
 			fmt.Fprintf(out, "ok: no plaintext secret input in %s (%d files read)\n", args[0], repo.FilesRead)

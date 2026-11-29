@@ -28,6 +28,7 @@ type Repo struct {
 	Unread           []Unread  `json:"unread,omitempty"`
 	UsesSecretsource bool      `json:"uses_secretsource"`
 	Findings         []Finding `json:"findings,omitempty"` // empty unless Daemon
+	Waivers          []Waiver  `json:"waivers,omitempty"`  // in-source waivers, printed by the gate
 }
 
 var skipDirs = map[string]bool{
@@ -147,6 +148,7 @@ func ScanRepo(root string, all bool) (Repo, error) {
 				r.UsesSecretsource = r.UsesSecretsource || strings.HasPrefix(im, SecretsourcePath)
 			}
 			found = append(found, gs.Findings...)
+			r.Waivers = append(r.Waivers, gs.Waivers...)
 		case kindMod:
 			for _, l := range strings.Split(string(src), "\n") {
 				if strings.Contains(l, SecretsourcePath) && !strings.HasPrefix(strings.TrimSpace(l), "module ") {

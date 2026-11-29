@@ -37,6 +37,7 @@ func newFinding(kind, source string, class Class, name, file string, line int) F
 // GoScan is what one Go source file says.
 type GoScan struct {
 	Findings     []Finding
+	Waivers      []Waiver // in-source `secretscan:waive` fields, one name each
 	Imports      []string
 	HasMain      bool // declares func main
 	Serves       bool // listens, serves, or waits for a signal: a daemon marker
@@ -204,7 +205,12 @@ func ScanGo(rel string, src []byte) (GoScan, error) {
 	}
 	// a stored secret field is reported once, as persisted, and a field with a
 	// reasoned waiver is not reported at all.
-	persisted, waived := persistedFields(fset, f, rel)
+	persisted, waivers := persistedFields(fset, f, rel)
+	gs.Waivers = waivers
+	waived := map[int]bool{}
+	for _, w := range waivers {
+		waived[w.Line] = true
+	}
 	onLine := map[int]bool{}
 	for _, p := range persisted {
 		onLine[p.Line] = true
