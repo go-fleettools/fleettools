@@ -44,6 +44,7 @@ const (
 	timeout     = 60 * time.Second
 	resCore     = "core"
 	resGraphQL  = "graphql"
+	resSearch   = "search"
 )
 
 // ErrReserve is what an error is when a budget has run down to its reserve.
@@ -104,30 +105,35 @@ type Client struct {
 	HTTP     *http.Client
 	Reserve  int           // stop when a resource has this many calls left or fewer
 	WriteGap time.Duration // minimum time between two writes
-	Backoff  time.Duration // minimum wait after a secondary limit
-	Retries  int           // retries after a secondary limit
-	Sleep    func(time.Duration)
-	Now      func() time.Time
+	// SearchGap is the minimum time between two searches: the Search API allows
+	// 30 a minute.
+	SearchGap time.Duration
+	Backoff   time.Duration // minimum wait after a secondary limit
+	Retries   int           // retries after a secondary limit
+	Sleep     func(time.Duration)
+	Now       func() time.Time
 
-	mu        sync.Mutex
-	remaining map[string]int
-	primed    bool
-	lastWrite time.Time
+	mu         sync.Mutex
+	remaining  map[string]int
+	primed     bool
+	lastWrite  time.Time
+	lastSearch time.Time
 }
 
 // New returns a client with the fleet's defaults: a reserve of reserve calls,
 // writes at least a second apart, a minute's back-off, two retries.
 func New(token string, reserve int) *Client {
 	return &Client{
-		Base:     APIBase,
-		Token:    token,
-		HTTP:     &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		Reserve:  reserve,
-		WriteGap: time.Second,
-		Backoff:  time.Minute,
-		Retries:  2,
-		Sleep:    time.Sleep,
-		Now:      time.Now,
+		Base:      APIBase,
+		Token:     token,
+		HTTP:      &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		Reserve:   reserve,
+		WriteGap:  time.Second,
+		SearchGap: 2 * time.Second,
+		Backoff:   time.Minute,
+		Retries:   2,
+		Sleep:     time.Sleep,
+		Now:       time.Now,
 	}
 }
 
@@ -154,11 +160,37 @@ func (c *Client) buildURL(p string) (string, error) {
 }
 
 func resourceOf(path string) string {
-	if strings.TrimPrefix(path, "/") == "graphql" {
+	p := strings.TrimPrefix(path, "/")
+	if p == "graphql" {
 		return resGraphQL
+	}
+	// The Search API has its own budget, 30 calls a minute, and no hourly one:
+	// filing it under core made a search 403 look like the primary limit.
+	if strings.HasPrefix(p, "search/") {
+		return resSearch
 	}
 	return resCore
 }
+
+// searchWait is how long to hold for the search budget: until its reset, never
+// less than the gap between two searches and never more than a minute and a
+// bit (the budget refills every minute), whatever the header says.
+func (c *Client) searchWait(h http.Header) time.Duration {
+	wait := maxSearchWait
+	if v, err := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+		wait = time.Unix(v, 0).Sub(c.Now())
+	}
+	if wait < c.SearchGap {
+		wait = c.SearchGap
+	}
+	if wait > maxSearchWait {
+		wait = maxSearchWait
+	}
+	return wait
+}
+
+// maxSearchWait bounds a wait for the search budget.
+const maxSearchWait = 65 * time.Second
 
 func (c *Client) left(resource string) (int, bool) {
 	c.mu.Lock()
@@ -240,16 +272,26 @@ func (c *Client) Do(method, path string, payload any) (*Response, error) {
 	res := resourceOf(path)
 	write := method != http.MethodGet && res == resCore
 	for attempt := 0; ; attempt++ {
-		if n, ok := c.left(res); ok && n <= c.Reserve {
+		// The reserve is an hourly figure; the search budget is per minute and
+		// is waited out below, so it has no reserve.
+		if n, ok := c.left(res); ok && n <= c.Reserve && res != resSearch {
 			return nil, &ReserveError{Resource: res, Left: n, Reserve: c.Reserve}
 		}
 		if write {
 			c.pace()
 		}
+		if res == resSearch {
+			c.paceSearch()
+		}
 		resp, err := c.once(method, path, payload)
 		if write {
 			c.mu.Lock()
 			c.lastWrite = c.Now()
+			c.mu.Unlock()
+		}
+		if res == resSearch {
+			c.mu.Lock()
+			c.lastSearch = c.Now()
 			c.mu.Unlock()
 		}
 		if err != nil {
@@ -262,6 +304,9 @@ func (c *Client) Do(method, path string, payload any) (*Response, error) {
 			return nil, &AccessError{Status: resp.Status, Message: message(resp.Body)}
 		case rl == nil:
 			return resp, nil
+		case res == resSearch && !secondary && attempt < c.Retries:
+			c.Sleep(c.searchWait(resp.Header))
+			continue
 		case !secondary || attempt >= c.Retries:
 			return nil, rl
 		}
@@ -270,6 +315,17 @@ func (c *Client) Do(method, path string, payload any) (*Response, error) {
 			wait = time.Duration(ra) * time.Second
 		}
 		c.Sleep(wait)
+	}
+}
+
+// paceSearch waits until SearchGap has passed since the last search.
+func (c *Client) paceSearch() {
+	c.mu.Lock()
+	last := c.lastSearch
+	c.mu.Unlock()
+	// Before the first search last is the zero time: Sub saturates, d is negative.
+	if d := c.SearchGap - c.Now().Sub(last); d > 0 {
+		c.Sleep(d)
 	}
 }
 
