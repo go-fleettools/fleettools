@@ -532,7 +532,19 @@ func TestR9MovedWhollyErrors(t *testing.T) {
 // that is an error, not "not moved".
 func TestR9MovedWhollyErrorIsNotSwallowedByTheCaller(t *testing.T) {
 	repo := r9moved(t)
-	failGit(t, realExit(t), "ls-tree", "a/")
+	// only the FIRST listing of a/ fails (the one movedWholly makes): the later
+	// scan of the package reads fine, so the error must come from movedWholly
+	real := gitIn
+	exit := realExit(t)
+	first := true
+	gitIn = func(dir string, args ...string) (string, error) {
+		if first && len(args) > 0 && args[0] == "ls-tree" && args[len(args)-1] == "a/" {
+			first = false
+			return "", exit
+		}
+		return real(dir, args...)
+	}
+	t.Cleanup(func() { gitIn = real })
 	ren := map[string]string{"c/a.go": "a/a.go", "c/x.go": "a/x.go"} // new path -> old path
 	if _, err := baseFindings(repo, "HEAD~1", "HEAD", "c", ren); err == nil {
 		t.Error("baseFindings swallows the failed listing of the old directory")
