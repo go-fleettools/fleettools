@@ -84,3 +84,28 @@ func TestZeroNamesTheLongHelpAndUsagesItCouldNotRead(t *testing.T) {
 		}
 	}
 }
+
+func TestAPackageWithNoHitPrintsNoHeaderAndANonLiteralFlagNameIsNotAFlag(t *testing.T) {
+	dir := flagTree(t)
+	write(t, dir, "cmd/named/main.go", `package main
+
+import "github.com/spf13/cobra"
+
+func New() *cobra.Command {
+	c := &cobra.Command{Use: "named", Short: "x"}
+	n := "dyn"
+	c.Flags().Int(n, 1, "mentions zzzquux")
+	return c
+}
+`)
+	_, out, _ := drive(t, "--match", "zzzquux", dir)
+	if strings.Contains(out, "== ") {
+		t.Fatalf("a package with no hit printed a header:\n%s", out)
+	}
+	if strings.Contains(out, "flag named") || strings.Contains(out, "--dyn") {
+		t.Fatalf("a flag with a non-literal name was reported:\n%s", out)
+	}
+	if strings.Contains(out, "not searched: "+dir+"/cmd/named") {
+		t.Fatalf("a non-literal flag name was counted as an unreadable usage:\n%s", out)
+	}
+}
