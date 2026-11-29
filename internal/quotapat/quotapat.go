@@ -23,7 +23,7 @@ func word(alts string) *regexp.Regexp {
 
 // usageNoun spells a usage limit: a qualified limit, a quota, credits, an
 // unavailability. A bare "limit" is not one.
-const usageNoun = `(?:weekly|hebdo\w*|5-hour|five-hour|session|usage|rate)[- ]+(?:limit\w*|quota\w*|limite\w*)|(?:limit\w*|limite\w*)\s+(?:(?:of|des?)\s+)?(?:5|five|cinq)[- ]?(?:hours?|heures?|h)|quota\w*|credits?|crédits?|unavailable|indisponible\w*|plafon\w*`
+const usageNoun = `(?:weekly|hebdo\w*|5-hour|five-hour|session|usage|rate)[- ]+(?:limit\w*|quota\w*|limite\w*)|(?:limit\w*|limite\w*)\s+(?:(?:of|des?)\s+)?(?:5|five|cinq)[- ]?(?:hours?|heures?|h)|quotas?|credits?|crédits?|unavailable|indisponible\w*|plafon\w*`
 
 var (
 	// strong: only a Claude usage limit is spelled like this.
@@ -37,9 +37,8 @@ var (
 		word(`out\s+of\s+(?:claude\s+)?(?:credits?|usage|quota)\w*`),
 		word(`claude\s+(?:usage|credits?|quota)\s+(?:is\s+|are\s+|est\s+)?(?:exhausted|used\s+up|depleted|épuisé\w*)`),
 	}
-	// strongModel: a model's name beside a limit word. "Opus: its context limit
-	// is larger" and "the Haiku checker hit GitHub's rate limit" name a model and
-	// a limit and are about something else, so these skip `other`.
+	// strongModel: a model's name beside a limit word. These never go through
+	// `other`: a clause that names a model is a claim whatever else it names.
 	// The limit must be a USAGE one: "the 350-word limit" or "Haiku's output
 	// limit is 8k" name a model and a limit and are about something else.
 	strongModel = []*regexp.Regexp{
@@ -103,23 +102,22 @@ func Claims(text string) []Claim {
 	var out []Claim
 	for _, s := range textprose.Sentences(textprose.Prose(unquoteAsserted(stripRefs(text)))) {
 		for _, c := range clauses(s) {
-			// A question or a condition drops the CLAUSE that carries it, and
-			// only that one: "Opus is at its weekly limit, should I switch?"
-			// asserts the limit and asks the rest.
-			if conditional.MatchString(c) || isQuestion(c) {
+			// Conditions and questions are NOT parsed (it never converges:
+			// "unless the reset came early", "What happened is that ...").
+			// A clause that names a Claude model is never cancelled by a
+			// subject filter either: "Sonnet hit its weekly limit during the
+			// GitHub merge" is a claim.
+			if p := match(strongModel, c); p != "" {
+				out = append(out, Claim{c, p})
 				continue
 			}
-			// Another subject's limit goes first: "Renovate's weekly limit of
-			// 10 PRs" and "the GitHub Actions weekly quota" match a strong
-			// pattern and are not Claude's.
+			// Another subject's limit goes first, for the patterns that name
+			// no model: "Renovate's weekly limit of 10 PRs" and "the GitHub
+			// Actions weekly quota" are not Claude's.
 			if other.MatchString(c) || numericCap.MatchString(c) {
 				continue
 			}
 			if p := match(strong, c); p != "" {
-				out = append(out, Claim{c, p})
-				continue
-			}
-			if p := match(strongModel, c); p != "" {
 				out = append(out, Claim{c, p})
 				continue
 			}
@@ -138,8 +136,6 @@ var (
 	// A clause ends at a comma, a dash, a semicolon, a colon, a bracket or a
 	// coordinating word, so that an excuse word governs only its own clause.
 	clauseSplit  = regexp.MustCompile(`(?i)\s*(?:[,;:()]|\s[—–-]\s|\s(?:and|but|so|then|while|whereas|et|mais|donc|puis)\s)\s*`)
-	conditional  = word(`si|if|whether|unless|supposons|suppose|assuming`)
-	questionLead = regexp.MustCompile(`(?i)^(?:is|are|was|were|does|do|did|has|have|had|can|could|should|would|will|shall|may|what|which|who|why|how|est-ce|quel\w*|pourquoi|comment|combien|doit|dois|dois-je|faut-il)\b`)
 	// assertedQuote: a quotation that is the PREDICATE of the sentence, as in
 	// `Opus is "at its weekly limit"`. Scare quotes assert; a quotation after a
 	// colon or a verb of saying (the usual way to quote a message) does not.
@@ -162,10 +158,6 @@ func clauses(s string) []string {
 		}
 	}
 	return out
-}
-
-func isQuestion(c string) bool {
-	return strings.HasSuffix(c, "?") || questionLead.MatchString(c)
 }
 
 func match(res []*regexp.Regexp, s string) string {

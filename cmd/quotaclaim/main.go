@@ -71,8 +71,9 @@ Wire it in the Stop hooks of ~/.claude/settings.json:
 
 A refusal says: probe first (SendMessage the stopped agent, or launch the work:
 a fresh 429 is the test), then restate. A GitHub API rate limit is not a Claude
-limit; a quotation, a code block or a sentence about the gates themselves is not
-a claim. It allows whenever it cannot read or cannot count, refuses at most
+limit. Text inside quotation marks, « », inline code spans and fenced blocks is
+NOT read, so a claim written there passes. Negations, hedges, conditions and
+questions are not parsed either: a false refusal costs one aiquota status. It allows whenever it cannot read or cannot count, refuses at most
 --max-blocks times a turn, and is always status 0 under --hook.
 Exit status otherwise: 0 clean, 1 a finding, 2 the question could not be put.`
 

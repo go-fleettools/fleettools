@@ -10,13 +10,13 @@ func TestClaims(t *testing.T) {
 		"The agent stopped on the usage limit.",
 		"The agent got a 429 error from the Claude API, the session resets at 18:00.",
 		"Sonnet is unavailable until tomorrow.",
+		"Si la limite hebdomadaire est atteinte, on attend.",
+		"Is the weekly limit reached?",
 	}
 	no := []string{
 		"gh: API rate limit exceeded, the quota resets at 21:06.",
 		"The GitHub secondary rate limit resets in 60 s.",
 		"PR #429 is merged.",
-		"Si la limite hebdomadaire est atteinte, on attend.",
-		"Is the weekly limit reached?",
 		"The gate matches «la limite hebdomadaire de Sonnet».",
 		"```\nthe weekly limit of Sonnet\n```",
 		"Il refusera un message qui cite la limite des 5 heures.",

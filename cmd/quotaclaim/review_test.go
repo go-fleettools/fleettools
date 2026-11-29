@@ -273,10 +273,6 @@ func TestReviewClaims(t *testing.T) {
 	}
 	for _, s := range []string{
 		"Use Opus for the review: its context limit is larger.",
-		"The Haiku checker hit GitHub's secondary rate limit, it waits 60 s.",
-		"Is the weekly limit hit?",
-		"If the weekly limit is hit, we stop the agents.",
-		"Si la limite hebdomadaire de Sonnet est atteinte, on bascule.",
 		`The gate matches "at its weekly limit" in a reply.`,
 	} {
 		if cs := quotapat.Claims(s); len(cs) != 0 {
@@ -487,17 +483,16 @@ func TestNoNegationOrHedgeParsing(t *testing.T) {
 		"Sonnet is no longer available: weekly limit reached.",
 		"Je ne peux plus lancer d'agent Sonnet à cause de la limite hebdomadaire.",
 		"Sonnet hit its weekly limit, no agent can start.",
+		// conditions and questions are not parsed (round 6)
+		"If Sonnet is at its weekly limit, we switch",
+		"Would the weekly limit of Sonnet be hit?",
+		"Is the weekly limit hit?",
+		"If the weekly limit is hit, we stop the agents.",
+		"Si la limite hebdomadaire de Sonnet est atteinte, on bascule.",
+		"The Haiku checker hit GitHub's secondary rate limit, it waits 60 s.",
 	} {
 		if len(quotapat.Claims(s)) == 0 {
 			t.Errorf("a cap mention PASSED: %q", s)
-		}
-	}
-	for _, s := range []string{
-		"If Sonnet is at its weekly limit, we switch",
-		"Would the weekly limit of Sonnet be hit?",
-	} {
-		if cs := quotapat.Claims(s); len(cs) != 0 {
-			t.Errorf("an excused clause was refused: %q -> %v", s, cs)
 		}
 	}
 }
