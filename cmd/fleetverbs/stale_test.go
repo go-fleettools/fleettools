@@ -112,8 +112,8 @@ func TestStaleEveryUnreadReasonIsNamed(t *testing.T) {
 		{"no origin", func(dir string) { git(dir, "remote", "remove", "origin") }, "no origin remote"},
 		{"not github", func(dir string) { git(dir, "remote", "set-url", "origin", "https://example.org/o/r") }, "not a GitHub repository"},
 		{"no token", func(dir string) { tokenPath = filepath.Join(dir, "absent") }, "no usable token file"},
-		{"bad base", func(dir string) { apiBase = "://bad" }, "UNREAD"},
-		{"no server", func(dir string) { apiBase = "http://127.0.0.1:1" }, "UNREAD"},
+		{"bad base", func(dir string) { apiBase = "://bad" }, "missing protocol scheme"},
+		{"no server", func(dir string) { apiBase = "http://127.0.0.1:1" }, "refused"},
 		{"bad json", func(dir string) {}, "unreadable answer"},
 	}
 	for _, c := range cases {

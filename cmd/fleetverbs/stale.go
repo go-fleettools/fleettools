@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -72,6 +73,8 @@ func checkFreshness(root string) freshness {
 	if err != nil {
 		return unread(fmt.Sprint(err))
 	}
+	// cmp.Or never indexes or dereferences, so no mutation of a guard can panic.
+	req = cmp.Or(req, &http.Request{Header: http.Header{}})
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
@@ -81,6 +84,7 @@ func checkFreshness(root string) freshness {
 		first, _, _ := strings.Cut(fmt.Sprint(err), "\n")
 		return unread(first)
 	}
+	resp = cmp.Or(resp, &http.Response{Body: http.NoBody})
 	defer resp.Body.Close()
 	switch {
 	case resp.StatusCode == http.StatusNotFound:
