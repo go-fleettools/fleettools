@@ -34,13 +34,15 @@ func dynamic(s string) bool { return strings.ContainsAny(s, "$`*?[~") }
 // Duplicates are dropped: a (repo, ref) is judged once per command.
 func pushRefs(args []string) (refs []string, why string) {
 	var pos []string
-	deleting, tags := false, false
+	deleting, tags, noop := false, false, false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case a == "--":
 			pos = append(pos, args[i+1:]...)
 			i = len(args)
+		case a == "--dry-run" || a == "-n" || a == "--help" || a == "-h":
+			noop = true // sends nothing
 		case a == "--all" || a == "--mirror":
 			return nil, "`" + a + "` pushes every branch"
 		case a == "--tags":
@@ -54,7 +56,10 @@ func pushRefs(args []string) (refs []string, why string) {
 			pos = append(pos, a)
 		}
 	}
-	if deleting {
+	if deleting || noop {
+		return nil, ""
+	}
+	if len(pos) > 0 && pos[0] == "." { // a push to this very repository moves a local ref
 		return nil, ""
 	}
 	if len(pos) <= 1 {
@@ -108,7 +113,8 @@ func knownProgram(w string) (name string, ok bool) {
 // mentions reports a command that is not certain but says push next to git: it
 // is NOT JUDGED, and the notice says so.
 func readPush(command, cwd string) (p push, certain, mentions bool) {
-	mentions = strings.Contains(command, "push") && (strings.Contains(command, "git") || strings.Contains(command, "$"))
+	mentions = strings.Contains(command, "push") && (strings.Contains(command, "git") || strings.ContainsAny(command, "$\\'\"")) ||
+		splicedGit(command)
 	words, ok := simpleWords(command)
 	if !ok || cwd == "" {
 		return p, false, mentions
@@ -171,4 +177,55 @@ func simpleWords(command string) ([]string, bool) {
 		}
 	}
 	return words, len(words) > 0
+}
+
+// gitVerbs are the builtin git subcommands the reader knows are not a push: git
+// refuses an alias that shadows a builtin, so any OTHER word in the verb place
+// may be an alias for push (alias.p=push) and is NOT JUDGED.
+var gitVerbs = map[string]bool{
+	"add": true, "am": true, "apply": true, "archive": true, "bisect": true, "blame": true, "branch": true,
+	"bundle": true, "cat-file": true, "checkout": true, "cherry-pick": true, "clean": true, "clone": true,
+	"commit": true, "commit-tree": true, "config": true, "describe": true, "diff": true, "diff-tree": true,
+	"fetch": true, "for-each-ref": true, "format-patch": true, "fsck": true, "gc": true, "grep": true,
+	"hash-object": true, "help": true, "init": true, "log": true, "ls-files": true, "ls-remote": true,
+	"ls-tree": true, "maintenance": true, "merge": true, "merge-base": true, "mv": true, "notes": true,
+	"pull": true, "push": true, "read-tree": true, "rebase": true, "reflog": true, "remote": true,
+	"reset": true, "restore": true, "rev-list": true, "rev-parse": true, "revert": true, "rm": true,
+	"shortlog": true, "show": true, "show-ref": true, "sparse-checkout": true, "stash": true, "status": true,
+	"submodule": true, "switch": true, "symbolic-ref": true, "tag": true, "update-ref": true, "var": true,
+	"version": true, "worktree": true, "write-tree": true,
+}
+
+var unquote = strings.NewReplacer("'", "", "\"", "", "\\", "")
+
+// splicedGit reports a git or gitpush word that the shell may assemble into
+// something else (a quote or a backslash in the program or the verb: g\it,
+// p”ush) and a verb git does not know (an alias for push). Only the program and
+// the verb are looked at: a quote in a commit message says nothing.
+func splicedGit(command string) bool {
+	words := strings.Fields(command)
+	for i, w := range words {
+		w = strings.TrimLeft(w, "(")
+		prog, ok := knownProgram(unquote.Replace(w))
+		if !ok {
+			continue
+		}
+		if strings.ContainsAny(w, "'\"\\") {
+			return true
+		}
+		if prog != "git" {
+			continue
+		}
+		for j := i + 1; j < len(words); j++ {
+			v := words[j]
+			switch {
+			case v == "-C" || v == "-c" || v == "--git-dir" || v == "--work-tree" || v == "--namespace":
+				j++
+			case strings.HasPrefix(v, "-"):
+			default:
+				return strings.ContainsAny(v, "'\"\\") || !gitVerbs[v]
+			}
+		}
+	}
+	return false
 }

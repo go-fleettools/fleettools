@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 const skipEnv = "BUDGETGATE_SKIP"
@@ -21,15 +22,49 @@ type payload struct {
 	} `json:"tool_input"`
 }
 
+// Bounds: a payload or a git answer above them is not read, and what depends on
+// it is NOT JUDGED.
+const (
+	maxPayload = 1 << 20  // the hook payload
+	maxGitOut  = 16 << 20 // one git answer (a blob, a listing)
+)
+
+// hookBudget bounds the whole judgment of one command: the hook has a timeout
+// of its own, and a judgment that overruns it is NOT JUDGED, never a hang.
+var hookBudget = 20 * time.Second
+
+// judgeUntil is the deadline of the command being judged (zero: none).
+var judgeUntil time.Time
+
+// capWriter keeps at most max bytes and fails past them.
+type capWriter struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *capWriter) Write(p []byte) (int, error) {
+	if c.buf.Len()+len(p) > c.max {
+		return 0, fmt.Errorf("output over %d bytes", c.max)
+	}
+	return c.buf.Write(p)
+}
+
 func gitIn(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
 	var e bytes.Buffer
+	out := &capWriter{max: maxGitOut}
 	cmd.Stderr = &e
-	out, err := cmd.Output()
-	if err != nil {
+	cmd.Stdout = out
+	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(e.String()))
 	}
-	return string(out), nil
+	return out.buf.String(), nil
+}
+
+// findingKey names a finding apart from its line, so one that only moved is the
+// same finding.
+func findingKey(f Finding) string {
+	return fmt.Sprintf("%s|%s|%v|%s", f.File, f.Rule, f.Warn, f.Msg)
 }
 
 // judge returns (refusal, notice) for pushing HEAD from dir.
@@ -96,12 +131,35 @@ func judgeRef(dir, ref string, skip bool) (string, string) {
 	}
 	sort.Strings(dirs)
 	var refused, warned, notes []string
-	for _, d := range dirs {
+	for i, d := range dirs {
+		if !judgeUntil.IsZero() && time.Now().After(judgeUntil) {
+			notes = append(notes, fmt.Sprintf("budgetgate: NOT JUDGED %d package(s) from %s on (the %v time budget is spent); allowed", len(dirs)-i, d, hookBudget))
+			break
+		}
 		fs, err := safeScan(top, rev, d, Options{Rules: AllRules()})
 		if err != nil {
 			// Not a verdict: say so, the push is not judged in this package.
 			notes = append(notes, "budgetgate: NOT JUDGED package "+d+" ("+err.Error()+"); allowed")
 			continue
+		}
+		if len(fs) > 0 {
+			// Only what this push brings is judged: a finding already at the
+			// merge-base is old news and must not stop an unrelated push.
+			old := map[string]bool{}
+			if bfs, err := safeScan(top, base, d, Options{Rules: AllRules()}); err == nil {
+				for _, f := range bfs {
+					old[findingKey(f)] = true
+				}
+			}
+			var fresh []Finding
+			for _, f := range fs {
+				if old[findingKey(f)] {
+					notes = append(notes, "budgetgate: already at the merge-base, not judged: "+f.String())
+				} else {
+					fresh = append(fresh, f)
+				}
+			}
+			fs = fresh
 		}
 		for _, f := range fs {
 			if f.Warn {
@@ -140,11 +198,17 @@ func hookMode(out, errOut io.Writer, stdin io.Reader) (code int) {
 			code = 0
 		}
 	}()
-	b, err := io.ReadAll(stdin)
+	b, err := io.ReadAll(io.LimitReader(stdin, maxPayload+1))
 	if err != nil {
 		fmt.Fprintln(errOut, "budgetgate: could not read the hook payload; allowed (a refusal is not a verdict)")
 		return 0
 	}
+	if len(b) > maxPayload {
+		fmt.Fprintf(errOut, "budgetgate: NOT JUDGED: the hook payload is over %d bytes; allowed\n", maxPayload)
+		return 0
+	}
+	judgeUntil = time.Now().Add(hookBudget)
+	defer func() { judgeUntil = time.Time{} }()
 	var p payload
 	if err := json.Unmarshal(b, &p); err != nil {
 		fmt.Fprintf(errOut, "budgetgate: could not decode the hook payload (%v); allowed (a refusal is not a verdict)\n", err)

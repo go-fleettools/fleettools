@@ -307,6 +307,9 @@ func loadFrom(dir string, src source) (*pkgInfo, error) {
 	return p, nil
 }
 
+// perBodyLimiter: the standard wrappers that cap ONE body.
+var perBodyLimiter = map[string]bool{"LimitReader": true, "LimitedReader": true, "MaxBytesReader": true}
+
 // newLike: a constructor by its name, New... or new...
 func newLike(name string) bool {
 	return strings.HasPrefix(name, "New") || strings.HasPrefix(name, "new")
@@ -317,7 +320,13 @@ func mentionsLimit(args []ast.Expr) bool {
 	found := false
 	for _, a := range args {
 		ast.Inspect(a, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok && limitMention.MatchString(id.Name) {
+			// io.LimitReader / http.MaxBytesReader over a body is one budget per
+			// document, made where the document arrives: the right pattern, not a
+			// limit handed to a constructor. Its whole call is skipped.
+			if c, ok := n.(*ast.CallExpr); ok && perBodyLimiter[calleeName(c)] {
+				return false
+			}
+			if id, ok := n.(*ast.Ident); ok && !perBodyLimiter[id.Name] && limitMention.MatchString(id.Name) {
 				found = true
 			}
 			return !found
