@@ -119,7 +119,8 @@ func RootCmd() *cobra.Command {
 		},
 	}
 	f := cmd.Flags()
-	f.StringVar(&o.base, "base", apiBase, "API base URL (https)")
+	f.StringVar(&o.base, "base", apiBase, "API base URL (https; the host must be api.github.com or in --allow-host)")
+	f.StringArrayVar(&allowHosts, "allow-host", nil, "a GitHub Enterprise Server host the token may be sent to (repeatable)")
 	f.StringVar(&o.tokFile, "token-file", "", "file holding the token (default ~/.github-token)")
 	f.StringVar(&o.title, "title", "", "edit: the new release title")
 	f.StringVar(&o.notesFile, "notes-file", "", "edit: file holding the new release notes (replaces them)")
@@ -183,8 +184,8 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 			return err
 		}
 	}
-	if !strings.HasPrefix(o.base, "https://") && !isTestBase(o.base) {
-		return fmt.Errorf("base %q: must be https", o.base)
+	if err := checkBase(o.base); err != nil {
+		return err
 	}
 	tok, err := readToken(o.tokFile)
 	if err != nil {
@@ -571,6 +572,3 @@ func firstLine(s string) string {
 }
 
 // isTestBase allows an httptest server's http:// base, and nothing else.
-func isTestBase(base string) bool {
-	return strings.HasPrefix(base, "http://127.0.0.1:") || strings.HasPrefix(base, "http://[::1]:")
-}

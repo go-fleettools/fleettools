@@ -124,7 +124,7 @@ func exec(t *testing.T, base string, args ...string) error {
 
 func TestTransportFailures(t *testing.T) {
 	// A request that cannot even be built.
-	if err := exec(t, "https://[bad", "o/r", "delete", "x"); err == nil || !strings.Contains(err.Error(), "parse") {
+	if err := exec(t, "https://[bad", "o/r", "delete", "x"); err == nil || !strings.Contains(err.Error(), "not a URL") {
 		t.Errorf("an unparsable base must fail to parse: %v", err)
 	}
 	// A connection that is refused.

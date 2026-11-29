@@ -90,7 +90,8 @@ func RootCmd() *cobra.Command {
 		},
 	}
 	f := cmd.Flags()
-	f.StringVar(&o.base, "base", apiBase, "API base URL (https)")
+	f.StringVar(&o.base, "base", apiBase, "API base URL (https; the host must be api.github.com or in --allow-host)")
+	f.StringArrayVar(&allowHosts, "allow-host", nil, "a GitHub Enterprise Server host the token may be sent to (repeatable)")
 	f.StringVar(&o.tokFile, "token-file", "", "file holding the token (default ~/.github-token)")
 	f.StringSliceVar(&o.repos, "repos", nil, "ensure: repositories (names in the org) the group is restricted to")
 	f.BoolVar(&o.allowPublic, "allow-public", false, "ensure: allow public repositories (creation only)")
@@ -112,8 +113,8 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 	if org == "" || strings.ContainsAny(org, "/ ?#\r\n") {
 		return fmt.Errorf("organisation %q: want a plain name", args[0])
 	}
-	if !strings.HasPrefix(o.base, "https://") && !isTestBase(o.base) {
-		return fmt.Errorf("base %q: https only", o.base)
+	if err := checkBase(o.base); err != nil {
+		return err
 	}
 	switch args[1] {
 	case "list":
@@ -281,8 +282,4 @@ func firstLine(s string) string {
 		s = s[:300] + "…"
 	}
 	return strings.TrimSpace(s)
-}
-
-func isTestBase(base string) bool {
-	return strings.HasPrefix(base, "http://127.0.0.1:") || strings.HasPrefix(base, "http://[::1]:")
 }
