@@ -52,6 +52,7 @@ import (
 	"github.com/go-fleettools/fleettools/internal/fleet"
 	"github.com/spf13/cobra"
 	"golang.org/x/mod/module"
+	"golang.org/x/mod/semver"
 )
 
 const (
@@ -143,6 +144,10 @@ func parseArg(a string) (module.Version, error) {
 	if err := module.Check(m.Path, m.Version); err != nil {
 		return module.Version{}, fmt.Errorf("%q: %v", a, err)
 	}
+	// The go command only ever looks up a canonical version, "v1" never.
+	if v := strings.TrimSuffix(m.Version, "+incompatible"); semver.Canonical(v) != v {
+		return module.Version{}, fmt.Errorf("%q: version %q is not canonical", a, m.Version)
+	}
 	return m, nil
 }
 
@@ -156,6 +161,11 @@ func readGoEnv() (config, error) {
 	if err != nil {
 		return config{}, fmt.Errorf("go env: %v", err)
 	}
+	return parseGoEnv(out)
+}
+
+// parseGoEnv reads the JSON `go env -json` prints.
+func parseGoEnv(out []byte) (config, error) {
 	var m map[string]string
 	if err := json.Unmarshal(out, &m); err != nil {
 		return config{}, fmt.Errorf("go env: %v", err)
@@ -163,7 +173,7 @@ func readGoEnv() (config, error) {
 	c := config{proxy: m["GOPROXY"], sumdb: m["GOSUMDB"], nosumdb: m["GONOSUMDB"]}
 	// cmd/go: GONOSUMDB defaults to GOPRIVATE; both are checked here, which is
 	// the safe side (a refusal, never a wrong pass).
-	if p := m["GOPRIVATE"]; p != "" {
+	if p := m["GOPRIVATE"]; p != "" && p != c.nosumdb {
 		if c.nosumdb != "" {
 			c.nosumdb += ","
 		}
