@@ -355,3 +355,26 @@ func TestR8DeadlineInThePackageLoop(t *testing.T) {
 		t.Error("inside the deadline the same push is not refused")
 	}
 }
+
+// The note names the setting that makes the push unreadable.
+func TestR8ConfigNotesName(t *testing.T) {
+	repo := r6repo(t)
+	r7git(t, repo, "config", "push.default", "matching")
+	if _, _, e := hookRun(t, repo, "git push origin"); !strings.Contains(e, "push.default=matching") {
+		t.Errorf("the note does not name push.default: %q", e)
+	}
+	if why := pushConfigWhy(repo); !strings.Contains(why, "matching") {
+		t.Errorf("pushConfigWhy = %q", why)
+	}
+	r7git(t, repo, "config", "push.default", "current")
+	if why := pushConfigWhy(repo); why != "" {
+		t.Errorf("push.default=current is not a reason: %q", why)
+	}
+}
+
+// A command that is only the waiver has no program: not a push, no panic.
+func TestR8OnlyTheWaiver(t *testing.T) {
+	if _, certain, _ := readPush("BUDGETGATE_SKIP=1", "/w"); certain {
+		t.Error("a bare waiver is a push")
+	}
+}
