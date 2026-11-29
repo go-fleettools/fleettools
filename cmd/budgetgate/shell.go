@@ -24,6 +24,7 @@ type push struct {
 	skip bool
 	refs []string
 	why  string // when set, the push is read but its refs cannot be known: NOT JUDGED
+	bare bool   // no refspec: the configuration says what is sent
 }
 
 // dynamic: the word holds something the shell expands.
@@ -34,15 +35,22 @@ func dynamic(s string) bool { return strings.ContainsAny(s, "$`*?[~") }
 var plainLong = map[string]bool{
 	"--force": true, "--set-upstream": true, "--quiet": true, "--verbose": true,
 	"--progress": true, "--force-with-lease": true, "--force-if-includes": true,
-	"--atomic": true, "--thin": true, "--porcelain": true, "--follow-tags": true,
+	"--atomic": true, "--thin": true, "--porcelain": true,
 }
 
 // pushRefs reads the arguments after `push`: options, the remote, then
 // refspecs. It returns the commits to judge, or why they cannot be known.
 // Duplicates are dropped: a (repo, ref) is judged once per command.
 func pushRefs(args []string) (refs []string, why string) {
+	refs, why, _ = parsePush(args)
+	return refs, why
+}
+
+// parsePush is pushRefs that also says when the push names no refspec (bare):
+// then git sends what remote.<name>.push or push.default says, not HEAD.
+func parsePush(args []string) (refs []string, why string, bare bool) {
 	var pos []string
-	deleting, tags, noop := false, false, false
+	deleting, tags, noop, localRepo := false, false, false, false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -52,18 +60,23 @@ func pushRefs(args []string) (refs []string, why string) {
 		case a == "--dry-run" || a == "--help":
 			noop = true // sends nothing
 		case a == "--all" || a == "--mirror" || a == "--branches":
-			return nil, "`" + a + "` pushes every branch"
-		case a == "--tags":
+			return nil, "`" + a + "` pushes every branch", false
+		case a == "--tags" || a == "--follow-tags":
 			tags = true
 		case a == "--delete":
 			deleting = true
-		case a == "-o" || a == "--push-option" || a == "--receive-pack" || a == "--exec" || a == "--repo":
+		case a == "--repo":
+			if i+1 < len(args) && (args[i+1] == "." || args[i+1] == "./") {
+				localRepo = true // the repository is this one: a local ref moves
+			}
+			i++
+		case a == "-o" || a == "--push-option" || a == "--receive-pack" || a == "--exec":
 			i++
 		case plainLong[a] || strings.HasPrefix(a, "--force-with-lease=") || strings.HasPrefix(a, "--push-option="):
 		case strings.HasPrefix(a, "--"):
 			// an option this reader does not know (any --no-* may negate one it
 			// does know): what the push does is not certain
-			return nil, "the option `" + a + "` is not one the reader understands"
+			return nil, "the option `" + a + "` is not one the reader understands", false
 		case strings.HasPrefix(a, "-") && len(a) > 1:
 			// a bundle of short flags is decoded letter by letter, or not at all
 			for _, c := range a[1:] {
@@ -74,32 +87,32 @@ func pushRefs(args []string) (refs []string, why string) {
 					deleting = true
 				case 'f', 'u', 'q', 'v':
 				default:
-					return nil, "the option `" + a + "` is not one the reader understands"
+					return nil, "the option `" + a + "` is not one the reader understands", false
 				}
 			}
 		default:
 			pos = append(pos, a)
 		}
 	}
-	if deleting || noop {
-		return nil, ""
+	if deleting || noop || localRepo {
+		return nil, "", false
 	}
 	if len(pos) > 0 && (pos[0] == "." || pos[0] == "./") { // a push to this very repository moves a local ref
-		return nil, ""
+		return nil, "", false
 	}
 	if len(pos) > 0 && strings.HasPrefix(pos[0], "..") {
-		return nil, "the remote `" + pos[0] + "` is a path"
+		return nil, "the remote `" + pos[0] + "` is a path", false
+	}
+	if tags { // the tags go too, beside whatever else is named, and their commits are not read
+		return nil, "`--tags` and `--follow-tags` push tags besides the refspecs", false
 	}
 	if len(pos) <= 1 {
-		if tags {
-			return nil, "`--tags` pushes tags"
-		}
-		return []string{"HEAD"}, ""
+		return []string{"HEAD"}, "", true
 	}
 	seen := map[string]bool{}
 	for _, spec := range pos[1:] {
 		if dynamic(spec) {
-			return nil, "a variable or a pattern in the refspec `" + spec + "`"
+			return nil, "a variable or a pattern in the refspec `" + spec + "`", false
 		}
 		spec = strings.TrimPrefix(spec, "+")
 		if i := strings.Index(spec, ":"); i >= 0 {
@@ -110,7 +123,28 @@ func pushRefs(args []string) (refs []string, why string) {
 			refs = append(refs, spec)
 		}
 	}
-	return refs, ""
+	return refs, "", false
+}
+
+// pushConfigWhy says why a push with no refspec cannot be read as "HEAD": git
+// sends what remote.<name>.push or push.default=matching say. A config that
+// cannot be read is the same answer.
+func pushConfigWhy(dir string) string {
+	if s, err := gitIn(dir, "config", "--get-regexp", `^remote\..*\.push$`); err == nil {
+		if strings.TrimSpace(s) != "" {
+			return "a remote.<name>.push setting decides what is sent"
+		}
+	} else if exitCode(err) != 1 { // 1: no such key
+		return "the push configuration could not be read: " + err.Error()
+	}
+	if s, err := gitIn(dir, "config", "--get", "push.default"); err == nil {
+		if strings.EqualFold(strings.TrimSpace(s), "matching") {
+			return "push.default=matching sends every matching branch"
+		}
+	} else if exitCode(err) != 1 {
+		return "the push configuration could not be read: " + err.Error()
+	}
+	return ""
 }
 
 // quietRedirects are the redirections a push line may carry without being
@@ -172,7 +206,7 @@ func readPush(command, cwd string) (p push, certain, mentions bool) {
 		args = args[1:]
 	}
 	p.dir = cwd
-	p.refs, p.why = pushRefs(args)
+	p.refs, p.why, p.bare = parsePush(args)
 	return p, true, mentions
 }
 

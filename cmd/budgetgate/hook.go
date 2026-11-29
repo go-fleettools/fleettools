@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -52,7 +53,21 @@ func (c *capWriter) Write(p []byte) (int, error) {
 
 // gitIn runs git under the ONE deadline of the judgment (judgeUntil): a child
 // that outlives it is killed, and the error says so.
-func gitIn(dir string, args ...string) (string, error) {
+//
+// gitIn is a variable so that a test can make one git call fail.
+var gitIn = realGit
+
+// exitCode is the exit status of a failed git child, or -1 when the error is
+// not one (git absent, the deadline, a bound).
+func exitCode(err error) int {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode()
+	}
+	return -1
+}
+
+func realGit(dir string, args ...string) (string, error) {
 	ctx := context.Background()
 	if !judgeUntil.IsZero() {
 		var cancel context.CancelFunc
@@ -69,7 +84,7 @@ func gitIn(dir string, args ...string) (string, error) {
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("git %s: the %v time budget is spent", strings.Join(args, " "), hookBudget)
 		}
-		return "", fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(e.String()))
+		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(e.String()))
 	}
 	return out.buf.String(), nil
 }
@@ -81,52 +96,169 @@ func findingKey(f Finding) string {
 	return f.File + "|" + f.Rule + "|" + f.Func
 }
 
-// subtractOld removes from fs what the base already has: a finding is new only
-// when the COUNT per identity rose.
-func subtractOld(fs, base []Finding) (fresh, old []Finding) {
-	n := map[string]int{}
-	for _, f := range base {
-		n[findingKey(f)]++
-	}
-	for _, f := range fs {
-		if k := findingKey(f); n[k] > 0 {
-			n[k]--
-			old = append(old, f)
-		} else {
-			fresh = append(fresh, f)
-		}
-	}
-	return fresh, old
-}
-
 // baseCandidates are the commits a push may be measured against: the merge-base
 // of rev with every remote HEAD, main and master tracking ref, and with the
 // upstream of the pushed branch. A finding is old when ANY of them has it.
-func baseCandidates(top, rev, ref string) []string {
+//
+// An error of git is NOT JUDGED (a base that cannot be read is no base), except
+// the two documented "none" answers: no upstream (rev-parse --verify --quiet
+// exits 1) and no common ancestor (merge-base exits 1).
+func baseCandidates(top, rev, ref string) ([]string, error) {
 	var cands []string
-	if s, err := gitIn(top, "for-each-ref", "--format=%(refname)", "refs/remotes"); err == nil {
-		for _, r := range strings.Fields(s) {
-			if strings.HasSuffix(r, "/HEAD") || strings.HasSuffix(r, "/main") || strings.HasSuffix(r, "/master") {
-				cands = append(cands, r)
-			}
+	s, err := gitIn(top, "for-each-ref", "--format=%(refname)", "refs/remotes")
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range strings.Fields(s) {
+		if strings.HasSuffix(r, "/HEAD") || strings.HasSuffix(r, "/main") || strings.HasSuffix(r, "/master") {
+			cands = append(cands, r)
 		}
 	}
 	if !strings.HasPrefix(ref, "-") {
-		if s, err := gitIn(top, "rev-parse", "--verify", "--quiet", ref+"@{upstream}"); err == nil {
+		s, err := gitIn(top, "rev-parse", "--verify", "--quiet", ref+"@{upstream}")
+		switch {
+		case err == nil:
 			cands = append(cands, strings.TrimSpace(s))
+		case exitCode(err) != 1: // 1 is "no upstream"
+			return nil, err
 		}
 	}
 	var bases []string
 	seen := map[string]bool{}
 	for _, c := range cands {
-		if mb, err := gitIn(top, "merge-base", rev, c); err == nil {
-			if b := strings.TrimSpace(mb); b != "" && !seen[b] {
-				seen[b] = true
-				bases = append(bases, b)
+		mb, err := gitIn(top, "merge-base", rev, c)
+		if err != nil {
+			if exitCode(err) == 1 { // no common ancestor: this candidate is no base
+				continue
+			}
+			return nil, err
+		}
+		if b := strings.TrimSpace(mb); b != "" && !seen[b] {
+			seen[b] = true
+			bases = append(bases, b)
+		}
+	}
+	return bases, nil
+}
+
+// renamesAt maps, for the range base..rev, each renamed .go file to its path at
+// base, by git's own rename detection (no limit: the deadline bounds it).
+func renamesAt(top, base, rev string) (map[string]string, error) {
+	s, err := gitIn(top, "diff", "-M", "-l0", "--name-status", "--diff-filter=R", "-z", base, rev, "--", "*.go")
+	if err != nil {
+		return nil, err
+	}
+	f := strings.Split(s, "\x00")
+	m := map[string]string{} // new path -> old path
+	for i := 0; i+2 < len(f); i += 3 {
+		if !strings.HasPrefix(f[i], "R") || f[i+1] == "" || f[i+2] == "" {
+			return nil, fmt.Errorf("unreadable rename list from git diff -M")
+		}
+		m[f[i+2]] = f[i+1]
+	}
+	return m, nil
+}
+
+// baseFindings scans the package d (of the pushed commit) as it was at base,
+// following renames: the package it came from, and findings re-addressed to the
+// paths they have now. A package that did not exist at base has none.
+func baseFindings(top, base, rev, d string) ([]Finding, error) {
+	ren, err := renamesAt(top, base, rev)
+	if err != nil {
+		return nil, fmt.Errorf("renames: %w", err)
+	}
+	pathMap := map[string]string{} // old path -> new path
+	dirMap := map[string]string{}  // old dir -> d
+	dirs := map[string]bool{}
+	for nw, old := range ren {
+		pathMap[old] = nw
+		if filepath.Dir(nw) == d {
+			dirMap[filepath.Dir(old)] = d
+			dirs[filepath.Dir(old)] = true
+		}
+	}
+	if !absentAt(top, base, d) {
+		dirs[d] = true
+	}
+	var order []string
+	for bd := range dirs {
+		order = append(order, bd)
+	}
+	sort.Strings(order)
+	var out []Finding
+	for _, bd := range order {
+		fs, err := safeScan(top, base, bd, Options{Rules: AllRules()})
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range fs {
+			rel, err := filepath.Rel(top, f.File)
+			if err == nil {
+				if nw, ok := pathMap[filepath.ToSlash(rel)]; ok {
+					f.File = filepath.Join(top, nw)
+				} else if nd, ok := dirMap[filepath.ToSlash(rel)]; ok { // a package-level finding names the directory
+					f.File = filepath.Join(top, nd)
+				}
+			}
+			out = append(out, f)
+		}
+	}
+	return out, nil
+}
+
+// newAgainst judges fs (the findings of the package now) against what each base
+// had. The old count of an identity is the MAXIMUM over the bases, never the
+// sum: a finding is new only when its count rises above every base's. A new
+// identity beside a base finding of the same (file, rule) that has no
+// counterpart now may be a renamed function: that is uncertain.
+func newAgainst(fs []Finding, perBase [][]Finding) (fresh, old []Finding, uncertain string) {
+	max := map[string]int{}
+	for _, bfs := range perBase {
+		c := map[string]int{}
+		for _, f := range bfs {
+			c[findingKey(f)]++
+		}
+		for k, n := range c {
+			if n > max[k] {
+				max[k] = n
 			}
 		}
 	}
-	return bases
+	have := map[string]int{}
+	for _, f := range fs {
+		have[findingKey(f)]++
+	}
+	for _, f := range fs {
+		if k := findingKey(f); max[k] > 0 {
+			max[k]--
+			old = append(old, f)
+		} else {
+			fresh = append(fresh, f)
+		}
+	}
+	for _, bfs := range perBase {
+		for _, g := range bfs {
+			if have[findingKey(g)] >= countKey(bfs, findingKey(g)) {
+				continue // matched: it is still there
+			}
+			for _, f := range fresh {
+				if f.File == g.File && f.Rule == g.Rule && f.Func != g.Func {
+					return nil, nil, "a base finding in " + g.Func + " has no counterpart and " + f.Func + " has one more: a renamed function cannot be told from a new finding"
+				}
+			}
+		}
+	}
+	return fresh, old, ""
+}
+
+func countKey(fs []Finding, k string) int {
+	n := 0
+	for _, f := range fs {
+		if findingKey(f) == k {
+			n++
+		}
+	}
+	return n
 }
 
 // absentAt reports that the package d has no file at the commit rev (and that
@@ -174,7 +306,10 @@ func judgeRef(dir, ref string, skip bool) (string, string) {
 	if rev == "" {
 		return "", "budgetgate: NOT JUDGED in " + top + " (`" + ref + "` is not a commit here); allowed"
 	}
-	bases := baseCandidates(top, rev, ref)
+	bases, err := baseCandidates(top, rev, ref)
+	if err != nil {
+		return "", "budgetgate: NOT JUDGED in " + top + " (the merge-base could not be found: " + err.Error() + "); allowed"
+	}
 	if len(bases) == 0 {
 		return "", "budgetgate: NOT JUDGED in " + top + " (no origin/HEAD, origin/main or origin/master); allowed"
 	}
@@ -211,24 +346,29 @@ func judgeRef(dir, ref string, skip bool) (string, string) {
 			// Only what this push brings is judged: a finding already at ANY
 			// base is old news and must not stop an unrelated push. Any
 			// uncertainty about a base is NOT JUDGED, never a denial.
+			var perBase [][]Finding
 			var uncertain error
 			for _, base := range bases {
-				var bfs []Finding
-				if !absentAt(top, base, d) { // a package new against this base: its findings are new
-					if bfs, err = safeScan(top, base, d, Options{Rules: AllRules()}); err != nil {
-						uncertain = err
-						break
-					}
+				bfs, err := baseFindings(top, base, rev, d)
+				if err != nil {
+					uncertain = err
+					break
 				}
-				var old []Finding
-				fs, old = subtractOld(fs, bfs)
-				for _, f := range old {
-					notes = append(notes, "budgetgate: already at the merge-base, not judged: "+f.String())
-				}
+				perBase = append(perBase, bfs)
 			}
 			if uncertain != nil {
 				notes = append(notes, "budgetgate: NOT JUDGED package "+d+" (the merge-base could not be read: "+uncertain.Error()+"); allowed")
 				continue
+			}
+			var old []Finding
+			var why string
+			fs, old, why = newAgainst(fs, perBase)
+			if why != "" {
+				notes = append(notes, "budgetgate: NOT JUDGED package "+d+" ("+why+"); allowed")
+				continue
+			}
+			for _, f := range old {
+				notes = append(notes, "budgetgate: already at the merge-base, not judged: "+f.String())
 			}
 		}
 		for _, f := range fs {
@@ -288,6 +428,9 @@ func hookMode(out, errOut io.Writer, stdin io.Reader) (code int) {
 		return 0
 	}
 	pu, certain, mentions := readPush(p.ToolInput.Command, p.Cwd)
+	if certain && pu.why == "" && pu.bare && len(pu.refs) > 0 {
+		pu.why = pushConfigWhy(pu.dir)
+	}
 	var deny, notes []string
 	switch {
 	case !certain && mentions:

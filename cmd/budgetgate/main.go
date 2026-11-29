@@ -72,6 +72,15 @@ ssh, pushd, aliases, variables and the like are not judged; there is no shell
 tracking to get wrong). Each (repo, ref) is judged once per command. The package
 filter is the command line's: testdata, vendor, _ and dot directories are skipped.
 
+--hook judges only NEW findings: a finding is identified by (file, rule, enclosing
+function), never by line, and is new only when its count rose above the MOST that any
+one base (the merge-base with the remote HEAD/main/master tracking refs and with the
+branch upstream) has. Renamed files and moved packages are followed by git's own rename
+detection; a renamed function cannot be told from a new finding. Every uncertainty is
+NOT JUDGED (a stderr note, exit 0, empty stdout), never a denial and never silent: a
+git error, a rename list that cannot be read, --tags or --follow-tags, a push with no
+refspec while remote.<name>.push is set or push.default is matching.
+
 Exit status: 0 nothing refused (warnings may be printed), 1 something refused,
 2 nothing could be read.`
 
