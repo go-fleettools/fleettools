@@ -41,35 +41,71 @@ func moveTo(dir, arg string) string {
 	return filepath.Join(dir, a)
 }
 
-// gitPushDir reads the arguments after `git`: global options (-C dir, -c k=v,
+// gitSub reads the arguments after `git`: global options (-C dir, -c k=v,
 // --git-dir=..., --no-pager...) come before the subcommand. It reports the
-// directory of a push, and false for any other subcommand.
-func gitPushDir(args []string, dir string) (string, bool) {
+// directory, the subcommand ("" if none), the arguments after it, and whether
+// a -c defines an alias (`git -c alias.p=push p`: the subcommand is not what it says).
+func gitSub(args []string, dir string) (d, sub string, rest []string, alias bool) {
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
 		case a == "-C" && i+1 < len(args):
 			dir = moveTo(dir, args[i+1])
 			i++
-		case (a == "-c" || a == "--git-dir" || a == "--work-tree" || a == "--namespace") && i+1 < len(args):
+		case a == "-c" && i+1 < len(args):
+			alias = alias || strings.HasPrefix(args[i+1], "alias.")
+			i++
+		case (a == "--git-dir" || a == "--work-tree" || a == "--namespace") && i+1 < len(args):
 			i++
 		case strings.HasPrefix(a, "-"):
+			alias = alias || strings.HasPrefix(a, "-calias.")
 		default:
-			return dir, a == "push"
+			return dir, a, args[i+1:], alias
 		}
 	}
-	return dir, false
+	return dir, "", nil, alias
 }
 
-// judge returns (refusal, notice) for the push from dir.
-func judge(dir string, skip bool) (string, string) {
+// judge returns (refusal, notice) for pushing HEAD from dir.
+func judge(dir string, skip bool) (string, string) { return judgeRef(dir, "HEAD", skip) }
+
+// scanRev and judgeFn are variables so that a test can make them fail.
+var (
+	scanRev = ScanRev
+	judgeFn = judgeRef
+)
+
+// safeScan is ScanRev that reports a panic as an error: a reader that cannot
+// read a package has no verdict about it.
+func safeScan(top, rev, rel string, o Options) (fs []Finding, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			fs, err = nil, fmt.Errorf("the reader failed: %v", r)
+		}
+	}()
+	return scanRev(top, rev, rel, o)
+}
+
+// judgeRef returns (refusal, notice) for pushing the commit ref names from dir.
+func judgeRef(dir, ref string, skip bool) (string, string) {
 	top, err := gitIn(dir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return "", "budgetgate: NOT JUDGED in " + dir + "; allowed"
 	}
 	top = strings.TrimSpace(top)
+	// The commit being pushed: what a push sends is that commit, not the
+	// working tree and not necessarily HEAD.
+	rev := ""
+	if !strings.HasPrefix(ref, "-") {
+		if s, err := gitIn(top, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
+			rev = strings.TrimSpace(s)
+		}
+	}
+	if rev == "" {
+		return "", "budgetgate: NOT JUDGED in " + top + " (`" + ref + "` is not a commit here); allowed"
+	}
 	base := ""
-	for _, ref := range []string{"origin/HEAD", "origin/main", "origin/master"} {
-		if mb, err := gitIn(top, "merge-base", "HEAD", ref); err == nil {
+	for _, ob := range []string{"origin/HEAD", "origin/main", "origin/master"} {
+		if mb, err := gitIn(top, "merge-base", rev, ob); err == nil {
 			base = strings.TrimSpace(mb)
 			break
 		}
@@ -77,13 +113,15 @@ func judge(dir string, skip bool) (string, string) {
 	if base == "" {
 		return "", "budgetgate: NOT JUDGED in " + top + " (no origin/HEAD, origin/main or origin/master); allowed"
 	}
-	list, err := gitIn(top, "diff", "--name-only", "--diff-filter=AMCR", base, "HEAD", "--", "*.go")
+	list, err := gitIn(top, "diff", "-z", "--name-only", "--diff-filter=AMCR", base, rev, "--", "*.go")
 	if err != nil {
 		return "", "budgetgate: NOT JUDGED in " + top + " (could not list the range); allowed"
 	}
 	seen := map[string]bool{}
-	for _, f := range strings.Fields(list) {
-		seen[filepath.Dir(f)] = true
+	for _, f := range strings.Split(list, "\x00") {
+		if f != "" {
+			seen[filepath.Dir(f)] = true
+		}
 	}
 	var dirs []string
 	for d := range seen {
@@ -92,8 +130,7 @@ func judge(dir string, skip bool) (string, string) {
 	sort.Strings(dirs)
 	var refused, warned, notes []string
 	for _, d := range dirs {
-		// The commit being pushed, not the working tree: a push sends HEAD.
-		fs, err := ScanRev(top, "HEAD", d, Options{Rules: AllRules()})
+		fs, err := safeScan(top, rev, d, Options{Rules: AllRules()})
 		if err != nil {
 			// Not a verdict: say so, the push is not judged in this package.
 			notes = append(notes, "budgetgate: NOT JUDGED package "+d+" ("+err.Error()+"); allowed")
@@ -127,7 +164,15 @@ func judge(dir string, skip bool) (string, string) {
 		"(memory a-budget-per-call-multiplies). A deliberate line carries //budgetgate:ok <reason>; a whole push is waived by " + skipEnv + "=1 gitpush ...", notice
 }
 
-func hookMode(out, errOut io.Writer, stdin io.Reader) int {
+func hookMode(out, errOut io.Writer, stdin io.Reader) (code int) {
+	// A PreToolUse exit 2 BLOCKS the tool: a hook that cannot judge must not
+	// crash into one. Any panic is a NOT JUDGED notice and exit 0, no decision.
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(errOut, "budgetgate: NOT JUDGED: the hook failed (%v); allowed (a refusal is not a verdict)\n", r)
+			code = 0
+		}
+	}()
 	b, err := io.ReadAll(stdin)
 	if err != nil {
 		fmt.Fprintln(errOut, "budgetgate: could not read the hook payload; allowed (a refusal is not a verdict)")
@@ -147,12 +192,18 @@ func hookMode(out, errOut io.Writer, stdin io.Reader) int {
 		notes = append(notes, "budgetgate: NOT JUDGED `"+u+"`: it may push in a shape this reader does not follow; allowed")
 	}
 	for _, pu := range ps {
-		r, n := judge(pu.dir, pu.skip)
-		if r != "" {
-			deny = append(deny, r)
+		if pu.why != "" {
+			notes = append(notes, "budgetgate: NOT JUDGED push from "+pu.dir+" ("+pu.why+"); allowed")
+			continue
 		}
-		if n != "" {
-			notes = append(notes, n)
+		for _, ref := range pu.refs {
+			r, n := judgeFn(pu.dir, ref, pu.skip)
+			if r != "" {
+				deny = append(deny, r)
+			}
+			if n != "" {
+				notes = append(notes, n)
+			}
 		}
 	}
 	switch {

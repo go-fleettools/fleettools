@@ -149,7 +149,8 @@ func budgetEvidence(fd *ast.FuncDecl) bool {
 	ast.Inspect(fd.Body, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.BinaryExpr:
-			if n.Op == token.LSS || n.Op == token.GTR || n.Op == token.LEQ || n.Op == token.GEQ {
+			if (n.Op == token.LSS || n.Op == token.GTR || n.Op == token.LEQ || n.Op == token.GEQ) &&
+				(namesBound(n.X) || namesBound(n.Y)) {
 				compares = true
 			}
 		case *ast.AssignStmt:
@@ -164,6 +165,25 @@ func budgetEvidence(fd *ast.FuncDecl) bool {
 		return !compares
 	})
 	return compares
+}
+
+// boundName: what a budget's bound or remainder is called.
+var boundName = regexp.MustCompile(`(?i)(max|limit|cap|budget|remain|left|quota|allow|fuel)`)
+
+// namesBound: the operand is an identifier or a field named like a bound
+// (b.left, max, limit): a bounds check of a cursor against len(src) is not one.
+func namesBound(e ast.Expr) bool {
+	switch t := e.(type) {
+	case *ast.Ident:
+		return boundName.MatchString(t.Name)
+	case *ast.SelectorExpr:
+		return boundName.MatchString(t.Sel.Name)
+	case *ast.ParenExpr:
+		return namesBound(t.X)
+	case *ast.BinaryExpr:
+		return namesBound(t.X) || namesBound(t.Y)
+	}
+	return false
 }
 
 var intTypes = map[string]bool{"int": true, "int8": true, "int16": true, "int32": true, "int64": true,
@@ -267,6 +287,10 @@ func fnKey(fd *ast.FuncDecl) string {
 
 // recvName is the receiver's type; fd is a method, so the list holds one field.
 func recvName(fd *ast.FuncDecl) string {
+	// `func () f() {}` parses: only the type checker refuses it.
+	if fd.Recv == nil || len(fd.Recv.List) == 0 {
+		return ""
+	}
 	return typeIdent(fd.Recv.List[0].Type)
 }
 
@@ -338,7 +362,8 @@ func (g gitSource) path(name string) string {
 }
 
 func (g gitSource) goFiles() ([]string, error) {
-	args := []string{"ls-tree", "--name-only", g.rev}
+	// -z: names come unquoted and NUL-separated (a non-ASCII name is not escaped).
+	args := []string{"ls-tree", "-z", "--name-only", g.rev}
 	if g.rel != "." {
 		args = append(args, g.rel+"/")
 	}
@@ -347,7 +372,7 @@ func (g gitSource) goFiles() ([]string, error) {
 		return nil, err
 	}
 	var out []string
-	for _, l := range strings.Fields(list) {
+	for _, l := range strings.Split(list, "\x00") {
 		if base := filepath.Base(l); strings.HasSuffix(base, ".go") {
 			out = append(out, base)
 		}
@@ -670,6 +695,33 @@ func (p *pkgInfo) perItem() []Finding {
 					reached[c.callee] = via{c.pos, caller}
 					changed = true
 				}
+			}
+		}
+	}
+	// A function that reaches itself through unique names (f -> g -> f) recurses.
+	edges := map[string][]string{}
+	for _, fn := range fns {
+		caller := fnKey(fn.decl)
+		for _, c := range fn.calls {
+			if p.funcs[c.callee] == 1 {
+				edges[caller] = append(edges[caller], c.callee)
+			}
+		}
+	}
+	for name := range edges {
+		if p.funcs[name] != 1 {
+			continue
+		}
+		seen := map[string]bool{}
+		todo := append([]string{}, edges[name]...)
+		for len(todo) > 0 && !recursive[name] {
+			n := todo[len(todo)-1]
+			todo = todo[:len(todo)-1]
+			if n == name {
+				recursive[name] = true
+			} else if !seen[n] {
+				seen[n] = true
+				todo = append(todo, edges[n]...)
 			}
 		}
 	}

@@ -79,7 +79,14 @@ func TestBudgetEvidence(t *testing.T) {
 	}{
 		{"func (l *Lexer) consumeRune() { l.pos++ }", false},
 		{"func (l *Lexer) consume(n int) { l.pos += n }", false},
-		{"func (l *Lexer) consume(n int) bool { return l.pos < n }", true},
+		// a cursor checked against the input is a bounds check, not a budget
+		{"func (l *Lexer) consume(n int) bool { return l.pos < n }", false},
+		{"func (l *Lexer) consume(n int) bool { if l.pos+n > len(l.src) { return false }; l.pos += n; return true }", false},
+		{"func (l *Lexer) consume(n int) bool { return l.pos < n }", false},
+		{"func (x *X) take(n int) bool { return n > x.left }", true},
+		{"func (x *X) take(n int) bool { return x.used+n > x.max }", true},
+		{"func (x *X) take(n int) bool { return (n) >= cap }", true},
+		{"func (x *X) take(n int) bool { return n+1 < remaining }", true},
 		{"func (e *evaluator) charge(n int) { e.work += n }", true},
 		{"func (b *Budget) Charge() {}", true},
 		{"func (m *Meter) Spend() {}", true},
@@ -164,7 +171,18 @@ func TestEvasionsOfTheHookAreJudgedOrSaid(t *testing.T) {
 		{`bash script.sh`, 0, 0},
 		{"echo hello", 0, 0},
 		{"git status", 0, 0},
-		{`echo "git push"`, 0, 0},
+		// said, not silent: the reader does not judge what a quoted string means
+		{`echo "git push"`, 0, 1},
+		// round 3: shapes that pushed with no notice
+		{`env -S 'git push'`, 0, 1},
+		{`bash <<<'git push'`, 0, 1},
+		{`git -c alias.p=push p`, 0, 1},
+		{`$g push`, 0, 1},
+		{`"$(which git)" push`, 0, 1},
+		{`echo push | xargs git`, 0, 1},
+		{`git push && echo push | xargs git`, 1, 1},
+		{`git commit -m "fix push"`, 0, 0},
+		{`git log --oneline`, 0, 0},
 	} {
 		ps, un := pushes(tc.cmd, "/w")
 		if len(ps) != tc.pushes || len(un) != tc.unsure {

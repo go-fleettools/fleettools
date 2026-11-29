@@ -508,7 +508,7 @@ func TestNoPathOfTheHookEmitsAllow(t *testing.T) {
 		wantDeny       bool
 		wantStderr     string
 	}{
-		{"refused", bad, "gitpush origin b", true, ""},
+		{"refused", bad, "gitpush origin main", true, ""},
 		{"refused through git -C", norepo, "git -C " + bad + " push", true, ""},
 		{"waived force push", bad, "BUDGETGATE_SKIP=1 git push --force", false, "WAIVED"},
 		{"warnings only", warn, "git push", false, "warnings (not refused)"},

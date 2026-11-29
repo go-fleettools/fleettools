@@ -207,13 +207,13 @@ func TestHookDeniesAPushThatTouchesABadPackage(t *testing.T) {
 		return string(b)
 	}
 	var out, errOut bytes.Buffer
-	hookMode(&out, &errOut, strings.NewReader(body("gitpush origin b")))
+	hookMode(&out, &errOut, strings.NewReader(body("gitpush origin main")))
 	if !strings.Contains(out.String(), `"deny"`) || !strings.Contains(out.String(), "one budget per item") {
 		t.Fatalf("a push of a bad package was not refused: %s", out.String())
 	}
 	out.Reset()
 	errOut.Reset()
-	hookMode(&out, &errOut, strings.NewReader(body("BUDGETGATE_SKIP=1 gitpush origin b")))
+	hookMode(&out, &errOut, strings.NewReader(body("BUDGETGATE_SKIP=1 gitpush origin main")))
 	if out.Len() != 0 || !strings.Contains(errOut.String(), "WAIVED") {
 		t.Fatalf("the waiver was not honoured and shown on stderr, with no decision: %q %q", out.String(), errOut.String())
 	}
@@ -332,7 +332,7 @@ func TestHookJudgesOnlyBashAndOnlyWhatItCanRead(t *testing.T) {
 	if _, err := gitIn(repo, "init", "-q", "-b", "main"); err != nil {
 		t.Fatal(err)
 	}
-	if r, n := judge(repo, false); r != "" || !strings.Contains(n, "no origin") {
+	if r, n := judge(repo, false); r != "" || !strings.Contains(n, "NOT JUDGED") {
 		t.Fatalf("a repository with no base was judged: %q %q", r, n)
 	}
 	// only Bash is read
