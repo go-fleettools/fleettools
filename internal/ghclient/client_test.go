@@ -330,6 +330,88 @@ func TestSecondaryLimitGivesUpAfterTheRetries(t *testing.T) {
 	}
 }
 
+func TestSearchIsItsOwnResource(t *testing.T) {
+	for p, want := range map[string]string{
+		"search/issues?q=x": resSearch, "/search/code": resSearch,
+		"repos/o/r": resCore, "graphql": resGraphQL, "user": resCore,
+	} {
+		if got := resourceOf(p); got != want {
+			t.Errorf("resourceOf(%q) = %q, want %q", p, got, want)
+		}
+	}
+}
+
+func TestSearchIsPacedAndIgnoresTheCoreReserve(t *testing.T) {
+	f := &fakeGH{core: 5000, graphql: 5000, handler: func(w http.ResponseWriter, r *http.Request) bool {
+		w.Header().Set("X-RateLimit-Resource", "search")
+		w.Header().Set("X-RateLimit-Remaining", "3") // below the client's reserve of 1000: not the core budget
+		fmt.Fprint(w, `{}`)
+		return true
+	}}
+	h := newHarness(t, f)
+	for i := 0; i < 3; i++ {
+		if _, err := h.c.Do("GET", "search/issues?q=x", nil); err != nil {
+			t.Fatalf("search %d: %v", i, err)
+		}
+	}
+	// 30 a minute: two seconds between searches, none before the first.
+	if len(h.sleeps) != 2 || h.sleeps[0] != 2*time.Second || h.sleeps[1] != 2*time.Second {
+		t.Fatalf("sleeps %v, want two of 2s", h.sleeps)
+	}
+}
+
+func TestSearchLimitIsWaitedOutUntilItsReset(t *testing.T) {
+	for name, tc := range map[string]struct {
+		resetIn time.Duration
+		want    time.Duration
+	}{
+		"soon":     {10 * time.Second, 10 * time.Second},
+		"far away": {time.Hour, 65 * time.Second},
+		"past":     {-5 * time.Second, 2 * time.Second}, // never less than the gap between searches
+	} {
+		calls := 0
+		var h *harness
+		f := &fakeGH{core: 5000, graphql: 5000}
+		f.handler = func(w http.ResponseWriter, r *http.Request) bool {
+			calls++
+			w.Header().Set("X-RateLimit-Resource", "search")
+			if calls == 1 {
+				w.Header().Set("X-RateLimit-Remaining", "0")
+				w.Header().Set("X-RateLimit-Reset", fmt.Sprint(h.now.Add(tc.resetIn).Unix()))
+				w.WriteHeader(403)
+				fmt.Fprint(w, `{"message":"API rate limit exceeded for user"}`)
+				return true
+			}
+			w.Header().Set("X-RateLimit-Remaining", "29")
+			fmt.Fprint(w, `{"ok":true}`)
+			return true
+		}
+		h = newHarness(t, f)
+		resp, err := h.c.Do("GET", "search/issues?q=x", nil)
+		if err != nil || resp.Status != 200 || calls != 2 {
+			t.Fatalf("%s: %v calls %d", name, err, calls)
+		}
+		if len(h.sleeps) != 1 || h.sleeps[0] != tc.want {
+			t.Errorf("%s: sleeps %v, want [%v]", name, h.sleeps, tc.want)
+		}
+	}
+}
+
+func TestSearchLimitThatNeverLiftsIsAnErrorAfterTheRetries(t *testing.T) {
+	f := &fakeGH{core: 5000, graphql: 5000, handler: func(w http.ResponseWriter, r *http.Request) bool {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.WriteHeader(403)
+		fmt.Fprint(w, `{"message":"API rate limit exceeded"}`)
+		return true
+	}}
+	h := newHarness(t, f)
+	_, err := h.c.Do("GET", "search/issues?q=x", nil)
+	var rl *RateLimitError
+	if !errors.As(err, &rl) {
+		t.Fatalf("%v", err)
+	}
+}
+
 func TestPrimaryLimitIsNotWaitedOut(t *testing.T) {
 	calls := 0
 	f := &fakeGH{core: 5000, graphql: 5000, handler: func(w http.ResponseWriter, r *http.Request) bool {

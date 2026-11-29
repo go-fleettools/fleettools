@@ -44,6 +44,7 @@ type mergeWorld struct {
 	pullErr      error
 	pullStatus   int // non-zero: GET pull request answers this status
 	pullGets     int
+	mergedAfter  bool // GET pull request says it is merged (ghmerge failed after merging)
 }
 
 func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) {
@@ -107,11 +108,16 @@ func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) 
 				if p.fork {
 					head = "stranger/" + strings.Split(p.repo, "/")[1]
 				}
+				st := "open"
+				if w.mergedAfter && len(w.lastGhmergeArgs) > 0 {
+					st = "closed"
+				}
 				return reply(map[string]any{
-					"state": "open",
-					"user":  map[string]string{"login": p.author},
-					"head":  map[string]any{"ref": ref, "repo": map[string]string{"full_name": head}},
-					"base":  map[string]any{"repo": map[string]string{"full_name": p.repo}},
+					"state":  st,
+					"merged": st == "closed",
+					"user":   map[string]string{"login": p.author},
+					"head":   map[string]any{"ref": ref, "repo": map[string]string{"full_name": head}},
+					"base":   map[string]any{"repo": map[string]string{"full_name": p.repo}},
 				})
 			}
 		}
@@ -464,6 +470,8 @@ func TestClassifyReadsPrwaitsDocumentedOutputs(t *testing.T) {
 	}{
 		{"a/b#1 PASS SUCCESS:3\n", 0, nil, vGreen},
 		{"a/b#1 FAIL test=failure", 1, nil, vRed},
+		{"a/b#1 @abc1234 FAIL test=failure\n\nre-run the failed lane: ghrun a/b rerun 99\nlogs: https://example.com\n", 1, nil, vRed},
+		{"progress...\na/b#1 @abc1234 TIMEOUT after 1s — 0 checks, want at least 1\nhint: wait", 1, nil, vNoChecks},
 		{"a/b#1 FAIL CONFLICTING — rebase it", 1, nil, vConflict},
 		{"a/b#1 TIMEOUT after 1s — 1 of 3 running (test)", 1, nil, vPending},
 		{"a/b#1 TIMEOUT after 1s — 2 checks, want at least 1", 1, nil, vPending},
@@ -478,6 +486,27 @@ func TestClassifyReadsPrwaitsDocumentedOutputs(t *testing.T) {
 		if got, _ := classify(c.out, c.st, c.err); got != c.want {
 			t.Errorf("classify(%q, %d, %v) = %d, want %d", c.out, c.st, c.err, got, c.want)
 		}
+	}
+}
+
+func TestAMergeThatGhmergeReportsAsFailedButLandedIsCounted(t *testing.T) {
+	p := green("acme/a", 1)
+	p.mergSt, p.mergTx = 4, "retarget of #9 failed; branch kept"
+	w := &mergeWorld{prs: []mergePR{p, green("acme/b", 2)}, mergedAfter: true}
+	code, out, _ := w.drive(t, "--orgs", "acme", "--max", "1")
+	if !strings.Contains(out, "acme/a#1  MERGED") || !strings.Contains(out, "retarget of #9 failed") {
+		t.Fatalf("a merge that landed is not reported with ghmerge's message:\n%s", out)
+	}
+	if strings.Contains(strings.Join(w.calls, "|"), "acme/b") || code != 1 {
+		t.Fatalf("it must count against --max (exit %d, calls %q)\n%s", code, w.calls, out)
+	}
+}
+
+func TestOrganisationsPastTheCapAreNotSearched(t *testing.T) {
+	w := &mergeWorld{prs: []mergePR{green("acme/a", 1), green("other/b", 2)}}
+	code, out, _ := w.drive(t, "--orgs", "acme,other", "--max", "1")
+	if code != 1 || len(w.queries) != 1 || !strings.Contains(out, "other  NOT-VISITED") {
+		t.Fatalf("exit %d, searches %d\n%s", code, len(w.queries), out)
 	}
 }
 

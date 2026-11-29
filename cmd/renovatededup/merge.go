@@ -32,6 +32,7 @@ import (
 	"net/http"
 	"net/url"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -265,6 +266,15 @@ func (s *mergeState) verify(repo string, n int) (string, error) {
 	return "", nil
 }
 
+// landed reads the pull request again and says whether GitHub has it merged.
+func (s *mergeState) landed(repo string, n int) (bool, error) {
+	var p struct {
+		Merged bool `json:"merged"`
+	}
+	status, err := (&state{a: s.a}).get("repos/"+pathOf(strings.Split(repo, "/")...)+"/pulls/"+strconv.Itoa(n), &p)
+	return status == http.StatusOK && p.Merged, err
+}
+
 type verdict int
 
 const (
@@ -282,7 +292,7 @@ const (
 // Anything it does not recognise is unread: an answer not understood is not a
 // pass.
 func classify(out string, st int, err error) (verdict, string) {
-	last := lastLine(out)
+	last := targetLine(out)
 	switch {
 	case err != nil:
 		return vUnread, "prwait: " + err.Error()
@@ -304,6 +314,21 @@ func classify(out string, st int, err error) (verdict, string) {
 		return vPending, last
 	}
 	return vUnread, "prwait: exit 1 with a line this command does not know: " + last
+}
+
+// reTarget is prwait's verdict line: "<owner/repo>#N [@sha] PASS|FAIL|TIMEOUT|MOVED ...".
+// A FAIL is followed by advice lines, so the verdict is not the last line.
+var reTarget = regexp.MustCompile(`^\S+#\d+(?:\s+@\S+)?\s+(?:PASS|FAIL|TIMEOUT|MOVED)\b`)
+
+// targetLine is the verdict line of prwait's output, or its last line when no
+// line has that shape (which classify then reads as not understood).
+func targetLine(s string) string {
+	for _, l := range strings.Split(s, "\n") {
+		if l = strings.TrimSpace(l); reTarget.MatchString(l) {
+			return l
+		}
+	}
+	return lastLine(s)
 }
 
 func lastLine(s string) string {
@@ -352,6 +377,14 @@ func (s *mergeState) one(it searchItem, first bool) {
 		}
 		mout, mst, merr := runTool("ghmerge", "--delete-branch", repo, num)
 		if merr != nil || mst != 0 {
+			// ghmerge can fail AFTER it merged (a retarget that fails, an issue
+			// left open): ask GitHub, not the exit status, whether it landed.
+			if landed, err := s.landed(repo, it.Number); err == nil && landed {
+				s.merged++
+				s.line(ref, "MERGED", "%s", it.HTMLURL)
+				s.line(ref, "WARN", "ghmerge exited %d after merging: %s", mst, lastLine(mout))
+				return
+			}
 			s.unread++
 			if merr != nil {
 				s.line(ref, "UNREAD", "ghmerge: %v", merr)
@@ -388,10 +421,14 @@ func runMerge(a api, me string, orgs []string, o mergeOptions, out, errw io.Writ
 	s := &mergeState{a: a, me: me, o: o, out: out}
 	first := true
 	for i, org := range orgs {
-		if s.stopped != nil {
+		if s.stopped != nil || s.merged >= o.max {
+			why := "past --max: not searched"
+			if s.stopped != nil {
+				why = "the run stopped before this organisation"
+			}
 			for _, left := range orgs[i:] {
 				s.orgsLeft++
-				s.line(left, "NOT-VISITED", "the run stopped before this organisation")
+				s.line(left, "NOT-VISITED", "%s", why)
 			}
 			break
 		}
@@ -431,7 +468,7 @@ func runMerge(a api, me string, orgs []string, o mergeOptions, out, errw io.Writ
 		return 2
 	case s.red > 0 || s.conflict > 0 || s.unread > 0:
 		return 2
-	case s.pending > 0 || s.noChecks > 0 || s.notVisit > 0:
+	case s.pending > 0 || s.noChecks > 0 || s.notVisit > 0 || s.orgsLeft > 0:
 		fmt.Fprintf(out, "work left: wait for the checks, or run again (cap of %d)\n", o.max)
 		return 1
 	}
