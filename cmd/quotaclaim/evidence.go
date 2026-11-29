@@ -2,9 +2,9 @@ package main
 
 import (
 	"encoding/json"
-	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/go-fleettools/fleettools/internal/quotapat"
 	"github.com/go-fleettools/fleettools/internal/transcript"
@@ -40,12 +40,18 @@ func probeProgram(name string, input json.RawMessage) string {
 	}
 	prog, args := "", []string(nil)
 	if f := strings.Fields(cmd); len(f) > 0 {
-		prog, args = filepath.Base(f[0]), f[1:]
+		prog, args = f[0], f[1:]
 	}
+	// The program is the bare name or the installed one, never a path that could
+	// be a scratch copy (./aiquota, /tmp/x/aiquota).
+	prog = strings.TrimPrefix(prog, "~/.local/bin/")
 	switch {
 	case prog == "aiquota" && len(args) == 1 && args[0] == "status":
 		return prog
-	case prog == "quotapace":
+	case prog == "quotapace" && len(args) >= 1 && args[0] == "pace" &&
+		(len(args) == 1 || len(args) == 2 && args[1] == "--json"):
+		// `pace` is the report; `pace off` WRITES the switch and `pace status`
+		// prints the switch only, and a path flag reads any file.
 		return prog
 	}
 	return ""
@@ -54,23 +60,44 @@ func probeProgram(name string, input json.RawMessage) string {
 var (
 	// aiquota status prints "measured <date> <time>" first and a "verdict:" line
 	// last (cmd/aiquota of go-aiquota/tray).
-	aiquotaMeasured = regexp.MustCompile(`(?m)\Ameasured \d{4}-\d{2}-\d{2} \d{2}:\d{2}`)
-	aiquotaVerdict  = regexp.MustCompile(`(?m)^verdict: \S+`)
-	// quotapace prints a "used N% elapsed N%" line per window, then a stamp and
-	// a gate line (cmd/quotapace/report.go of go-aiquota/tray).
-	quotapaceShape = regexp.MustCompile(`(?m)\bused\s+[\d.]+%\s+elapsed\s+[\d.]+%|^gate: |^stamp: `)
+	aiquotaMeasured = regexp.MustCompile(`(?m)\Ameasured (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) \S+`)
+	aiquotaVerdict  = regexp.MustCompile(`(?m)^verdict: (\S+)`)
+	// quotapace pace prints a "used N% elapsed N%" line per window, then a stamp
+	// line ending "(fresh)" or "(STALE, the hook allows)" (cmd/quotapace/report.go
+	// of go-aiquota/tray). Only a fresh stamp is a measurement of now.
+	quotapaceUsed  = regexp.MustCompile(`(?m)\bused\s+[\d.]+%\s+elapsed\s+[\d.]+%`)
+	quotapaceFresh = regexp.MustCompile(`(?m)^stamp: .*\(fresh\)\s*$`)
+	// `pace --json`: the same two facts as fields.
+	quotapaceJSONUsed  = regexp.MustCompile(`"used_percent"\s*:`)
+	quotapaceJSONFresh = regexp.MustCompile(`"stamp_fresh"\s*:\s*true`)
 )
 
-// probeAnswered reports whether the output of a probe has the success shape of
-// its program: a version string, a usage text or an empty output measured
-// nothing.
-func probeAnswered(prog, out string) bool {
+// maxMeasureAge is how old an aiquota measurement may be, against the moment its
+// result was recorded, and still count as made by this probe.
+const maxMeasureAge = 2 * time.Minute
+
+// probeAnswered reports whether the output of a probe, recorded at `at`, has the
+// success shape of its program and is a fresh reading: a version string, a usage
+// text, an empty output, an UNKNOWN verdict, a zero time or a stale stamp
+// measured nothing.
+func probeAnswered(prog, out string, at time.Time) bool {
 	out = strings.TrimSpace(out)
 	switch prog {
 	case "aiquota":
-		return aiquotaMeasured.MatchString(out) && aiquotaVerdict.MatchString(out)
+		m := aiquotaMeasured.FindStringSubmatch(out)
+		v := aiquotaVerdict.FindStringSubmatch(out)
+		if m == nil || v == nil || strings.EqualFold(v[1], "UNKNOWN") || at.IsZero() {
+			return false
+		}
+		t, err := time.ParseInLocation("2006-01-02 15:04", m[1], time.Local)
+		if err != nil {
+			return false
+		}
+		d := at.Sub(t)
+		return d <= maxMeasureAge && d >= -maxMeasureAge
 	case "quotapace":
-		return quotapaceShape.MatchString(out)
+		return quotapaceUsed.MatchString(out) && quotapaceFresh.MatchString(out) ||
+			quotapaceJSONUsed.MatchString(out) && quotapaceJSONFresh.MatchString(out)
 	}
 	return false
 }
@@ -118,7 +145,9 @@ var (
 	notifSummary = regexp.MustCompile(`(?s)<summary>(.*?)</summary>`)
 )
 
-const apiErrorMarker = "due to an API error:"
+// apiErrorMarker is the harness's own wording of a failed agent. The title of the
+// agent is written by the model and sits BEFORE it.
+const apiErrorMarker = "failed: Agent terminated early due to an API error:"
 
 // notificationLimit reports whether a task notification is a FAILURE whose ERROR
 // carries a usage-limit error. The body of a notification is the agent's own
@@ -142,5 +171,11 @@ func notificationLimit(body string) bool {
 	if i < 0 {
 		return false
 	}
-	return quotapat.Evidence(summary[i+len(apiErrorMarker):])
+	tail := summary[i+len(apiErrorMarker):]
+	// A marker forged inside the title is followed by the title's closing quote
+	// and the harness's own "failed:" suffix.
+	if strings.Contains(tail, `" failed: `) {
+		return false
+	}
+	return quotapat.Evidence(tail)
 }

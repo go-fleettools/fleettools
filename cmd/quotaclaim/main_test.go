@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func line(t *testing.T, v map[string]any) string {
@@ -34,9 +35,12 @@ func toolUse(t *testing.T, id, name, input string) string {
 }
 
 func toolResult(t *testing.T, id, use, s string) string {
-	return line(t, map[string]any{"type": "user", "uuid": id, "message": map[string]any{"role": "user",
+	return line(t, map[string]any{"type": "user", "uuid": id, "timestamp": testNow.Format(time.RFC3339), "message": map[string]any{"role": "user",
 		"content": []map[string]any{{"type": "tool_result", "tool_use_id": use, "content": s}}}})
 }
+
+// testNow is when every tool result of the tests is recorded.
+var testNow = time.Date(2026, 11, 29, 12, 0, 0, 0, time.Local)
 
 func write(t *testing.T, dir string, lines ...string) string {
 	t.Helper()

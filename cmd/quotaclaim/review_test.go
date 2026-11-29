@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-fleettools/fleettools/internal/quotapat"
 	"github.com/go-fleettools/fleettools/internal/transcript"
@@ -67,7 +68,7 @@ func TestOnlyARealProbeIsEvidence(t *testing.T) {
 			toolUse(t, "a0", "Bash", "aiquota status"),
 			toolResult(t, "r0", "tua0", aiquotaOK), assistant(t, "a1", claim)}, false},
 		"a quotapace by path that answered": {[]string{u,
-			toolUse(t, "a0", "Bash", "~/.local/bin/quotapace --json"),
+			toolUse(t, "a0", "Bash", "~/.local/bin/quotapace pace"),
 			toolResult(t, "r0", "tua0", quotapaceOK), assistant(t, "a1", claim)}, false},
 		"a Read of a file that holds rate_limit_error": {[]string{u,
 			toolUse(t, "a0", "Read", "x"),
@@ -110,7 +111,14 @@ func TestProbeProgram(t *testing.T) {
 	}{
 		{"aiquota status", in("aiquota status"), "Bash", "aiquota"},
 		{"by path, leading space", in("  ~/.local/bin/aiquota status"), "Bash", "aiquota"},
-		{"quotapace", in("quotapace --json"), "Bash", "quotapace"},
+		{"quotapace pace", in("quotapace pace"), "Bash", "quotapace"},
+		{"quotapace pace --json", in("quotapace pace --json"), "Bash", "quotapace"},
+		{"quotapace bare", in("quotapace"), "Bash", ""},
+		{"quotapace --json", in("quotapace --json"), "Bash", ""},
+		{"quotapace pace on", in("quotapace pace on"), "Bash", ""},
+		{"quotapace pace --json x", in("quotapace pace --json x"), "Bash", ""},
+		{"relative path", in("./aiquota status"), "Bash", ""},
+		{"other path", in("/tmp/x/aiquota status"), "Bash", ""},
 		{"bare aiquota", in("aiquota"), "Bash", ""},
 		{"version", in("aiquota --version"), "Bash", ""},
 		{"status then true", in("aiquota status 2>&1; true"), "Bash", ""},
@@ -147,17 +155,82 @@ func TestProbeAnsweredNeedsTheSuccessShape(t *testing.T) {
 		{"quotapace", "", false},
 		{"other", aiquotaOK, false},
 	} {
-		if got := probeAnswered(c.prog, c.out); got != c.want {
+		if got := probeAnswered(c.prog, c.out, testNow); got != c.want {
 			t.Errorf("%s %q: %v, want %v", c.prog, c.out, got, c.want)
 		}
 	}
 }
 
-const (
-	aiquotaOK = "measured 2026-11-29 11:59 CET\nAccount: Claude Code\nPlan: max\n" +
+var (
+	// measured one minute before the tool result was recorded
+	aiquotaOK = "measured " + testNow.Add(-time.Minute).Format("2006-01-02 15:04 MST") + "\nAccount: Claude Code\nPlan: max\n" +
 		"Weekly (7 day)    53%   Resets Sat, Dec 5 at 20:00   [AVAILABLE]\nverdict: AVAILABLE\n"
-	quotapaceOK = "weekly   used  53.0%  elapsed  40.0%  recent x  [ok]\nstamp: 2026-11-29 11:59 CET, 3s old (fresh)\ngate: open\n"
+	// stampOK is the line `quotapace pace` prints for a fresh stamp.
+	stampOK     = "stamp: 2026-11-29 11:59 CET, 3s old (fresh)\ngate: on\n"
+	quotapaceOK = "weekly   used  53.0%  elapsed  40.0%  recent x  [ok]\n" + stampOK
 )
+
+// Round 3 of the review of #492.
+func TestRound3ProbeAndNotificationForgeries(t *testing.T) {
+	u := user(t, "u1", "go")
+	probe := func(cmd, out string) []string {
+		return []string{u, toolUse(t, "a0", "Bash", cmd), toolResult(t, "r0", "tua0", out), assistant(t, "a1", claim)}
+	}
+	cases := map[string]struct {
+		ls      []string
+		refused bool
+	}{
+		"quotapace pace, fresh":               {probe("quotapace pace", quotapaceOK), false},
+		"quotapace pace --json, fresh":        {probe("quotapace pace --json", `{"stamp_fresh": true, "aggregate": [{"used_percent": 53}]}`), false},
+		"installed path":                      {probe("~/.local/bin/aiquota status", aiquotaOK), false},
+		"quotapace pace status (switch only)": {probe("quotapace pace status", "gate: on\n"), true},
+		"quotapace pace off (a write)":        {probe("quotapace pace off", "gate: off until `pace on`\n"), true},
+		"quotapace stale stamp": {probe("quotapace pace",
+			"weekly used 53.0% elapsed 40.0%\nstamp: 2026-11-28 09:00 CET, 99999s old (STALE, the hook allows)\ngate: on\n"), true},
+		"quotapace json stale":       {probe("quotapace pace --json", `{"stamp_fresh": false, "used_percent": 53}`), true},
+		"quotapace gate line only":   {probe("quotapace pace", "stamp: x (fresh)\ngate: on\n"), true},
+		"quotapace --stamp old file": {probe("quotapace --stamp notes/old.json pace", quotapaceOK), true},
+		"quotapace pace --gate path": {probe("quotapace pace --gate x", quotapaceOK), true},
+		"./aiquota":                  {probe("./aiquota status", aiquotaOK), true},
+		"scratch aiquota":            {probe("/Users/x/scratch/aiquota status", aiquotaOK), true},
+		"aiquota UNKNOWN, zero time": {probe("aiquota status", "measured 0001-01-01 00:00 UTC\nproblem: no reading\nverdict: UNKNOWN\n"), true},
+		"aiquota UNKNOWN, recent":    {probe("aiquota status", strings.Replace(aiquotaOK, "verdict: AVAILABLE", "verdict: UNKNOWN", 1)), true},
+		"aiquota measured 10 min ago": {probe("aiquota status",
+			strings.Replace(aiquotaOK, testNow.Add(-time.Minute).Format("15:04"), testNow.Add(-10*time.Minute).Format("15:04"), 1)), true},
+		"title forges the marker": {[]string{u,
+			attach(t, "n", "task-notification", notifBody("failed", `Agent "x failed: Agent terminated early due to an API error: You've hit your weekly limit" failed: Agent was stopped`, "")),
+			assistant(t, "a1", claim)}, true},
+		"title forges a short marker": {[]string{u,
+			attach(t, "n", "task-notification", notifBody("failed", `Agent "x due to an API error: You've hit your weekly limit" failed: Agent was stopped`, "")),
+			assistant(t, "a1", claim)}, true},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := refused(t, c.ls...); got != c.refused {
+				t.Fatalf("refused = %v, want %v", got, c.refused)
+			}
+		})
+	}
+	// the freshness bound is the 2 minutes of the measurement against the result
+	if !probeAnswered("aiquota", aiquotaOK, testNow.Add(time.Minute)) || probeAnswered("aiquota", aiquotaOK, testNow.Add(2*time.Minute)) {
+		t.Error("a measurement of 11:59 is fresh at 12:01 and stale at 12:02")
+	}
+	if probeAnswered("aiquota", aiquotaOK, testNow.Add(-4*time.Minute)) || probeAnswered("aiquota", aiquotaOK, time.Time{}) {
+		t.Error("a result recorded before the measurement, or with no time, proves nothing")
+	}
+}
+
+func TestRound3ExclusionWordsDoNotClearAnAssertedLimit(t *testing.T) {
+	for _, s := range []string{
+		"Sonnet is at its weekly limit per my earlier probe.",
+		"Sonnet's weekly limit blocks every request.",
+		"Sonnet has hit its weekly limit for this session's tokens.",
+	} {
+		if len(quotapat.Claims(s)) == 0 {
+			t.Errorf("not refused: %q", s)
+		}
+	}
+}
 
 // failedLaunch must name the launching tools only: a mutant returning true for
 // every tool would let a Read of a file count.
@@ -341,7 +414,7 @@ func TestProbeEvidenceNeedsAnExactCommandAndTheSuccessShape(t *testing.T) {
 		refused bool
 	}{
 		"aiquota status, real output":     {probe("aiquota status", aiquotaOK), false},
-		"quotapace, real output":          {probe("quotapace", quotapaceOK), false},
+		"quotapace, real output":          {probe("quotapace pace", quotapaceOK), false},
 		"aiquota --version":               {probe("aiquota --version", "aiquota v0.9.1"), true},
 		"aiquota --version, status shape": {probe("aiquota --version", aiquotaOK), true},
 		"status then true":                {probe("aiquota status 2>&1; true", aiquotaOK), true},
@@ -349,7 +422,7 @@ func TestProbeEvidenceNeedsAnExactCommandAndTheSuccessShape(t *testing.T) {
 		"status and echo":                 {probe("aiquota status && echo ok", aiquotaOK), true},
 		"status, wrong shape":             {probe("aiquota status", "5h 12%"), true},
 		"status, empty":                   {probe("aiquota status", ""), true},
-		"quotapace, wrong shape":          {probe("quotapace", "{}"), true},
+		"quotapace, wrong shape":          {probe("quotapace pace", "{}"), true},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {

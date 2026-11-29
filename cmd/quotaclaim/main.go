@@ -185,7 +185,7 @@ func turnsOf(r io.Reader) ([]turn, error) {
 				case "tool_result":
 					s := transcript.ResultText(b)
 					switch {
-					case probes[b.ToolUseID] != "" && !b.IsError && probeAnswered(probes[b.ToolUseID], s):
+					case probes[b.ToolUseID] != "" && !b.IsError && probeAnswered(probes[b.ToolUseID], s, entryTime(e)):
 						// the probe ran and answered in its own shape: the claim
 						// is then read.
 						cur.evidence = true
@@ -233,6 +233,15 @@ func turnsOf(r io.Reader) ([]turn, error) {
 	}
 	flush()
 	return turns, nil
+}
+
+// entryTime is when an entry was recorded, or the zero time.
+func entryTime(e transcript.Entry) time.Time {
+	t, err := time.Parse(time.RFC3339Nano, e.Timestamp)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
 }
 
 func allText(m transcript.Message) string {
