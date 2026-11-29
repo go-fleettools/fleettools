@@ -318,15 +318,25 @@ type finding struct {
 	quotapat.Claim
 }
 
+// findingID names what a refusal has been given for: the entry's uuid, or, for
+// an entry that has none, a hash of the sentence.
+func findingID(uuid, sentence string) string {
+	if uuid != "" {
+		return uuid
+	}
+	h := sha256.Sum256([]byte(sentence))
+	return hex.EncodeToString(h[:8])
+}
+
 // claims returns every claim of the turn, evidence or not, skipping the entries
 // in skip (already refused).
 func (t turn) claims(skip map[string]bool) []finding {
 	var out []finding
 	for _, x := range t.texts {
-		if skip[x.uuid] {
-			continue
-		}
 		for _, c := range quotapat.Claims(x.s) {
+			if skip[findingID(x.uuid, c.Sentence)] {
+				continue
+			}
 			out = append(out, finding{x.uuid, c})
 		}
 	}
@@ -538,12 +548,7 @@ func runHook(cmd *cobra.Command, maxBlocks int) error {
 	}
 	st.Refusals++
 	for _, f := range fs {
-		id := f.uuid
-		if id == "" {
-			h := sha256.Sum256([]byte(f.Sentence))
-			id = hex.EncodeToString(h[:8])
-		}
-		st.Blocked = append(st.Blocked, id)
+		st.Blocked = append(st.Blocked, findingID(f.uuid, f.Sentence))
 	}
 	b, _ := json.Marshal(st)
 	if os.MkdirAll(filepath.Dir(path), 0o755) != nil || os.WriteFile(path, b, 0o600) != nil {
