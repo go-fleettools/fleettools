@@ -79,7 +79,10 @@ branch upstream) has. Renamed files and moved packages are followed by git's own
 detection (a package-level finding follows a package only when it moved wholly);
 a function moved to another file of its package is the same finding, but removing
 a site and adding one in ANOTHER function of the same package cannot be told from a
-renamed function and is NOT JUDGED. Every uncertainty is
+renamed function and is NOT JUDGED (this covers the whole package, in any file: a
+known way to escape the gate). A package split (some files renamed out of a package,
+others left) is NOT JUDGED for a no-ampl-test finding that names a budget the source
+package declared at the base: it may have moved with the file. Every uncertainty is
 NOT JUDGED (a stderr note, exit 0, empty stdout), never a denial and never silent: a
 git error, a rename list that cannot be read, --tags or --follow-tags, a push with no
 refspec while remote.<name>.push is set or push.default is matching.

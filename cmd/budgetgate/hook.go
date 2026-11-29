@@ -221,6 +221,105 @@ func baseFindings(top, base, rev, d string, ren map[string]string) ([]Finding, e
 	return out, nil
 }
 
+// splitSources: the budget names (name -> source package) of the package-level
+// findings base had in a package P from which SOME, but not all, files were
+// renamed into d (a package split). Such a finding may have travelled with the
+// moved file, which no rename list can tell, so d's fresh finding naming the same
+// budget is NOT JUDGED rather than denied. A package that moved wholly is not a
+// source (dirMap already carries its findings).
+func splitSources(top, base, rev, d string, ren map[string]string) (map[string]string, error) {
+	pathMap := map[string]string{}
+	dirs := map[string]bool{}
+	for nw, old := range ren {
+		pathMap[old] = nw
+		if filepath.Dir(nw) == d && filepath.Dir(old) != d {
+			dirs[filepath.Dir(old)] = true
+		}
+	}
+	var order []string
+	for od := range dirs {
+		order = append(order, od)
+	}
+	sort.Strings(order)
+	out := map[string]string{}
+	for _, od := range order {
+		whole, err := movedWholly(top, base, rev, od, d, pathMap)
+		if err != nil {
+			return nil, err
+		}
+		if whole {
+			continue
+		}
+		fs, err := safeScan(top, base, od, Options{Rules: AllRules()})
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range fs {
+			if f.Rule != RuleNoAmplTest {
+				continue // only a package-level rule travels with a file unseen
+			}
+			if rel, err := filepath.Rel(top, findingDir(f)); err == nil && filepath.ToSlash(rel) == od {
+				for _, n := range budgetNames(f) {
+					if _, ok := out[n]; !ok {
+						out[n] = od
+					}
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// budgetNames are the budget types a no-ampl-test finding names ("declares A, B and
+// no test ...", see noAmplTest).
+func budgetNames(f Finding) []string {
+	m, ok := strings.CutPrefix(f.Msg, "declares ")
+	if !ok {
+		return nil
+	}
+	m, _, _ = strings.Cut(m, " and no test")
+	return strings.Split(m, ", ")
+}
+
+// dropSplit removes from fs (the fresh findings of d) every package-level
+// finding whose rule a split source had at a base: NOT JUDGED, with a note naming
+// both packages. A split that cannot be read is NOT JUDGED too, never a denial.
+func dropSplit(top, rev, d string, bases []string, renCache map[string]map[string]string, fs []Finding, notes *[]string) []Finding {
+	var split map[string]string
+	var kept []Finding
+	for _, f := range fs {
+		if f.Rule != RuleNoAmplTest {
+			kept = append(kept, f)
+			continue
+		}
+		if split == nil {
+			split = map[string]string{}
+			for _, base := range bases {
+				ss, err := splitSources(top, base, rev, d, renCache[base])
+				if err != nil {
+					*notes = append(*notes, "budgetgate: NOT JUDGED ["+f.Rule+"] in "+d+" (a package split could not be read: "+err.Error()+"); allowed")
+					ss = map[string]string{"*": "an unreadable package"}
+				}
+				for n, p := range ss {
+					split[n] = p
+				}
+			}
+		}
+		p, hit := split["*"]
+		for _, n := range budgetNames(f) {
+			if q, ok := split[n]; ok {
+				p, hit = q, true
+			}
+		}
+		if hit {
+			*notes = append(*notes, "budgetgate: NOT JUDGED ["+f.Rule+"] in "+d+" (files were renamed there from "+p+", which declared the same budget at the merge-base: the finding may have moved with them); allowed")
+			continue
+		}
+		kept = append(kept, f)
+	}
+	return kept
+}
+
 // goFilesAt lists the Go files directly in the package dir at rev.
 func goFilesAt(top, rev, dir string) ([]string, error) {
 	s, err := gitIn(top, "ls-tree", "-z", "--name-only", rev, dir+"/")
@@ -444,6 +543,7 @@ func judgeRef(dir, ref string, skip bool) (string, string) {
 			for _, f := range old {
 				notes = append(notes, "budgetgate: already at the merge-base, not judged: "+f.String())
 			}
+			fs = dropSplit(top, rev, d, bases, renCache, fs, &notes)
 		}
 		for _, f := range fs {
 			if f.Warn {
