@@ -212,9 +212,10 @@ func TestHookDeniesAPushThatTouchesABadPackage(t *testing.T) {
 		t.Fatalf("a push of a bad package was not refused: %s", out.String())
 	}
 	out.Reset()
+	errOut.Reset()
 	hookMode(&out, &errOut, strings.NewReader(body("BUDGETGATE_SKIP=1 gitpush origin b")))
-	if strings.Contains(out.String(), `"deny"`) || !strings.Contains(out.String(), "WAIVED") {
-		t.Fatalf("the waiver was not honoured and shown: %s", out.String())
+	if out.Len() != 0 || !strings.Contains(errOut.String(), "WAIVED") {
+		t.Fatalf("the waiver was not honoured and shown on stderr, with no decision: %q %q", out.String(), errOut.String())
 	}
 }
 

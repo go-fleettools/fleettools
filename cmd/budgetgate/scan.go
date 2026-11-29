@@ -25,13 +25,21 @@ type Finding struct {
 	File string
 	Line int
 	Msg  string
+	// Warn marks a finding that rests on a name or a guess (a call followed by
+	// name, a loop named like a collection of documents, a literal that may be a
+	// counter holder): it is reported, never refused.
+	Warn bool
 }
 
 func (f Finding) String() string {
-	if f.Line == 0 {
-		return fmt.Sprintf("%s: [%s] %s", f.File, f.Rule, f.Msg)
+	rule := f.Rule
+	if f.Warn {
+		rule += " warning"
 	}
-	return fmt.Sprintf("%s:%d: [%s] %s", f.File, f.Line, f.Rule, f.Msg)
+	if f.Line == 0 {
+		return fmt.Sprintf("%s: [%s] %s", f.File, rule, f.Msg)
+	}
+	return fmt.Sprintf("%s:%d: [%s] %s", f.File, f.Line, rule, f.Msg)
 }
 
 var (
@@ -39,7 +47,20 @@ var (
 	// the fleet uses for them (DefaultLimits is a function, not a type).
 	budgetName = regexp.MustCompile(`(Limits|Budget|limits|budget)$`)
 	// chargeName is the method that spends a budget.
-	chargeName = regexp.MustCompile(`^(?i:charge|spend|consume|reserve)$`)
+	// A PREFIX: chargeLive, chargeInflated, spendBytes are charges too.
+	chargeName = regexp.MustCompile(`^(?i:charge|spend|consume|reserve)`)
+	// docLoop names a collection of independent untrusted documents (pushes,
+	// requests, connections...). A budget per element of one is the rule
+	// followed, but a name is only a hint, so it is reported as a warning.
+	docLoop = regexp.MustCompile(`(?i)(push|request|conn|document|message|upload|packfile|session|client|repo|job)(e?s)?$|^(docs?|reqs?|msgs?)$`)
+	// handlerKey is a struct field (or a selector assigned to) that stores a
+	// handler: it runs once per command, request or event, not per call.
+	handlerKey = regexp.MustCompile(`(?i)^((pre|post)?(persistent)?run\w*|handler?|handle\w*|action|main|serve\w*)$`)
+	// limitMention: an argument that passes a limit or a budget to a constructor.
+	limitMention = regexp.MustCompile(`(?i)(limit|budget)`)
+	// configLimits is a type that only carries numbers: a literal of it is
+	// configuration, not a budget being made.
+	configLimits = regexp.MustCompile(`(?i)limits$`)
 	// ctorName is a constructor of a budget-like value.
 	ctorName = regexp.MustCompile(`^[nN]ew\w*(Budget|Limits|budget|limits)$`)
 	// threadKey is a struct field that carries ONE counter through many calls:
@@ -123,6 +144,42 @@ func loadDir(dir string) (*pkgInfo, error) {
 	return p, nil
 }
 
+// newLike: a constructor by its name, New... or new...
+func newLike(name string) bool {
+	return strings.HasPrefix(name, "New") || strings.HasPrefix(name, "new")
+}
+
+// mentionsLimit: some argument names a limit or a budget (DefaultLimits, l.Limits, budget).
+func mentionsLimit(args []ast.Expr) bool {
+	found := false
+	for _, a := range args {
+		ast.Inspect(a, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && limitMention.MatchString(id.Name) {
+				found = true
+			}
+			return !found
+		})
+	}
+	return found
+}
+
+// isConfig: a type declared here, named ...Limits, with no charge method:
+// numbers and nothing that counts.
+func (p *pkgInfo) isConfig(e ast.Expr) bool {
+	if _, imported := e.(*ast.SelectorExpr); imported {
+		return false
+	}
+	n := typeIdent(e)
+	counter, here := p.budgets[n]
+	return here && !counter && configLimits.MatchString(n)
+}
+
+// configLiteral: a composite literal of a config type, as the value of a field.
+func (p *pkgInfo) configLiteral(e ast.Expr) bool {
+	cl, ok := e.(*ast.CompositeLit)
+	return ok && cl.Type != nil && p.isConfig(cl.Type)
+}
+
 // fnKey tells a method from a function of the same name: `Eval(x)` and
 // `t.Eval(x)` are different callees, and only the first is a plain call.
 func fnKey(fd *ast.FuncDecl) string {
@@ -170,6 +227,8 @@ type site struct {
 	what    string
 	counter bool // the type holds a counter: reaching it from a loop is also refused
 	lexical string
+	soft    bool // the loop ranges over something named like a collection of documents
+	carrier bool // a literal that sets a Limits field: a guess that it starts a count
 }
 
 // callSite is one call, with whether it sits in a loop or a callback.
@@ -236,38 +295,82 @@ func (p *pkgInfo) waived(f *ast.File, pos token.Pos) bool {
 // repeats says whether the node on top of the stack runs more than once per
 // call of its function: inside a loop body, or inside a function literal that
 // is stored or passed (not one that is run at once, deferred or started).
-func repeats(stack []ast.Node) (string, bool) {
+//
+// A literal that is run at once, deferred, started with go, or handed to
+// Go/Do/Run runs where it is written: it is transparent, so a loop around it
+// still counts. A literal that is only REGISTERED (HandleFunc, a RunE field)
+// runs once per command or request: it ends the walk.
+func repeats(stack []ast.Node) (why string, rep, soft bool) {
 	for i := len(stack) - 1; i > 0; i-- {
 		switch n := stack[i-1].(type) {
 		case *ast.ForStmt:
-			if stack[i] == ast.Node(n.Body) {
-				return "inside a loop", true
+			if stack[i] == ast.Node(n.Body) && !acceptLoop(n.Body) {
+				return "inside a loop", true, false
 			}
 		case *ast.RangeStmt:
 			if stack[i] == ast.Node(n.Body) {
-				return "inside a range loop", true
+				return "inside a range loop", true, docLoop.MatchString(rangeName(n.X))
 			}
 		case *ast.FuncLit:
-			if i-2 >= 0 {
-				if call, ok := stack[i-2].(*ast.CallExpr); ok && call.Fun == ast.Expr(n) {
-					if i-3 >= 0 {
-						switch stack[i-3].(type) {
-						case *ast.GoStmt, *ast.DeferStmt:
-							return "", false
-						}
+			if i >= 2 {
+				if call, ok := stack[i-2].(*ast.CallExpr); ok {
+					if call.Fun == ast.Expr(n) || runsHere[calleeName(call)] {
+						continue
 					}
-					continue // run at once: transparent
+					if registers[calleeName(call)] {
+						return "", false, false
+					}
+				}
+				if handlerClosure(stack[i-2], n) {
+					return "", false, false
 				}
 			}
-			if i-2 >= 0 && entryClosure(stack[i-2], n) {
-				return "", false
-			}
-			return "inside a closure", true
+			return "inside a closure", true, false
 		case *ast.FuncDecl:
-			return "", false
+			return "", false, false
 		}
 	}
-	return "", false
+	return "", false, false
+}
+
+// acceptLoop: a loop whose body takes the next connection is the server's
+// entry: what it starts per connection is one budget per untrusted document.
+func acceptLoop(body *ast.BlockStmt) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		if c, ok := n.(*ast.CallExpr); ok && strings.HasPrefix(calleeName(c), "Accept") {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+// calleeName: the identifier or selector a call goes to, or "".
+func calleeName(c *ast.CallExpr) string {
+	switch f := c.Fun.(type) {
+	case *ast.Ident:
+		return f.Name
+	case *ast.SelectorExpr:
+		return f.Sel.Name
+	}
+	return ""
+}
+
+// rangeName: the name a ranged-over expression ends in, or "".
+func rangeName(e ast.Expr) string {
+	switch t := e.(type) {
+	case *ast.Ident:
+		return t.Name
+	case *ast.SelectorExpr:
+		return t.Sel.Name
+	case *ast.CallExpr:
+		return calleeName(t)
+	}
+	return ""
 }
 
 // ctorOf: newBudget(...), NewEvaluator(...), newLimits(...) -- a call to the
@@ -286,29 +389,29 @@ func (p *pkgInfo) ctorOf(name string) (counter, ok bool) {
 	return false, ctorName.MatchString(name)
 }
 
-// entries are callees that take a function to run ONCE per request, command or
-// test: a budget made there is one per untrusted document, which is the rule.
-var entries = map[string]bool{"HandleFunc": true, "Handle": true, "Run": true, "Do": true, "Go": true,
-	"AfterFunc": true, "Cleanup": true, "NotifyContext": true, "Once": true, "Fuzz": true}
+// runsHere are callees that run their function argument now, once per call:
+// the budget made there is made as often as the code around it runs.
+var runsHere = map[string]bool{"Go": true, "Do": true, "Run": true}
 
-// entryClosure: a function literal that is a struct field's value (RunE:,
-// Handler:) or an argument of an entry callee is a handler, not a callback.
-func entryClosure(parent ast.Node, lit *ast.FuncLit) bool {
+// registers are callees that store their function argument to run once per
+// request, command or event: a budget made there is one per untrusted
+// document, which is the rule.
+var registers = map[string]bool{"HandleFunc": true, "Handle": true, "HandlerFunc": true,
+	"AfterFunc": true, "Cleanup": true, "Once": true, "Fuzz": true}
+
+// handlerClosure: a function literal stored in a handler-named struct field
+// (RunE:, Handler:, c.RunE = ...) is a handler. Any other field (Fn:, Visit:)
+// holds a callback, which runs as often as its caller calls it.
+func handlerClosure(parent ast.Node, lit *ast.FuncLit) bool {
 	switch p := parent.(type) {
 	case *ast.KeyValueExpr:
-		return p.Value == ast.Expr(lit)
-	case *ast.AssignStmt: // c.RunE = func(...): stored in a field, an entry
+		k, ok := p.Key.(*ast.Ident)
+		return ok && p.Value == ast.Expr(lit) && handlerKey.MatchString(k.Name)
+	case *ast.AssignStmt:
 		for _, l := range p.Lhs {
-			if _, ok := l.(*ast.SelectorExpr); ok {
+			if s, ok := l.(*ast.SelectorExpr); ok && handlerKey.MatchString(s.Sel.Name) {
 				return true
 			}
-		}
-	case *ast.CallExpr:
-		switch f := p.Fun.(type) {
-		case *ast.Ident:
-			return entries[f.Name]
-		case *ast.SelectorExpr:
-			return entries[f.Sel.Name]
 		}
 	}
 	return false
@@ -330,9 +433,18 @@ func (p *pkgInfo) collect() []*fnInfo {
 					return true
 				}
 				stack = append(stack, n)
-				why, rep := repeats(stack)
+				why, rep, soft := repeats(stack)
 				switch n := n.(type) {
 				case *ast.CallExpr:
+					// expr.NewBudget(...), expr.NewEvaluator(expr.DefaultLimits): a
+					// constructor in another package. Its type is not read, so it
+					// never counts as holding a counter.
+					if sel, ok := n.Fun.(*ast.SelectorExpr); ok {
+						if _, qual := sel.X.(*ast.Ident); qual && newLike(sel.Sel.Name) &&
+							(ctorName.MatchString(sel.Sel.Name) || mentionsLimit(n.Args)) {
+							fn.sites = append(fn.sites, site{pos: n.Pos(), what: exprText(sel) + "(...)", lexical: why, soft: soft})
+						}
+					}
 					name := ""
 					switch fun := n.Fun.(type) {
 					case *ast.Ident:
@@ -346,19 +458,26 @@ func (p *pkgInfo) collect() []*fnInfo {
 					if id, ok := n.Fun.(*ast.Ident); ok {
 						switch {
 						case id.Name == "new" && len(n.Args) == 1:
-							if tn, c, ok := p.isBudgetType(n.Args[0]); ok {
-								fn.sites = append(fn.sites, site{n.Pos(), "new(" + tn + ")", c, why})
+							if tn, c, ok := p.isBudgetType(n.Args[0]); ok && !p.isConfig(n.Args[0]) {
+								fn.sites = append(fn.sites, site{pos: n.Pos(), what: "new(" + tn + ")", counter: c, lexical: why, soft: soft})
 							}
 						default:
-							if counter, ok := p.ctorOf(id.Name); ok {
-								fn.sites = append(fn.sites, site{n.Pos(), id.Name + "(...)", counter, why})
+							counter, ok := p.ctorOf(id.Name)
+							if !ok && newLike(id.Name) && mentionsLimit(n.Args) {
+								ok = true // NewEvaluator(limits): a constructor handed a limit
+							}
+							if ok {
+								fn.sites = append(fn.sites, site{pos: n.Pos(), what: id.Name + "(...)", counter: counter, lexical: why, soft: soft})
 							}
 						}
 					}
 				case *ast.CompositeLit:
 					if n.Type != nil {
 						if tn, c, ok := p.isBudgetType(n.Type); ok {
-							fn.sites = append(fn.sites, site{n.Pos(), tn + "{...}", c, why})
+							// A literal of a pure-config Limits type is configuration.
+							if !p.isConfig(n.Type) {
+								fn.sites = append(fn.sites, site{pos: n.Pos(), what: tn + "{...}", counter: c, lexical: why, soft: soft})
+							}
 							break
 						}
 					}
@@ -371,7 +490,7 @@ func (p *pkgInfo) collect() []*fnInfo {
 							continue
 						}
 						if k, ok := kv.Key.(*ast.Ident); ok {
-							if limitsKey.MatchString(k.Name) {
+							if limitsKey.MatchString(k.Name) && !p.configLiteral(kv.Value) {
 								lim = k.Name
 							}
 							if threadKey.MatchString(k.Name) {
@@ -384,12 +503,13 @@ func (p *pkgInfo) collect() []*fnInfo {
 						if name == "" {
 							name = "struct"
 						}
-						fn.sites = append(fn.sites, site{n.Pos(), name + "{" + lim + ": ...} with no shared counter", false, why})
+						fn.sites = append(fn.sites, site{pos: n.Pos(), what: name + "{" + lim + ": ...} with no shared counter",
+							lexical: why, soft: soft, carrier: true})
 					}
 				case *ast.ValueSpec:
 					if n.Type != nil && len(n.Values) == 0 {
-						if tn, c, ok := p.isBudgetType(n.Type); ok {
-							fn.sites = append(fn.sites, site{n.Pos(), "var " + tn, c, why})
+						if tn, c, ok := p.isBudgetType(n.Type); ok && !p.isConfig(n.Type) {
+							fn.sites = append(fn.sites, site{pos: n.Pos(), what: "var " + tn, counter: c, lexical: why, soft: soft})
 						}
 					}
 				}
@@ -441,13 +561,19 @@ func (p *pkgInfo) perItem() []Finding {
 			pos := p.fset.Position(s.pos)
 			switch {
 			case s.lexical != "":
-				out = append(out, Finding{RulePerItem, pos.Filename, pos.Line,
-					s.what + " is made " + s.lexical + ": one budget per item multiplies what an attacker controls; make it once and pass it in"})
+				msg := s.what + " is made " + s.lexical + ": one budget per item multiplies what an attacker controls; make it once and pass it in"
+				if s.soft {
+					msg += " (the loop ranges over something named like a collection of documents; one budget per document is the rule, so check that each element is one)"
+				}
+				if s.carrier {
+					msg += " (a guess: the literal may only be configuration)"
+				}
+				out = append(out, Finding{Rule: RulePerItem, File: pos.Filename, Line: pos.Line, Msg: msg, Warn: s.soft || s.carrier})
 			case s.counter && !ctor:
 				if v, ok := reached[name]; ok {
 					vp := p.fset.Position(v.pos)
-					out = append(out, Finding{RulePerItem, pos.Filename, pos.Line,
-						fmt.Sprintf("%s is made in %s, which is called from a loop or callback (%s:%d, in %s): a fresh counter per call; pass one in",
+					out = append(out, Finding{Rule: RulePerItem, File: pos.Filename, Line: pos.Line, Warn: true, // found through names, not types
+						Msg: fmt.Sprintf("%s is made in %s, which is called from a loop or callback (%s:%d, in %s): a fresh counter per call; pass one in, unless each call is one untrusted document",
 							s.what, fn.decl.Name.Name, filepath.Base(vp.Filename), vp.Line, v.by)})
 				}
 			}
@@ -494,9 +620,8 @@ func (p *pkgInfo) chargeAfter() []Finding {
 			for _, a := range allocs {
 				if a.Pos() < first && !p.waived(f, a.Pos()) {
 					pos := p.fset.Position(a.Pos())
-					out = append(out, Finding{RuleChargeAfter, pos.Filename, pos.Line,
-						"make sized from " + exprText(a.Args[1]) + " runs before this function's first charge (line " +
-							fmt.Sprint(p.fset.Position(first).Line) + "): charge the size, then allocate"})
+					out = append(out, Finding{Rule: RuleChargeAfter, File: pos.Filename, Line: pos.Line, Msg: "make sized from " + exprText(a.Args[1]) + " runs before this function's first charge (line " +
+						fmt.Sprint(p.fset.Position(first).Line) + "): charge the size, then allocate"})
 				}
 			}
 		}
@@ -561,7 +686,7 @@ func (p *pkgInfo) noAmplTest() []Finding {
 		dir = filepath.Dir(p.names[f])
 		break
 	}
-	return []Finding{{RuleNoAmplTest, dir, 0, "declares " + strings.Join(names, ", ") +
+	return []Finding{{Rule: RuleNoAmplTest, File: dir, Msg: "declares " + strings.Join(names, ", ") +
 		" and no test of the amplification shape: a SMALL generated input (strings.Repeat, a loop) whose assertion is the bound's refusal"}}
 }
 

@@ -35,6 +35,34 @@ func gitIn(dir string, args ...string) (string, error) {
 	return string(out), nil
 }
 
+// moveTo is dir after `cd arg` or `git -C arg`.
+func moveTo(dir, arg string) string {
+	a := strings.Trim(arg, `"'`)
+	if filepath.IsAbs(a) {
+		return a
+	}
+	return filepath.Join(dir, a)
+}
+
+// gitPushDir reads the arguments after `git`: global options (-C dir, -c k=v,
+// --git-dir=..., --no-pager...) come before the subcommand. It reports the
+// directory of a push, and false for any other subcommand.
+func gitPushDir(args []string, dir string) (string, bool) {
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; {
+		case a == "-C" && i+1 < len(args):
+			dir = moveTo(dir, args[i+1])
+			i++
+		case (a == "-c" || a == "--git-dir" || a == "--work-tree" || a == "--namespace") && i+1 < len(args):
+			i++
+		case strings.HasPrefix(a, "-"):
+		default:
+			return dir, a == "push"
+		}
+	}
+	return dir, false
+}
+
 // pushDirs finds the directories a Bash line pushes from. It reads text, not a
 // shell: a push it cannot see is ALLOWED, the direction a hook fails in.
 func pushDirs(command, cwd string) (dirs []string, skip bool) {
@@ -53,15 +81,15 @@ func pushDirs(command, cwd string) (dirs []string, skip bool) {
 		}
 		switch prog := filepath.Base(f[0]); {
 		case prog == "cd" && len(f) > 1:
-			a := strings.Trim(f[1], `"'`)
-			if filepath.IsAbs(a) {
-				dir = a
-			} else {
-				dir = filepath.Join(dir, a)
-			}
-		case prog == "gitpush", prog == "git" && len(f) > 1 && f[1] == "push":
+			dir = moveTo(dir, f[1])
+		case prog == "gitpush":
 			dirs = append(dirs, dir)
 			skip = skip || s
+		case prog == "git":
+			if d, ok := gitPushDir(f[1:], dir); ok {
+				dirs = append(dirs, d)
+				skip = skip || s
+			}
 		}
 	}
 	return dirs, skip
@@ -97,25 +125,40 @@ func judge(dir string, skip bool) (string, string) {
 		dirs = append(dirs, d)
 	}
 	sort.Strings(dirs)
-	var found []string
+	var refused, warned, notes []string
 	for _, d := range dirs {
 		fs, err := Scan(filepath.Join(top, d), Options{Rules: AllRules()})
 		if err != nil {
-			continue // a package that does not parse is the compiler's to refuse
+			// Not a verdict: say so, the push is not judged in this package.
+			notes = append(notes, "budgetgate: NOT JUDGED package "+d+" ("+err.Error()+"); allowed")
+			continue
 		}
 		for _, f := range fs {
-			found = append(found, f.String())
+			if f.Warn {
+				warned = append(warned, f.String())
+			} else {
+				refused = append(refused, f.String())
+			}
 		}
 	}
-	if len(found) == 0 {
-		return "", ""
+	notice := strings.Join(notes, "\n")
+	join := func(a, b string) string {
+		if a == "" {
+			return b
+		}
+		return a + "\n" + b
 	}
-	list = "  " + strings.Join(found, "\n  ")
-	if skip {
-		return "", "budgetgate WAIVED by " + skipEnv + "=1 -- pushed with:\n" + list
+	all := append(append([]string{}, refused...), warned...)
+	switch {
+	case len(all) == 0:
+		return "", notice
+	case skip:
+		return "", join(notice, "budgetgate WAIVED by "+skipEnv+"=1 -- pushed with:\n  "+strings.Join(all, "\n  "))
+	case len(refused) == 0:
+		return "", join(notice, "budgetgate: warnings (not refused), in "+top+":\n  "+strings.Join(warned, "\n  "))
 	}
-	return "in " + top + ":\n" + list + "\n\nOne budget per untrusted document, made at the entry and passed down, charged in bytes BEFORE the work " +
-		"(memory a-budget-per-call-multiplies). A deliberate line carries //budgetgate:ok <reason>; a whole push is waived by " + skipEnv + "=1 gitpush ...", ""
+	return "in " + top + ":\n  " + strings.Join(all, "\n  ") + "\n\nOne budget per untrusted document, made at the entry and passed down, charged in bytes BEFORE the work " +
+		"(memory a-budget-per-call-multiplies). A deliberate line carries //budgetgate:ok <reason>; a whole push is waived by " + skipEnv + "=1 gitpush ...", notice
 }
 
 func hookMode(out, errOut io.Writer, stdin io.Reader) int {
@@ -146,9 +189,12 @@ func hookMode(out, errOut io.Writer, stdin io.Reader) int {
 	switch {
 	case len(deny) > 0:
 		writeDecision(out, "deny", "⛔ budgetgate: this push is refused.\n\n"+strings.Join(deny, "\n\n"))
-	case len(notes) > 0:
+	}
+	// Fail-open is NO decision: the notes go to stderr and stdout stays empty, so
+	// the command goes through the normal permission flow. An "allow" here would
+	// approve the command itself (BUDGETGATE_SKIP=1 git push --force).
+	if len(notes) > 0 {
 		fmt.Fprintln(errOut, strings.Join(notes, "\n"))
-		writeDecision(out, "allow", strings.Join(notes, "\n"))
 	}
 	return 0
 }

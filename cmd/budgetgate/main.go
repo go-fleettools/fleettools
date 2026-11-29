@@ -43,7 +43,20 @@ that is deliberate carries a comment  //budgetgate:ok <reason>  on it or above i
 commits touch a package with a finding, unless BUDGETGATE_SKIP=1 gitpush ...
 waives it (shown). What it cannot read, it allows and says so.
 
-Exit status: 0 nothing found, 1 something found, 2 nothing could be read.`
+A finding that rests on a name or a guess (a function called from a loop, a loop
+over something named like pushes/requests/connections, a literal that sets a
+Limits field) is printed as a WARNING: it never fails the run and never refuses
+a push. A loop that takes the next connection (Accept), and a function stored as a
+handler (HandleFunc, http.HandlerFunc, a RunE field), are entries: quiet.
+
+Recall limit, stated plainly: the gate sees a budget made inside a loop or
+callback of the same function, and a function a loop in the SAME package calls. It
+does not see a budget made per public entry point (an exported function that makes
+its own budget, or "if b == nil { b = NewBudget() }") when the loop that calls it is
+in another package: that is a design limit of reading one directory, not a pass.
+
+Exit status: 0 nothing refused (warnings may be printed), 1 something refused,
+2 nothing could be read.`
 
 // RootCmd builds the command. Tests drive it through run, below.
 func RootCmd() *cobra.Command {
@@ -139,7 +152,7 @@ func scanArgs(cmd *cobra.Command, sel map[string]bool, args []string) error {
 			strings.Join(args, " "))
 	}
 	sort.Strings(dirs)
-	found := 0
+	found, warned := 0, 0
 	for _, d := range dirs {
 		fs, err := Scan(d, Options{Rules: sel})
 		if err != nil {
@@ -149,9 +162,18 @@ func scanArgs(cmd *cobra.Command, sel map[string]bool, args []string) error {
 			fmt.Fprintln(out, f)
 		}
 		found += len(fs)
+		for _, f := range fs {
+			if f.Warn {
+				warned++
+			}
+		}
 	}
-	fmt.Fprintf(out, "%d package(s) read, %d finding(s)\n", len(dirs), found)
-	if found > 0 {
+	fmt.Fprintf(out, "%d package(s) read, %d finding(s)", len(dirs), found)
+	if warned > 0 {
+		fmt.Fprintf(out, " (%d warning(s), which do not fail the run)", warned)
+	}
+	fmt.Fprintln(out)
+	if found > warned {
 		return cli.FromStatus(1)
 	}
 	return nil
