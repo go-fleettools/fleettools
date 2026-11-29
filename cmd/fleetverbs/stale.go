@@ -59,10 +59,11 @@ func checkFreshness(root string) freshness {
 		return unread("no origin remote")
 	}
 	m := remoteRe.FindStringSubmatch(remote)
-	if len(m) != 3 {
+	// Join never indexes, so no mutation of the guard below can panic.
+	repo := strings.Join(m[min(1, len(m)):], "/")
+	if repo == "" {
 		return unread("origin is not a GitHub repository")
 	}
-	repo := m[1] + "/" + m[2]
 	tok, err := ghtoken.Read(tokenPath)
 	if err != nil {
 		return unread("no usable token file: " + err.Error())
