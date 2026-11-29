@@ -406,6 +406,9 @@ func (s *state) process(h hit) {
 	case r.Fork:
 		s.skip(full, "fork")
 		return
+	case r.NoWorkflow:
+		s.skip(full, "no workflow (no CI to gate a merge; the duplicate matches nothing)")
+		return
 	case r.Truncated:
 		s.unread++
 		s.line(full, "UNREAD", "%s: truncated or binary", r.Path)

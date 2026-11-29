@@ -148,6 +148,31 @@ func TestParseRepo(t *testing.T) {
 	}
 }
 
+func TestParseRepoNoWorkflow(t *testing.T) {
+	yml := map[string]any{"entries": []map[string]string{{"name": "README.md"}, {"name": "ci.yaml"}}}
+	for name, c := range map[string]struct {
+		n    map[string]any
+		want bool
+	}{
+		"not asked":      {map[string]any{"name": "a"}, false},
+		"no directory":   {map[string]any{"name": "a", "wf": nil}, true},
+		"empty tree":     {map[string]any{"name": "a", "wf": map[string]any{"entries": []any{}}}, true},
+		"no yaml":        {map[string]any{"name": "a", "wf": map[string]any{"entries": []map[string]string{{"name": "x.md"}}}}, true},
+		"a yaml entry":   {map[string]any{"name": "a", "wf": yml}, false},
+		"a yml entry":    {map[string]any{"name": "a", "wf": map[string]any{"entries": []map[string]string{{"name": "ci.yml"}}}}, false},
+		"wf is a string": {map[string]any{"name": "a", "wf": "x"}, true},
+		"wf is a blob":   {map[string]any{"name": "a", "wf": map[string]any{}}, true},
+		"truncated file": {map[string]any{"name": "a", "wf": nil, "f0": blobOf("", true)}, true},
+	} {
+		if r := ParseRepo(node(t, c.n), acme); r.NoWorkflow != c.want {
+			t.Errorf("%s: NoWorkflow = %v", name, r.NoWorkflow)
+		}
+	}
+	if q := BuildQuery(false); !strings.Contains(q, `wf: object(expression: "HEAD:.github/workflows") { ... on Tree { entries { name } } }`) {
+		t.Errorf("query lacks the workflows alias: %s", q)
+	}
+}
+
 func TestDecodePageNamesAnUnparsableAnswer(t *testing.T) {
 	if _, err := DecodePage([]byte(`<html>`)); err == nil || !strings.Contains(err.Error(), "decoding the GraphQL answer") {
 		t.Fatalf("%v", err)

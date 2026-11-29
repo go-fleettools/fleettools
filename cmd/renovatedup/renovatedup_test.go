@@ -23,6 +23,7 @@ type repo struct {
 	archived, fork  bool
 	files           map[string]string
 	truncatedInPath string
+	noWorkflow      bool // the scan answers null for .github/workflows
 }
 
 func pageJSON(cfg *string, next bool, cursor string, repos ...repo) []byte {
@@ -39,6 +40,9 @@ func pageJSON(cfg *string, next bool, cursor string, repos ...repo) []byte {
 			} else {
 				n[k] = nil
 			}
+		}
+		if r.noWorkflow {
+			n["wf"] = nil
 		}
 		nodes = append(nodes, n)
 	}
@@ -77,6 +81,25 @@ func TestStubIsFlaggedAsStub(t *testing.T) {
 	}})
 	code, out, _ := drive(t, one(body), "--orgs", "acme")
 	if code != 1 || !strings.Contains(out, "acme/a  STUB  renovate.json") || !strings.Contains(out, "1 STUB, 0 MIXED, 0 UNREAD") {
+		t.Fatalf("code %d\n%s", code, out)
+	}
+}
+
+func TestNoWorkflowIsLabelledAndCountedApart(t *testing.T) {
+	files := map[string]string{"renovate.json": `{"extends":["github>acme/.github"]}`}
+	mixed := map[string]string{"renovate.json": `{"extends":["github>acme/.github"],"packageRules":[]}`}
+	body := pageJSON(str(cfgOn), false, "", repo{name: "a", files: files, noWorkflow: true},
+		repo{name: "b", files: mixed, noWorkflow: true}, repo{name: "c", files: files})
+	code, out, _ := drive(t, one(body), "--orgs", "acme")
+	if code != 1 || !strings.Contains(out, "acme/a  STUB (no workflow)  renovate.json") ||
+		!strings.Contains(out, "acme/b  MIXED (no workflow)  renovate.json") ||
+		!strings.Contains(out, "acme/c  STUB  renovate.json") ||
+		!strings.Contains(out, "1 STUB, 0 MIXED, 0 UNREAD, 2 more STUB or MIXED with no workflow (harmless)") {
+		t.Fatalf("code %d\n%s", code, out)
+	}
+	// Nothing actionable left: exit 0, the harmless ones still reported.
+	body = pageJSON(str(cfgOn), false, "", repo{name: "a", files: files, noWorkflow: true})
+	if code, out, _ = drive(t, one(body), "--orgs", "acme"); code != 0 || !strings.Contains(out, "acme/a  STUB (no workflow)") {
 		t.Fatalf("code %d\n%s", code, out)
 	}
 }
