@@ -527,3 +527,14 @@ func TestR9MovedWhollyErrors(t *testing.T) {
 		t.Error("movedWholly swallows the listing error at the pushed commit")
 	}
 }
+
+// Only the listing of the old directory fails: the package is still unread, and
+// that is an error, not "not moved".
+func TestR9MovedWhollyErrorIsNotSwallowedByTheCaller(t *testing.T) {
+	repo := r9moved(t)
+	both := map[string]string{"a/a.go": "c/a.go", "a/x.go": "c/x.go"}
+	failGit(t, realExit(t), "ls-tree", "a/")
+	if _, err := baseFindings(repo, "HEAD~1", "HEAD", "c", both); err == nil {
+		t.Error("baseFindings swallows the failed listing of the old directory")
+	}
+}
