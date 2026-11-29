@@ -69,7 +69,12 @@ var (
 	limitsKey = regexp.MustCompile(`(?i)limits$`)
 	// boundWords is what a refusal test names: the bound, or the attack.
 	boundWords = regexp.MustCompile(`(?i)(limit|budget|max[A-Z_]?\w*|bomb|amplif|exceed|bound|work|blowup|too (large|many|big))`)
-	waiver     = "budgetgate:ok"
+	// budgetTypeName: a type whose name says it bounds work.
+	// acceptCall takes the next connection: Accept, AcceptTCP... not AcceptToken,
+	// which a parser loop calls.
+	acceptCall     = regexp.MustCompile(`^Accept(TCP|UDP|Unix|TLS|Conn|Stream|UniStream)?$`)
+	budgetTypeName = regexp.MustCompile(`(?i)(budget|limit|meter|quota|allowance|fuel)`)
+	waiver         = "budgetgate:ok"
 )
 
 // pkgInfo is one directory's non-test and test files.
@@ -93,19 +98,90 @@ func AllRules() map[string]bool {
 	return map[string]bool{RulePerItem: true, RuleNoAmplTest: true, RuleChargeAfter: true}
 }
 
-func loadDir(dir string) (*pkgInfo, error) {
-	ents, err := os.ReadDir(dir)
+// source is where a package's files come from: a directory on disk, or a
+// directory of a commit (what a push sends, not what the working tree holds).
+type source interface {
+	goFiles() ([]string, error)
+	read(name string) ([]byte, error)
+}
+
+type diskSource string
+
+func (d diskSource) goFiles() ([]string, error) {
+	ents, err := os.ReadDir(string(d))
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range ents {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".go") {
+			out = append(out, e.Name())
+		}
+	}
+	return out, nil
+}
+
+func (d diskSource) read(name string) ([]byte, error) {
+	return os.ReadFile(filepath.Join(string(d), name))
+}
+
+func loadDir(dir string) (*pkgInfo, error) { return loadFrom(dir, diskSource(dir)) }
+
+// budgetEvidence: a method named like a charge is a budget's only when the type
+// is named like one, or the method takes a count and compares it: consumeRune()
+// of a lexer takes nothing and counts nothing.
+func budgetEvidence(fd *ast.FuncDecl) bool {
+	if budgetTypeName.MatchString(recvName(fd)) {
+		return true
+	}
+	counts := false
+	for _, f := range fd.Type.Params.List {
+		if id, ok := f.Type.(*ast.Ident); ok && intTypes[id.Name] {
+			counts = true
+		}
+	}
+	if !counts || fd.Body == nil {
+		return false
+	}
+	// It compares a count against something, or adds to a field named like a
+	// counter (work, used, spent...).
+	compares := false
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.BinaryExpr:
+			if n.Op == token.LSS || n.Op == token.GTR || n.Op == token.LEQ || n.Op == token.GEQ {
+				compares = true
+			}
+		case *ast.AssignStmt:
+			if n.Tok == token.ADD_ASSIGN || n.Tok == token.SUB_ASSIGN {
+				for _, l := range n.Lhs {
+					if s, ok := l.(*ast.SelectorExpr); ok && threadKey.MatchString(s.Sel.Name) {
+						compares = true
+					}
+				}
+			}
+		}
+		return !compares
+	})
+	return compares
+}
+
+var intTypes = map[string]bool{"int": true, "int8": true, "int16": true, "int32": true, "int64": true,
+	"uint": true, "uint8": true, "uint16": true, "uint32": true, "uint64": true, "uintptr": true}
+
+func loadFrom(dir string, src source) (*pkgInfo, error) {
+	names, err := src.goFiles()
 	if err != nil {
 		return nil, err
 	}
 	p := &pkgInfo{fset: token.NewFileSet(), names: map[*ast.File]string{},
 		budgets: map[string]bool{}, funcs: map[string]int{}}
-	for _, e := range ents {
-		n := e.Name()
-		if e.IsDir() || !strings.HasSuffix(n, ".go") {
-			continue
+	for _, n := range names {
+		b, err := src.read(n)
+		if err != nil {
+			return nil, err
 		}
-		f, err := parser.ParseFile(p.fset, filepath.Join(dir, n), nil, parser.ParseComments)
+		f, err := parser.ParseFile(p.fset, filepath.Join(dir, n), b, parser.ParseComments)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", filepath.Join(dir, n), err)
 		}
@@ -134,7 +210,7 @@ func loadDir(dir string) (*pkgInfo, error) {
 	}
 	for _, f := range p.files {
 		for _, d := range f.Decls {
-			if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv != nil && chargeName.MatchString(fd.Name.Name) {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv != nil && chargeName.MatchString(fd.Name.Name) && budgetEvidence(fd) {
 				if r := recvName(fd); r != "" {
 					p.budgets[r] = true
 				}
@@ -251,6 +327,49 @@ func Scan(dir string, o Options) ([]Finding, error) {
 	if err != nil {
 		return nil, err
 	}
+	return p.run(o), nil
+}
+
+// gitSource reads the package at rel of the commit rev in the repository top.
+type gitSource struct{ top, rev, rel string }
+
+func (g gitSource) path(name string) string {
+	return filepath.ToSlash(filepath.Join(g.rel, name))
+}
+
+func (g gitSource) goFiles() ([]string, error) {
+	args := []string{"ls-tree", "--name-only", g.rev}
+	if g.rel != "." {
+		args = append(args, g.rel+"/")
+	}
+	list, err := gitIn(g.top, args...)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, l := range strings.Fields(list) {
+		if base := filepath.Base(l); strings.HasSuffix(base, ".go") {
+			out = append(out, base)
+		}
+	}
+	return out, nil
+}
+
+func (g gitSource) read(name string) ([]byte, error) {
+	s, err := gitIn(g.top, "show", g.rev+":"+g.path(name))
+	return []byte(s), err
+}
+
+// ScanRev reads the package rel of the commit rev: what a push sends.
+func ScanRev(top, rev, rel string, o Options) ([]Finding, error) {
+	p, err := loadFrom(filepath.Join(top, rel), gitSource{top, rev, rel})
+	if err != nil {
+		return nil, err
+	}
+	return p.run(o), nil
+}
+
+func (p *pkgInfo) run(o Options) []Finding {
 	var out []Finding
 	if o.Rules[RulePerItem] {
 		out = append(out, p.perItem()...)
@@ -262,7 +381,7 @@ func Scan(dir string, o Options) ([]Finding, error) {
 		out = append(out, p.noAmplTest()...)
 	}
 	sortFindings(out)
-	return out, nil
+	return out
 }
 
 func sortFindings(out []Finding) {
@@ -341,7 +460,7 @@ func acceptLoop(body *ast.BlockStmt) bool {
 		if _, ok := n.(*ast.FuncLit); ok {
 			return false
 		}
-		if c, ok := n.(*ast.CallExpr); ok && strings.HasPrefix(calleeName(c), "Accept") {
+		if c, ok := n.(*ast.CallExpr); ok && acceptCall.MatchString(calleeName(c)) {
 			found = true
 		}
 		return !found
@@ -531,6 +650,7 @@ func (p *pkgInfo) perItem() []Finding {
 		by  string
 	}
 	reached := map[string]via{}
+	recursive := map[string]bool{} // a function with a unique name that calls itself
 	for changed := true; changed; {
 		changed = false
 		for _, fn := range fns {
@@ -539,11 +659,14 @@ func (p *pkgInfo) perItem() []Finding {
 				if p.funcs[c.callee] != 1 {
 					continue
 				}
+				if c.callee == caller {
+					recursive[caller] = true
+				}
 				if _, done := reached[c.callee]; done {
 					continue
 				}
 				_, callerReached := reached[caller]
-				if c.repeat || (callerReached && p.funcs[caller] == 1) {
+				if c.repeat || c.callee == caller || (callerReached && p.funcs[caller] == 1) {
 					reached[c.callee] = via{c.pos, caller}
 					changed = true
 				}
@@ -572,7 +695,7 @@ func (p *pkgInfo) perItem() []Finding {
 			case s.counter && !ctor:
 				if v, ok := reached[name]; ok {
 					vp := p.fset.Position(v.pos)
-					out = append(out, Finding{Rule: RulePerItem, File: pos.Filename, Line: pos.Line, Warn: true, // found through names, not types
+					out = append(out, Finding{Rule: RulePerItem, File: pos.Filename, Line: pos.Line, Warn: !recursive[name], // through names, a warning; a function that calls itself is refused
 						Msg: fmt.Sprintf("%s is made in %s, which is called from a loop or callback (%s:%d, in %s): a fresh counter per call; pass one in, unless each call is one untrusted document",
 							s.what, fn.decl.Name.Name, filepath.Base(vp.Filename), vp.Line, v.by)})
 				}
@@ -601,11 +724,11 @@ func (p *pkgInfo) chargeAfter() []Finding {
 				}
 				switch fun := c.Fun.(type) {
 				case *ast.SelectorExpr:
-					if chargeName.MatchString(fun.Sel.Name) && (first == 0 || c.Pos() < first) {
+					if chargeName.MatchString(fun.Sel.Name) && len(c.Args) > 0 && (first == 0 || c.Pos() < first) {
 						first = c.Pos()
 					}
 				case *ast.Ident:
-					if chargeName.MatchString(fun.Name) && (first == 0 || c.Pos() < first) {
+					if chargeName.MatchString(fun.Name) && len(c.Args) > 0 && (first == 0 || c.Pos() < first) {
 						first = c.Pos()
 					}
 					if fun.Name == "make" && len(c.Args) >= 2 && sizedFromVariable(c.Args[1]) {
@@ -664,7 +787,15 @@ const maxSmall = 1 << 20
 // noAmplTest: a package that declares a budget needs one test whose input is
 // small and generated, whose assertion is a refusal, and that names the bound.
 func (p *pkgInfo) noAmplTest() []Finding {
-	if len(p.budgets) == 0 {
+	// Only a type that counts is held to the test: a Limits struct of numbers,
+	// with no charge method, is configuration.
+	var names []string
+	for n, counts := range p.budgets {
+		if counts {
+			names = append(names, n)
+		}
+	}
+	if len(names) == 0 {
 		return nil
 	}
 	for _, f := range p.tests {
@@ -675,10 +806,6 @@ func (p *pkgInfo) noAmplTest() []Finding {
 				return nil
 			}
 		}
-	}
-	names := make([]string, 0, len(p.budgets))
-	for n := range p.budgets {
-		names = append(names, n)
 	}
 	sort.Strings(names)
 	var dir string

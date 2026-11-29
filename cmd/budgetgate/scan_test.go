@@ -155,16 +155,16 @@ func TestRunExitStatusAndOutput(t *testing.T) {
 }
 
 func TestHookReadsPushesAndAllowsWhatItCannotRead(t *testing.T) {
-	dirs, skip := pushDirs("cd /x/y && gitpush -u origin b", "/w")
-	if len(dirs) != 1 || dirs[0] != "/x/y" || skip {
-		t.Fatalf("pushDirs = %v %v", dirs, skip)
+	ps, _ := pushes("cd /x/y && gitpush -u origin b", "/w")
+	if len(ps) != 1 || ps[0].dir != "/x/y" || ps[0].skip {
+		t.Fatalf("pushes = %v", ps)
 	}
-	dirs, skip = pushDirs("BUDGETGATE_SKIP=1 git push", "/w")
-	if len(dirs) != 1 || dirs[0] != "/w" || !skip {
-		t.Fatalf("pushDirs = %v %v", dirs, skip)
+	ps, _ = pushes("BUDGETGATE_SKIP=1 git push", "/w")
+	if len(ps) != 1 || ps[0].dir != "/w" || !ps[0].skip {
+		t.Fatalf("pushes = %v", ps)
 	}
-	if dirs, _ := pushDirs("go test ./...", "/w"); len(dirs) != 0 {
-		t.Fatalf("a test run read as a push: %v", dirs)
+	if ps, un := pushes("go test ./...", "/w"); len(ps) != 0 || len(un) != 0 {
+		t.Fatalf("a test run read as a push: %v %v", ps, un)
 	}
 	for _, in := range []string{"not json", `{"tool_name":"Read"}`, `{"tool_name":"Bash","cwd":"/nonexistent","tool_input":{"command":"gitpush"}}`} {
 		var out, errOut bytes.Buffer

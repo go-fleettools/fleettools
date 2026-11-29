@@ -53,7 +53,18 @@ Recall limit, stated plainly: the gate sees a budget made inside a loop or
 callback of the same function, and a function a loop in the SAME package calls. It
 does not see a budget made per public entry point (an exported function that makes
 its own budget, or "if b == nil { b = NewBudget() }") when the loop that calls it is
-in another package: that is a design limit of reading one directory, not a pass.
+in another package: that is a design limit of reading one directory, not a pass. Also
+unseen: a budget copied by value per item (b := base), passed by value to a callee, or
+made in a goto loop. A loop over sub-messages of ONE document, named like documents
+(messages, parts of a request), is a known WARN-only case: the name cannot tell it from
+a collection of documents. A function that calls ITSELF and makes a counted budget (a
+recursive parser with one budget per node) is refused.
+
+--hook judges the commit a push sends (HEAD), not the working tree. It reads
+gitpush, git push and git -C dir push behind env, sudo, command, time, exec, bash -c,
+if/then, for/do and ( ); BUDGETGATE_SKIP=1 waives only the simple command it
+prefixes. A command that mentions git and push in a shape it does not read (xargs,
+timeout, ssh) prints a NOT JUDGED notice on stderr and is allowed.
 
 Exit status: 0 nothing refused (warnings may be printed), 1 something refused,
 2 nothing could be read.`

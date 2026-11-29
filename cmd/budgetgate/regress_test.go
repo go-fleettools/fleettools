@@ -430,7 +430,13 @@ func TestPushDirsReadsGlobalOptionsAndShellShapes(t *testing.T) {
 		{"~/.local/bin/gitpush -u origin b", []string{"/w"}, false},
 		{"git push && git -C /y push", []string{"/w", "/y"}, false},
 	} {
-		dirs, skip := pushDirs(tc.cmd, "/w")
+		ps, _ := pushes(tc.cmd, "/w")
+		var dirs []string
+		skip := false
+		for _, p := range ps {
+			dirs = append(dirs, p.dir)
+			skip = skip || p.skip
+		}
 		if strings.Join(dirs, ",") != strings.Join(tc.want, ",") || skip != tc.skip {
 			t.Errorf("%q: dirs %v skip %v, want %v %v", tc.cmd, dirs, skip, tc.want, tc.skip)
 		}

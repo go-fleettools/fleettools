@@ -7,7 +7,6 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 )
@@ -21,8 +20,6 @@ type payload struct {
 		Command string `json:"command"`
 	} `json:"tool_input"`
 }
-
-var segmentSplit = regexp.MustCompile(`&&|\|\||[;&|\n]`)
 
 func gitIn(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
@@ -63,38 +60,6 @@ func gitPushDir(args []string, dir string) (string, bool) {
 	return dir, false
 }
 
-// pushDirs finds the directories a Bash line pushes from. It reads text, not a
-// shell: a push it cannot see is ALLOWED, the direction a hook fails in.
-func pushDirs(command, cwd string) (dirs []string, skip bool) {
-	dir := cwd
-	for _, seg := range segmentSplit.Split(command, -1) {
-		f := strings.Fields(seg)
-		s := false
-		for len(f) > 0 && strings.Contains(f[0], "=") && !strings.HasPrefix(f[0], "-") {
-			if f[0] == skipEnv+"=1" {
-				s = true
-			}
-			f = f[1:]
-		}
-		if len(f) == 0 {
-			continue
-		}
-		switch prog := filepath.Base(f[0]); {
-		case prog == "cd" && len(f) > 1:
-			dir = moveTo(dir, f[1])
-		case prog == "gitpush":
-			dirs = append(dirs, dir)
-			skip = skip || s
-		case prog == "git":
-			if d, ok := gitPushDir(f[1:], dir); ok {
-				dirs = append(dirs, d)
-				skip = skip || s
-			}
-		}
-	}
-	return dirs, skip
-}
-
 // judge returns (refusal, notice) for the push from dir.
 func judge(dir string, skip bool) (string, string) {
 	top, err := gitIn(dir, "rev-parse", "--show-toplevel")
@@ -127,7 +92,8 @@ func judge(dir string, skip bool) (string, string) {
 	sort.Strings(dirs)
 	var refused, warned, notes []string
 	for _, d := range dirs {
-		fs, err := Scan(filepath.Join(top, d), Options{Rules: AllRules()})
+		// The commit being pushed, not the working tree: a push sends HEAD.
+		fs, err := ScanRev(top, "HEAD", d, Options{Rules: AllRules()})
 		if err != nil {
 			// Not a verdict: say so, the push is not judged in this package.
 			notes = append(notes, "budgetgate: NOT JUDGED package "+d+" ("+err.Error()+"); allowed")
@@ -175,10 +141,13 @@ func hookMode(out, errOut io.Writer, stdin io.Reader) int {
 	if p.ToolName != "" && p.ToolName != "Bash" {
 		return 0
 	}
-	dirs, skip := pushDirs(p.ToolInput.Command, p.Cwd)
+	ps, unsure := pushes(p.ToolInput.Command, p.Cwd)
 	var deny, notes []string
-	for _, d := range dirs {
-		r, n := judge(d, skip)
+	for _, u := range unsure {
+		notes = append(notes, "budgetgate: NOT JUDGED `"+u+"`: it may push in a shape this reader does not follow; allowed")
+	}
+	for _, pu := range ps {
+		r, n := judge(pu.dir, pu.skip)
 		if r != "" {
 			deny = append(deny, r)
 		}
