@@ -1203,11 +1203,17 @@ func runPretool(cmd *cobra.Command, o *options) error {
 	if err != nil {
 		return allow(out, errOut, "%v", err)
 	}
-	if why != "" {
-		return allow(out, errOut, "%s", why)
-	}
 	if !s.found {
 		return allow(out, errOut, "no user turn located in the transcript")
+	}
+	// ⛔ AN INCOMPLETE TRANSCRIPT IS NOT AN EXCUSE FOR TEXT ALREADY ON DISK. why
+	// != "" means the call's own tool_use cannot be seen (no id, or lag past
+	// toolWait: measured up to 4.7 s against a 3 s cap), so a turn with NO text
+	// on disk may merely not have landed: allow. But text that IS on disk, none of
+	// it stamped, is shown to the user already, and the first tool call used to
+	// pass on it. The per-turn bound keeps a wrong deny to one extra line.
+	if why != "" && !s.hasText {
+		return allow(out, errOut, "%s", why)
 	}
 	reason, label := pretoolReason(), "no-text"
 	if s.hasText {
