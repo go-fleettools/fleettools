@@ -13,11 +13,13 @@
 //
 // The turn is everything after the last real user message. The evidence is only
 // what THIS turn observed: an API error entry that carries a usage-limit error,
-// an is_error result of a launch (Agent, SendMessage, Workflow) that carries
-// one, a harness-written task notification whose status is failed and whose
-// ERROR (not its result text) is one, or a Bash that is exactly `aiquota status`
-// or `quotapace ...` (no sequence, pipe or redirection) whose result is not an
-// error and has the program's success shape. Relayed or quoted text (a note
+// an is_error result of a launch (Agent, SendMessage, Workflow) worded as an API
+// error that carries one (a hook denial or a user rejection is not one), a
+// harness-written task notification whose status is failed and whose ERROR (not
+// its result text) is one, or a Bash that is exactly `aiquota status` or
+// `quotapace ...` (no sequence, pipe or redirection) whose fresh result says the
+// cap is reached (EXHAUSTED). Harness notifications and compaction summaries do
+// not split the turn. Relayed or quoted text (a note
 // read, an agent's old report, a pasted notification) is never evidence. A
 // GitHub rate limit is another subject and is not evidence, nor a claim.
 package main
@@ -79,11 +81,22 @@ func serve(args []string, stdout, stderr io.Writer, plain func()) {
 		plain()
 		return
 	}
-	if code := cli.Drive(RootCmd(), args, stdout, stderr); code != 0 {
+	// A panic exits with status 2, which BLOCKS the session: under --hook it
+	// is an allow too.
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(stderr, "quotaclaim: allowing: panic: %v\n", r)
+			fmt.Fprintln(stdout, "{}")
+		}
+	}()
+	if code := drive(RootCmd(), args, stdout, stderr); code != 0 {
 		fmt.Fprintf(stderr, "quotaclaim: allowing: the command itself failed (status %d)\n", code)
 		fmt.Fprintln(stdout, "{}")
 	}
 }
+
+// drive is the seam a test makes panic.
+var drive = cli.Drive
 
 func hookMode(args []string) bool {
 	for _, a := range args {
@@ -169,12 +182,16 @@ func turnsOf(r io.Reader) ([]turn, error) {
 	probes := map[string]string{}
 	err := transcript.Scan(r, func(e transcript.Entry, m transcript.Message) {
 		switch {
-		case e.Type == "user" && transcript.IsUserTurn(e, m):
-			flush()
-			cur = &turn{anchor: e.UUID, opened: true}
+		case e.Type == "user" && transcript.IsUserTurn(e, m) && (harnessNotification(e) || e.IsCompactSummary):
+			// A task notification and the resume after a compaction are written by
+			// the harness INSIDE the user's turn: they do not open one, and the 429
+			// an earlier entry of the turn brought stays evidence.
 			if harnessNotification(e) && notificationLimit(allText(m)) {
 				cur.evidence = true
 			}
+		case e.Type == "user" && transcript.IsUserTurn(e, m):
+			flush()
+			cur = &turn{anchor: e.UUID, opened: true}
 		case e.Type == "attachment":
 			if notificationLimit(attachmentPrompt(e)) {
 				cur.evidence = true
@@ -189,7 +206,7 @@ func turnsOf(r io.Reader) ([]turn, error) {
 						// the probe ran and answered in its own shape: the claim
 						// is then read.
 						cur.evidence = true
-					case b.IsError && failedLaunch(names[b.ToolUseID]) && quotapat.Evidence(s):
+					case b.IsError && failedLaunch(names[b.ToolUseID]) && launchLimit(s):
 						cur.evidence = true
 					}
 				}
@@ -284,6 +301,12 @@ func (t turn) judge(skip map[string]bool) []finding {
 var fstat = (*os.File).Stat
 
 func lastTurnOfFile(path string) (turn, error) {
+	// A FIFO or a device would block os.Open for ever, and a hook that does not
+	// answer blocks the session: only a regular file is read.
+	// (A missing file is not an error here: os.Open reports it below.)
+	if st0, err := os.Stat(path); err == nil && !st0.Mode().IsRegular() {
+		return turn{}, fmt.Errorf("%s is not a regular file", path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return turn{}, err

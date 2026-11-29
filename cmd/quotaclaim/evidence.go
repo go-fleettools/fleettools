@@ -59,10 +59,12 @@ var (
 	// quotapace pace prints a "used N% elapsed N%" line per window, then a stamp
 	// line ending "(fresh)" or "(STALE, the hook allows)" (cmd/quotapace/report.go
 	// of go-aiquota/tray). Only a fresh stamp is a measurement of now.
-	quotapaceUsed  = regexp.MustCompile(`(?m)\bused\s+[\d.]+%\s+elapsed\s+[\d.]+%`)
+	// A window whose state is "exhausted" is a cap reached; "ok" or "over-pace"
+	// is not.
+	quotapaceUsed  = regexp.MustCompile(`(?m)\bused\s+[\d.]+%\s+elapsed\s+[\d.]+%.*\[exhausted\]`)
 	quotapaceFresh = regexp.MustCompile(`(?m)^stamp: .*\(fresh\)\s*$`)
 	// `pace --json`: the same two facts as fields.
-	quotapaceJSONUsed  = regexp.MustCompile(`"used_percent"\s*:`)
+	quotapaceJSONUsed  = regexp.MustCompile(`"state"\s*:\s*"exhausted"`)
 	quotapaceJSONFresh = regexp.MustCompile(`"stamp_fresh"\s*:\s*true`)
 )
 
@@ -84,7 +86,9 @@ func probeAnswered(prog, out string, at time.Time) bool {
 		m := append(aiquotaMeasured.FindStringSubmatch(out), "", "")
 		v := append(aiquotaVerdict.FindStringSubmatch(out), "", "")
 		t, _ := time.ParseInLocation("2006-01-02 15:04", m[1], time.Local)
-		if v[1] == "" || strings.EqualFold(v[1], "UNKNOWN") || t.Year() < 2000 || at.Year() < 2000 {
+		// Only EXHAUSTED backs a claim that a limit is hit: AVAILABLE and UNKNOWN
+		// say the opposite or nothing.
+		if !strings.EqualFold(v[1], "EXHAUSTED") || t.Year() < 2000 || at.Year() < 2000 {
 			return false
 		}
 		d := at.Sub(t)
@@ -108,6 +112,21 @@ func failedLaunch(name string) bool {
 		return true
 	}
 	return false
+}
+
+var (
+	// apiWording is how the harness or the API words a failed call: a hook's
+	// refusal and a user's rejection are is_error results too, and they echo the
+	// model's own words ("weekly limit") or the user's.
+	apiWording = regexp.MustCompile(`(?i)due to an API error|API error:|rate_limit_error|usage_limit_reached`)
+	// notAnAPIResult is how a PreToolUse hook denial or a user rejection begins.
+	notAnAPIResult = regexp.MustCompile(`(?i)^\s*(?:PreToolUse:|The user doesn't want to proceed|The tool use was rejected|\S+ hook error)`)
+)
+
+// launchLimit reports whether the is_error result of a launch is a usage-limit
+// ERROR the API or the harness wrote, and not a hook's refusal or a rejection.
+func launchLimit(s string) bool {
+	return !notAnAPIResult.MatchString(s) && apiWording.MatchString(s) && quotapat.Evidence(s)
 }
 
 // harnessNotification reports whether a user entry was written by the harness

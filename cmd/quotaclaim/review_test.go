@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/go-fleettools/fleettools/internal/quotapat"
 	"github.com/go-fleettools/fleettools/internal/transcript"
+	"github.com/spf13/cobra"
 )
 
 // transcriptEntry decodes one transcript line.
@@ -164,10 +167,12 @@ func TestProbeAnsweredNeedsTheSuccessShape(t *testing.T) {
 var (
 	// measured one minute before the tool result was recorded
 	aiquotaOK = "measured " + testNow.Add(-time.Minute).Format("2006-01-02 15:04 MST") + "\nAccount: Claude Code\nPlan: max\n" +
-		"Weekly (7 day)    53%   Resets Sat, Dec 5 at 20:00   [AVAILABLE]\nverdict: AVAILABLE\n"
+		"Weekly (7 day)   100%   Resets Sat, Dec 5 at 20:00   [EXHAUSTED]\nverdict: EXHAUSTED\n"
+	// aiquotaAvailable is a fresh reading that says the cap is NOT reached.
+	aiquotaAvailable = strings.Replace(aiquotaOK, "EXHAUSTED", "AVAILABLE", -1)
 	// stampOK is the line `quotapace pace` prints for a fresh stamp.
 	stampOK     = "stamp: 2026-11-29 11:59 CET, 3s old (fresh)\ngate: on\n"
-	quotapaceOK = "weekly   used  53.0%  elapsed  40.0%  recent x  [ok]\n" + stampOK
+	quotapaceOK = "weekly   used 100.0%  elapsed  40.0%  recent x  [exhausted]\n" + stampOK
 )
 
 // Round 3 of the review of #492.
@@ -181,20 +186,20 @@ func TestRound3ProbeAndNotificationForgeries(t *testing.T) {
 		refused bool
 	}{
 		"quotapace pace, fresh":               {probe("quotapace pace", quotapaceOK), false},
-		"quotapace pace --json, fresh":        {probe("quotapace pace --json", `{"stamp_fresh": true, "aggregate": [{"used_percent": 53}]}`), false},
+		"quotapace pace --json, fresh":        {probe("quotapace pace --json", `{"stamp_fresh": true, "aggregate": [{"state": "exhausted"}]}`), false},
 		"installed path":                      {probe("~/.local/bin/aiquota status", aiquotaOK), false},
 		"quotapace pace status (switch only)": {probe("quotapace pace status", "gate: on\n"), true},
 		"quotapace pace off (a write)":        {probe("quotapace pace off", "gate: off until `pace on`\n"), true},
 		"quotapace stale stamp": {probe("quotapace pace",
 			"weekly used 53.0% elapsed 40.0%\nstamp: 2026-11-28 09:00 CET, 99999s old (STALE, the hook allows)\ngate: on\n"), true},
-		"quotapace json stale":       {probe("quotapace pace --json", `{"stamp_fresh": false, "used_percent": 53}`), true},
+		"quotapace json stale":       {probe("quotapace pace --json", `{"stamp_fresh": false, "aggregate": [{"state": "exhausted"}]}`), true},
 		"quotapace gate line only":   {probe("quotapace pace", "stamp: x (fresh)\ngate: on\n"), true},
 		"quotapace --stamp old file": {probe("quotapace --stamp notes/old.json pace", quotapaceOK), true},
 		"quotapace pace --gate path": {probe("quotapace pace --gate x", quotapaceOK), true},
 		"./aiquota":                  {probe("./aiquota status", aiquotaOK), true},
 		"scratch aiquota":            {probe("/Users/x/scratch/aiquota status", aiquotaOK), true},
 		"aiquota UNKNOWN, zero time": {probe("aiquota status", "measured 0001-01-01 00:00 UTC\nproblem: no reading\nverdict: UNKNOWN\n"), true},
-		"aiquota UNKNOWN, recent":    {probe("aiquota status", strings.Replace(aiquotaOK, "verdict: AVAILABLE", "verdict: UNKNOWN", 1)), true},
+		"aiquota UNKNOWN, recent":    {probe("aiquota status", strings.Replace(aiquotaOK, "verdict: EXHAUSTED", "verdict: UNKNOWN", 1)), true},
 		"aiquota measured 10 min ago": {probe("aiquota status",
 			strings.Replace(aiquotaOK, testNow.Add(-time.Minute).Format("15:04"), testNow.Add(-10*time.Minute).Format("15:04"), 1)), true},
 		"title forges the marker": {[]string{u,
@@ -545,5 +550,83 @@ func TestRunsInAThrowAwayDirectory(t *testing.T) {
 	}
 	if filepath.Base(wd) == "quotaclaim" {
 		t.Fatalf("tests must not run in the package directory: %s", wd)
+	}
+}
+
+// Round 4 of the review of #492.
+
+const modelgateDenial = `PreToolUse:Agent hook error: modelgate refuses this model-waiver: its reason cites a limit, quota, 429, reset or unavailable model ("Sonnet out at 09:00") and carries no probe. A 429 is a PAST state (2026-11-28: three agents stopped on "weekly limit"). Probe first.`
+
+const apiLimit = "Agent terminated early due to an API error: You've hit your weekly limit · resets 8pm (HTTP 429)"
+
+func TestR4FalsePass(t *testing.T) {
+	u := user(t, "u1", "go")
+	cases := map[string][]string{
+		"modelgate denial of an Agent launch": {u, toolUse(t, "a0", "Agent", "x"), toolResultErr(t, "r0", "tua0", modelgateDenial), assistant(t, "a1", claim)},
+		"hook denial echoing the prompt": {u, toolUse(t, "a0", "Agent", "x"),
+			toolResultErr(t, "r0", "tua0", `PreToolUse:Agent hook error: Refused: the prompt says "Sonnet hit your weekly limit earlier" and names no model`), assistant(t, "a1", claim)},
+		"user rejection of a launch": {u, toolUse(t, "a0", "Agent", "x"),
+			toolResultErr(t, "r0", "tua0", "The user doesn't want to proceed with this tool use. The tool use was rejected. To tell you how to proceed, the user said:\nwait, I think we hit the weekly limit yesterday"), assistant(t, "a1", claim)},
+		"probe says AVAILABLE, reply says limit hit": {u, toolUse(t, "a0", "Bash", "aiquota status"), toolResult(t, "r0", "tua0", aiquotaAvailable), assistant(t, "a1", "Sonnet is at its weekly limit.")},
+	}
+	for name, ls := range cases {
+		t.Run(name, func(t *testing.T) {
+			if !refused(t, ls...) {
+				t.Errorf("PASSED a claim with no API usage-limit error this turn")
+			}
+		})
+	}
+}
+
+func TestR4FalseRefuse(t *testing.T) {
+	limit := toolResultErr(t, "r0", "tua0", apiLimit)
+	done := harnessUser(t, "n1", notifBody("completed", `Agent "other" completed`, "all good"))
+	compact := line(t, map[string]any{"type": "user", "uuid": "c1", "isCompactSummary": true,
+		"message": map[string]any{"role": "user", "content": "This session is being continued from a previous conversation that ran out of context."}})
+	cases := map[string][]string{
+		"API error of a launch is evidence":             {user(t, "u1", "go"), toolUse(t, "a0", "Agent", "x"), limit, assistant(t, "a1", claim)},
+		"notification of another agent splits the turn": {user(t, "u1", "go"), toolUse(t, "a0", "Agent", "x"), limit, done, assistant(t, "a1", claim)},
+		"compaction splits the turn":                    {user(t, "u1", "go"), toolUse(t, "a0", "Agent", "x"), limit, compact, assistant(t, "a1", claim)},
+	}
+	for name, ls := range cases {
+		t.Run(name, func(t *testing.T) {
+			if refused(t, ls...) {
+				t.Errorf("REFUSED a claim backed by a 429 of this user turn")
+			}
+		})
+	}
+}
+
+func TestR4NotClaims(t *testing.T) {
+	for _, s := range []string{
+		"No weekly limit was hit: all three Sonnet agents finished.",
+		"Sonnet is not at its weekly limit.",
+		"Aucun agent n'a atteint la limite hebdomadaire.",
+		"See [the 429 lesson](sonnet-weekly-limit-2026-11-28.md) in memory.",
+		"Memory sonnet-weekly-limit-2026-11-28.md is now indexed.",
+		"The new test covers Sonnet's weekly limit wording in French.",
+		"Renamed weeklyLimitRE to weeklyLimit in quotapat.go for Opus.",
+	} {
+		if cs := quotapat.Claims(s); len(cs) != 0 {
+			t.Errorf("not a claim, refused: %q -> %q", s, cs[0].Pattern)
+		}
+	}
+	if len(quotapat.Claims("Sonnet is at its weekly limit.")) == 0 {
+		t.Errorf("a plain claim must stay a claim")
+	}
+}
+
+// Under --hook a panic is an allow: status 2 would BLOCK the session.
+func TestR4PanicUnderHookAllows(t *testing.T) {
+	old := drive
+	defer func() { drive = old }()
+	drive = func(*cobra.Command, []string, io.Writer, io.Writer) int { panic("boom") }
+	var out, errb bytes.Buffer
+	serve([]string{"--hook"}, &out, &errb, func() { t.Fatal("plain ran under --hook") })
+	if strings.TrimSpace(out.String()) != "{}" {
+		t.Errorf("stdout = %q, want {}", out.String())
+	}
+	if !strings.Contains(errb.String(), "boom") {
+		t.Errorf("stderr = %q, want the panic named", errb.String())
 	}
 }
