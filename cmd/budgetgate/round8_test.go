@@ -476,3 +476,54 @@ func TestR9RenamesReadOncePerBase(t *testing.T) {
 		t.Errorf("git diff -M ran %d times for one base, want 1", n)
 	}
 }
+
+// movedWholly, goFilesAt and baseFindings: each branch asserted.
+func r9moved(t *testing.T) string {
+	t.Helper()
+	repo := repoWith(t, map[string]string{"a/a.go": "package a\n", "a/x.go": "package a\n"})
+	r7git(t, repo, "rm", "-q", "a/a.go")
+	r7git(t, repo, "mv", "a/x.go", "a/y.txt")
+	r7git(t, repo, "mv", "a/y.txt", "c.txt")
+	r6commit(t, repo, "empty a")
+	return repo
+}
+
+func TestR9MovedWholly(t *testing.T) {
+	repo := r9moved(t)
+	both := map[string]string{"a/a.go": "c/a.go", "a/x.go": "c/x.go"}
+	if w, err := movedWholly(repo, "HEAD~1", "HEAD", "a", "c", both); err != nil || !w {
+		t.Errorf("every file renamed into c, none left: %v %v", w, err)
+	}
+	if w, _ := movedWholly(repo, "HEAD~1", "HEAD", "a", "c", map[string]string{"a/x.go": "c/x.go"}); w {
+		t.Error("a file deleted, not renamed, counts as moved")
+	}
+	if w, _ := movedWholly(repo, "HEAD~1", "HEAD", "a", "c", map[string]string{"a/a.go": "c/a.go", "a/x.go": "e/x.go"}); w {
+		t.Error("a file renamed to another directory counts as moved into c")
+	}
+	if w, err := movedWholly(repo, "HEAD~1", "HEAD", "nosuch", "c", both); w || err != nil {
+		t.Errorf("a directory with no Go file: %v %v", w, err)
+	}
+	if w, _ := movedWholly(repo, "HEAD~1", "HEAD~1", "a", "c", both); w {
+		t.Error("a directory that still has its files counts as moved")
+	}
+}
+
+func TestR9MovedWhollyErrors(t *testing.T) {
+	repo := r9moved(t)
+	both := map[string]string{"a/a.go": "c/a.go", "a/x.go": "c/x.go"}
+	failGit(t, realExit(t), "ls-tree")
+	if _, err := goFilesAt(repo, "HEAD", "a"); err == nil {
+		t.Error("goFilesAt swallows an error")
+	}
+	if _, err := movedWholly(repo, "HEAD~1", "HEAD", "a", "c", both); err == nil {
+		t.Error("movedWholly swallows the base listing error")
+	}
+	if _, err := baseFindings(repo, "HEAD~1", "HEAD", "c", both); err == nil {
+		t.Error("baseFindings swallows a movedWholly error")
+	}
+	gitIn = realGit
+	failGit(t, realExit(t), "ls-tree", "HEAD")
+	if _, err := movedWholly(repo, "HEAD~1", "HEAD", "a", "c", both); err == nil {
+		t.Error("movedWholly swallows the listing error at the pushed commit")
+	}
+}
