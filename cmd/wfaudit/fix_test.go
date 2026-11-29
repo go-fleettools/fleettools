@@ -249,6 +249,12 @@ func TestSplitPin(t *testing.T) {
 }
 
 func TestRunFixCommits(t *testing.T) {
+	// commitFiles runs git itself, so the identity comes from the environment
+	// (a CI runner has none configured).
+	for k, v := range map[string]string{"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+		"GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com", "GITSAFE_ALLOW_VOLATILE": "1"} {
+		t.Setenv(k, v)
+	}
 	git := func(dir string, args ...string) {
 		t.Helper()
 		c := exec.Command("git", append([]string{"-C", dir}, args...)...)
