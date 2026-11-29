@@ -60,9 +60,20 @@ func goRunSteps(script string) (args []string, lines []int) {
 		}
 		acc.Reset()
 	}
+	heredoc := "" // terminator of the heredoc body being skipped
 	for i, l := range strings.Split(script, "\n") {
+		if heredoc != "" {
+			if strings.TrimSpace(l) == heredoc {
+				heredoc = ""
+			}
+			continue
+		}
+		l = stripShellComment(l)
 		if acc.Len() == 0 {
 			start = i
+		}
+		if m := heredocRE.FindStringSubmatch(l); m != nil {
+			heredoc = m[1]
 		}
 		if t := strings.TrimRight(l, " \t"); strings.HasSuffix(t, "\\") {
 			acc.WriteString(strings.TrimSuffix(t, "\\"))
@@ -88,4 +99,33 @@ func checkGoRun(run *yaml.Node, job string, add func(Severity, string, int, stri
 			"job "+job+" runs `go run "+a+"`: go run pkg@version also verifies the deprecation status of the module's LATEST release against sum.golang.org, so a fresh tag sumdb has not indexed (404) turns CI red with every test green; "+
 				"declare the tool with a `tool` directive in a side module (go get -tool "+a+") and run `go tool X`")
 	}
+}
+
+// heredocRE finds the terminator word of a heredoc opened on a line: <<EOF,
+// <<-EOF, <<'EOF' or <<"EOF".
+var heredocRE = regexp.MustCompile(`<<-?\s*["']?([A-Za-z_][A-Za-z0-9_]*)["']?`)
+
+// stripShellComment removes a shell comment from one line: a `#` that opens a
+// word outside quotes. A line whose first non-blank character is `#` becomes
+// empty; `echo "a # b"` keeps its whole content.
+func stripShellComment(l string) string {
+	var quote byte
+	for i := 0; i < len(l); i++ {
+		c := l[i]
+		switch {
+		case quote != 0:
+			if c == '\\' && quote == '"' {
+				i++
+			} else if c == quote {
+				quote = 0
+			}
+		case c == '\\':
+			i++
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '#' && (i == 0 || l[i-1] == ' ' || l[i-1] == '\t'):
+			return l[:i]
+		}
+	}
+	return l
 }
