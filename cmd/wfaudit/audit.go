@@ -160,6 +160,7 @@ func Audit(file string, src []byte) ([]Finding, error) {
 			}
 			if run != nil && run.Kind == yaml.ScalarNode {
 				checkGoRun(run, name, add)
+				checkCoverTotal(run, name, add)
 			}
 			if run != nil && prCheckoutRunRE.MatchString(run.Value) {
 				checksOutPR = true
