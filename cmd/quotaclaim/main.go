@@ -520,7 +520,7 @@ const usageNote = "no --transcript and no Stop payload on stdin; pass --transcri
 // ALLOW, because a status other than 0 blocks a Stop hook and re-opens the turn.
 func flagless(cmd *cobra.Command, maxBlocks int) error {
 	if f, ok := cmd.InOrStdin().(*os.File); ok {
-		if st, err := f.Stat(); err != nil || st.Mode()&os.ModeCharDevice != 0 {
+		if isTerminal(f) {
 			return allow(cmd, "%s", usageNote)
 		}
 	}
@@ -529,6 +529,13 @@ func flagless(cmd *cobra.Command, maxBlocks int) error {
 		return allow(cmd, "%s", usageNote)
 	}
 	return runHookPayload(cmd, raw, maxBlocks)
+}
+
+// isTerminal is the seam a test sets: a character device is not read, because
+// a person typing at a prompt is not a hook.
+var isTerminal = func(f *os.File) bool {
+	st, err := f.Stat()
+	return err != nil || st.Mode()&os.ModeCharDevice != 0
 }
 
 // looksLikeStopPayload is true for a JSON object naming a transcript_path or a

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"os"
 	"strings"
 	"testing"
 )
@@ -37,6 +39,36 @@ func TestFlaglessGarbageStdinAllows(t *testing.T) {
 		out, _, err := run(t, in)
 		if err != nil || strings.Contains(out, `"block"`) {
 			t.Fatalf("%s: out=%q err=%v", name, out, err)
+		}
+	}
+}
+
+func TestFlaglessTerminalStdinIsNotRead(t *testing.T) {
+	redirectState(t)
+	p := write(t, t.TempDir(), user(t, "u1", "go"), assistant(t, "a1", claim))
+	for _, term := range []bool{true, false} {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.WriteString(payload(p, "sf2"))
+		w.Close()
+		old := isTerminal
+		isTerminal = func(*os.File) bool { return term }
+		var out, errb bytes.Buffer
+		c := RootCmd()
+		c.SetArgs(nil)
+		c.SetOut(&out)
+		c.SetErr(&errb)
+		c.SetIn(r)
+		err = c.Execute()
+		isTerminal = old
+		r.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(out.String(), `"block"`); got == term {
+			t.Fatalf("terminal=%v: block=%v (%s)", term, got, out.String())
 		}
 	}
 }
