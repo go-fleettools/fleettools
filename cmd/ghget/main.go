@@ -109,6 +109,7 @@ type opts struct {
 	paginate, force      bool
 	maxBytes             int64
 	maxHops              int
+	allowHosts           []string
 }
 
 // RootCmd builds the command; tests drive it with SetArgs/SetOut/SetErr.
@@ -125,7 +126,8 @@ func RootCmd() *cobra.Command {
 		},
 	}
 	f := cmd.Flags()
-	f.StringVar(&o.base, "base", apiBase, "API base URL (https)")
+	f.StringVar(&o.base, "base", apiBase, "API base URL (https; the host must be api.github.com or in --allow-host)")
+	f.StringArrayVar(&o.allowHosts, "allow-host", nil, "a GitHub Enterprise Server host the token may be sent to (repeatable)")
 	f.StringVar(&o.tokFile, "token-file", "", "file holding the token (default ~/.github-token)")
 	f.BoolVar(&o.paginate, "paginate", false, "follow Link rel=next and concatenate arrays")
 	f.StringVar(&o.field, "field", "", "print only this dotted member of the answer")
@@ -149,8 +151,42 @@ func warnIgnoredEnv(w io.Writer) {
 	}
 }
 
+// isTestBase reports a loopback http base, which tests use. The base is
+// parsed, not prefix-matched: "http://127.0.0.1:1@evil.example/" starts with
+// the loopback prefix but its host is evil.example.
 func isTestBase(base string) bool {
-	return strings.HasPrefix(base, "http://127.0.0.1:") || strings.HasPrefix(base, "http://[::1]:")
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "http" || u.User != nil || u.Port() == "" {
+		return false
+	}
+	h := u.Hostname()
+	return h == "127.0.0.1" || h == "::1"
+}
+
+// checkBase refuses, before any request, a base the fleet token may not be
+// sent to: only https://api.github.com, a host named in --allow-host (a GitHub
+// Enterprise Server), or a loopback http test base. The refusal names the host.
+func checkBase(base string, allow []string) error {
+	if isTestBase(base) {
+		return nil
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return fmt.Errorf("base %q: not a URL", base)
+	}
+	if u.Scheme != "https" || u.User != nil || (u.Port() != "" && u.Port() != "443") {
+		return fmt.Errorf("base %q: https only, with no credentials and no custom port (host %s)", base, u.Hostname())
+	}
+	h := strings.ToLower(u.Hostname())
+	if h == "api.github.com" {
+		return nil
+	}
+	for _, a := range allow {
+		if strings.EqualFold(a, h) {
+			return nil
+		}
+	}
+	return fmt.Errorf("base host %q is not api.github.com and not in --allow-host: the token is never sent to it", h)
 }
 
 // buildURL turns a user path into an absolute URL under base, refusing
@@ -191,8 +227,8 @@ func (r redactor) s(x string) string {
 func run(cmd *cobra.Command, path string, o opts) error {
 	out := cmd.OutOrStdout()
 	errw := cmd.ErrOrStderr()
-	if !strings.HasPrefix(o.base, "https://") && !isTestBase(o.base) {
-		return cli.Unanswerable("base %q: https only", o.base)
+	if err := checkBase(o.base, o.allowHosts); err != nil {
+		return cli.Unanswerable("%v", err)
 	}
 	u, err := buildURL(o.base, path, o.paginate)
 	if err != nil {
