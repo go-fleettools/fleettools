@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/go-fleettools/fleettools/internal/cli"
-	"github.com/go-fleettools/fleettools/internal/quotapat"
 )
 
 // TestMain points HOME at an empty directory: the default sweep finds nothing.
@@ -80,27 +79,43 @@ func TestJudgesOnlyTheTailOfATurn(t *testing.T) {
 // and a bounded number of allocations.
 func TestLargeTurnIsBounded(t *testing.T) {
 	chunk := strings.Repeat("the build is green and the tests pass and Opus « a ", 1<<10) // ~52 KB
-	var texts []text
-	for i := 0; i < 1<<10; i++ { // ~52 MB
-		texts = append(texts, text{"u", chunk})
+	mk := func(n int) turn {
+		var texts []text
+		for i := 0; i < n; i++ {
+			texts = append(texts, text{"u", chunk})
+		}
+		return turn{texts: append(texts, text{"last", "Opus is capped until Monday."})}
 	}
-	texts = append(texts, text{"last", "Opus is capped until Monday."})
-	tr := turn{texts: texts}
-	t0 := time.Now()
-	fs := tr.claims(nil)
-	d := time.Since(t0)
-	t.Logf("%d MB turn judged in %v (%d bytes judged at most)", len(chunk)>>10, d, maxTurnBytes)
-	if len(fs) != 1 {
-		t.Fatalf("want the last claim, got %d", len(fs))
+	// Wall time varies 20x between a laptop and a loaded CI runner, so the
+	// bound is a ratio to a turn that just fits, and the allocation count.
+	best := func(tr turn) (time.Duration, int) {
+		d := time.Duration(1 << 62)
+		n := 0
+		for i := 0; i < 2; i++ {
+			t0 := time.Now()
+			n = len(tr.claims(nil))
+			if e := time.Since(t0); e < d {
+				d = e
+			}
+		}
+		return d, n
 	}
-	if d > 10*time.Second {
-		t.Fatalf("judging took %v: the bound does not hold", d)
+	fit := mk(maxTurnBytes/len(chunk) + 1)
+	huge := mk(1 << 10) // ~52 MB
+	df, nf := best(fit)
+	dh, nh := best(huge)
+	t.Logf("52 MB turn %v, a turn that fits %v (%d bytes judged at most)", dh, df, maxTurnBytes)
+	if nf != 1 || nh != 1 {
+		t.Fatalf("want the last claim, got %d and %d", nf, nh)
 	}
-	allocs := testing.AllocsPerRun(1, func() { tr.claims(nil) })
-	if allocs > 2e6 {
-		t.Fatalf("%v allocations for a bounded turn", allocs)
+	if dh > 4*df+100*time.Millisecond {
+		t.Fatalf("judging took %v against %v for a turn that fits: the bound does not hold", dh, df)
 	}
-	_ = quotapat.MaxText
+	af := testing.AllocsPerRun(1, func() { fit.claims(nil) })
+	ah := testing.AllocsPerRun(1, func() { huge.claims(nil) })
+	if ah > 2*af+1000 {
+		t.Fatalf("%v allocations for a 52 MB turn against %v for one that fits", ah, af)
+	}
 }
 
 func TestPruneSessions(t *testing.T) {

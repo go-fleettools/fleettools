@@ -58,22 +58,38 @@ func TestRound9FalsePositivesPass(t *testing.T) {
 
 // The judgement is bounded: a 64 MiB turn is cut to its last MaxText bytes.
 func TestRound9LargeTextIsBounded(t *testing.T) {
-	for name, s := range map[string]string{
-		"sentences": strings.Repeat("The build is green and the tests pass. ", 1<<20),
-		"one":       strings.Repeat("the build is green and the tests pass and ", 1<<20),
-		"quotes":    strings.Repeat("Opus « a ", 4<<20),
+	// Wall time moves 20x between a laptop and a loaded CI runner (measured:
+	// 0.3 s against 6 s), so the bound is a RATIO to the cost of a text of
+	// exactly MaxText bytes of the same shape, which is what a cut text costs.
+	measure := func(s string) (time.Duration, uint64) {
+		best, alloc := time.Duration(1<<62), uint64(0)
+		for i := 0; i < 2; i++ {
+			var m0, m1 runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&m0)
+			t0 := time.Now()
+			quotapat.Claims(s)
+			d := time.Since(t0)
+			runtime.ReadMemStats(&m1)
+			if d < best {
+				best, alloc = d, m1.TotalAlloc-m0.TotalAlloc
+			}
+		}
+		return best, alloc
+	}
+	for name, unit := range map[string]string{
+		"sentences": "The build is green and the tests pass. ",
+		"one":       "the build is green and the tests pass and ",
+		"quotes":    "Opus « a ",
 	} {
-		var m0, m1 runtime.MemStats
-		runtime.GC()
-		runtime.ReadMemStats(&m0)
-		t0 := time.Now()
-		quotapat.Claims(s)
-		d := time.Since(t0)
-		runtime.ReadMemStats(&m1)
-		alloc := (m1.TotalAlloc - m0.TotalAlloc) >> 20
-		t.Logf("%s: %d MB in, %v, +%d MB", name, len(s)>>20, d, alloc)
-		if d > 5*time.Second || alloc > 512 {
-			t.Errorf("%s: %v and %d MB for MaxText=%d", name, d, alloc, quotapat.MaxText)
+		small := strings.Repeat(unit, quotapat.MaxText/len(unit))
+		big := strings.Repeat(unit, (64<<20)/len(unit))
+		ds, as := measure(small)
+		db, ab := measure(big)
+		t.Logf("%s: small %v +%d KB, big (%d MB) %v +%d KB", name, ds, as>>10, len(big)>>20, db, ab>>10)
+		if db > 4*ds+50*time.Millisecond || ab > 2*as+(8<<20) {
+			t.Errorf("%s: a %d MB text costs %v and %d KB, a MaxText one %v and %d KB: the bound does not hold",
+				name, len(big)>>20, db, ab>>10, ds, as>>10)
 		}
 	}
 	// the claim at the END of a large text is still found
