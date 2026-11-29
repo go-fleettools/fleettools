@@ -28,7 +28,7 @@ func TestRefusedBaseSendsNothing(t *testing.T) {
 	body := bodyFile(t, "hi")
 	modes := map[string][]string{
 		"close":   {"o/r", "1", "--close"},
-		"comment": {"o/r", "1", "--body-file", body},
+		"comment": {"o/r", "1", "--body-file", body, "--instead-of-pr", "test fixture"},
 		"edit":    {"o/r", "1", "--edit", "--body-file", body},
 		"editcmt": {"o/r", "--comment", "5", "--edit", "--body-file", body},
 		"delete":  {"o/r", "1", "--delete", "--confirm", "o/r#1"},
