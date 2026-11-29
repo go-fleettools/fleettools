@@ -166,9 +166,9 @@ func report(out, errOut io.Writer, o options, args []string) int {
 				t.packages, o.match)
 			fmt.Fprintln(out, "     The source itself was NOT searched: --text asks that weaker question,")
 			fmt.Fprintln(out, "     and a capability reached through a table has no symbol named for it.")
-				if alert {
-					fmt.Fprintln(out, "  ⛔ ALSO: a clone read above is STALE, DIVERGED or UNREAD (see its line): this zero may be a measurement of old code.")
-				}
+			if alert {
+				fmt.Fprintln(out, "  ⛔ ALSO: a clone read above is STALE, DIVERGED or UNREAD (see its line): this zero may be a measurement of old code.")
+			}
 		}
 	}
 	if t.packages == 0 {
