@@ -1,0 +1,377 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// The fixer for go-run-version and go-install-version. One repository: the
+// pinned tools move into a side module under tools/<name> (a `tool` directive
+// per tool, go.mod and go.sum committed) and each step reads them from there,
+// so the step no longer asks sum.golang.org about the module's NEWEST release.
+//
+// The pins are the workflow's own: one side module per distinct version, so two
+// steps that pin two versions of one module keep both (go-fleettools/.github
+// ci.yml pins linkcheck v0.88.0 while its vulns lane pins vulngate v0.123.0).
+//
+// The step is rewritten in place, with the side module named by
+// ${{ github.workspace }} so a step with a working-directory still finds it:
+//
+//	go run pkg@v1 a b   ->  "$(go -C <ws>/tools/n tool -n pkg)" a b
+//	go install pkg@v1   ->  go -C <ws>/tools/n install pkg
+//
+// `go -C DIR` makes the side module the main module, which `-modfile` cannot
+// do (it needs a go.mod in the working directory, and a repository with no
+// root module has none). `go tool -n pkg` builds the tool and prints its path,
+// so the arguments of the original `go run` keep the caller's directory. Both
+// read go.mod and go.sum of the side module only; the proven witness is
+// tools/vuln/offline_test.go in go-fleettools/.github#24 (GOPROXY=off: the old
+// form fails on "loading deprecation", the new one passes).
+
+// goRunner runs one go command in a directory; the tests replace it.
+type goRunner func(dir string, args ...string) error
+
+func execGo(dir string, args ...string) error {
+	c := exec.Command("go", args...)
+	c.Dir = dir
+	var out bytes.Buffer
+	c.Stdout, c.Stderr = &out, &out
+	if err := c.Run(); err != nil {
+		return fmt.Errorf("go %s: %w\n%s", strings.Join(args, " "), err, strings.TrimSpace(out.String()))
+	}
+	return nil
+}
+
+// pin is one pinned argument at a place in a workflow file.
+type pin struct {
+	file       string // path of the workflow file
+	verb       string
+	pkg, ver   string // pkg@ver split at the first @
+	start, end int    // 0-based file lines of the command
+}
+
+// sideModule is the module that will hold one version's tools.
+type sideModule struct {
+	name string   // directory under tools/
+	ver  string   // the pinned version every package takes
+	pkgs []string // sorted, unique
+}
+
+// splitPin cuts `pkg@ver` at the first '@', as cmd/go does (modload/list.go);
+// ok is false when either side is empty.
+func splitPin(a string) (pkg, ver string, ok bool) {
+	pkg, ver, found := strings.Cut(a, "@")
+	if !found || pkg == "" || ver == "" {
+		return "", "", false
+	}
+	return pkg, ver, true
+}
+
+// findPins reads the workflows of one repository and returns every pin with
+// the text each was read from: the rewrite works on that same text, so a pin's
+// lines lie inside its file by construction.
+func findPins(files []string) ([]pin, map[string][]byte, error) {
+	var out []pin
+	srcs := map[string][]byte{}
+	for _, f := range files {
+		src, err := os.ReadFile(f)
+		if err != nil {
+			return nil, nil, err
+		}
+		srcs[f] = src
+		var doc yaml.Node
+		if err := yaml.Unmarshal(src, &doc); err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", f, err)
+		}
+		if len(doc.Content) == 0 {
+			continue
+		}
+		_, jobs := get(doc.Content[0], "jobs")
+		if jobs == nil || jobs.Kind != yaml.MappingNode {
+			continue
+		}
+		for i := 1; i < len(jobs.Content); i += 2 {
+			_, steps := get(jobs.Content[i], "steps")
+			if steps == nil || steps.Kind != yaml.SequenceNode {
+				continue
+			}
+			for _, st := range steps.Content {
+				_, run := get(st, "run")
+				if run == nil || run.Kind != yaml.ScalarNode {
+					continue
+				}
+				base := runBase(run) - 1 // 0-based
+				for _, p := range goPinnedSteps(run.Value) {
+					for _, a := range p.Args {
+						pkg, ver, ok := splitPin(a)
+						if !ok {
+							continue
+						}
+						out = append(out, pin{f, p.Verb, pkg, ver, base + p.Start, base + p.End})
+					}
+				}
+			}
+		}
+	}
+	return out, srcs, nil
+}
+
+// planModules groups the pins by version and names each side module. A command
+// whose arguments span two versions cannot take one -modfile: its pins are
+// returned in skipped and left alone.
+func planModules(pins []pin) (mods []sideModule, use map[string]string, skipped []pin) {
+	type cmdKey struct {
+		file       string
+		start, end int
+	}
+	vers := map[cmdKey]map[string]bool{}
+	for _, p := range pins {
+		k := cmdKey{p.file, p.start, p.end}
+		if vers[k] == nil {
+			vers[k] = map[string]bool{}
+		}
+		vers[k][p.ver] = true
+	}
+	byVer := map[string]map[string]bool{}
+	for _, p := range pins {
+		if len(vers[cmdKey{p.file, p.start, p.end}]) > 1 {
+			skipped = append(skipped, p)
+			continue
+		}
+		if byVer[p.ver] == nil {
+			byVer[p.ver] = map[string]bool{}
+		}
+		byVer[p.ver][p.pkg] = true
+	}
+	var versions []string
+	for v := range byVer {
+		versions = append(versions, v)
+	}
+	sort.Strings(versions)
+	taken := map[string]bool{}
+	use = map[string]string{} // version -> side module name
+	for _, v := range versions {
+		var pkgs []string
+		for p := range byVer[v] {
+			pkgs = append(pkgs, p)
+		}
+		sort.Strings(pkgs)
+		name := sanitizeName(path.Base(pkgs[0]))
+		if taken[name] {
+			name += "-" + sanitizeName(v)
+		}
+		taken[name] = true
+		use[v] = name
+		mods = append(mods, sideModule{name, v, pkgs})
+	}
+	return mods, use, skipped
+}
+
+var nameBadRE = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+
+func sanitizeName(s string) string {
+	s = strings.Trim(nameBadRE.ReplaceAllString(s, "-"), "-.")
+	if s == "" {
+		return "tools"
+	}
+	return s
+}
+
+// verbRE finds `go run` / `go install`, possibly split over a continuation.
+var verbRE = regexp.MustCompile(`\bgo(\s|\\\n)+(run|install)\b`)
+
+// rewriteLines rewrites the pinned commands of one file; it returns the new
+// text and the number of pins rewritten.
+func rewriteLines(src []byte, pins []pin, use map[string]string, skip map[pin]bool) ([]byte, int) {
+	lines := strings.Split(string(src), "\n")
+	n := 0
+	done := map[[2]int]bool{} // a command with several pins is rewritten once
+	for _, p := range pins {
+		k := [2]int{p.start, p.end}
+		if skip[p] || done[k] {
+			continue
+		}
+		done[k] = true
+		dir := `"${{ github.workspace }}/tools/` + use[p.ver] + `"`
+		block := strings.Join(lines[p.start:p.end+1], "\n")
+		at := strings.Index(block, p.pkg+"@"+p.ver)
+		if at < 0 {
+			continue
+		}
+		loc := verbRE.FindAllStringIndex(block[:at], -1)
+		if len(loc) == 0 {
+			continue
+		}
+		v := loc[len(loc)-1]
+		head, verb, tail := block[:v[0]], block[v[0]:v[1]], block[v[1]:]
+		for _, q := range pins {
+			if q.start == p.start && q.end == p.end && !skip[q] {
+				tail = strings.Replace(tail, q.pkg+"@"+q.ver, q.pkg, 1)
+			}
+		}
+		if p.verb == "install" {
+			// go -C DIR install pkg: the side module is the main module.
+			verb = "go -C " + dir + " install"
+		} else {
+			// "$(go -C DIR tool -n pkg)" is the built tool's path; the
+			// arguments stay where they were, in the caller's directory.
+			end := strings.Index(tail, p.pkg)
+			if end < 0 {
+				continue
+			}
+			end += len(p.pkg)
+			tail = " tool -n" + tail[:end] + ")\"" + tail[end:]
+			verb = `"$(go -C ` + dir
+			if strings.HasSuffix(strings.TrimRight(head, " \t"), ":") {
+				// `run: "$(...)"` would open a YAML double-quoted scalar.
+				verb = "env " + verb
+			}
+		}
+		repl := strings.Split(head+verb+tail, "\n")
+		lines = append(lines[:p.start], append(repl, lines[p.end+1:]...)...)
+		n++
+	}
+	return []byte(strings.Join(lines, "\n")), n
+}
+
+// fixRepo rewrites one repository. It returns the paths it wrote or changed,
+// relative to dir.
+func fixRepo(out io.Writer, dir, module string, goRun goRunner) ([]string, error) {
+	wfs, _ := filepath.Glob(filepath.Join(dir, ".github", "workflows", "*.y*ml"))
+	sort.Strings(wfs)
+	if len(wfs) == 0 {
+		return nil, fmt.Errorf("no .github/workflows under %s", dir)
+	}
+	pins, srcs, err := findPins(wfs)
+	if err != nil {
+		return nil, err
+	}
+	if len(pins) == 0 {
+		fmt.Fprintln(out, "nothing to fix: no go run/go install pkg@version in a run: step")
+		return nil, nil
+	}
+	mods, use, skipped := planModules(pins)
+	skip := map[pin]bool{}
+	for _, p := range skipped {
+		skip[p] = true
+		fmt.Fprintf(out, "left alone: %s:%d mixes versions in one command (%s@%s)\n", filepath.Base(p.file), p.start+1, p.pkg, p.ver)
+	}
+	var changed []string
+	for _, m := range mods {
+		rel := path.Join("tools", m.name)
+		mdir := filepath.Join(dir, "tools", m.name)
+		if err := os.MkdirAll(mdir, 0o755); err != nil {
+			return nil, err
+		}
+		if _, err := os.Stat(filepath.Join(mdir, "go.mod")); err != nil {
+			if err := goRun(mdir, "mod", "init", module+"/"+rel); err != nil {
+				return nil, err
+			}
+			// tool directives need Go 1.24; `go get` raises it further if the
+			// tool's own module asks for more.
+			if err := goRun(mdir, "mod", "edit", "-go=1.24"); err != nil {
+				return nil, err
+			}
+		}
+		for _, p := range m.pkgs {
+			if err := goRun(mdir, "get", "-tool", p+"@"+m.ver); err != nil {
+				return nil, err
+			}
+		}
+		if err := goRun(mdir, "mod", "tidy"); err != nil {
+			return nil, err
+		}
+		changed = append(changed, path.Join(rel, "go.mod"), path.Join(rel, "go.sum"))
+		fmt.Fprintf(out, "side module %s pins %s at %s\n", rel, strings.Join(m.pkgs, ", "), m.ver)
+	}
+	byFile := map[string][]pin{}
+	var order []string
+	for _, p := range pins {
+		if byFile[p.file] == nil {
+			order = append(order, p.file)
+		}
+		byFile[p.file] = append(byFile[p.file], p)
+	}
+	for _, f := range order {
+		ps := byFile[f]
+		// Bottom-up, so a rewrite that changes the line count leaves the
+		// positions of the pins above it valid.
+		sort.SliceStable(ps, func(i, j int) bool { return ps[i].start > ps[j].start })
+		next, n := rewriteLines(srcs[f], ps, use, skip)
+		if n == 0 {
+			continue
+		}
+		if err := os.WriteFile(f, next, 0o644); err != nil {
+			return nil, err
+		}
+		rel, _ := filepath.Rel(dir, f)
+		changed = append(changed, filepath.ToSlash(rel))
+		fmt.Fprintf(out, "rewrote %d step(s) in %s\n", n, rel)
+	}
+	return changed, nil
+}
+
+// commitFiles stages the paths and commits them with msg on the current branch.
+func commitFiles(dir string, paths []string, msg string) error {
+	add := exec.Command("git", append([]string{"-C", dir, "add", "--"}, paths...)...)
+	if b, err := add.CombinedOutput(); err != nil {
+		return fmt.Errorf("git add: %w\n%s", err, b)
+	}
+	c := exec.Command("git", "-C", dir, "commit", "-q", "-F", "-")
+	c.Stdin = strings.NewReader(msg)
+	if b, err := c.CombinedOutput(); err != nil {
+		return fmt.Errorf("git commit: %w\n%s", err, b)
+	}
+	return nil
+}
+
+// sideModulePath is the module path prefix of the side modules: the checkout's
+// own github.com/owner/repo, or example.invalid when there is no origin.
+func sideModulePath(dir string) string {
+	if slug, err := originSlug(dir); err == nil {
+		return "github.com/" + slug
+	}
+	return "example.invalid/" + sanitizeName(filepath.Base(dir))
+}
+
+func usageError(errw io.Writer, msg string) int {
+	fmt.Fprintln(errw, "wfaudit:", msg)
+	return 2
+}
+
+// runFix is the --fix mode: exactly one repository.
+func runFix(out, errw io.Writer, commit bool, dirs []string) int {
+	return runFixWith(out, errw, commit, dirs, execGo)
+}
+
+func runFixWith(out, errw io.Writer, commit bool, dirs []string, goRun goRunner) int {
+	if len(dirs) != 1 {
+		return usageError(errw, "--fix takes exactly one repository directory")
+	}
+	dir := dirs[0]
+	changed, err := fixRepo(out, dir, sideModulePath(dir), goRun)
+	if err != nil {
+		return usageError(errw, err.Error())
+	}
+	if commit && len(changed) > 0 {
+		msg := "ci: read pinned tools from a tools/ side module, not go run/install pkg@version\n\n" +
+			"`go run`/`go install pkg@version` also looks up the deprecation of the module's NEWEST\n" +
+			"release against sum.golang.org, so a fresh tag turns CI red for ~30 minutes.\n" +
+			"Written by wfaudit --fix (go-fleettools/fleettools).\n"
+		if err := commitFiles(dir, changed, msg); err != nil {
+			return usageError(errw, err.Error())
+		}
+		fmt.Fprintln(out, "committed", len(changed), "file(s)")
+	}
+	return 0
+}
