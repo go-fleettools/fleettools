@@ -241,3 +241,14 @@ func TestDefenderExclusionIsSetBySetupNotByTheScript(t *testing.T) {
 		t.Error("the answer file does not set the Defender exclusion")
 	}
 }
+
+// Run 46270302698: the host's silence bound fired inside a slow Go install. An
+// installer must be waited on with a heartbeat on COM1, not an opaque -Wait.
+func TestInstallersHeartbeatWhileTheyRun(t *testing.T) {
+	if strings.Contains(provisionScript, "-Wait") {
+		t.Error("the provisioning script waits on an installer with -Wait: the console goes silent")
+	}
+	if strings.Count(provisionScript, "Wait-Process-Say $p") != 2 || !strings.Contains(provisionScript, "still running after") {
+		t.Error("Install-Exe and Install-Msi must both report progress while they wait")
+	}
+}

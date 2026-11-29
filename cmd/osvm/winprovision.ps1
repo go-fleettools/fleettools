@@ -24,14 +24,25 @@ function Fetch($url, $out) {
     throw "download failed: $url"
 }
 
+# Wait for an installer while telling the host every minute that it is still
+# running: the host bounds the console's silence (run 46270302698 ended at the
+# 20-minute bound inside a slow Go install, with the disk still growing).
+function Wait-Process-Say($p, $what) {
+    $n = 0
+    while (-not $p.WaitForExit(60000)) { $n++; Say "$what still running after $n min" }
+    $p.WaitForExit()
+}
+
 function Install-Exe($path, $argList) {
-    $p = Start-Process -FilePath $path -ArgumentList $argList -Wait -PassThru
+    $p = Start-Process -FilePath $path -ArgumentList $argList -PassThru
+    Wait-Process-Say $p (Split-Path $path -Leaf)
     if ($p.ExitCode -ne 0) { throw "$path exited $($p.ExitCode)" }
 }
 
 function Install-Msi($path, $props) {
     $log = "C:\osvm-msi-$([IO.Path]::GetFileNameWithoutExtension($path)).log"
-    $p = Start-Process -FilePath msiexec.exe -ArgumentList (@('/i', "`"$path`"", '/qn', '/norestart', '/l*v', "`"$log`"") + $props) -Wait -PassThru
+    $p = Start-Process -FilePath msiexec.exe -ArgumentList (@('/i', "`"$path`"", '/qn', '/norestart', '/l*v', "`"$log`"") + $props) -PassThru
+    Wait-Process-Say $p (Split-Path $path -Leaf)
     if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "msiexec $path exited $($p.ExitCode), see $log" }
 }
 
