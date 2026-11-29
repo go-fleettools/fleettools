@@ -5,7 +5,7 @@
 //	wfaudit -api DIR...   # also ask GitHub what a job with no permissions gets
 //	wfaudit -fail DIR...  # exit 1 if anything at MEDIUM or above is found
 //
-// Four rules, after GitHub Security Lab's "Keeping your GitHub Actions and
+// Five rules, after GitHub Security Lab's "Keeping your GitHub Actions and
 // workflows secure" series and the audits of the same names in zizmor:
 //
 //   - dangerous-trigger: pull_request_target or workflow_run, which run with
@@ -19,6 +19,12 @@
 //     workspace as an artifact publishes that token (HIGH).
 //   - secrets-under-privileged-trigger: a secret read in a workflow with a
 //     privileged trigger (MEDIUM).
+//   - go-run-version: a run: step executing `go run <pkg>@<version>`. It
+//     checks the deprecation of the module's LATEST release against
+//     sum.golang.org, so a fresh tag sumdb has not indexed (404) turns CI
+//     red with every test green (MEDIUM). Fix: a `tool` directive in a side
+//     module and `go tool X`. See go.dev/ref/mod#go-run-version and
+//     go.dev/doc/modules/managing-dependencies#tools.
 //
 // Template injection -- an untrusted ${{ github.event... }} expanded inside
 // run: -- is NOT checked here: actionlint already reports it, and two tools
