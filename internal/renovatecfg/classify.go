@@ -13,20 +13,27 @@ import (
 	"strings"
 )
 
-// Candidates are the places Renovate looks for a repository's own config, in
-// ITS order (lib/config/app-strings.ts configFileNames). The first one that
-// exists wins, so that is the only one read. package.json's "renovate" key is
-// the last of Renovate's list and is deliberately not read: the stub files that
-// caused the defect are renovate.json, and a package.json key would cost one
-// more Blob per repository.
+// Candidates are the places Renovate looks for a repository's own config ON
+// GITHUB, in ITS order. lib/config/app-strings.ts (renovatebot/renovate, main)
+// brace-expands configFilePatterns (lines 6-13: 'renovate.json{,c,5}',
+// '.github/renovate.json{,c,5}', '.gitlab/renovate.json{,c,5}', '.renovaterc',
+// '.renovaterc.json{,c,5}', 'package.json') at line 15, and getConfigFileNames
+// (lines 27-38) drops every `.<platform>/renovate.json*` whose platform is not
+// the current one -- so on GitHub the .gitlab files are never read. The first
+// one that exists wins, so that is the only one read. package.json's "renovate"
+// key is the last of Renovate's list and is deliberately not read: the stub
+// files that caused the defect are renovate.json, and a package.json key would
+// cost one more Blob per repository.
 var Candidates = []string{
 	"renovate.json",
+	"renovate.jsonc",
 	"renovate.json5",
 	".github/renovate.json",
+	".github/renovate.jsonc",
 	".github/renovate.json5",
-	".gitlab/renovate.json",
 	".renovaterc",
 	".renovaterc.json",
+	".renovaterc.jsonc",
 	".renovaterc.json5",
 }
 

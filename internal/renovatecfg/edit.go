@@ -7,6 +7,10 @@ import (
 	"reflect"
 )
 
+// ErrPrecedence is why Edit refuses a file whose extends lists another preset
+// before the duplicate entry: removing the entry would change which setting wins.
+var ErrPrecedence = errors.New("a preset precedes the duplicate entry: removing it changes precedence, fix by hand")
+
 // Edit removes every extends entry of a strict-JSON Renovate config that names
 // the inherited preset, and nothing else: every other key, entry, value and
 // byte of formatting is kept, and so are the bytes before the top-level object
@@ -18,6 +22,8 @@ import (
 // reformat what it has no business touching. Text that is not strict JSON is an
 // error (JSON5 is never rewritten), and so is a result that does not parse back
 // to the input minus the removed entries -- Edit proves its own output.
+//
+// An entry that comes after a kept one is refused with ErrPrecedence.
 func Edit(text string, in Inherited) (out string, removed []string, err error) {
 	if !json.Valid([]byte(text)) {
 		return "", nil, errors.New("not strict JSON")
@@ -74,6 +80,21 @@ func Edit(text string, in Inherited) (out string, removed []string, err error) {
 		}
 		if len(removed) == 0 {
 			return "", nil, errors.New("no extends entry names the inherited preset")
+		}
+		// Renovate applies the inherited preset first, then extends in order,
+		// the later entry winning. Dropping an entry is neutral only when
+		// nothing kept comes before it: otherwise the inherited preset, which
+		// used to be applied again after that entry, would lose to it.
+		lastRemoved := -1
+		for i := range elems {
+			if !ekeep[i] {
+				lastRemoved = i
+			}
+		}
+		for i := 0; i < lastRemoved; i++ {
+			if ekeep[i] {
+				return "", nil, ErrPrecedence
+			}
 		}
 		if kept == 0 {
 			keep[ext] = false

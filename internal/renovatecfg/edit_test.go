@@ -2,6 +2,7 @@ package renovatecfg
 
 import (
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -24,25 +25,25 @@ func TestEdit(t *testing.T) {
 		{"stub as a string", `{"extends":"github>acme/.github"}`, `{}`, []string{"github>acme/.github"}},
 		{"mixed: array, first entry", "{\n  \"extends\": [\"github>acme/.github\", \"config:recommended\"],\n  \"labels\": [\"deps\"]\n}\n",
 			"{\n  \"extends\": [\"config:recommended\"],\n  \"labels\": [\"deps\"]\n}\n", []string{"github>acme/.github"}},
-		{"mixed: array, last entry", `{"extends":["config:recommended","github>acme/.github"],"x":1}`,
+		{"mixed: array, first entry, other keys", `{"extends":["github>acme/.github","config:recommended"],"x":1}`,
 			`{"extends":["config:recommended"],"x":1}`, []string{"github>acme/.github"}},
-		{"mixed: array, middle entry multi-line", "{\n  \"extends\": [\n    \"a\",\n    \"github>acme/.github\",\n    \"b\"\n  ]\n}",
+		{"mixed: array, first of three, multi-line", "{\n  \"extends\": [\n    \"github>acme/.github\",\n    \"a\",\n    \"b\"\n  ]\n}",
 			"{\n  \"extends\": [\n    \"a\",\n    \"b\"\n  ]\n}", []string{"github>acme/.github"}},
 		{"mixed: string extends, other keys", "{\n  \"extends\": \"github>acme/.github\",\n  \"labels\": [\"deps\"]\n}\n",
 			"{\n  \"labels\": [\"deps\"]\n}\n", []string{"github>acme/.github"}},
 		{"mixed: only entry but other keys: extends key goes", `{"labels":["a"],"extends":["github>acme/.github"]}`,
 			`{"labels":["a"]}`, []string{"github>acme/.github"}},
-		{"several matching entries", `{"extends":["github>acme/.github","x","local>acme/.github:default","github>ACME/.github#v1"]}`,
+		{"several matching entries", `{"extends":["github>acme/.github","local>acme/.github:default","github>ACME/.github#v1","x"]}`,
 			`{"extends":["x"]}`, []string{"github>acme/.github", "local>acme/.github:default", "github>ACME/.github#v1"}},
 		{"several, all of them: key removed", `{"a":1,"extends":["github>acme/.github","github>acme/.github:default.json"]}`,
 			`{"a":1}`, []string{"github>acme/.github", "github>acme/.github:default.json"}},
-		{"preset :default", `{"extends":[":default","github>acme/.github:default"]}`, `{"extends":[":default"]}`, []string{"github>acme/.github:default"}},
+		{"preset :default", `{"extends":["github>acme/.github:default",":default"]}`, `{"extends":[":default"]}`, []string{"github>acme/.github:default"}},
 		{"preset :default.json", `{"extends":["github>acme/.github:default.json","y"]}`, `{"extends":["y"]}`, []string{"github>acme/.github:default.json"}},
 		{"#ref", `{"extends":["github>acme/.github#main","y"]}`, `{"extends":["y"]}`, []string{"github>acme/.github#main"}},
 		{"organisation case-insensitive", `{"extends":["github>AcMe/.GitHub","y"]}`, `{"extends":["y"]}`, []string{"github>AcMe/.GitHub"}},
-		{"other presets of the same org are kept", `{"extends":["github>acme/.github:other","github>acme/.github"]}`,
+		{"other presets of the same org are kept", `{"extends":["github>acme/.github","github>acme/.github:other"]}`,
 			`{"extends":["github>acme/.github:other"]}`, []string{"github>acme/.github"}},
-		{"non-string entries are kept", `{"extends":[1,null,"github>acme/.github",{"a":"github>acme/.github"}]}`,
+		{"non-string entries are kept", `{"extends":["github>acme/.github",1,null,{"a":"github>acme/.github"}]}`,
 			`{"extends":[1,null,{"a":"github>acme/.github"}]}`, []string{"github>acme/.github"}},
 		{"strings with escapes and braces do not confuse the scanner", `{"description":"a \"}\" ] , {","extends":["github>acme/.github"],"n":-1.5e3}`,
 			`{"description":"a \"}\" ] , {","n":-1.5e3}`, []string{"github>acme/.github"}},
@@ -63,6 +64,27 @@ func TestEdit(t *testing.T) {
 				t.Errorf("removed %q, want %q", removed, c.removed)
 			}
 		})
+	}
+}
+
+// Renovate applies the inherited preset, then extends in order, the later entry
+// winning: dropping an entry that a kept one precedes would let that kept entry
+// override the preset where the duplicate used to restore it.
+func TestEditRefusesWhenAPresetPrecedesTheDuplicate(t *testing.T) {
+	for name, in := range map[string]string{
+		"one before":             `{"extends":["config:recommended","github>acme/.github"]}`,
+		"in the middle":          `{"extends":["a","github>acme/.github","b"]}`,
+		"before the last of two": `{"extends":["github>acme/.github","y","github>acme/.github:default"]}`,
+		"non-string before":      `{"extends":[{"a":1},"github>acme/.github"]}`,
+	} {
+		out, removed, err := Edit(in, acme)
+		if !errors.Is(err, ErrPrecedence) || out != "" || removed != nil {
+			t.Errorf("%s: %q %v %v", name, out, removed, err)
+		}
+	}
+	// Nothing kept before the entry: the order of what is applied is unchanged.
+	if _, _, err := Edit(`{"extends":["github>acme/.github","github>acme/.github:default","y"]}`, acme); err != nil {
+		t.Errorf("entries only after: %v", err)
 	}
 }
 

@@ -34,7 +34,7 @@ func prText(org string, in renovatecfg.Inherited, path string, kind renovatecfg.
 %[5]s
 Renovate therefore applies the same preset a second time: every custom manager it defines is registered twice, and the Dependency Dashboard shows doubled counts such as `+"`regex (4)`"+` where `+"`regex (2)`"+` is expected.
 
-This change removes the duplicate. The preset is still applied once, through the organisation-level inheritance, so the effective configuration of this repository does not change apart from no longer being applied twice.
+This change removes the duplicate. The preset is still applied once, through the organisation-level inheritance, before anything in this file. No other entry of `+"`extends`"+` comes before the removed one, so nothing here was applied ahead of it and could have been overridden by it: the order in which settings win is unchanged, and the effective configuration of this repository does not change apart from no longer being applied twice.
 
 %[6]s
 `, org, in.Repo, in.File, path, list.String(), what)

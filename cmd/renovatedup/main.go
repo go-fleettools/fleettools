@@ -56,10 +56,10 @@ Per hit: STUB (the file holds only that extends, and maybe $schema: the whole
 file is removable) or MIXED (other keys or presets too: remove only the entry).
 Archived repositories and forks are skipped.
 
-Renovate's config files are read in its order (renovate.json, renovate.json5,
-.github/renovate.json, .github/renovate.json5, .gitlab/renovate.json,
-.renovaterc, .renovaterc.json, .renovaterc.json5); the first one present is the
-one judged. The "renovate" key of package.json is NOT read. Files are parsed as
+Renovate's config files are read in its order on GitHub (renovate.json,
+renovate.jsonc, renovate.json5, .github/renovate.json{,c,5}, .renovaterc,
+.renovaterc.json{,c,5}; the .gitlab/ files are not read on GitHub); the first
+one present is the one judged. The "renovate" key of package.json is NOT read. Files are parsed as
 strict JSON: JSON5 features make a file UNREAD, with the reason.
 
 Cost: one GraphQL query per 100 repositories of each organisation; no REST.

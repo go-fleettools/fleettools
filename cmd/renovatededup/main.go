@@ -64,8 +64,12 @@ Per repository, through the REST API with the token file (never gh):
   default branch.
 
 Skipped and reported: an archived repository or fork, a config that is not
-strict JSON, a repository whose default branch moved since the scan, one that
-already has the branch ` + branch + ` or an open PR from it.
+strict JSON, a file where another preset comes before the duplicate entry
+(removing it would change which setting wins: fix by hand), one with an open PR
+from the branch ` + branch + `. A repository whose default branch or file moved
+since the scan is skipped and counts as work left (exit 1). A branch of that
+name at the scanned head (left by an interrupted run) is reused; one anywhere
+else, with no open PR, is UNREAD and left alone.
 
 --orgs and --max are REQUIRED and have no default: there is no all-organisations
 run and no unbounded one. --max is the number of PRs to open this run; with
@@ -81,7 +85,8 @@ the fleet's reserve.
 Output: one line per repository, OPENED <url>, SKIP <reason> or UNREAD <reason>,
 then a summary line.
 
-Exit status: 0 everything found was done, 1 work left (the cap was reached),
+Exit status: 0 everything found was done, 1 work left (the cap was reached, or a
+repository changed under the run),
 2 something was unread or refused (a failed scan or write, the budget reserve,
 a missing flag) -- 2 outranks 1.`
 
@@ -235,7 +240,7 @@ func run(a api, orgs []string, o options, out, errw io.Writer) int {
 	case s.unread > 0 || scanUnread > 0:
 		return 2
 	case s.workLeft:
-		fmt.Fprintf(out, "cap of %d reached: work left, run again after the hourly window\n", o.max)
+		fmt.Fprintf(out, "work left (cap of %d reached, or a repository changed under the run): run again after the hourly window\n", o.max)
 		return 1
 	}
 	return 0
@@ -372,6 +377,20 @@ func (s *state) get(path string, v any) (int, error) {
 	return resp.Status, nil
 }
 
+// refAnswer is the part of GET git/ref/heads/<name> this command reads.
+type refAnswer struct {
+	Object struct {
+		Sha string `json:"sha"`
+	} `json:"object"`
+}
+
+// retry is a skip that a later run can settle: the repository changed under
+// this one, so there is work left (exit 1), not nothing to do (exit 0).
+func (s *state) retry(full, format string, a ...any) {
+	s.skip(full, format, a...)
+	s.workLeft = true
+}
+
 func (s *state) process(h hit) {
 	r := h.repo
 	if !reRepo.MatchString(r.Name) {
@@ -400,6 +419,10 @@ func (s *state) process(h hit) {
 		return
 	}
 	edited, removed, err := renovatecfg.Edit(r.Text, h.in)
+	if errors.Is(err, renovatecfg.ErrPrecedence) {
+		s.skip(full, "%v", err)
+		return
+	}
 	if err != nil {
 		s.skip(full, "%s cannot be edited safely: %v", r.Path, err)
 		return
@@ -408,11 +431,7 @@ func (s *state) process(h hit) {
 	repoPath := "repos/" + pathOf(h.org, r.Name)
 
 	// 1. The default branch has not moved since the scan.
-	var ref struct {
-		Object struct {
-			Sha string `json:"sha"`
-		} `json:"object"`
-	}
+	var ref refAnswer
 	st, err := s.get(repoPath+"/git/ref/heads/"+pathOf(r.DefaultBranch), &ref)
 	switch {
 	case err != nil:
@@ -425,7 +444,7 @@ func (s *state) process(h hit) {
 		s.fail(full, fmt.Errorf("default branch ref: HTTP %d", st))
 		return
 	case ref.Object.Sha != r.Head:
-		s.skip(full, "default branch %s moved since the scan (%.7s -> %.7s)", r.DefaultBranch, r.Head, ref.Object.Sha)
+		s.retry(full, "default branch %s moved since the scan (%.7s -> %.7s)", r.DefaultBranch, r.Head, ref.Object.Sha)
 		return
 	}
 
@@ -445,12 +464,20 @@ func (s *state) process(h hit) {
 		s.skip(full, "an open PR from %s exists: %s", branch, prs[0].HTMLURL)
 		return
 	}
-	switch st, err = s.get(repoPath+"/git/ref/heads/"+branch, nil); {
+	// A branch of ours at exactly the scanned head holds no commit: a run that
+	// stopped between creating it and writing the file left it. It is reused.
+	// Any other branch of that name has work on it: nothing here may judge it.
+	reuse := false
+	var mine refAnswer
+	switch st, err = s.get(repoPath+"/git/ref/heads/"+branch, &mine); {
 	case err != nil:
 		s.fail(full, err)
 		return
+	case st == http.StatusOK && mine.Object.Sha == r.Head:
+		reuse = true
 	case st == http.StatusOK:
-		s.skip(full, "branch %s already exists (no open PR: closed, merged or abandoned)", branch)
+		s.unread++
+		s.line(full, "UNREAD", "branch %s already exists at %.7s, not the scanned head, and has no open PR: left alone, resolve by hand", branch, mine.Object.Sha)
 		return
 	case st != http.StatusNotFound:
 		s.fail(full, fmt.Errorf("branch %s: HTTP %d", branch, st))
@@ -482,7 +509,7 @@ func (s *state) process(h hit) {
 		return
 	}
 	if string(cur) != r.Text {
-		s.skip(full, "%s differs from what the scan read", r.Path)
+		s.retry(full, "%s differs from what the scan read", r.Path)
 		return
 	}
 
@@ -497,17 +524,21 @@ func (s *state) process(h hit) {
 
 	// 4. Three writes, serial: the branch, the file on it, the pull request.
 	commit, body := prText(h.org, h.in, r.Path, r.Kind, removed)
-	resp, err := s.a.Do(http.MethodPost, repoPath+"/git/refs", map[string]string{"ref": "refs/heads/" + branch, "sha": r.Head})
-	switch {
-	case err != nil:
-		s.fail(full, err)
-		return
-	case resp.Status == http.StatusUnprocessableEntity:
-		s.skip(full, "branch %s already exists", branch)
-		return
-	case resp.Status != http.StatusCreated:
-		s.fail(full, fmt.Errorf("creating branch %s: HTTP %d", branch, resp.Status))
-		return
+	var resp *ghclient.Response
+	if !reuse {
+		resp, err = s.a.Do(http.MethodPost, repoPath+"/git/refs", map[string]string{"ref": "refs/heads/" + branch, "sha": r.Head})
+		switch {
+		case err != nil:
+			s.fail(full, err)
+			return
+		case resp.Status == http.StatusUnprocessableEntity:
+			s.unread++
+			s.line(full, "UNREAD", "branch %s appeared since it was looked for: left alone, run again", branch)
+			return
+		case resp.Status != http.StatusCreated:
+			s.fail(full, fmt.Errorf("creating branch %s: HTTP %d", branch, resp.Status))
+			return
+		}
 	}
 	undo := func(err error) {
 		// Our own branch, which nothing but this attempt put there: leave
@@ -542,7 +573,9 @@ func (s *state) process(h hit) {
 	}
 	if err == nil && (json.Unmarshal(resp.Body, &pr) != nil || pr.HTMLURL == "") {
 		err = errors.New("the pull request was created but its answer has no html_url")
-		// Created: leave the branch and the PR alone.
+		// Created: leave the branch and the PR alone, and count it against
+		// --max: a pull request exists, whatever its answer lacked.
+		s.opened++
 		s.fail(full, err)
 		return
 	}

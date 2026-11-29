@@ -150,7 +150,7 @@ func runCmd(f *fake, args ...string) (code int, out, errs string) {
 }
 
 const stub = `{"extends":["github>acme/.github"]}`
-const mixed = "{\n  \"extends\": [\"config:base\", \"github>acme/.github\"],\n  \"labels\": [\"deps\"]\n}\n"
+const mixed = "{\n  \"extends\": [\"github>acme/.github\", \"config:base\"],\n  \"labels\": [\"deps\"]\n}\n"
 
 func TestRequiredFlags(t *testing.T) {
 	for name, args := range map[string][]string{
@@ -192,7 +192,7 @@ func TestDryRunWritesNothingAndPrintsTheDiff(t *testing.T) {
 	if code != 0 || len(f.writes()) != 0 {
 		t.Fatalf("code %d writes %v err %q\n%s", code, f.writes(), errs, out)
 	}
-	for _, want := range []string{"acme/a  PLAN  renovate.json STUB", "acme/b  PLAN  renovate.json MIXED", "-  \"extends\": [\"config:base\", \"github>acme/.github\"],", "+  \"extends\": [\"config:base\"],", "2 PR(s) planned"} {
+	for _, want := range []string{"acme/a  PLAN  renovate.json STUB", "acme/b  PLAN  renovate.json MIXED", "-  \"extends\": [\"github>acme/.github\", \"config:base\"],", "+  \"extends\": [\"config:base\"],", "2 PR(s) planned"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in\n%s", want, out)
 		}
@@ -263,27 +263,25 @@ func TestSkips(t *testing.T) {
 		over  map[string]func() (*ghclient.Response, error)
 		moved bool
 		fresh string // contents the API holds instead
+		code  int    // the exit status: 0, or 1 when a later run can settle it
 		want  string
 	}{
 		"archived": {spec: repoSpec{name: "a", text: stub, archived: true}, want: "SKIP  archived"},
 		"fork":     {spec: repoSpec{name: "a", text: stub, fork: true}, want: "SKIP  fork"},
 		"json5":    {spec: repoSpec{name: "a", text: `{"extends":["github>acme/.github",]}`}, want: "is not strict JSON, never rewritten"},
-		"moved":    {spec: repoSpec{name: "a", text: stub}, moved: true, want: "default branch main moved since the scan (head-a -> other)"},
+		"moved":    {spec: repoSpec{name: "a", text: stub}, moved: true, code: 1, want: "default branch main moved since the scan (head-a -> other)"},
 		"open pr": {spec: repoSpec{name: "a", text: stub}, over: map[string]func() (*ghclient.Response, error){
 			"GET /pulls?": func() (*ghclient.Response, error) {
 				return resp(200, `[{"html_url":"https://github.com/acme/a/pull/3"}]`)
 			}},
 			want: "an open PR from renovate-dedup-preset exists: https://github.com/acme/a/pull/3"},
-		"branch left behind": {spec: repoSpec{name: "a", text: stub}, over: map[string]func() (*ghclient.Response, error){
-			"GET /git/ref/heads/renovate-dedup-preset": func() (*ghclient.Response, error) { return resp(200, `{}`) }},
-			want: "branch renovate-dedup-preset already exists"},
-		"file changed": {spec: repoSpec{name: "a", text: stub}, fresh: stub + " ", want: "renovate.json differs from what the scan read"},
+		"preset before the entry": {spec: repoSpec{name: "a", text: `{"extends":["config:base","github>acme/.github"]}`},
+			want: "SKIP  a preset precedes the duplicate entry: removing it changes precedence, fix by hand"},
+		"file changed": {spec: repoSpec{name: "a", text: stub}, fresh: stub + " ", code: 1, want: "renovate.json differs from what the scan read"},
 		"file gone": {spec: repoSpec{name: "a", text: stub}, over: map[string]func() (*ghclient.Response, error){
 			"GET /contents/": func() (*ghclient.Response, error) { return resp(404, `{}`) }}, want: "renovate.json is gone"},
 		"default branch gone": {spec: repoSpec{name: "a", text: stub}, over: map[string]func() (*ghclient.Response, error){
 			"GET /git/ref/heads/main": func() (*ghclient.Response, error) { return resp(404, `{}`) }}, want: "default branch main is gone"},
-		"branch created meanwhile": {spec: repoSpec{name: "a", text: stub}, over: map[string]func() (*ghclient.Response, error){
-			"POST /git/refs": func() (*ghclient.Response, error) { return resp(422, `{}`) }}, want: "SKIP  branch renovate-dedup-preset already exists"},
 	} {
 		f := &fake{repos: []repoSpec{c.spec}, over: c.over}
 		if c.moved {
@@ -293,7 +291,7 @@ func TestSkips(t *testing.T) {
 			f.contents = map[string]string{"a": c.fresh}
 		}
 		code, out, _ := runCmd(f, "--orgs", "acme", "--max", "5")
-		if code != 0 || !strings.Contains(out, "acme/a  SKIP") || !strings.Contains(out, c.want) || strings.Contains(out, "OPENED") {
+		if code != c.code || !strings.Contains(out, "acme/a  SKIP") || !strings.Contains(out, c.want) || strings.Contains(out, "OPENED") {
 			t.Errorf("%s: code %d\n%s", name, code, out)
 		}
 		for _, w := range f.writes() {
@@ -301,6 +299,55 @@ func TestSkips(t *testing.T) {
 				t.Errorf("%s: wrote %s", name, w)
 			}
 		}
+	}
+}
+
+func branchAt(sha string) map[string]func() (*ghclient.Response, error) {
+	return map[string]func() (*ghclient.Response, error){
+		"GET /git/ref/heads/" + branch: func() (*ghclient.Response, error) { return resp(200, `{"object":{"sha":"`+sha+`"}}`) }}
+}
+
+// A run that stopped between creating the branch and writing the file leaves a
+// branch at the scanned head with nothing on it: the next run uses it.
+func TestABranchLeftAtTheScannedHeadIsReused(t *testing.T) {
+	f := &fake{repos: []repoSpec{{name: "a", text: stub}}, over: branchAt("head-a")}
+	code, out, _ := runCmd(f, "--orgs", "acme", "--max", "5")
+	want := []string{"PUT repos/acme/a/contents/renovate.json", "POST repos/acme/a/pulls"}
+	if code != 0 || fmt.Sprint(f.writes()) != fmt.Sprint(want) || !strings.Contains(out, "acme/a  OPENED") {
+		t.Fatalf("%d %v\n%s", code, f.writes(), out)
+	}
+	// If the write then fails, the branch is removed again, as for one we made.
+	g := &fake{repos: []repoSpec{{name: "a", text: stub}}, over: branchAt("head-a")}
+	g.over["PUT /contents/"] = func() (*ghclient.Response, error) { return resp(409, `{}`) }
+	if code, _, _ := runCmd(g, "--orgs", "acme", "--max", "5"); code != 2 || !strings.HasSuffix(g.writes()[len(g.writes())-1], "heads/"+branch) {
+		t.Fatalf("%d %v", code, g.writes())
+	}
+}
+
+// Any other branch of that name has commits nobody here wrote: unread, never a
+// quiet SKIP that exits 0 forever.
+func TestABranchElsewhereWithNoPullRequestIsUnread(t *testing.T) {
+	f := &fake{repos: []repoSpec{{name: "a", text: stub}}, over: branchAt("someone-elses-commit")}
+	code, out, _ := runCmd(f, "--orgs", "acme", "--max", "5")
+	if code != 2 || !strings.Contains(out, "acme/a  UNREAD  branch "+branch+" already exists at someone") || len(f.writes()) != 0 {
+		t.Fatalf("%d %v\n%s", code, f.writes(), out)
+	}
+	// Created by someone between our look and our POST.
+	g := &fake{repos: []repoSpec{{name: "a", text: stub}}, over: map[string]func() (*ghclient.Response, error){
+		"POST /git/refs": func() (*ghclient.Response, error) { return resp(422, `{}`) }}}
+	code, out, _ = runCmd(g, "--orgs", "acme", "--max", "5")
+	if code != 2 || !strings.Contains(out, "acme/a  UNREAD  branch "+branch+" appeared") || len(g.writes()) != 1 {
+		t.Fatalf("%d %v\n%s", code, g.writes(), out)
+	}
+}
+
+// A pull request exists even when its answer cannot be read, so it counts.
+func TestAnUnreadablePullRequestCountsAgainstMax(t *testing.T) {
+	f := &fake{repos: []repoSpec{{name: "a", text: stub}, {name: "b", text: stub}}, over: map[string]func() (*ghclient.Response, error){
+		"POST /pulls": func() (*ghclient.Response, error) { return resp(201, `{}`) }}}
+	code, out, _ := runCmd(f, "--orgs", "acme", "--max", "1")
+	if code != 2 || strings.Contains(out, "acme/b") || !strings.Contains(out, "1 PR(s) opened") {
+		t.Fatalf("%d\n%s", code, out)
 	}
 }
 

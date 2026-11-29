@@ -5,9 +5,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
+
+// Renovate's configFileNames on GitHub: lib/config/app-strings.ts lines 6-15
+// (brace expansion of {,c,5}) minus the .gitlab/ files (lines 27-38).
+func TestCandidatesAreRenovatesOrderOnGitHub(t *testing.T) {
+	want := []string{
+		"renovate.json", "renovate.jsonc", "renovate.json5",
+		".github/renovate.json", ".github/renovate.jsonc", ".github/renovate.json5",
+		".renovaterc", ".renovaterc.json", ".renovaterc.jsonc", ".renovaterc.json5",
+	}
+	if !reflect.DeepEqual(Candidates, want) {
+		t.Errorf("Candidates = %v\nwant       %v", Candidates, want)
+	}
+}
 
 func TestBuildQuery(t *testing.T) {
 	plain, head := BuildQuery(false), BuildQuery(true)
@@ -113,8 +127,8 @@ func TestParseRepo(t *testing.T) {
 		"name": "a", "isArchived": true, "isFork": true,
 		"defaultBranchRef": map[string]any{"name": "main", "target": map[string]any{"oid": "abc"}},
 		"f0":               nil,
-		"f1":               blobOf(stub, false),
-		"f2":               blobOf("{}", false), // later than the first present: ignored
+		"f2":               blobOf(stub, false),
+		"f3":               blobOf("{}", false), // later than the first present: ignored
 	}), acme)
 	if r.Name != "a" || !r.Archived || !r.Fork || r.DefaultBranch != "main" || r.Head != "abc" ||
 		r.Path != "renovate.json5" || r.Text != stub || r.Kind != Stub || r.Entry != "github>acme/.github" || r.Err != nil || r.Truncated {
