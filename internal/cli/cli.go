@@ -202,6 +202,26 @@ func Run(c *cobra.Command) {
 	}
 }
 
+// RunStopHook is Run for a command that is wired as a Claude Code Stop hook.
+// Such a hook configured WITHOUT --hook, or given a bad flag, must never exit
+// 2: for a Stop hook that status means BLOCK, and an invocation error then
+// blocks every reply of the machine in a loop (2026-11-29 19:20). A status of 2
+// is reported as 1; the message on stderr is unchanged.
+func RunStopHook(c *cobra.Command) {
+	if code := StopHookStatus(Drive(c, os.Args[1:], os.Stdout, os.Stderr)); code != 0 {
+		OsExit(code)
+	}
+}
+
+// StopHookStatus maps the status of a Stop-hook command run outside --hook: 2
+// (a block for the harness) becomes 1.
+func StopHookStatus(code int) int {
+	if code == 2 {
+		return 1
+	}
+	return code
+}
+
 // Exec is Drive for a caller that wants the ERROR rather than a status: it
 // applies the argument shim, runs the command, and returns whatever came back
 // without printing it.

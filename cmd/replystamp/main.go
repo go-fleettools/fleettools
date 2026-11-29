@@ -166,7 +166,7 @@ func main() {
 	if dispatch(os.Args[1:], os.Stdout, os.Stderr, func(w io.Writer) { fleet.WarnIfStale(w) }) {
 		return
 	}
-	cli.Run(RootCmd())
+	cli.RunStopHook(RootCmd())
 }
 
 // dispatch handles hook mode and reports whether it did. warn is the staleness

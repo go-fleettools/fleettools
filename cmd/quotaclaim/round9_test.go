@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-fleettools/fleettools/internal/cli"
 	"github.com/go-fleettools/fleettools/internal/quotapat"
 )
 
@@ -152,5 +153,33 @@ func TestHookPrunesOldSessions(t *testing.T) {
 	}
 	if _, err := os.Stat(stale); !os.IsNotExist(err) {
 		t.Error("the stale session file survived a refusal")
+	}
+}
+
+// A Stop hook that exits 2 BLOCKS the reply: a missing --hook or a bad flag in
+// settings.json once blocked every session of the machine (2026-11-29 19:20).
+func TestInvocationErrorsNeverExitTwo(t *testing.T) {
+	for name, args := range map[string][]string{
+		"no flags":     nil,
+		"unknown flag": {"--bogus"},
+		"bad value":    {"--max-blocks=x"},
+		"unknown verb": {"nope"},
+		"no file":      {"--transcript", filepath.Join(t.TempDir(), "none")},
+	} {
+		var out, errb strings.Builder
+		code := cli.StopHookStatus(cli.Drive(RootCmd(), args, &out, &errb))
+		if code != 1 {
+			t.Errorf("%s: exit %d, want 1 (stderr %q)", name, code, errb.String())
+		}
+	}
+}
+
+// Under --hook a refused claim is the JSON decision and the status stays 0.
+func TestHookRefusalStillBlocks(t *testing.T) {
+	redirectState(t)
+	p := write(t, t.TempDir(), user(t, "u1", "go"), assistant(t, "a1", claim))
+	o, _, err := run(t, payload(p, "s7"), "--hook")
+	if err != nil || !strings.Contains(o, `"block"`) {
+		t.Fatalf("out=%q err=%v", o, err)
 	}
 }

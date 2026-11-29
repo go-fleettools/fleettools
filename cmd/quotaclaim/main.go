@@ -75,11 +75,12 @@ limit. Text inside quotation marks, « », inline code spans and fenced blocks i
 NOT read, so a claim written there passes. Negations, hedges, conditions and
 questions are not parsed either: a false refusal costs one aiquota status. It allows whenever it cannot read or cannot count, refuses at most
 --max-blocks times a turn, and is always status 0 under --hook.
-Exit status otherwise: 0 clean, 1 a finding, 2 the question could not be put.`
+Exit status otherwise: 0 clean, 1 a finding OR a question that could not be put
+(never 2: a Stop hook that exits 2 BLOCKS the reply).`
 
 func main() {
 	fleet.WarnIfStale(os.Stderr)
-	serve(os.Args[1:], os.Stdout, os.Stderr, func() { cli.Run(RootCmd()) })
+	serve(os.Args[1:], os.Stdout, os.Stderr, func() { cli.RunStopHook(RootCmd()) })
 }
 
 // serve answers a hook invocation itself: a command that fails under --hook

@@ -98,7 +98,7 @@ Exit status otherwise: 0 clean, 1 a finding, 2 the question could not be put.`
 func main() {
 	serve(os.Args[1:], os.Stdout, os.Stderr, func() {
 		fleet.WarnIfStale(os.Stderr) // not in hook mode: it is a network call
-		cli.Run(RootCmd())
+		cli.RunStopHook(RootCmd())
 	})
 }
 
