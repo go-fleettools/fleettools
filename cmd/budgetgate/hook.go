@@ -89,11 +89,12 @@ func realGit(dir string, args ...string) (string, error) {
 	return out.buf.String(), nil
 }
 
-// findingKey is the identity of a finding: package file, rule and enclosing
-// function, with NO line or column and no message (which carries lines), so a
-// finding that only moved is the same finding.
+// findingKey is the identity of a finding: package directory, rule and enclosing
+// function, with NO file, line or column and no message (which carries lines), so
+// a finding that only moved, even to another file of its package, is the same
+// finding.
 func findingKey(f Finding) string {
-	return f.File + "|" + f.Rule + "|" + f.Func
+	return findingDir(f) + "|" + f.Rule + "|" + f.Func
 }
 
 // baseCandidates are the commits a push may be measured against: the merge-base
@@ -162,19 +163,32 @@ func renamesAt(top, base, rev string) (map[string]string, error) {
 // baseFindings scans the package d (of the pushed commit) as it was at base,
 // following renames: the package it came from, and findings re-addressed to the
 // paths they have now. A package that did not exist at base has none.
-func baseFindings(top, base, rev, d string) ([]Finding, error) {
-	ren, err := renamesAt(top, base, rev)
-	if err != nil {
-		return nil, fmt.Errorf("renames: %w", err)
-	}
+//
+// A file-level finding follows its renamed file. A package-level finding follows
+// a directory only when the package moved WHOLLY: every Go file it had at base is
+// renamed into d and it has no Go file left at rev. Only findings that end in d
+// are returned, so a base finding is consumed by one package, never two. ren is
+// the rename list of base..rev (renamesAt, once per base).
+func baseFindings(top, base, rev, d string, ren map[string]string) ([]Finding, error) {
 	pathMap := map[string]string{} // old path -> new path
-	dirMap := map[string]string{}  // old dir -> d
 	dirs := map[string]bool{}
 	for nw, old := range ren {
 		pathMap[old] = nw
 		if filepath.Dir(nw) == d {
-			dirMap[filepath.Dir(old)] = d
 			dirs[filepath.Dir(old)] = true
+		}
+	}
+	dirMap := map[string]string{} // old dir -> d, for a package that moved wholly
+	for od := range dirs {
+		if od == d {
+			continue
+		}
+		whole, err := movedWholly(top, base, rev, od, d, pathMap)
+		if err != nil {
+			return nil, err
+		}
+		if whole {
+			dirMap[od] = d
 		}
 	}
 	if !absentAt(top, base, d) {
@@ -192,18 +206,65 @@ func baseFindings(top, base, rev, d string) ([]Finding, error) {
 			return nil, err
 		}
 		for _, f := range fs {
-			rel, err := filepath.Rel(top, f.File)
-			if err == nil {
+			if rel, err := filepath.Rel(top, f.File); err == nil {
 				if nw, ok := pathMap[filepath.ToSlash(rel)]; ok {
 					f.File = filepath.Join(top, nw)
 				} else if nd, ok := dirMap[filepath.ToSlash(rel)]; ok { // a package-level finding names the directory
 					f.File = filepath.Join(top, nd)
 				}
 			}
+			if rel, err := filepath.Rel(top, findingDir(f)); err == nil && filepath.ToSlash(rel) == d {
+				out = append(out, f)
+			}
+		}
+	}
+	return out, nil
+}
+
+// goFilesAt lists the Go files directly in the package dir at rev.
+func goFilesAt(top, rev, dir string) ([]string, error) {
+	s, err := gitIn(top, "ls-tree", "-z", "--name-only", rev, dir+"/")
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, f := range strings.Split(s, "\x00") {
+		if strings.HasSuffix(f, ".go") && filepath.Dir(f) == dir {
 			out = append(out, f)
 		}
 	}
 	return out, nil
+}
+
+// movedWholly: every Go file od had at base is renamed into d, and od has none
+// at rev.
+func movedWholly(top, base, rev, od, d string, pathMap map[string]string) (bool, error) {
+	was, err := goFilesAt(top, base, od)
+	if err != nil {
+		return false, err
+	}
+	if len(was) == 0 {
+		return false, nil
+	}
+	for _, f := range was {
+		if nw, ok := pathMap[f]; !ok || filepath.Dir(nw) != d {
+			return false, nil
+		}
+	}
+	now, err := goFilesAt(top, rev, od)
+	if err != nil {
+		return false, err
+	}
+	return len(now) == 0, nil
+}
+
+// findingDir is the package a finding belongs to: the directory itself for a
+// package-level finding (File names it), the directory of File otherwise.
+func findingDir(f Finding) string {
+	if f.Rule == RuleNoAmplTest {
+		return f.File
+	}
+	return filepath.Dir(f.File)
 }
 
 // newAgainst judges fs (the findings of the package now) against what each base
@@ -242,7 +303,7 @@ func newAgainst(fs []Finding, perBase [][]Finding) (fresh, old []Finding, uncert
 				continue // matched: it is still there
 			}
 			for _, f := range fresh {
-				if f.File == g.File && f.Rule == g.Rule && f.Func != g.Func {
+				if findingDir(f) == findingDir(g) && f.Rule == g.Rule && f.Func != g.Func {
 					return nil, nil, "a base finding in " + g.Func + " has no counterpart and " + f.Func + " has one more: a renamed function cannot be told from a new finding"
 				}
 			}
@@ -331,6 +392,7 @@ func judgeRef(dir, ref string, skip bool) (string, string) {
 	}
 	sort.Strings(dirs)
 	var refused, warned, notes []string
+	renCache := map[string]map[string]string{} // the rename list of each base, read once
 	for i, d := range dirs {
 		if !judgeUntil.IsZero() && time.Now().After(judgeUntil) {
 			notes = append(notes, fmt.Sprintf("budgetgate: NOT JUDGED %d package(s) from %s on (the %v time budget is spent); allowed", len(dirs)-i, d, hookBudget))
@@ -349,7 +411,19 @@ func judgeRef(dir, ref string, skip bool) (string, string) {
 			var perBase [][]Finding
 			var uncertain error
 			for _, base := range bases {
-				bfs, err := baseFindings(top, base, rev, d)
+				ren, ok := renCache[base]
+				if !ok {
+					if ren, err = renamesAt(top, base, rev); err != nil {
+						err = fmt.Errorf("renames: %w", err)
+					}
+					if err == nil {
+						renCache[base] = ren
+					}
+				}
+				var bfs []Finding
+				if err == nil {
+					bfs, err = baseFindings(top, base, rev, d, ren)
+				}
 				if err != nil {
 					uncertain = err
 					break

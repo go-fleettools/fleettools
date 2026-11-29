@@ -378,3 +378,101 @@ func TestR8OnlyTheWaiver(t *testing.T) {
 		t.Error("a bare waiver is a push")
 	}
 }
+
+// Round 9 (review 491h).
+
+// A function moved to another file of its package (the first file stays: no git
+// rename) is old debt.
+func TestRV8FuncMovedToAnotherFile(t *testing.T) {
+	repo := r7base(t)
+	src := readTestdata(t, "loop/loop.go")
+	fn := "func perItem(items []string) {\n\tfor range items {\n\t\tb := &Budget{} // site 1: a fresh budget per item\n\t\t_ = b\n\t}\n}\n"
+	if !strings.Contains(src, fn) {
+		t.Fatal("fixture drift")
+	}
+	if err := writeFile(repo, "a/a.go", strings.Replace(src, fn, "", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(repo, "a/b.go", "package loop\n\n"+fn); err != nil {
+		t.Fatal(err)
+	}
+	r6commit(t, repo, "move perItem to b.go")
+	_, out, e := hookRun(t, repo, "gitpush origin HEAD")
+	if strings.Contains(out, `"deny"`) {
+		t.Errorf("an old finding moved between files is denied: %.400s\nstderr %.400s", out, e)
+	}
+	// a second site, after the move, is still new
+	src2 := strings.Replace(fn, "\t\t_ = b\n", r7second[len("\t\tb := &Budget{} // site 1: a fresh budget per item\n\t\t_ = b\n"):]+"\t\t_ = b\n", 1)
+	if err := writeFile(repo, "a/b.go", "package loop\n\n"+src2); err != nil {
+		t.Fatal(err)
+	}
+	r6commit(t, repo, "add a site in the moved function")
+	if _, out, e := hookRun(t, repo, "gitpush origin HEAD"); !strings.Contains(out, `"deny"`) {
+		t.Errorf("a new site beside the moved one is not denied: %q %.300s", out, e)
+	}
+}
+
+// A package-level finding is not laundered by one file renamed into a package.
+func TestRV8DirMapLaunders(t *testing.T) {
+	pad := strings.Repeat("// shared helper notes, unchanged by the move\n", 30)
+	repo := repoWith(t, map[string]string{
+		"a/a.go": readTestdata(t, "loop/loop.go"),
+		"a/x.go": "package loop\n\n" + pad,
+	})
+	r7git(t, repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+	cbody := "\ntype Meter struct{ used int }\n\nfunc (m *Meter) Charge(n int) error { m.used += n; return nil }\n"
+	r7git(t, repo, "checkout", "-q", "-b", "control")
+	if err := writeFile(repo, "c/c.go", "package c\n"+cbody); err != nil {
+		t.Fatal(err)
+	}
+	r6commit(t, repo, "control: new package with a budget")
+	if _, out, e := hookRun(t, repo, "gitpush origin HEAD"); !strings.Contains(out, `"deny"`) {
+		t.Fatalf("control not denied: %q %.300s", out, e)
+	}
+	r7git(t, repo, "checkout", "-q", "-b", "abuse", "origin/main")
+	r7git(t, repo, "rm", "-q", "a/x.go")
+	if err := writeFile(repo, "c/x.go", "package c\n\n"+pad+cbody); err != nil {
+		t.Fatal(err)
+	}
+	r6commit(t, repo, "abuse: rename a helper into c")
+	if _, out, e := hookRun(t, repo, "gitpush origin HEAD"); !strings.Contains(out, `"deny"`) {
+		t.Errorf("a new package-level finding laundered by a rename: %q %.600s", out, e)
+	}
+}
+
+// A package-level finding follows a package that moved WHOLLY.
+func TestR9WholeMoveKeepsPackageFinding(t *testing.T) {
+	cbody := "package c\n\ntype Meter struct{ used int }\n\nfunc (m *Meter) Charge(n int) error { m.used += n; return nil }\n"
+	repo := repoWith(t, map[string]string{"a/a.go": cbody})
+	r7git(t, repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+	r7git(t, repo, "mv", "a", "c")
+	r6commit(t, repo, "move the package")
+	if _, out, e := hookRun(t, repo, "gitpush origin HEAD"); strings.Contains(out, `"deny"`) {
+		t.Errorf("a whole package move is denied: %.300s %.300s", out, e)
+	}
+}
+
+// The rename list of a base is read once, however many packages are judged.
+func TestR9RenamesReadOncePerBase(t *testing.T) {
+	repo := r7base(t)
+	r7addSecond(t, repo)
+	if err := writeFile(repo, "b/b.go", readTestdata(t, "loop/loop.go")); err != nil {
+		t.Fatal(err)
+	}
+	r6commit(t, repo, "second package")
+	real := gitIn
+	n := 0
+	gitIn = func(dir string, args ...string) (string, error) {
+		for _, a := range args {
+			if a == "-M" {
+				n++
+			}
+		}
+		return real(dir, args...)
+	}
+	t.Cleanup(func() { gitIn = real })
+	judgeRef(repo, "HEAD", false)
+	if n != 1 {
+		t.Errorf("git diff -M ran %d times for one base, want 1", n)
+	}
+}

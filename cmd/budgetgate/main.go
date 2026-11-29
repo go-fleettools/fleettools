@@ -76,7 +76,10 @@ filter is the command line's: testdata, vendor, _ and dot directories are skippe
 function), never by line, and is new only when its count rose above the MOST that any
 one base (the merge-base with the remote HEAD/main/master tracking refs and with the
 branch upstream) has. Renamed files and moved packages are followed by git's own rename
-detection; a renamed function cannot be told from a new finding. Every uncertainty is
+detection (a package-level finding follows a package only when it moved wholly);
+a function moved to another file of its package is the same finding, but removing
+a site and adding one in ANOTHER function of the same package cannot be told from a
+renamed function and is NOT JUDGED. Every uncertainty is
 NOT JUDGED (a stderr note, exit 0, empty stdout), never a denial and never silent: a
 git error, a rename list that cannot be read, --tags or --follow-tags, a push with no
 refspec while remote.<name>.push is set or push.default is matching.
