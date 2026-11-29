@@ -135,7 +135,7 @@ func Claims(text string) []Claim {
 var (
 	// A clause ends at a comma, a dash, a semicolon, a colon, a bracket or a
 	// coordinating word, so that an excuse word governs only its own clause.
-	clauseSplit  = regexp.MustCompile(`(?i)\s*(?:[,;:()]|\s[—–-]\s|\s(?:and|but|so|then|while|whereas|et|mais|donc|puis)\s)\s*`)
+	clauseSplit = regexp.MustCompile(`(?i)\s*(?:[,;:()]|\s[—–-]\s|\s(?:and|but|so|then|while|whereas|et|mais|donc|puis)\s)\s*`)
 	// assertedQuote: a quotation that is the PREDICATE of the sentence, as in
 	// `Opus is "at its weekly limit"`. Scare quotes assert; a quotation after a
 	// colon or a verb of saying (the usual way to quote a message) does not.
