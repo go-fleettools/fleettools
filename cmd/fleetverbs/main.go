@@ -62,7 +62,12 @@ answer to the first question is honestly "no" and the answer to the second is
 "codec.go, go and look". The two are printed apart and labelled, because a
 word in the source is somewhere to look and not a capability.
 
-Nothing is fetched and nothing is built: it parses the files on disk, so it
+Each directory's clone is compared with its GitHub origin's default branch
+(one REST read, token file only): "current", "STALE -- N commit(s) behind", or
+"UNREAD" when the remote cannot be read. It never pulls or fetches; a zero
+from a stale or unread clone says so.
+
+Nothing is fetched into the clone and nothing is built: it parses the files on disk, so it
 works on a clone with no dependencies downloaded.
 
 Exit status: 0 something was read, 1 nothing was, 2 a usage error.`
@@ -124,8 +129,16 @@ func report(out, errOut io.Writer, o options, args []string) int {
 		return 2
 	}
 	var t tally
+	var fresh []freshness
 	for _, root := range args {
 		readTree(out, root, o, &t)
+		fresh = append(fresh, checkFreshness(root))
+	}
+	alert := false
+	fmt.Fprintln(out)
+	for _, f := range fresh {
+		fmt.Fprintln(out, f.line)
+		alert = alert || f.alert
 	}
 	if !o.quiet {
 		fmt.Fprintf(out, "\n%d director(ies), %d package(s), %d file(s): %d exported symbol(s), %d verb(s)",
@@ -153,6 +166,9 @@ func report(out, errOut io.Writer, o options, args []string) int {
 				t.packages, o.match)
 			fmt.Fprintln(out, "     The source itself was NOT searched: --text asks that weaker question,")
 			fmt.Fprintln(out, "     and a capability reached through a table has no symbol named for it.")
+				if alert {
+					fmt.Fprintln(out, "  ⛔ ALSO: a clone read above is STALE, DIVERGED or UNREAD (see its line): this zero may be a measurement of old code.")
+				}
 		}
 	}
 	if t.packages == 0 {
