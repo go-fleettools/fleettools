@@ -59,7 +59,7 @@ func checkFreshness(root string) freshness {
 		return unread("no origin remote")
 	}
 	m := remoteRe.FindStringSubmatch(remote)
-	if m == nil {
+	if len(m) != 3 {
 		return unread("origin is not a GitHub repository")
 	}
 	repo := m[1] + "/" + m[2]
@@ -69,7 +69,7 @@ func checkFreshness(root string) freshness {
 	}
 	req, err := http.NewRequest("GET", apiBase+"/repos/"+repo+"/compare/"+url.PathEscape(head)+"...HEAD", nil)
 	if err != nil {
-		return unread(err.Error())
+		return unread(fmt.Sprint(err))
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Accept", "application/vnd.github+json")
@@ -77,7 +77,7 @@ func checkFreshness(root string) freshness {
 	req.Header.Set("User-Agent", "fleetverbs-stalecheck")
 	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
 	if err != nil {
-		first, _, _ := strings.Cut(err.Error(), "\n")
+		first, _, _ := strings.Cut(fmt.Sprint(err), "\n")
 		return unread(first)
 	}
 	defer resp.Body.Close()
