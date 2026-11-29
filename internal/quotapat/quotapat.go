@@ -5,7 +5,6 @@ package quotapat
 
 import (
 	"regexp"
-	"strings"
 
 	"github.com/go-fleettools/fleettools/internal/textprose"
 )
@@ -21,11 +20,14 @@ func word(alts string) *regexp.Regexp {
 	return regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])(?:` + alts + `)(?:$|[^\p{L}\p{N}])`)
 }
 
-// usageNoun spells a usage limit: a qualified limit, a quota, credits, an
-// unavailability. A bare "limit" is not one.
-const usageNoun = `(?:weekly|hebdo\w*|5-hour|five-hour|session|usage|rate)[- ]+(?:limit\w*|quota\w*|limite\w*)|(?:limit\w*|limite\w*)\s+(?:(?:of|des?)\s+)?(?:5|five|cinq)[- ]?(?:hours?|heures?|h)|quotas?|credits?|crédits?|unavailable|indisponible\w*|plafon\w*`
-
 var (
+	// modelTok / capTok: the whole of the model-naming test. A sentence that
+	// holds a Claude model word AND a cap word is a claim, wherever the two
+	// stand in it and whatever else it names: no clause split, no window, no
+	// subject filter (each one was an escape the reviews found).
+	modelTok = word(`claude|opus|sonnet|haiku|fable`)
+	capTok   = word(`limits?|limites?|quotas?|429|caps?|capped|rate[- ]limited|throttled|exhausted|out\s+of\s+(?:usage|quota|credits?)|credits?|crédits?|unavailable|indisponible\w*|plafon\w*|épuisé\w*|quota\s+dépassé|limite\s+de\s+débit`)
+
 	// strong: only a Claude usage limit is spelled like this.
 	strong = []*regexp.Regexp{
 		word(`(?:5|five|cinq)[- ]?(?:hours?|heures?|h)\s+(?:usage\s+)?(?:limit|limite|quota)\w*`),
@@ -36,14 +38,6 @@ var (
 		word(`plafon\w*\s+(?:hebdo\w*|weekly)`),
 		word(`out\s+of\s+(?:claude\s+)?(?:credits?|usage|quota)\w*`),
 		word(`claude\s+(?:usage|credits?|quota)\s+(?:is\s+|are\s+|est\s+)?(?:exhausted|used\s+up|depleted|épuisé\w*)`),
-	}
-	// strongModel: a model's name beside a limit word. These never go through
-	// `other`: a clause that names a model is a claim whatever else it names.
-	// The limit must be a USAGE one: "the 350-word limit" or "Haiku's output
-	// limit is 8k" name a model and a limit and are about something else.
-	strongModel = []*regexp.Regexp{
-		word(`(?:sonnet|opus|haiku|fable)\b[^.\n]{0,50}\b(?:` + usageNoun + `)`),
-		word(`(?:` + usageNoun + `)\b[^.\n]{0,30}\b(?:sonnet|opus|haiku|fable)`),
 	}
 	// weak: spelled the same for GitHub, a disk or a RAM; a claim only when the
 	// sentence names none of those.
@@ -65,7 +59,7 @@ var (
 	numericCap = regexp.MustCompile(`(?i)\b(?:limit|quota|cap|limite|plafond)\w*\s+(?:of|de)\s+\d`)
 	claudeCtx  = word(`agents?|sub-?agents?|sonnet|opus|haiku|fable|claude|anthropic|session|weekly|hebdo\w*|5-hour|5 ?h|7-day|7 jours|plan|compte|account|team|modèle|model`)
 	// other: the sentence is about something else that has a quota or a limit.
-	other = word(`github|gh|rest|graphql|api\.github\.com|secondary|renovate|prwait|ghmerge|ghrelease|ghrun|ghscopes|disk|disque|ram|mémoire|memory|cpu|storage|stockage|inode|fd|ulimit|goroutines?|context|contexte|upload|bande passante|bandwidth|proxy|docker|registry|cluster|namespace|vm|runner|runners|connectors?|connecteurs?|oauth|mcp|aws|vllm|gateway|passerelle|retry|retries|backoff|terms of use`)
+	other = word(`github|gh|rest|graphql|api\.github\.com|secondary|renovate|prwait|ghmerge|ghrelease|ghrun|ghscopes|disk|disque|ram|mémoire|memory|cpu|storage|stockage|inode|fd|ulimit|goroutines?|context|contexte|upload|bande passante|bandwidth|proxy|docker|registry|cluster|namespace|vm|runner|runners|connectors?|connecteurs?|oauth|mcp|aws|vllm|gateway|passerelle|retry|retries|backoff|terms of use|release|releases`)
 )
 
 var (
@@ -101,41 +95,36 @@ type Claim struct {
 func Claims(text string) []Claim {
 	var out []Claim
 	for _, s := range textprose.Sentences(textprose.Prose(unquoteAsserted(stripRefs(text)))) {
-		for _, c := range clauses(s) {
-			// Conditions and questions are NOT parsed (it never converges:
-			// "unless the reset came early", "What happened is that ...").
-			// A clause that names a Claude model is never cancelled by a
-			// subject filter either: "Sonnet hit its weekly limit during the
-			// GitHub merge" is a claim.
-			if p := match(strongModel, c); p != "" {
-				out = append(out, Claim{c, p})
-				continue
-			}
-			// Another subject's limit goes first, for the patterns that name
-			// no model: "Renovate's weekly limit of 10 PRs" and "the GitHub
-			// Actions weekly quota" are not Claude's.
-			if other.MatchString(c) || numericCap.MatchString(c) {
-				continue
-			}
-			if p := match(strong, c); p != "" {
-				out = append(out, Claim{c, p})
-				continue
-			}
-			if !claudeCtx.MatchString(c) || !weakNoun.MatchString(c) {
-				continue
-			}
-			if p := match(weak, c); p != "" {
-				out = append(out, Claim{c, p})
-			}
+		// Purely lexical, per SENTENCE: conditions, questions, negations and
+		// clause structure are NOT parsed (it never converges).
+		// A model word and a cap word in one sentence: a claim, whatever else
+		// the sentence names ("Sonnet hit its weekly limit during the GitHub
+		// merge").
+		if modelTok.MatchString(s) && capTok.MatchString(s) {
+			out = append(out, Claim{s, "model+cap"})
+			continue
+		}
+		// No model named: only the spellings that are Claude's own, and
+		// another subject's limit ("Renovate's weekly limit of 10 PRs", "the
+		// GitHub Actions weekly quota") is not one.
+		if other.MatchString(s) || numericCap.MatchString(s) {
+			continue
+		}
+		if p := match(strong, s); p != "" {
+			out = append(out, Claim{s, p})
+			continue
+		}
+		if !claudeCtx.MatchString(s) || !weakNoun.MatchString(s) {
+			continue
+		}
+		if p := match(weak, s); p != "" {
+			out = append(out, Claim{s, p})
 		}
 	}
 	return out
 }
 
 var (
-	// A clause ends at a comma, a dash, a semicolon, a colon, a bracket or a
-	// coordinating word, so that an excuse word governs only its own clause.
-	clauseSplit = regexp.MustCompile(`(?i)\s*(?:[,;:()]|\s[—–-]\s|\s(?:and|but|so|then|while|whereas|et|mais|donc|puis)\s)\s*`)
 	// assertedQuote: a quotation that is the PREDICATE of the sentence, as in
 	// `Opus is "at its weekly limit"`. Scare quotes assert; a quotation after a
 	// colon or a verb of saying (the usual way to quote a message) does not.
@@ -146,18 +135,6 @@ var (
 // sentence's predicate, so that what it says is judged as prose.
 func unquoteAsserted(text string) string {
 	return assertedQuote.ReplaceAllString(text, "$1 $2")
-}
-
-// clauses cuts a sentence at commas and dashes; a question mark stays on the
-// last clause only.
-func clauses(s string) []string {
-	var out []string
-	for _, c := range clauseSplit.Split(s, -1) {
-		if c = strings.TrimSpace(c); c != "" {
-			out = append(out, c)
-		}
-	}
-	return out
 }
 
 func match(res []*regexp.Regexp, s string) string {

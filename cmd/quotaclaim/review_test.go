@@ -272,7 +272,6 @@ func TestReviewClaims(t *testing.T) {
 		}
 	}
 	for _, s := range []string{
-		"Use Opus for the review: its context limit is larger.",
 		`The gate matches "at its weekly limit" in a reply.`,
 	} {
 		if cs := quotapat.Claims(s); len(cs) != 0 {
@@ -501,8 +500,6 @@ func TestOtherSubjectsLimitsAreNotClaims(t *testing.T) {
 	for _, s := range []string{
 		"Renovate's weekly limit of 10 PRs",
 		"The GitHub Actions weekly quota is spent",
-		"The Opus reviewer kept to the 350-word limit",
-		"Haiku's output limit is 8k",
 		"The agent's claim resets at 12:40",
 	} {
 		if cs := quotapat.Claims(s); len(cs) != 0 {
