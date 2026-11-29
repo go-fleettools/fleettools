@@ -65,3 +65,35 @@ func TestGoRunVersion(t *testing.T) {
 		})
 	}
 }
+
+func TestGoRunVersionIgnoresCommentsAndHeredocs(t *testing.T) {
+	cases := []struct {
+		name string
+		step string
+		want []int
+	}{
+		{"comment line", "      - run: |\n          # covblocks is a `tool` of the bench module: `go run pkg@version`\n          go test ./...\n", nil},
+		{"indented comment", "      - run: |\n            # go run example.com/z@v1\n            make\n", nil},
+		{"trailing comment", "      - run: make # then go run example.com/z@v1\n", nil},
+		{"comment then real", "      - run: |\n          # not this: go run a.com/x@v1\n          go run b.com/y@v2\n", []int{10}},
+		{"hash in double quotes", "      - run: |\n          go run example.com/z@v1 \"a # b\"\n", []int{9}},
+		{"hash in single quotes", "      - run: |\n          echo 'x # y'; go run example.com/z@v1\n", []int{9}},
+		{"hash inside word", "      - run: go run example.com/z@v1#frag\n", []int{8}},
+		{"heredoc body", "      - run: |\n          cat <<EOF > f\n          go run example.com/z@v1\n          EOF\n          make\n", nil},
+		{"quoted heredoc", "      - run: |\n          cat <<'EOF'\n          go run example.com/z@v1\n          EOF\n", nil},
+		{"after heredoc", "      - run: |\n          cat <<-EOF\n          go run a.com/x@v1\n          EOF\n          go run b.com/y@v2\n", []int{12}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := goRunFindings(t, c.step)
+			if len(got) != len(c.want) {
+				t.Fatalf("got %d findings %v, want lines %v", len(got), got, c.want)
+			}
+			for i, f := range got {
+				if f.Line != c.want[i] {
+					t.Errorf("finding %d at line %d, want %d", i, f.Line, c.want[i])
+				}
+			}
+		})
+	}
+}
