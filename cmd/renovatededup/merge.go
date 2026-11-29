@@ -1,0 +1,439 @@
+package main
+
+// renovatededup merge lands the pull requests that renovatededup opened.
+//
+//	renovatededup merge --orgs go-composites --max 40 --dry-run
+//	renovatededup merge --orgs go-composites --max 40
+//
+// Merging by hand, one ghmerge at a time, was the bottleneck of the 2026-11-29
+// sweep (803 repositories left to clean). This command finds the open pull
+// requests whose head is renovate-dedup-preset, in the repository itself, opened
+// by the token's own account, and merges each one whose checks are green.
+//
+// It does NOT re-implement the merge gate. "Green" is prwait's verdict (a pull
+// request is judged on its head commit's checks AND workflow runs; zero checks
+// is not a pass; a pending check is not a pass; a head that moved while waiting
+// is not judged; a conflict is refused first) and the merge itself is ghmerge's,
+// which refuses what it refuses and deletes the head branch. This file only
+// reads their answers, the way gofloor merge does.
+//
+// References (opened 2026-11-29):
+//
+//	https://docs.github.com/en/rest/search/search#search-issues-and-pull-requests  (is:pr is:open org: head: author:)
+//	https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request                (head.ref, head.repo, base.repo)
+//	https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request             (what ghmerge calls)
+//	https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-fleettools/fleettools/internal/cli"
+	"github.com/go-fleettools/fleettools/internal/ghclient"
+	"github.com/spf13/cobra"
+)
+
+const mergeUsageLine = "renovatededup merge --orgs ORG[,ORG...] --max N [--dry-run]"
+
+const mergeLongHelp = `Merges the pull requests renovatededup opened, once their checks are green.
+
+For each organisation: the OPEN pull requests whose head is the branch ` + branch + `,
+authored by the token's own account, in the repository itself (a head in a
+fork, another branch, or another author is skipped and reported, never
+touched). Each one is judged by prwait and merged by ghmerge, the fleet's merge
+gate, which this command calls and does not re-implement:
+
+  green    prwait passes: checks AND workflow runs of the head commit finished,
+           all green, mergeable. ghmerge merges it and deletes the branch.
+  pending  a check or run is still going, or the head moved while waiting
+  no-checks  zero checks yet: that is not a pass
+  red      a check or run failed
+  conflicting  it has a conflict: rebase it
+  unread   prwait or ghmerge could not answer, or refused
+
+--orgs and --max are REQUIRED with no default. --max is the number of merges
+this run; with --dry-run it is the number that would be merged, and nothing is
+written. A merge is one write, so merges are serial and at least a second
+apart; the search and the per-PR check go through the same paced client as the
+open path, which stops, saying how many it merged, when the hourly budget
+reaches the fleet's reserve; prwait's own quota stop (exit 3) stops the run
+too.
+
+Output: one line per pull request, MERGED <url>, WOULD-MERGE, PENDING,
+NO-CHECKS, RED, CONFLICTING, UNREAD, SKIP or NOT-VISITED (past --max or after a
+stop), then a summary line.
+
+Exit status: 0 every pull request found was merged, 1 some are left to wait for
+(pending, no checks, past --max), 2 any is red, conflicting or unread, or the run
+was stopped -- 2 outranks 1.`
+
+// mergePause is the time between two pull requests: ghmerge is a write, and the
+// content-generating limit applies to it as to the writes of the open path.
+var mergePause = time.Second
+
+// runTool runs one of the fleet's programs (prwait, ghmerge) with stdin closed
+// and returns what it printed and its exit status. A program that could not be
+// started returns an error, which is not a status.
+var runTool = func(name string, args ...string) (string, int, error) {
+	c := exec.Command(name, args...)
+	out, err := c.CombinedOutput()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return string(out), ee.ExitCode(), nil
+	}
+	if err != nil {
+		return string(out), 0, err
+	}
+	return string(out), 0, nil
+}
+
+type mergeOptions struct {
+	orgs   string
+	max    int
+	dryRun bool
+}
+
+func mergeCmd(newAPI func() (api, error)) *cobra.Command {
+	var o mergeOptions
+	c := cli.New("merge --orgs ORG[,ORG...] --max N [--dry-run]", "Merge the pull requests renovatededup opened, once prwait says green", mergeLongHelp)
+	f := c.Flags()
+	f.StringVar(&o.orgs, "orgs", "", "comma-separated organisations (REQUIRED, no default)")
+	f.IntVar(&o.max, "max", 0, "number of pull requests to merge this run (REQUIRED, no default)")
+	f.BoolVar(&o.dryRun, "dry-run", false, "judge each pull request, merge nothing")
+	c.RunE = func(cmd *cobra.Command, args []string) error {
+		if len(args) > 0 {
+			return cli.Unanswerable("usage: %s", mergeUsageLine)
+		}
+		if !f.Changed("max") || o.max < 1 {
+			return cli.Unanswerable("--max N is required, N >= 1 (no default); usage: %s", mergeUsageLine)
+		}
+		orgs, err := parseOrgs(o.orgs)
+		if err != nil {
+			return cli.Unanswerable("%v", err)
+		}
+		a, err := newAPI()
+		if err != nil {
+			return cli.Unanswerable("%v", err)
+		}
+		me, err := login(a)
+		if err != nil {
+			return cli.Unanswerable("%v", err)
+		}
+		return cli.FromStatus(runMerge(a, me, orgs, o, cli.Out(cmd), cli.Err(cmd)))
+	}
+	return c
+}
+
+// login is the token's own account: the only author whose pull requests this
+// command may merge.
+func login(a api) (string, error) {
+	resp, err := a.Do(http.MethodGet, "user", nil)
+	if err != nil {
+		return "", fmt.Errorf("GET user: %w", err)
+	}
+	var u struct {
+		Login string `json:"login"`
+	}
+	if resp.Status != http.StatusOK || json.Unmarshal(resp.Body, &u) != nil || u.Login == "" {
+		return "", fmt.Errorf("GET user: HTTP %d, no login in the answer: the token's account is unknown, so no pull request can be called its own", resp.Status)
+	}
+	return u.Login, nil
+}
+
+type mergeState struct {
+	a        api
+	me       string
+	o        mergeOptions
+	out      io.Writer
+	merged   int
+	pending  int
+	noChecks int
+	red      int
+	conflict int
+	unread   int
+	skipped  int
+	notVisit int
+	orgsLeft int
+	stopped  error
+}
+
+func (s *mergeState) line(ref, tag, format string, a ...any) {
+	fmt.Fprintf(s.out, "%s  %s  %s\n", ref, tag, fmt.Sprintf(format, a...))
+}
+
+func (s *mergeState) stop(err error) {
+	if errors.Is(err, ghclient.ErrReserve) || isRateLimit(err) {
+		s.stopped = err
+	}
+}
+
+type searchItem struct {
+	Number  int    `json:"number"`
+	Repo    string `json:"repository_url"`
+	HTMLURL string `json:"html_url"`
+	User    struct {
+		Login string `json:"login"`
+	} `json:"user"`
+}
+
+// searchPages bounds the search read: the Search API serves at most 1000
+// results, 100 a page.
+const searchPages = 10
+
+func (s *mergeState) search(org string) ([]searchItem, error) {
+	q := fmt.Sprintf("is:pr is:open org:%s head:%s author:%s", org, branch, s.me)
+	var all []searchItem
+	for page := 1; page <= searchPages; page++ {
+		path := "search/issues?per_page=100&page=" + strconv.Itoa(page) + "&q=" + url.QueryEscape(q)
+		resp, err := s.a.Do(http.MethodGet, path, nil)
+		if err != nil {
+			return nil, err
+		}
+		if resp.Status != http.StatusOK {
+			return nil, fmt.Errorf("GET search/issues: HTTP %d", resp.Status)
+		}
+		var res struct {
+			Total      int          `json:"total_count"`
+			Incomplete bool         `json:"incomplete_results"`
+			Items      []searchItem `json:"items"`
+		}
+		if err := json.Unmarshal(resp.Body, &res); err != nil {
+			return nil, fmt.Errorf("the search answer is not what was asked for: %v", err)
+		}
+		if res.Incomplete {
+			return nil, errors.New("the search is incomplete (GitHub said so): nothing was merged")
+		}
+		all = append(all, res.Items...)
+		if len(all) >= res.Total {
+			return all, nil
+		}
+		if len(res.Items) == 0 {
+			break
+		}
+	}
+	return nil, fmt.Errorf("the search lists only part of its results (%d seen): nothing was merged", len(all))
+}
+
+const apiRepos = "https://api.github.com/repos/"
+
+// verify reads the pull request itself and keeps only what is ours: open, its
+// head the dedup branch of THIS repository, its author the token's account.
+// It returns "" when it is, or the reason it is not.
+func (s *mergeState) verify(repo string, n int) (string, error) {
+	var p struct {
+		State string `json:"state"`
+		User  struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Head struct {
+			Ref  string `json:"ref"`
+			Repo *struct {
+				FullName string `json:"full_name"`
+			} `json:"repo"`
+		} `json:"head"`
+		Base struct {
+			Repo struct {
+				FullName string `json:"full_name"`
+			} `json:"repo"`
+		} `json:"base"`
+	}
+	status, err := (&state{a: s.a}).get("repos/"+pathOf(strings.Split(repo, "/")...)+"/pulls/"+strconv.Itoa(n), &p)
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", fmt.Errorf("GET pull request: HTTP %d", status)
+	}
+	switch {
+	case p.State != "open":
+		return "not open (" + p.State + ")", nil
+	case !strings.EqualFold(p.User.Login, s.me):
+		return "authored by " + p.User.Login + ", not by " + s.me, nil
+	case p.Head.Ref != branch:
+		return "head is " + p.Head.Ref + ", not " + branch, nil
+	case p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, p.Base.Repo.FullName):
+		return "its head is not in this repository (a fork)", nil
+	}
+	return "", nil
+}
+
+type verdict int
+
+const (
+	vGreen verdict = iota
+	vPending
+	vNoChecks
+	vRed
+	vConflict
+	vUnread
+	vQuota
+)
+
+// classify reads prwait's exit status and last line (its documented outputs:
+// "... PASS", "... FAIL <why>", "... TIMEOUT after <d> -- <why>", "... MOVED").
+// Anything it does not recognise is unread: an answer not understood is not a
+// pass.
+func classify(out string, st int, err error) (verdict, string) {
+	last := lastLine(out)
+	switch {
+	case err != nil:
+		return vUnread, "prwait: " + err.Error()
+	case st == 0:
+		return vGreen, last
+	case st == 3:
+		return vQuota, last
+	case st != 1:
+		return vUnread, "prwait: " + last
+	case strings.Contains(last, "CONFLICTING"):
+		return vConflict, last
+	case strings.Contains(last, " FAIL "):
+		return vRed, last
+	case strings.Contains(last, " MOVED "):
+		return vPending, last
+	case strings.Contains(last, "TIMEOUT") && strings.Contains(last, "0 checks, want at least"):
+		return vNoChecks, last
+	case strings.Contains(last, "TIMEOUT"):
+		return vPending, last
+	}
+	return vUnread, "prwait: exit 1 with a line this command does not know: " + last
+}
+
+func lastLine(s string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	return strings.TrimSpace(lines[len(lines)-1])
+}
+
+func (s *mergeState) one(it searchItem, first bool) {
+	repo := strings.TrimPrefix(it.Repo, apiRepos)
+	ref := repo + "#" + strconv.Itoa(it.Number)
+	parts := strings.Split(repo, "/")
+	if repo == it.Repo || len(parts) != 2 || !reOrg.MatchString(parts[0]) || !reRepo.MatchString(parts[1]) {
+		s.unread++
+		s.line(it.HTMLURL, "UNREAD", "repository_url %q is not a repository this command will put in a command line", it.Repo)
+		return
+	}
+	if !strings.EqualFold(it.User.Login, s.me) {
+		s.skipped++
+		s.line(ref, "SKIP", "authored by %s, not by %s", it.User.Login, s.me)
+		return
+	}
+	if !first {
+		time.Sleep(mergePause)
+	}
+	why, err := s.verify(repo, it.Number)
+	if err != nil {
+		s.unread++
+		s.stop(err)
+		s.line(ref, "UNREAD", "%v", err)
+		return
+	}
+	if why != "" {
+		s.skipped++
+		s.line(ref, "SKIP", "%s", why)
+		return
+	}
+	num := strconv.Itoa(it.Number)
+	wout, wst, werr := runTool("prwait", "-repo", repo, "-timeout", "1s", "-interval", "1s", num)
+	v, detail := classify(wout, wst, werr)
+	switch v {
+	case vGreen:
+		if s.o.dryRun {
+			s.merged++
+			s.line(ref, "WOULD-MERGE", "%s", it.HTMLURL)
+			return
+		}
+		mout, mst, merr := runTool("ghmerge", "--delete-branch", repo, num)
+		if merr != nil || mst != 0 {
+			s.unread++
+			if merr != nil {
+				s.line(ref, "UNREAD", "ghmerge: %v", merr)
+			} else {
+				s.line(ref, "UNREAD", "ghmerge refused (exit %d): %s", mst, lastLine(mout))
+			}
+			return
+		}
+		s.merged++
+		s.line(ref, "MERGED", "%s", it.HTMLURL)
+	case vPending:
+		s.pending++
+		s.line(ref, "PENDING", "%s", detail)
+	case vNoChecks:
+		s.noChecks++
+		s.line(ref, "NO-CHECKS", "%s", detail)
+	case vRed:
+		s.red++
+		s.line(ref, "RED", "%s", detail)
+	case vConflict:
+		s.conflict++
+		s.line(ref, "CONFLICTING", "%s", detail)
+	case vQuota:
+		s.unread++
+		s.stopped = errors.New("prwait: the API quota stopped the wait: " + detail)
+		s.line(ref, "UNREAD", "%s", detail)
+	default:
+		s.unread++
+		s.line(ref, "UNREAD", "%s", detail)
+	}
+}
+
+func runMerge(a api, me string, orgs []string, o mergeOptions, out, errw io.Writer) int {
+	s := &mergeState{a: a, me: me, o: o, out: out}
+	first := true
+	for i, org := range orgs {
+		if s.stopped != nil {
+			for _, left := range orgs[i:] {
+				s.orgsLeft++
+				s.line(left, "NOT-VISITED", "the run stopped before this organisation")
+			}
+			break
+		}
+		items, err := s.search(org)
+		if err != nil {
+			s.unread++
+			s.stop(err)
+			s.line(org, "UNREAD", "%v", err)
+			continue
+		}
+		if len(items) == 0 {
+			fmt.Fprintf(out, "%s  no open pull request from %s by %s\n", org, branch, me)
+		}
+		for _, it := range items {
+			if s.stopped != nil || s.merged >= o.max {
+				s.notVisit++
+				why := "past --max"
+				if s.stopped != nil {
+					why = "the run stopped"
+				}
+				s.line(strings.TrimPrefix(it.Repo, apiRepos)+"#"+strconv.Itoa(it.Number), "NOT-VISITED", "%s", why)
+				continue
+			}
+			s.one(it, first)
+			first = false
+		}
+	}
+	verb := "merged"
+	if o.dryRun {
+		verb = "would be merged"
+	}
+	fmt.Fprintf(out, "\n%d %s, %d pending, %d no checks, %d red, %d conflicting, %d unread, %d skipped, %d not visited\n",
+		s.merged, verb, s.pending, s.noChecks, s.red, s.conflict, s.unread, s.skipped, s.notVisit+s.orgsLeft)
+	switch {
+	case s.stopped != nil:
+		fmt.Fprintf(errw, "renovatededup merge: stopped after %d %s: %v\n", s.merged, verb, s.stopped)
+		return 2
+	case s.red > 0 || s.conflict > 0 || s.unread > 0:
+		return 2
+	case s.pending > 0 || s.noChecks > 0 || s.notVisit > 0:
+		fmt.Fprintf(out, "work left: wait for the checks, or run again (cap of %d)\n", o.max)
+		return 1
+	}
+	return 0
+}

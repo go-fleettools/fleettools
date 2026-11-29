@@ -88,7 +88,12 @@ then a summary line.
 Exit status: 0 everything found was done, 1 work left (the cap was reached, or a
 repository changed under the run),
 2 something was unread or refused (a failed scan or write, the budget reserve,
-a missing flag) -- 2 outranks 1.`
+a missing flag) -- 2 outranks 1.
+
+Then land them: "renovatededup merge --orgs ORG[,ORG...] --max N [--dry-run]"
+merges the open pull requests from ` + branch + ` that this account opened, once
+prwait says green (ghmerge merges and deletes the branch). See
+"renovatededup merge --help".`
 
 func main() {
 	fleet.WarnIfStale(os.Stderr)
@@ -153,6 +158,7 @@ func rootWith(newAPI func() (api, error)) *cobra.Command {
 		}
 		return cli.FromStatus(run(a, orgs, o, cli.Out(cmd), cli.Err(cmd)))
 	}
+	c.AddCommand(mergeCmd(newAPI))
 	return c
 }
 
