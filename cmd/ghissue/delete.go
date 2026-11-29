@@ -67,8 +67,8 @@ func runDelete(cmd *cobra.Command, args []string, o opts) error {
 	if strings.TrimSpace(o.confirm) != want {
 		return fmt.Errorf("--confirm %q does not name the issue being deleted (%s)", o.confirm, want)
 	}
-	if !strings.HasPrefix(o.base, "https://") && !isTestBase(o.base) {
-		return fmt.Errorf("base %q: must be https", o.base)
+	if err := checkBase(o.base); err != nil {
+		return err
 	}
 	tok, err := readToken(o.tokFile)
 	if err != nil {

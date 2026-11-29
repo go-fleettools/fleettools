@@ -43,6 +43,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-fleettools/fleettools/internal/apibase"
 	"github.com/go-fleettools/fleettools/internal/cli"
 	"github.com/go-fleettools/fleettools/internal/fleet"
 	"github.com/go-fleettools/fleettools/internal/ghtoken"
@@ -508,40 +509,5 @@ func auditOrg(ctx context.Context, out io.Writer, a *api, org string, t *Tally) 
 	}
 }
 
-// isTestBase reports a loopback http base, which tests use. The base is
-// parsed, not prefix-matched: "http://127.0.0.1:1@evil.example/" starts with
-// the loopback prefix but its host is evil.example.
-func isTestBase(base string) bool {
-	u, err := url.Parse(base)
-	if err != nil || u.Scheme != "http" || u.User != nil || u.Port() == "" {
-		return false
-	}
-	h := u.Hostname()
-	return h == "127.0.0.1" || h == "::1"
-}
-
-// checkBase refuses, before any request, a base the fleet token may not be
-// sent to: only https://api.github.com, a host named in --allow-host (a GitHub
-// Enterprise Server), or a loopback http test base. The refusal names the host.
-func checkBase(base string, allow []string) error {
-	if isTestBase(base) {
-		return nil
-	}
-	u, err := url.Parse(base)
-	if err != nil {
-		return fmt.Errorf("base %q: not a URL", base)
-	}
-	if u.Scheme != "https" || u.User != nil || (u.Port() != "" && u.Port() != "443") {
-		return fmt.Errorf("base %q: https only, with no credentials and no custom port (host %s)", base, u.Hostname())
-	}
-	h := strings.ToLower(u.Hostname())
-	if h == "api.github.com" {
-		return nil
-	}
-	for _, a := range allow {
-		if strings.EqualFold(a, h) {
-			return nil
-		}
-	}
-	return fmt.Errorf("base host %q is not api.github.com and not in --allow-host: the token is never sent to it", h)
-}
+// checkBase delegates to the one shared validator.
+func checkBase(base string, allow []string) error { return apibase.Check(base, allow) }

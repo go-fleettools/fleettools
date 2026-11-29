@@ -349,7 +349,7 @@ func TestCreatePlainHTTPRefused(t *testing.T) {
 	cmd.SetOut(io.Discard)
 	cmd.SetErr(io.Discard)
 	cmd.SetArgs(append([]string{"o/r", "create", "--base", "http://example.com", "--token-file", tokenFile(t, "x")}, good(t)...))
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "must be https") {
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "https only") {
 		t.Fatalf("err %v", err)
 	}
 }

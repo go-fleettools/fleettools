@@ -138,7 +138,7 @@ func TestRefusesATokenFileAnyoneCanRead(t *testing.T) {
 	if err := os.WriteFile(p, []byte("SEKRIT"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err := exec(t, "o/r", "7", "--base", "https://example.invalid", "--token-file", p,
+	_, err := exec(t, "o/r", "7", "--base", "http://127.0.0.1:1", "--token-file", p,
 		"--body-file", bodyFile(t, "hi"))
 	if err == nil || !strings.Contains(err.Error(), "owner-only") {
 		t.Errorf("err = %v, want a refusal naming the mode", err)
