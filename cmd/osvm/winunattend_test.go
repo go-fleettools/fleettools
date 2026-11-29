@@ -252,3 +252,14 @@ func TestInstallersHeartbeatWhileTheyRun(t *testing.T) {
 		t.Error("Install-Exe and Install-Msi must both report progress while they wait")
 	}
 }
+
+// Run 46290231186: the first, unretried Invoke-RestMethod ended the build with
+// "The underlying connection was closed". Every network call retries.
+func TestProvisionNetworkCallsRetry(t *testing.T) {
+	if n := strings.Count(provisionScript, "Invoke-RestMethod"); n != 2 {
+		t.Errorf("Invoke-RestMethod appears %d times: only Rest (twice, with and without headers) may call it", n)
+	}
+	if strings.Count(provisionScript, "Rest '") != 2 || !strings.Contains(provisionScript, "request retry") {
+		t.Error("the Git and Go release lookups must go through the retrying Rest")
+	}
+}

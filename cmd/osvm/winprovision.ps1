@@ -17,6 +17,20 @@ function Say($m) {
     try { cmd.exe /c "echo OSVM: $c>\\.\COM1" | Out-Null } catch { }
 }
 
+# Rest: a REST call with the same retries as Fetch. Run 46290231186 died
+# on the first, unretried call (api.github.com) with "The underlying connection
+# was closed" four minutes after "git": the guest network is not ready or flaky
+# for a while after logon, and one failure ended a two-hour build.
+function Rest($url, $headers) {
+    for ($i = 1; $i -le 10; $i++) {
+        try {
+            if ($headers) { return Invoke-RestMethod -UseBasicParsing -Uri $url -Headers $headers }
+            return Invoke-RestMethod -UseBasicParsing -Uri $url
+        } catch { Say "request retry $i of ${url}: $_"; Start-Sleep 15 }
+    }
+    throw "request failed: $url"
+}
+
 function Fetch($url, $out) {
     for ($i = 1; $i -le 10; $i++) {
         try { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $out; return } catch { Say "download retry $i of ${url}: $_"; Start-Sleep 5 }
@@ -61,14 +75,14 @@ try {
     # pass: asking for them from here is what AMSI blocked the script for)
 
     Say 'git'
-    $rel = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/git-for-windows/git/releases/latest' -Headers @{ 'User-Agent' = 'osvm' }
+    $rel = Rest 'https://api.github.com/repos/git-for-windows/git/releases/latest' @{ 'User-Agent' = 'osvm' }
     $asset = $rel.assets | Where-Object { $_.name -match '^Git-[0-9.]+-64-bit\.exe$' } | Select-Object -First 1
     if (-not $asset) { throw 'no Git for Windows 64-bit installer in the latest release' }
     Fetch $asset.browser_download_url "$work\git.exe"
     Install-Exe "$work\git.exe" '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES /NOCANCEL /SP-'
 
     Say 'go'
-    $rels = Invoke-RestMethod -UseBasicParsing -Uri 'https://go.dev/dl/?mode=json'
+    $rels = Rest 'https://go.dev/dl/?mode=json' $null
     $file = ($rels | Where-Object { $_.stable } | Select-Object -First 1).files | Where-Object { $_.os -eq 'windows' -and $_.arch -eq 'amd64' -and $_.kind -eq 'installer' } | Select-Object -First 1
     if (-not $file) { throw 'no Go windows-amd64 installer in the newest stable release' }
     Fetch "https://go.dev/dl/$($file.filename)" "$work\$($file.filename)"
