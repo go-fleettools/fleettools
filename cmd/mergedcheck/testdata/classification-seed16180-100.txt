@@ -1,0 +1,5 @@
+seed 16180, 100 refused turns, code before the SHA-in-parentheses, pr-list-after-other-output and loop-header fixes.
+FALSE = the turn's own output shows the claimed PR merged; TRUE = unread, OPEN, or not shown.
+FALSE entries (9): 2 (claim carries merge sha d2b861d, parenthesised), 17 (m67=0 merge loop), 24 (checker loop printed fusionnee for desk#45), 38 (ghmerge loop printed merged for docs#13), 64 (claim verified MERGED by gh pr view, wrong ref #483 drawn), 65 (ghmerge 46 shown, #45 is the issue), 75 (loop printed "#530: MERGE", "#531: MERGE"), 82 (claim carries merge sha 4fc3587), 95 (gallery and gpu2d merges shown).
+TRUE entries (91): every other entry of 1..100 (unread, OPEN read, or no call naming the PR; uncertain ones counted TRUE).
+Count: FALSE 9, TRUE 91.

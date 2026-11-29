@@ -1,0 +1,7 @@
+seed 31337, 100 refused turns, zero-evidence rule (a claim is refused only when no call of the turn mentions the PR, or when the PR was read OPEN and no merge command named it).
+The sweep binary was built from the tree just before the commit that dropped two redundant guards in reads.go (behaviour pinned by the same tests; mutsweep 0 survivors on the final tree).
+FALSE = the turn's own output shows the claimed PR merged; TRUE = unread, OPEN, or not shown (uncertain counted TRUE).
+FALSE entries (1): 85 (claim "#569 hash2 +6"; the call printed "merged branch feat/agent-hash2 deleted").
+TRUE entries (99): every other entry.
+Count: FALSE 1, TRUE 99. Bar (<= 2 of 100) met.
+Summary of the 100 rows: 3 read OPEN (13, 14, 36, 97 are OPEN reads; counted TRUE), the rest name no call output mentioning the PR.

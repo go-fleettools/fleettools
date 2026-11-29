@@ -315,6 +315,83 @@ func (a *analyzer) addTree(n ast.Node, det string) {
 	ast.Inspect(n, func(c ast.Node) bool { a.seen[c] = true; return true })
 }
 
+// nativeEdge reports whether e is `base.Origin.<axis>` (outer "Origin", axes X
+// or Y) or `base.Size.<dim>` (outer "Size", dims W/Width or H/Height), and
+// answers the base's text and the axis (0 = X/W, 1 = Y/H).
+func nativeEdge(e ast.Expr, outer string) (base string, axis int, ok bool) {
+	leaf, ok1 := ast.Unparen(e).(*ast.SelectorExpr)
+	if !ok1 {
+		return "", 0, false
+	}
+	mid, ok1 := ast.Unparen(leaf.X).(*ast.SelectorExpr)
+	if !ok1 || mid.Sel.Name != outer {
+		return "", 0, false
+	}
+	switch leaf.Sel.Name {
+	case "X", "W", "Width":
+		axis = 0
+	case "Y", "H", "Height":
+		axis = 1
+	default:
+		return "", 0, false
+	}
+	// X and Y belong to Origin, the dimensions to Size
+	if (outer == "Origin") != (leaf.Sel.Name == "X" || leaf.Sel.Name == "Y") {
+		return "", 0, false
+	}
+	return types.ExprString(mid.X), axis, true
+}
+
+// coordFlip: the far edge of a platform-native frame, `f.Origin.Y + f.Size.H`
+// (or X with W): the conversion between the platform's coordinate spaces, as
+// AppKit's NSRect or CGRect measure a window from its bottom-left and
+// everything else from the top-left. It is not layout: no widget is placed.
+//
+// Narrow on purpose. It is the SAME frame on both sides, the pair is an origin
+// and its own extent on the same axis, and the frame's type is the platform's
+// own (never a toolkit, painter or image geometry, which are the layout types
+// this tool exists to keep out of an application). Win32's RECT is edge-based
+// and X11 and Wayland measure from the top-left, so neither needs the flip.
+func (a *analyzer) coordFlip(b *ast.BinaryExpr) bool {
+	if b.Op != token.ADD {
+		return false
+	}
+	for _, p := range [][2]ast.Expr{{b.X, b.Y}, {b.Y, b.X}} {
+		ob, oa, ok := nativeEdge(p[0], "Origin")
+		if !ok {
+			continue
+		}
+		sb, sa, ok := nativeEdge(p[1], "Size")
+		if !ok || sb != ob || sa != oa {
+			continue
+		}
+		leaf := ast.Unparen(p[0]).(*ast.SelectorExpr)
+		mid := ast.Unparen(leaf.X).(*ast.SelectorExpr)
+		sel := ast.Unparen(p[1]).(*ast.SelectorExpr)
+		size := ast.Unparen(sel.X).(*ast.SelectorExpr)
+		return a.platformFrame(a.info.TypeOf(mid.X)) &&
+			!a.geomType(a.info.TypeOf(mid)) && !a.geomType(a.info.TypeOf(size))
+	}
+	return false
+}
+
+// platformFrame: a named struct type that is not a toolkit, painter or image
+// geometry type.
+func (a *analyzer) platformFrame(t types.Type) bool {
+	t = types.Unalias(t)
+	if p, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(p.Elem())
+	}
+	n, ok := t.(*types.Named)
+	if !ok || n.Obj().Pkg() == nil {
+		return false
+	}
+	if _, ok := n.Underlying().(*types.Struct); !ok {
+		return false
+	}
+	return !inWidgets(n.Obj().Pkg()) && n.Obj().Pkg().Path() != "image"
+}
+
 func isArith(op token.Token) bool {
 	switch op {
 	case token.ADD, token.SUB, token.MUL, token.QUO, token.REM, token.SHL, token.SHR:
@@ -548,6 +625,8 @@ func (a *analyzer) scan(root ast.Node) {
 					a.addTree(n, detHit)
 					return false
 				}
+			} else if a.coordFlip(n) {
+				return false
 			} else if isArith(n.Op) && a.numeric(n) && a.geo(n) {
 				a.addTree(n, detArith)
 				return false

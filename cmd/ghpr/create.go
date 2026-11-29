@@ -67,8 +67,8 @@ func runCreate(cmd *cobra.Command, owner, repo string, o opts) error {
 	if err := checkDispositions(body, owner+"/"+repo); err != nil {
 		return err
 	}
-	if !strings.HasPrefix(o.base, "https://") && !isTestBase(o.base) {
-		return fmt.Errorf("base %q: must be https", o.base)
+	if err := checkBase(o.base); err != nil {
+		return err
 	}
 
 	tok, err := readToken(o.tokFile)

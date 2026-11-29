@@ -47,6 +47,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-fleettools/fleettools/internal/apibase"
 	"github.com/go-fleettools/fleettools/internal/cli"
 	"github.com/go-fleettools/fleettools/internal/fleet"
 	"github.com/go-fleettools/fleettools/internal/ghtoken"
@@ -109,6 +110,7 @@ type opts struct {
 	paginate, force      bool
 	maxBytes             int64
 	maxHops              int
+	allowHosts           []string
 }
 
 // RootCmd builds the command; tests drive it with SetArgs/SetOut/SetErr.
@@ -125,7 +127,8 @@ func RootCmd() *cobra.Command {
 		},
 	}
 	f := cmd.Flags()
-	f.StringVar(&o.base, "base", apiBase, "API base URL (https)")
+	f.StringVar(&o.base, "base", apiBase, "API base URL (https; the host must be api.github.com or in --allow-host)")
+	f.StringArrayVar(&o.allowHosts, "allow-host", nil, "a GitHub Enterprise Server host the token may be sent to (repeatable)")
 	f.StringVar(&o.tokFile, "token-file", "", "file holding the token (default ~/.github-token)")
 	f.BoolVar(&o.paginate, "paginate", false, "follow Link rel=next and concatenate arrays")
 	f.StringVar(&o.field, "field", "", "print only this dotted member of the answer")
@@ -149,9 +152,10 @@ func warnIgnoredEnv(w io.Writer) {
 	}
 }
 
-func isTestBase(base string) bool {
-	return strings.HasPrefix(base, "http://127.0.0.1:") || strings.HasPrefix(base, "http://[::1]:")
-}
+// isTestBase and checkBase delegate to the one shared validator.
+func isTestBase(base string) bool { return apibase.IsLoopback(base) }
+
+func checkBase(base string, allow []string) error { return apibase.Check(base, allow) }
 
 // buildURL turns a user path into an absolute URL under base, refusing
 // anything that is not a relative API path.
@@ -191,8 +195,8 @@ func (r redactor) s(x string) string {
 func run(cmd *cobra.Command, path string, o opts) error {
 	out := cmd.OutOrStdout()
 	errw := cmd.ErrOrStderr()
-	if !strings.HasPrefix(o.base, "https://") && !isTestBase(o.base) {
-		return cli.Unanswerable("base %q: https only", o.base)
+	if err := checkBase(o.base, o.allowHosts); err != nil {
+		return cli.Unanswerable("%v", err)
 	}
 	u, err := buildURL(o.base, path, o.paginate)
 	if err != nil {

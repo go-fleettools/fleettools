@@ -1,6 +1,9 @@
 package fleet
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -82,7 +85,7 @@ func TestBuildVintageReadsTheRunningBinary(t *testing.T) {
 // able to answer, it says it could not tell rather than nothing.
 func TestWarnIfStaleSaysWhenItCannotTell(t *testing.T) {
 	var b strings.Builder
-	WarnIfStale(&b)
+	warnIfStale(&b, nil, nil, BuildVintage(), compareWithHead)
 	if !strings.HasPrefix(b.String(), "note: this binary carries no VCS stamp") {
 		t.Errorf("WarnIfStale wrote %q", b.String())
 	}
@@ -90,20 +93,33 @@ func TestWarnIfStaleSaysWhenItCannotTell(t *testing.T) {
 
 // compareWithHead: the three outcomes of the real function around the seam.
 func TestCompareWithHeadOutcomes(t *testing.T) {
-	old := run
-	t.Cleanup(func() { run = old })
-
-	run = func([]string) ([]byte, string, error) { return nil, "boom\nsecond", os.ErrNotExist }
-	if _, err := compareWithHead("abc"); err == nil || err.Error() != "boom" {
-		t.Errorf("a failed call gave %v, want its first line", err)
+	isolate(t)
+	body, code := "", 500
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(code)
+		io.WriteString(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	apiBase = srv.URL
+	tok := filepath.Join(t.TempDir(), "tok")
+	if err := os.WriteFile(tok, []byte("sekret\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	run = func([]string) ([]byte, string, error) { return []byte("{not json"), "", nil }
+	tokenPath = tok
+
+	if _, err := compareWithHead("abc"); err == nil || err.Error() != "GitHub answered HTTP 500" {
+		t.Errorf("a failed call gave %v", err)
+	}
+	// the failure is cached too: remove the cache to ask again
+	isolate(t)
+	apiBase, tokenPath = srv.URL, tok
+	code, body = 200, "{not json"
 	if _, err := compareWithHead("abc"); err == nil {
 		t.Error("an unparseable answer was accepted")
 	}
-	run = func([]string) ([]byte, string, error) {
-		return []byte(`{"status":"ahead","ahead_by":2,"behind_by":0,"files":[{"filename":"a.go"}]}`), "", nil
-	}
+	isolate(t)
+	apiBase, tokenPath = srv.URL, tok
+	body = `{"status":"ahead","ahead_by":2,"behind_by":0,"files":[{"filename":"a.go"}]}`
 	c, err := compareWithHead("abc")
 	if err != nil || c.Status != "ahead" || c.AheadBy != 2 {
 		t.Errorf("a good answer gave %+v, %v", c, err)
