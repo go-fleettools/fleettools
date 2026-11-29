@@ -119,7 +119,7 @@ func TestHelpDoesNotWork(t *testing.T) {
 
 func TestTransportFailuresAreNamedNotHTTP0(t *testing.T) {
 	// bad URL: the request cannot even be built
-	out, code := drive(t, "http://127.0.0.1:1%zz", "o")
+	out, code := drive(t, fake{}.serve(t).URL, "o%zz")
 	if code != 2 || strings.Contains(out, "HTTP 0") || !strings.Contains(out, "UNREAD") {
 		t.Errorf("unbuildable: code %d\n%s", code, out)
 	}
