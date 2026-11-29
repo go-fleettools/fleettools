@@ -125,7 +125,11 @@ func monitorCommand(sock, line string, settle time.Duration) error {
 		return err
 	}
 	buf := make([]byte, 4096)
-	_, _ = c.Read(buf) // banner; the command runs before the connection closes
+	// QEMU's monitor always sends its banner on connect: nothing read means it
+	// hung up (EOF) or stayed silent (deadline) without taking the command.
+	if n, err := c.Read(buf); n == 0 && err != nil {
+		return fmt.Errorf("the monitor at %s sent no banner and did not take %q: %w", sock, line, err)
+	}
 	time.Sleep(settle)
 	return nil
 }

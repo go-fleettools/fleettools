@@ -34,6 +34,7 @@ func monitorServer(t *testing.T) (string, <-chan string) {
 			if err != nil {
 				return
 			}
+			_, _ = c.Write([]byte("QEMU monitor banner\n")) // QEMU sends one on connect
 			buf := make([]byte, 1024)
 			n, _ := c.Read(buf)
 			lines <- strings.TrimSpace(string(buf[:n]))
@@ -68,12 +69,19 @@ func TestMonitorCommandErrors(t *testing.T) {
 			c.Close()
 		}
 	}()
-	for i := 0; i < 500; i++ {
-		if monitorCommand(sock, "x", 0) != nil {
-			return
-		}
+	if err := monitorCommand(sock, "x", 0); err == nil {
+		t.Fatalf("a monitor that hung up without a banner: err = %v", err)
 	}
-	t.Fatal("writing to a closed monitor never failed")
+}
+
+func TestMonitorCommandWithBannerSucceeds(t *testing.T) {
+	sock, lines := monitorServer(t)
+	if err := monitorCommand(sock, "x", 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-lines; got != "x" {
+		t.Errorf("the monitor was asked %q", got)
+	}
 }
 
 func TestSnapshotNeedsBothMonitorAndScreens(t *testing.T) {
