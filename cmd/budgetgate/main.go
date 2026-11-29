@@ -97,26 +97,21 @@ func parseRules(s string) (map[string]bool, error) {
 // holds Go files, skipping what the go tool does not build.
 func packageDirs(root string) ([]string, error) {
 	var dirs []string
+	seen := map[string]bool{}
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if !d.IsDir() {
+			if dir := filepath.Dir(p); strings.HasSuffix(p, ".go") && !seen[dir] {
+				seen[dir] = true
+				dirs = append(dirs, dir)
+			}
 			return nil
 		}
 		base := d.Name()
 		if p != root && (base == "testdata" || base == "vendor" || strings.HasPrefix(base, ".") || strings.HasPrefix(base, "_")) {
 			return filepath.SkipDir
-		}
-		ents, err := os.ReadDir(p)
-		if err != nil {
-			return err
-		}
-		for _, e := range ents {
-			if !e.IsDir() && strings.HasSuffix(e.Name(), ".go") {
-				dirs = append(dirs, p)
-				break
-			}
 		}
 		return nil
 	})

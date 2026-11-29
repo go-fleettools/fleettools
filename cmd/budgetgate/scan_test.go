@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -140,8 +141,13 @@ func TestRunExitStatusAndOutput(t *testing.T) {
 	if code := run([]string{"--rules", "per-item", "testdata/quiet"}, &out, &errOut); code != 0 {
 		t.Fatalf("exit %d on a clean package: %s", code, out.String())
 	}
-	if code := run([]string{"testdata/nowhere"}, &out, &errOut); code == 0 || code == 1 {
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"testdata/nowhere"}, &out, &errOut); code != 2 {
 		t.Fatalf("an unreadable path exited %d; it is not a pass and not a finding", code)
+	}
+	if got := out.String() + errOut.String(); strings.Contains(got, "NOT the same as nothing found") || !strings.Contains(got, "nowhere") {
+		t.Fatalf("a missing directory must report the read error, not an empty listing: %q", got)
 	}
 	if code := run([]string{"--rules", "bogus", "testdata/loop"}, &out, &errOut); code == 0 {
 		t.Fatal("an unknown rule was accepted")
@@ -361,6 +367,124 @@ func TestHookIsSilentOnACleanPush(t *testing.T) {
 	}
 }
 
+func TestSortFindingsOrdersFileThenLineThenRule(t *testing.T) {
+	got := []Finding{
+		{File: "b.go", Line: 1, Rule: "x"}, {File: "a.go", Line: 9, Rule: "x"},
+		{File: "a.go", Line: 2, Rule: "z"}, {File: "a.go", Line: 2, Rule: "y"},
+	}
+	sortFindings(got)
+	want := []string{"a.go:2:y", "a.go:2:z", "a.go:9:x", "b.go:1:x"}
+	for i, f := range got {
+		if s := fmt.Sprintf("%s:%d:%s", f.File, f.Line, f.Rule); s != want[i] {
+			t.Fatalf("position %d is %s, want %s", i, s, want[i])
+		}
+	}
+}
+
+func writePkg(t *testing.T, src string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "p.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func perItemLines(t *testing.T, src string) []int {
+	t.Helper()
+	fs, err := Scan(writePkg(t, src), Options{Rules: map[string]bool{RulePerItem: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []int
+	for _, f := range fs {
+		lines = append(lines, f.Line)
+	}
+	return lines
+}
+
+func TestOnlyTheBodyOfAForLoopRepeats(t *testing.T) {
+	src := `package p
+
+type Budget struct{ used int }
+
+func f(n int) {
+	for b := (&Budget{}); b != nil; b = nil {
+		_ = 1
+	}
+	for i := 0; i < n; i++ {
+		_ = &Budget{}
+	}
+}
+`
+	got := perItemLines(t, src)
+	if len(got) != 1 || got[0] != 10 {
+		t.Fatalf("flagged lines %v, want only the loop body (10)", got)
+	}
+}
+
+func TestConstructorNamedNewAloneIsNoConstructor(t *testing.T) {
+	p := &pkgInfo{budgets: map[string]bool{"": true}}
+	for _, n := range []string{"new", "New"} {
+		if _, ok := p.ctorOf(n); ok {
+			t.Errorf("%q read as a constructor of the type with no name", n)
+		}
+	}
+}
+
+func TestAnUndeclaredBareNameIsNotAnImportedBudget(t *testing.T) {
+	src := `package p
+
+func f(items []int) {
+	for range items {
+		var x SomeLimits
+		_ = x
+	}
+}
+`
+	if got := perItemLines(t, src); len(got) != 0 {
+		t.Fatalf("a bare undeclared name was taken for an imported budget: %v", got)
+	}
+	src2 := strings.Replace(src, "var x SomeLimits", "var x lib.SomeLimits", 1)
+	if got := perItemLines(t, src2); len(got) != 1 {
+		t.Fatalf("an imported lib.SomeLimits made per item was missed: %v", got)
+	}
+}
+
+func TestHookSaysSoWhenItCannotListTheRange(t *testing.T) {
+	repo := t.TempDir()
+	git := func(args ...string) string {
+		out, err := gitIn(repo, append([]string{"-c", "user.name=t", "-c", "user.email=t@t"}, args...)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(out)
+	}
+	git("init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "a.go"), []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", ".")
+	git("commit", "-q", "-m", "base")
+	git("update-ref", "refs/remotes/origin/main", "HEAD")
+	if err := os.WriteFile(filepath.Join(repo, "a.go"), []byte("package a\n\nfunc F() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", ".")
+	git("commit", "-q", "-m", "next")
+	tree := git("rev-parse", "HEAD^{tree}")
+	obj := filepath.Join(repo, ".git", "objects", tree[:2], tree[2:])
+	if err := os.Chmod(obj, 0o644); err != nil {
+		t.Skipf("the tree is not a loose object: %v", err)
+	}
+	if err := os.Remove(obj); err != nil {
+		t.Fatal(err)
+	}
+	if r, n := judge(repo, false); r != "" || !strings.Contains(n, "could not list the range") {
+		t.Fatalf("an unreadable range was not announced: %q %q", r, n)
+	}
+}
+
 func TestConstIntAndSmallRepeat(t *testing.T) {
 	for _, tc := range []struct {
 		src  string
@@ -369,6 +493,7 @@ func TestConstIntAndSmallRepeat(t *testing.T) {
 	}{
 		{"10", 10, true}, {"1_000", 1000, true}, {"1<<10", 1024, true}, {"(2+3)*4", 20, true},
 		{"1<<41", 0, false}, {"1<<-1", 0, false}, {"n", 0, false}, {"1.5", 0, false}, {"n+1", 0, false}, {"1-1", 0, false},
+		{"99999999999999999999", 0, false},
 	} {
 		e, err := parser.ParseExpr(tc.src)
 		if err != nil {

@@ -202,6 +202,11 @@ func Scan(dir string, o Options) ([]Finding, error) {
 	if o.Rules[RuleNoAmplTest] {
 		out = append(out, p.noAmplTest()...)
 	}
+	sortFindings(out)
+	return out, nil
+}
+
+func sortFindings(out []Finding) {
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].File != out[j].File {
 			return out[i].File < out[j].File
@@ -211,7 +216,6 @@ func Scan(dir string, o Options) ([]Finding, error) {
 		}
 		return out[i].Rule < out[j].Rule
 	})
-	return out, nil
 }
 
 func (p *pkgInfo) waived(f *ast.File, pos token.Pos) bool {
@@ -607,10 +611,7 @@ func smallRepeat(c *ast.CallExpr) bool {
 	if len(c.Args) != 2 {
 		return false
 	}
-	n, ok := constInt(c.Args[1])
-	if !ok {
-		return true
-	}
+	n, _ := constInt(c.Args[1]) // an unevaluable count comes back 0: small
 	l := 1
 	if lit, ok := c.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
 		l = len(lit.Value) - 2
