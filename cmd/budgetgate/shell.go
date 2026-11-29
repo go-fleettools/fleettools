@@ -29,6 +29,14 @@ type push struct {
 // dynamic: the word holds something the shell expands.
 func dynamic(s string) bool { return strings.ContainsAny(s, "$`*?[~") }
 
+// plainLong are the long options whose effect on WHAT is sent the reader knows:
+// none changes the set of refs. Everything else is NOT JUDGED.
+var plainLong = map[string]bool{
+	"--force": true, "--set-upstream": true, "--quiet": true, "--verbose": true,
+	"--progress": true, "--force-with-lease": true, "--force-if-includes": true,
+	"--atomic": true, "--thin": true, "--porcelain": true, "--follow-tags": true,
+}
+
 // pushRefs reads the arguments after `push`: options, the remote, then
 // refspecs. It returns the commits to judge, or why they cannot be known.
 // Duplicates are dropped: a (repo, ref) is judged once per command.
@@ -41,17 +49,34 @@ func pushRefs(args []string) (refs []string, why string) {
 		case a == "--":
 			pos = append(pos, args[i+1:]...)
 			i = len(args)
-		case a == "--dry-run" || a == "-n" || a == "--help" || a == "-h":
+		case a == "--dry-run" || a == "--help":
 			noop = true // sends nothing
-		case a == "--all" || a == "--mirror":
+		case a == "--all" || a == "--mirror" || a == "--branches":
 			return nil, "`" + a + "` pushes every branch"
 		case a == "--tags":
 			tags = true
-		case a == "--delete" || a == "-d":
+		case a == "--delete":
 			deleting = true
 		case a == "-o" || a == "--push-option" || a == "--receive-pack" || a == "--exec" || a == "--repo":
 			i++
-		case strings.HasPrefix(a, "-"):
+		case plainLong[a] || strings.HasPrefix(a, "--force-with-lease=") || strings.HasPrefix(a, "--push-option="):
+		case strings.HasPrefix(a, "--"):
+			// an option this reader does not know (any --no-* may negate one it
+			// does know): what the push does is not certain
+			return nil, "the option `" + a + "` is not one the reader understands"
+		case strings.HasPrefix(a, "-") && len(a) > 1:
+			// a bundle of short flags is decoded letter by letter, or not at all
+			for _, c := range a[1:] {
+				switch c {
+				case 'n', 'h':
+					noop = true
+				case 'd':
+					deleting = true
+				case 'f', 'u', 'q', 'v':
+				default:
+					return nil, "the option `" + a + "` is not one the reader understands"
+				}
+			}
 		default:
 			pos = append(pos, a)
 		}
@@ -59,8 +84,11 @@ func pushRefs(args []string) (refs []string, why string) {
 	if deleting || noop {
 		return nil, ""
 	}
-	if len(pos) > 0 && pos[0] == "." { // a push to this very repository moves a local ref
+	if len(pos) > 0 && (pos[0] == "." || pos[0] == "./") { // a push to this very repository moves a local ref
 		return nil, ""
+	}
+	if len(pos) > 0 && strings.HasPrefix(pos[0], "..") {
+		return nil, "the remote `" + pos[0] + "` is a path"
 	}
 	if len(pos) <= 1 {
 		if tags {

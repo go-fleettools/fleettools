@@ -25,6 +25,10 @@ type Finding struct {
 	File string
 	Line int
 	Msg  string
+	// Func is the enclosing function (fnKey), "" for a package-level finding. With
+	// File and Rule it is the identity of a finding: no line or column, so a
+	// finding that only moved is the same finding.
+	Func string
 	// Warn marks a finding that rests on a name or a guess (a call followed by
 	// name, a loop named like a collection of documents, a literal that may be a
 	// counter holder): it is reported, never refused.
@@ -846,11 +850,11 @@ func (p *pkgInfo) perItem() []Finding {
 				if s.carrier {
 					msg += " (a guess: the literal may only be configuration)"
 				}
-				out = append(out, Finding{Rule: RulePerItem, File: pos.Filename, Line: pos.Line, Msg: msg, Warn: s.soft || s.carrier})
+				out = append(out, Finding{Rule: RulePerItem, File: pos.Filename, Line: pos.Line, Msg: msg, Func: name, Warn: s.soft || s.carrier})
 			case s.counter && !ctor:
 				if v, ok := reached[name]; ok {
 					vp := p.fset.Position(v.pos)
-					out = append(out, Finding{Rule: RulePerItem, File: pos.Filename, Line: pos.Line, Warn: !recursive[name], // through names, a warning; a function that calls itself is refused
+					out = append(out, Finding{Rule: RulePerItem, File: pos.Filename, Line: pos.Line, Func: name, Warn: !recursive[name], // through names, a warning; a function that calls itself is refused
 						Msg: fmt.Sprintf("%s is made in %s, which is called from a loop or callback (%s:%d, in %s): a fresh counter per call; pass one in, unless each call is one untrusted document",
 							s.what, fn.decl.Name.Name, filepath.Base(vp.Filename), vp.Line, v.by)})
 				}
@@ -898,7 +902,7 @@ func (p *pkgInfo) chargeAfter() []Finding {
 			for _, a := range allocs {
 				if a.Pos() < first && !p.waived(f, a.Pos()) {
 					pos := p.fset.Position(a.Pos())
-					out = append(out, Finding{Rule: RuleChargeAfter, File: pos.Filename, Line: pos.Line, Msg: "make sized from " + exprText(a.Args[1]) + " runs before this function's first charge (line " +
+					out = append(out, Finding{Rule: RuleChargeAfter, File: pos.Filename, Line: pos.Line, Func: fnKey(fd), Msg: "make sized from " + exprText(a.Args[1]) + " runs before this function's first charge (line " +
 						fmt.Sprint(p.fset.Position(first).Line) + "): charge the size, then allocate"})
 				}
 			}

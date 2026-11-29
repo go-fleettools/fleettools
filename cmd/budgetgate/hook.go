@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -49,22 +50,90 @@ func (c *capWriter) Write(p []byte) (int, error) {
 	return c.buf.Write(p)
 }
 
+// gitIn runs git under the ONE deadline of the judgment (judgeUntil): a child
+// that outlives it is killed, and the error says so.
 func gitIn(dir string, args ...string) (string, error) {
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	ctx := context.Background()
+	if !judgeUntil.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, judgeUntil)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	cmd.WaitDelay = time.Second
 	var e bytes.Buffer
 	out := &capWriter{max: maxGitOut}
 	cmd.Stderr = &e
 	cmd.Stdout = out
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("git %s: the %v time budget is spent", strings.Join(args, " "), hookBudget)
+		}
 		return "", fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(e.String()))
 	}
 	return out.buf.String(), nil
 }
 
-// findingKey names a finding apart from its line, so one that only moved is the
-// same finding.
+// findingKey is the identity of a finding: package file, rule and enclosing
+// function, with NO line or column and no message (which carries lines), so a
+// finding that only moved is the same finding.
 func findingKey(f Finding) string {
-	return fmt.Sprintf("%s|%s|%v|%s", f.File, f.Rule, f.Warn, f.Msg)
+	return f.File + "|" + f.Rule + "|" + f.Func
+}
+
+// subtractOld removes from fs what the base already has: a finding is new only
+// when the COUNT per identity rose.
+func subtractOld(fs, base []Finding) (fresh, old []Finding) {
+	n := map[string]int{}
+	for _, f := range base {
+		n[findingKey(f)]++
+	}
+	for _, f := range fs {
+		if k := findingKey(f); n[k] > 0 {
+			n[k]--
+			old = append(old, f)
+		} else {
+			fresh = append(fresh, f)
+		}
+	}
+	return fresh, old
+}
+
+// baseCandidates are the commits a push may be measured against: the merge-base
+// of rev with every remote HEAD, main and master tracking ref, and with the
+// upstream of the pushed branch. A finding is old when ANY of them has it.
+func baseCandidates(top, rev, ref string) []string {
+	var cands []string
+	if s, err := gitIn(top, "for-each-ref", "--format=%(refname)", "refs/remotes"); err == nil {
+		for _, r := range strings.Fields(s) {
+			if strings.HasSuffix(r, "/HEAD") || strings.HasSuffix(r, "/main") || strings.HasSuffix(r, "/master") {
+				cands = append(cands, r)
+			}
+		}
+	}
+	if !strings.HasPrefix(ref, "-") {
+		if s, err := gitIn(top, "rev-parse", "--verify", "--quiet", ref+"@{upstream}"); err == nil {
+			cands = append(cands, strings.TrimSpace(s))
+		}
+	}
+	var bases []string
+	seen := map[string]bool{}
+	for _, c := range cands {
+		if mb, err := gitIn(top, "merge-base", rev, c); err == nil {
+			if b := strings.TrimSpace(mb); b != "" && !seen[b] {
+				seen[b] = true
+				bases = append(bases, b)
+			}
+		}
+	}
+	return bases
+}
+
+// absentAt reports that the package d has no file at the commit rev (and that
+// git could say so).
+func absentAt(top, rev, d string) bool {
+	s, err := gitIn(top, "ls-tree", "-z", "--name-only", rev, d+"/")
+	return err == nil && s == ""
 }
 
 // judge returns (refusal, notice) for pushing HEAD from dir.
@@ -91,7 +160,7 @@ func safeScan(top, rev, rel string, o Options) (fs []Finding, err error) {
 func judgeRef(dir, ref string, skip bool) (string, string) {
 	top, err := gitIn(dir, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return "", "budgetgate: NOT JUDGED in " + dir + "; allowed"
+		return "", "budgetgate: NOT JUDGED in " + dir + " (" + err.Error() + "); allowed"
 	}
 	top = strings.TrimSpace(top)
 	// The commit being pushed: what a push sends is that commit, not the
@@ -105,24 +174,20 @@ func judgeRef(dir, ref string, skip bool) (string, string) {
 	if rev == "" {
 		return "", "budgetgate: NOT JUDGED in " + top + " (`" + ref + "` is not a commit here); allowed"
 	}
-	base := ""
-	for _, ob := range []string{"origin/HEAD", "origin/main", "origin/master"} {
-		if mb, err := gitIn(top, "merge-base", rev, ob); err == nil {
-			base = strings.TrimSpace(mb)
-			break
-		}
-	}
-	if base == "" {
+	bases := baseCandidates(top, rev, ref)
+	if len(bases) == 0 {
 		return "", "budgetgate: NOT JUDGED in " + top + " (no origin/HEAD, origin/main or origin/master); allowed"
 	}
-	list, err := gitIn(top, "diff", "-z", "--name-only", "--diff-filter=AMCR", base, rev, "--", "*.go")
-	if err != nil {
-		return "", "budgetgate: NOT JUDGED in " + top + " (could not list the range); allowed"
-	}
 	seen := map[string]bool{}
-	for _, f := range strings.Split(list, "\x00") {
-		if d := filepath.Dir(f); f != "" && !skippedPath(d) {
-			seen[d] = true
+	for _, base := range bases {
+		list, err := gitIn(top, "diff", "-z", "--name-only", "--diff-filter=AMCR", base, rev, "--", "*.go")
+		if err != nil {
+			return "", "budgetgate: NOT JUDGED in " + top + " (could not list the range); allowed"
+		}
+		for _, f := range strings.Split(list, "\x00") {
+			if d := filepath.Dir(f); f != "" && !skippedPath(d) {
+				seen[d] = true
+			}
 		}
 	}
 	var dirs []string
@@ -143,23 +208,28 @@ func judgeRef(dir, ref string, skip bool) (string, string) {
 			continue
 		}
 		if len(fs) > 0 {
-			// Only what this push brings is judged: a finding already at the
-			// merge-base is old news and must not stop an unrelated push.
-			old := map[string]bool{}
-			if bfs, err := safeScan(top, base, d, Options{Rules: AllRules()}); err == nil {
-				for _, f := range bfs {
-					old[findingKey(f)] = true
+			// Only what this push brings is judged: a finding already at ANY
+			// base is old news and must not stop an unrelated push. Any
+			// uncertainty about a base is NOT JUDGED, never a denial.
+			var uncertain error
+			for _, base := range bases {
+				var bfs []Finding
+				if !absentAt(top, base, d) { // a package new against this base: its findings are new
+					if bfs, err = safeScan(top, base, d, Options{Rules: AllRules()}); err != nil {
+						uncertain = err
+						break
+					}
 				}
-			}
-			var fresh []Finding
-			for _, f := range fs {
-				if old[findingKey(f)] {
+				var old []Finding
+				fs, old = subtractOld(fs, bfs)
+				for _, f := range old {
 					notes = append(notes, "budgetgate: already at the merge-base, not judged: "+f.String())
-				} else {
-					fresh = append(fresh, f)
 				}
 			}
-			fs = fresh
+			if uncertain != nil {
+				notes = append(notes, "budgetgate: NOT JUDGED package "+d+" (the merge-base could not be read: "+uncertain.Error()+"); allowed")
+				continue
+			}
 		}
 		for _, f := range fs {
 			if f.Warn {

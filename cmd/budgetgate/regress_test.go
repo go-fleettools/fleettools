@@ -414,7 +414,7 @@ func repoWith(t *testing.T, files map[string]string) string {
 	repo := t.TempDir()
 	git := func(args ...string) {
 		t.Helper()
-		if _, err := gitIn(repo, append([]string{"-c", "user.name=t", "-c", "user.email=t@t"}, args...)...); err != nil {
+		if _, err := gitIn(repo, append([]string{"-c", "user.name=t", "-c", "user.email=t@t", "-c", "maintenance.auto=false", "-c", "gc.auto=0"}, args...)...); err != nil {
 			t.Fatal(err)
 		}
 	}
