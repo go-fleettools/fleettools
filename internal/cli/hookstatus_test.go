@@ -17,6 +17,17 @@ func hookCmd() *cobra.Command {
 	return c
 }
 
+// After "--" every word is a positional argument: "--hook" there is not a hook
+// flag, so the usage error stays the plain status 2.
+func TestDriveHookAfterDoubleDashIsPositional(t *testing.T) {
+	c := hookCmd()
+	c.Args = cobra.NoArgs
+	var o, e bytes.Buffer
+	if got := cli.Drive(c, []string{"--", "--hook"}, &o, &e); got != 2 {
+		t.Errorf("status %d, want 2 (stderr %q)", got, e.String())
+	}
+}
+
 // A usage error under a hook flag is status 1 (a hook reads 2 as BLOCK); the
 // same error outside hook mode keeps the plain status 2.
 func TestDriveHookUsageErrorStatus(t *testing.T) {
