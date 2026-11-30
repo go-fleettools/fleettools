@@ -263,6 +263,19 @@ func TestHelpDoesNotRun(t *testing.T) {
 	}
 }
 
+func TestHelpFlagReturnsBeforeAnyWork(t *testing.T) {
+	rig(t, config{})
+	goEnv = func() (config, error) { t.Fatal("go env read for --help"); return config{}, nil }
+	c := RootCmd()
+	c.InitDefaultHelpFlag()
+	if err := c.Flags().Set("help", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RunE(c, nil); err != nil {
+		t.Fatalf("RunE with --help: %v", err)
+	}
+}
+
 func TestReadGoEnvAsksGo(t *testing.T) {
 	t.Setenv("GOPROXY", "https://p.example")
 	t.Setenv("GOSUMDB", "sum.example")
@@ -281,7 +294,7 @@ func TestReadGoEnvAsksGo(t *testing.T) {
 		t.Fatalf("nosumdb %q", cfg.nosumdb)
 	}
 	t.Setenv("PATH", "")
-	if _, err := readGoEnv(); err == nil || !strings.Contains(err.Error(), "go env") {
+	if _, err := readGoEnv(); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("no go on PATH: %v", err)
 	}
 	if _, err := parseGoEnv([]byte("not json")); err == nil || !strings.Contains(err.Error(), "go env") {
@@ -322,7 +335,7 @@ func TestTruncatedAndOversizedBodiesAreUnread(t *testing.T) {
 
 func TestBadProxyURLIsUnread(t *testing.T) {
 	tg, _ := newTarget(config{sumdb: "sum.golang.org", proxy: "http://exa mple"})
-	if a, d := tg.lookup(modv("v1.0.0")); a != unread || d == "" {
+	if a, d := tg.lookup(modv("v1.0.0")); a != unread || !strings.Contains(d, "/sumdb/sum.golang.org/supported") {
 		t.Fatalf("%v %q", a, d)
 	}
 }
