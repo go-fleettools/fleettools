@@ -25,6 +25,12 @@
 //     red with every test green (MEDIUM). Fix: a `tool` directive in a side
 //     module and `go tool X`. See go.dev/ref/mod#go-run-version and
 //     go.dev/doc/modules/managing-dependencies#tools.
+//   - go-install-version: the same for `go install <pkg>@<version>` (MEDIUM).
+//     The fix is the same side module, installed with `go -C DIR install`.
+//
+// `wfaudit --fix DIR` rewrites ONE repository: it creates a tools/<name> side
+// module per distinct pinned version (the workflow's own pins, each kept),
+// commits nothing unless --commit is given, and rewrites each step. See fix.go.
 //
 // Template injection -- an untrusted ${{ github.event... }} expanded inside
 // run: -- is NOT checked here: actionlint already reports it, and two tools
@@ -77,11 +83,20 @@ func RootCmd() *cobra.Command { return command(defaultTokenPermission) }
 // tests must not reach GitHub, and that injection is the only reason run keeps
 // a signature of its own.
 func command(tokenPerm func(dir string) (string, error)) *cobra.Command {
-	var api, failOn bool
+	var api, failOn, fix, commit bool
 	c := cli.New("wfaudit [flags] DIR...", "What a workflow job can reach", longHelp)
 	c.RunE = func(cmd *cobra.Command, args []string) error {
+		if fix {
+			return cli.FromStatus(runFix(cli.Out(cmd), cli.Err(cmd), commit, args))
+		}
+		if commit {
+			return cli.FromStatus(usageError(cli.Err(cmd), "--commit needs --fix"))
+		}
 		return cli.FromStatus(audit(cli.Out(cmd), cli.Err(cmd), tokenPerm, api, failOn, args))
 	}
+	c.Flags().BoolVar(&fix, "fix", false,
+		"rewrite ONE repository: move every go run/go install pkg@version of a run: step into a tools/<name> side module (tool directive) and read it with -modfile")
+	c.Flags().BoolVar(&commit, "commit", false, "with --fix: commit the side modules and the rewritten workflows on the current branch")
 	f := c.Flags()
 	f.BoolVar(&api, "api", false,
 		"ask GitHub each repository's default token permission (one call per repository)")

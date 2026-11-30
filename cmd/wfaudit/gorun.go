@@ -11,23 +11,25 @@ import (
 // pipe, and the brackets of $( ) and backticks.
 var goRunSplitRE = regexp.MustCompile("&&|\\|\\||;|\\||\\(|\\)|`")
 
-// goRunValueFlags are the `go run` flags that take their value as the next
-// word, so that word is not mistaken for the package argument.
+// goRunValueFlags are the `go run` / `go install` flags that take their value
+// as the next word, so that word is not mistaken for the package argument.
 var goRunValueFlags = map[string]bool{
 	"-tags": true, "-exec": true, "-C": true, "-ldflags": true, "-gcflags": true,
 	"-asmflags": true, "-gccgoflags": true, "-p": true, "-overlay": true,
 	"-pkgdir": true, "-modfile": true, "-toolexec": true, "-mod": true,
 }
 
-// goRunVersioned returns the `pkg@version` argument of a `go run` in one
-// simple command, or "". Words before `go` (env assignments, `time`) are
-// skipped; the package is the first word after `run` that is not a flag.
-func goRunVersioned(cmd string) string {
+// goPinnedArgs returns the verb ("run" or "install") and the `pkg@version`
+// arguments of a `go run` or `go install` in one simple command. Words before
+// `go` (env assignments, `time`) are skipped. `go run` takes ONE package, the
+// first word after `run` that is not a flag; `go install` takes several.
+func goPinnedArgs(cmd string) (verb string, args []string) {
 	w := strings.Fields(cmd)
 	for i := 0; i+1 < len(w); i++ {
-		if w[i] != "go" || w[i+1] != "run" {
+		if w[i] != "go" || (w[i+1] != "run" && w[i+1] != "install") {
 			continue
 		}
+		verb = w[i+1]
 		for j := i + 2; j < len(w); j++ {
 			a := strings.Trim(w[j], `"'`)
 			if strings.HasPrefix(a, "-") {
@@ -36,26 +38,40 @@ func goRunVersioned(cmd string) string {
 				}
 				continue
 			}
-			if strings.Contains(a, "@") {
-				return a
+			if verb == "run" {
+				if strings.Contains(a, "@") {
+					return verb, []string{a}
+				}
+				return verb, nil // the first non-flag word is the package; the rest are its arguments
 			}
-			return "" // the first non-flag word is the package; the rest are its arguments
+			if strings.Contains(a, "@") {
+				args = append(args, a)
+			}
 		}
+		return verb, args
 	}
-	return ""
+	return "", nil
 }
 
-// goRunSteps returns, for each `go run pkg@version` in a run: script, the
-// argument and its 0-based physical line within the script. A trailing
-// backslash joins the next line to the command.
-func goRunSteps(script string) (args []string, lines []int) {
+// goPinned is one `go run pkg@version` or `go install pkg@version` found in a
+// run: script: the verb, every pinned argument of that command, and the
+// 0-based physical lines of the script the command spans.
+type goPinned struct {
+	Verb       string
+	Args       []string
+	Start, End int
+}
+
+// goPinnedSteps returns each go run/go install carrying a `pkg@version` in a
+// run: script. A trailing backslash joins the next line to the command.
+func goPinnedSteps(script string) []goPinned {
+	var out []goPinned
 	var acc strings.Builder
 	start := 0
-	flush := func() {
+	flush := func(end int) {
 		for _, seg := range goRunSplitRE.Split(acc.String(), -1) {
-			if a := goRunVersioned(seg); a != "" {
-				args = append(args, a)
-				lines = append(lines, start)
+			if v, a := goPinnedArgs(seg); len(a) > 0 {
+				out = append(out, goPinned{v, a, start, end})
 			}
 		}
 		acc.Reset()
@@ -81,23 +97,35 @@ func goRunSteps(script string) (args []string, lines []int) {
 			continue
 		}
 		acc.WriteString(l)
-		flush()
+		flush(i)
 	}
-	flush()
-	return args, lines
+	flush(start)
+	return out
 }
 
-// checkGoRun reports every `go run pkg@version` in a run: step.
-func checkGoRun(run *yaml.Node, job string, add func(Severity, string, int, string)) {
-	args, lines := goRunSteps(run.Value)
-	base := run.Line
+// runBase is the file line of a run: script's first line.
+func runBase(run *yaml.Node) int {
 	if run.Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0 {
-		base++ // the content starts on the line after the `|` or `>`
+		return run.Line + 1 // the content starts on the line after the `|` or `>`
 	}
-	for i, a := range args {
-		add(Medium, "go-run-version", base+lines[i],
-			"job "+job+" runs `go run "+a+"`: go run pkg@version also verifies the deprecation status of the module's LATEST release against sum.golang.org, so a fresh tag sumdb has not indexed (404) turns CI red with every test green; "+
-				"declare the tool with a `tool` directive in a side module (go get -tool "+a+") and run `go tool X`")
+	return run.Line
+}
+
+// checkGoRun reports every `go run pkg@version` (go-run-version) and every
+// `go install pkg@version` (go-install-version) in a run: step.
+func checkGoRun(run *yaml.Node, job string, add func(Severity, string, int, string)) {
+	base := runBase(run)
+	for _, p := range goPinnedSteps(run.Value) {
+		for _, a := range p.Args {
+			rule := "go-" + p.Verb + "-version"
+			fix := "declare the tool with a `tool` directive in a side module (go get -tool " + a + ") and run `go tool X`"
+			if p.Verb == "install" {
+				fix = "declare the tool with a `tool` directive in a side module (go get -tool " + a + ") and install it with `go install tool`"
+			}
+			add(Medium, rule, base+p.Start,
+				"job "+job+" runs `go "+p.Verb+" "+a+"`: go "+p.Verb+" pkg@version also verifies the deprecation status of the module's LATEST release against sum.golang.org, so a fresh tag sumdb has not indexed (404) turns CI red with every test green; "+
+					fix+" (wfaudit --fix rewrites it)")
+		}
 	}
 }
 
