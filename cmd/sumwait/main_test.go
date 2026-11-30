@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +13,12 @@ import (
 	"github.com/go-fleettools/fleettools/internal/cli"
 	"golang.org/x/mod/module"
 )
+
+// The tests serve plain http on loopback; TestHTTPIsRefused turns it off.
+func TestMain(m *testing.M) {
+	allowHTTP = true
+	os.Exit(m.Run())
+}
 
 var t0 = time.Date(2026, 11, 29, 21, 0, 0, 0, time.UTC)
 
@@ -25,16 +32,21 @@ func rig(t *testing.T, cfg config) *time.Duration {
 	t.Helper()
 	clock := t0
 	var total time.Duration
-	oldNow, oldSleep, oldEnv := now, sleep, goEnv
-	t.Cleanup(func() { now, sleep, goEnv = oldNow, oldSleep, oldEnv })
+	oldNow, oldSleep, oldEnv, oldJit, oldHTTP := now, sleep, goEnv, jitter, allowHTTP
+	t.Cleanup(func() { now, sleep, goEnv, jitter, allowHTTP = oldNow, oldSleep, oldEnv, oldJit, oldHTTP })
+	jitter = func(d time.Duration) time.Duration { return d }
+	allowHTTP = true
 	now = func() time.Time { return clock }
+	var sleeps int
 	sleep = func(d time.Duration) {
 		clock = clock.Add(d)
 		total += d
+		sleeps++
 		// A loop that outlives every bound a test sets is the defect, and it
-		// must fail at once rather than run to the suite's timeout.
-		if total > 30*time.Hour {
-			panic("sumwait slept past every bound")
+		// must fail at once, as an assertion, rather than run to the suite's
+		// timeout (the drive is on the test goroutine, so Fatalf unwinds it).
+		if total > 30*time.Hour || sleeps > 1000 || d < 0 {
+			t.Fatalf("sumwait slept past every bound: %d sleeps, %s, last %s", sleeps, total, d)
 		}
 	}
 	goEnv = func() (config, error) { return cfg, nil }
@@ -52,8 +64,10 @@ type db struct {
 	mu       sync.Mutex
 	statuses []int
 	body     string
-	calls    int
-	paths    []string
+	// notFoundBody is written with a 404 or 410.
+	notFoundBody string
+	calls        int
+	paths        []string
 }
 
 func (d *db) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -68,6 +82,8 @@ func (d *db) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(d.statuses[i])
 	if d.statuses[i] == 200 {
 		w.Write([]byte(d.body))
+	} else {
+		w.Write([]byte(d.notFoundBody))
 	}
 }
 
@@ -98,10 +114,10 @@ func Test404ThenIndexed(t *testing.T) {
 	defer srv.Close()
 	slept := rig(t, direct(srv))
 	code, out, _ := drive("--interval", "20s", mod+"@v1.0.0")
-	if code != 0 || *slept != 40*time.Second {
+	if code != 0 || *slept != 60*time.Second { // 20s then doubled to 40s
 		t.Fatalf("code %d slept %s out %q", code, *slept, out)
 	}
-	if !strings.Contains(out, "indexed after 40s") {
+	if !strings.Contains(out, "indexed after 1m0s") {
 		t.Fatalf("out %q", out)
 	}
 }
@@ -122,7 +138,7 @@ func TestUnreadAtTheEndExits2NotAbsent(t *testing.T) {
 	srv := httptest.NewServer(d)
 	defer srv.Close()
 	rig(t, direct(srv))
-	code, out, errs := drive("--timeout", "1m", "--interval", "30s", mod+"@v1.0.0")
+	code, out, errs := drive("--deadline", "1m", "--interval", "30s", mod+"@v1.0.0")
 	if code != 2 || !strings.Contains(out, "UNREAD") || !strings.Contains(errs, "unread is not absent") {
 		t.Fatalf("code %d out %q err %q", code, out, errs)
 	}
@@ -133,7 +149,7 @@ func TestMalformedBodyIsUnread(t *testing.T) {
 		d := &db{statuses: []int{200}, body: body}
 		srv := httptest.NewServer(d)
 		rig(t, direct(srv))
-		code, out, _ := drive("--timeout", "15s", mod+"@v1.0.0")
+		code, out, _ := drive("--deadline", "15s", mod+"@v1.0.0")
 		srv.Close()
 		if code != 2 || !strings.Contains(out, "malformed record") {
 			t.Fatalf("body %q: code %d out %q", body, code, out)
@@ -142,16 +158,91 @@ func TestMalformedBodyIsUnread(t *testing.T) {
 }
 
 func TestTimeoutNamesTheStill404(t *testing.T) {
-	d := &db{statuses: []int{404}}
+	d := &db{statuses: []int{404}, notFoundBody: "Failed to connect to github.com port 443\x1b[31m"}
 	srv := httptest.NewServer(d)
 	defer srv.Close()
 	slept := rig(t, direct(srv))
-	code, out, _ := drive("--timeout", "2m", "--interval", "1m", mod+"@v1.0.0")
+	code, out, _ := drive("--deadline", "2m", "--interval", "1m", mod+"@v1.0.0")
 	if code != 1 || !strings.Contains(out, "example.com/Mod@v1.0.0 still 404") {
 		t.Fatalf("code %d out %q", code, out)
 	}
-	if d.calls != 3 || *slept != 2*time.Minute {
+	// round 1, 1m, round 2, then one last round 5s before the deadline.
+	if d.calls != 3 || *slept != 2*time.Minute-finalMargin {
 		t.Fatalf("calls %d slept %s", d.calls, *slept)
+	}
+	if !strings.Contains(out, `last body: "Failed to connect to github.com port 443?[31m"`) {
+		t.Fatalf("body excerpt missing or unsanitised: %q", out)
+	}
+	if want := "blocked until at least " + t0.Add(2*time.Minute-finalMargin).Format(time.RFC3339); !strings.Contains(out, want) {
+		t.Fatalf("want %q in %q", want, out)
+	}
+}
+
+func TestBackoffDoublesAndCaps(t *testing.T) {
+	old := jitter
+	jitter = func(d time.Duration) time.Duration { return d }
+	defer func() { jitter = old }()
+	for n, want := range map[int]time.Duration{1: time.Minute, 2: 2 * time.Minute, 3: 4 * time.Minute, 4: 8 * time.Minute, 5: maxBackoff, 30: maxBackoff} {
+		if got := backoff(time.Minute, n); got != want {
+			t.Errorf("round %d: %s, want %s", n, got, want)
+		}
+	}
+	if got := backoff(time.Hour, 1); got != time.Hour {
+		t.Errorf("an interval over the cap is kept: %s", got)
+	}
+}
+
+func TestJitterOnlyLengthens(t *testing.T) {
+	for i := 0; i < 1000; i++ {
+		if d := jitter(time.Minute); d < time.Minute || d > time.Minute+time.Minute/4 {
+			t.Fatalf("jitter %s out of [1m, 1m15s]", d)
+		}
+	}
+}
+
+func TestExcerptIsBoundedAndPrintable(t *testing.T) {
+	if got := excerpt([]byte("a\nb\t\x00\xffc ")); got != "a b ??c" {
+		t.Fatalf("%q", got)
+	}
+	if got := excerpt(bytes.Repeat([]byte("x"), 5000)); len(got) != excerptLen {
+		t.Fatalf("%d", len(got))
+	}
+}
+
+func TestHTTPIsRefused(t *testing.T) {
+	srv := httptest.NewServer(&db{statuses: []int{200}, body: record})
+	defer srv.Close()
+	rig(t, direct(srv))
+	allowHTTP = false
+	code, out, _ := drive("--deadline", "15s", mod+"@v1.0.0")
+	if code != 2 || !strings.Contains(out, "only https") {
+		t.Fatalf("code %d out %q", code, out)
+	}
+}
+
+func TestServerFlagMustBeHTTPS(t *testing.T) {
+	rig(t, config{sumdb: "sum.golang.org", proxy: "direct"})
+	for _, s := range []string{"http://x.example", "ftp://x.example", "x.example", "https://", "https://x.example?q=1", "https://x.example#f"} {
+		code, _, errs := drive("--server", s, mod+"@v1.0.0")
+		if code != 2 || !strings.Contains(errs, "--server") {
+			t.Errorf("%q: code %d err %q", s, code, errs)
+		}
+	}
+}
+
+func TestServerFlagReplacesTheEnvironment(t *testing.T) {
+	d := &db{statuses: []int{200}, body: record}
+	srv := httptest.NewServer(d)
+	defer srv.Close()
+	rig(t, config{sumdb: "off", proxy: "direct"})
+	// The flag is validated as https; the test server is plain http, so go
+	// through wait directly, as RootCmd would after validating.
+	var o, e bytes.Buffer
+	c := RootCmd()
+	c.SetOut(&o)
+	c.SetErr(&e)
+	if err := wait(c, []module.Version{modv("v1.0.0")}, time.Minute, time.Minute, srv.URL); err != nil || d.calls != 1 {
+		t.Fatalf("err %v calls %d", err, d.calls)
 	}
 }
 
@@ -164,7 +255,7 @@ func TestProxySupportedUsesTheProxyOnly(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	rig(t, config{sumdb: "sum.golang.org", proxy: srv.URL + ",direct"})
-	code, out, _ := drive("--timeout", "15s", mod+"@v1.0.0")
+	code, out, _ := drive("--deadline", "15s", mod+"@v1.0.0")
 	if code != 0 || probes != 1 || d.calls != 1 {
 		t.Fatalf("code %d probes %d calls %d out %q", code, probes, d.calls, out)
 	}
@@ -184,7 +275,7 @@ func TestProxySupported404FallsThroughToTheNextProxy(t *testing.T) {
 	}))
 	defer p2.Close()
 	rig(t, config{sumdb: "sum.golang.org", proxy: p1.URL + "," + p2.URL})
-	code, out, _ := drive("--timeout", "15s", mod+"@v1.0.0")
+	code, out, _ := drive("--deadline", "15s", mod+"@v1.0.0")
 	if code != 0 || first != 1 || second != 1 {
 		t.Fatalf("code %d first %d second %d out %q", code, first, second, out)
 	}
@@ -307,7 +398,7 @@ func TestUnreachableDatabaseIsUnread(t *testing.T) {
 	cfg := direct(srv)
 	srv.Close()
 	rig(t, cfg)
-	code, out, _ := drive("--timeout", "15s", mod+"@v1.0.0")
+	code, out, _ := drive("--deadline", "15s", mod+"@v1.0.0")
 	if code != 2 || !strings.Contains(out, "UNREAD") {
 		t.Fatalf("code %d out %q", code, out)
 	}
@@ -324,9 +415,9 @@ func TestTruncatedAndOversizedBodiesAreUnread(t *testing.T) {
 		w.Write(bytes.Repeat([]byte("x"), maxBody))
 	}))
 	defer big.Close()
-	for srv, want := range map[*httptest.Server]string{trunc: "unexpected EOF", big: "over 1 MiB"} {
+	for srv, want := range map[*httptest.Server]string{trunc: "unexpected EOF", big: "over 64 KiB"} {
 		rig(t, direct(srv))
-		code, out, _ := drive("--timeout", "15s", mod+"@v1.0.0")
+		code, out, _ := drive("--deadline", "15s", mod+"@v1.0.0")
 		if code != 2 || !strings.Contains(out, want) {
 			t.Fatalf("want %q: code %d out %q", want, code, out)
 		}
@@ -432,8 +523,8 @@ func TestUsageErrors(t *testing.T) {
 		{[]string{"x.com/y@latest"}, "x.com/y@latest"},
 		{[]string{"x.com/y@v1"}, "x.com/y@v1"},
 		{[]string{"--interval", "14s", mod + "@v1.0.0"}, "floor"},
-		{[]string{"--timeout", "0s", mod + "@v1.0.0"}, "--timeout"},
-		{[]string{"--timeout", "25h", mod + "@v1.0.0"}, "--timeout"},
+		{[]string{"--deadline", "0s", mod + "@v1.0.0"}, "--deadline"},
+		{[]string{"--deadline", "25h", mod + "@v1.0.0"}, "--deadline"},
 	} {
 		code, _, errs := drive(c.args...)
 		if code != 2 || !strings.Contains(errs, c.want) {

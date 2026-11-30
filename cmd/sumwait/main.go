@@ -39,6 +39,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
@@ -58,8 +59,11 @@ import (
 const (
 	minInterval = 15 * time.Second
 	maxTimeout  = 24 * time.Hour
+	maxBackoff  = 10 * time.Minute
 	callTimeout = 30 * time.Second
-	maxBody     = 1 << 20
+	maxBody     = 64 << 10
+	excerptLen  = 200
+	finalMargin = 5 * time.Second
 )
 
 // The seams, replaced by tests and by nothing in main.
@@ -68,7 +72,45 @@ var (
 	sleep  = time.Sleep
 	goEnv  = readGoEnv
 	client = &http.Client{Timeout: callTimeout}
+	// jitter lengthens a delay by up to a quarter, so that agents started
+	// together do not hit the shared database in step. It never shortens it:
+	// the round count is bounded by deadline/interval.
+	jitter = func(d time.Duration) time.Duration { return d + rand.N(d/4+1) }
+	// allowHTTP is true only in tests, which serve plain http on loopback.
+	allowHTTP = false
 )
+
+// backoff is the delay after round n (1-based): interval doubled each round,
+// capped at maxBackoff (but never under the interval), then jittered.
+func backoff(interval time.Duration, n int) time.Duration {
+	d := interval
+	for i := 1; i < n && d < maxBackoff; i++ {
+		d *= 2
+	}
+	if d > maxBackoff {
+		d = max(maxBackoff, interval)
+	}
+	return jitter(d)
+}
+
+// excerpt is a bounded, printable-ASCII, single-line view of a response body.
+func excerpt(b []byte) string {
+	if len(b) > excerptLen {
+		b = b[:excerptLen]
+	}
+	out := make([]byte, 0, len(b))
+	for _, c := range b {
+		switch {
+		case c >= 0x20 && c < 0x7f:
+			out = append(out, c)
+		case c == '\n' || c == '\t' || c == '\r':
+			out = append(out, ' ')
+		default:
+			out = append(out, '?')
+		}
+	}
+	return strings.TrimSpace(string(out))
+}
 
 func main() {
 	fleet.WarnIfStale(os.Stderr)
@@ -95,24 +137,35 @@ signature is the go command's to verify). NOT YET: 404 or 410. UNREAD: any other
 status, a network error or a body that is not a record; it is retried, reported
 distinctly, and never counted as "not indexed".
 
---timeout (default 45m, at most 24h) is a hard bound in elapsed time and in
-rounds. --interval (default 1m, at least 15s) is the time between rounds.
+--deadline (default 90m, at most 24h) is a hard bound in elapsed time and in
+rounds, enforced by a context that also cuts a request in flight. --interval
+(default 1m, at least 15s) is the first delay between rounds; it doubles each
+round up to 10m, plus up to a quarter of jitter. --server URL asks that https
+base instead of the one GOPROXY/GOSUMDB name (http is refused everywhere).
+Every response body is read up to 64 KiB.
 
 Refused with status 2, because there is nothing to wait for and that is not a
 pass: GOSUMDB=off, and a module that GONOSUMDB or GOPRIVATE matches.
 
 exit 0 every module is indexed; one line per module with the elapsed time
-exit 1 the timeout passed with some module still 404; they are named
+exit 1 the deadline passed with some module still 404 or 410; they are named,
+       with the last body excerpt and "blocked until at least <time>"
 exit 2 a usage error, a refusal, or a module whose LAST answer was unread
        (named: unread is not absent)`)
-	timeout := c.Flags().Duration("timeout", 45*time.Minute, "give up after this long (at most 24h)")
-	interval := c.Flags().Duration("interval", time.Minute, "time between rounds (at least 15s)")
+	timeout := c.Flags().Duration("deadline", 90*time.Minute, "give up after this long (at most 24h)")
+	interval := c.Flags().Duration("interval", time.Minute, "first delay between rounds, doubled each round (at least 15s)")
+	server := c.Flags().String("server", "", "https base of the checksum database, instead of GOPROXY/GOSUMDB")
 	c.RunE = func(c *cobra.Command, args []string) error {
 		if cli.HelpRequested(c) {
 			return nil
 		}
 		if *timeout <= 0 || *timeout > maxTimeout {
-			return cli.Unanswerable("--timeout %s must be in (0, %s]", *timeout, maxTimeout)
+			return cli.Unanswerable("--deadline %s must be in (0, %s]", *timeout, maxTimeout)
+		}
+		if *server != "" {
+			if u, err := url.Parse(*server); err != nil || u.Scheme != "https" || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+				return cli.Unanswerable("--server %q must be an https URL with a host", *server)
+			}
 		}
 		if *interval < minInterval {
 			return cli.Unanswerable("--interval %s is under the %s floor: the database is shared", *interval, minInterval)
@@ -128,7 +181,7 @@ exit 2 a usage error, a refusal, or a module whose LAST answer was unread
 			}
 			mods = append(mods, m)
 		}
-		return wait(c, mods, *timeout, *interval)
+		return wait(c, mods, *timeout, *interval, *server)
 	}
 	return c
 }
@@ -136,11 +189,16 @@ exit 2 a usage error, a refusal, or a module whose LAST answer was unread
 // parseArg splits module@version at the LAST '@' and validates the pair with
 // module.Check, which also refuses "latest" and non-canonical versions.
 func parseArg(a string) (module.Version, error) {
-	i := strings.LastIndex(a, "@")
-	if i <= 0 || i == len(a)-1 {
+	// Without an '@' the whole argument is the path and the version is empty,
+	// so the one guard below needs no index arithmetic.
+	path, ver := a, ""
+	if i := strings.LastIndex(a, "@"); i >= 0 {
+		path, ver = a[:i], a[i+1:]
+	}
+	if path == "" || ver == "" {
 		return module.Version{}, fmt.Errorf("%q is not module@version", a)
 	}
-	m := module.Version{Path: a[:i], Version: a[i+1:]}
+	m := module.Version{Path: path, Version: ver}
 	if err := module.Check(m.Path, m.Version); err != nil {
 		return module.Version{}, fmt.Errorf("%q: %v", a, err)
 	}
@@ -188,7 +246,8 @@ type target struct {
 	direct   string // https://<name>
 	explicit string // GOSUMDB's own URL, bypassing proxies
 	proxies  []proxyEntry
-	base     string // resolved once a probe answered
+	base     string          // resolved once a probe answered
+	ctx      context.Context // bounds every request
 }
 
 type proxyEntry struct {
@@ -196,18 +255,30 @@ type proxyEntry struct {
 	fallback bool // a "|" follows: any error moves on
 }
 
+// newTarget never returns a nil target, so that a caller which drops the
+// error check fails an assertion (an unusable target answers "unread") rather
+// than a nil dereference.
 func newTarget(cfg config) (*target, error) {
+	t, err := parseTarget(cfg)
+	if t == nil {
+		t = &target{ctx: context.Background()}
+	}
+	return t, err
+}
+
+func parseTarget(cfg config) (*target, error) {
 	f := strings.Fields(cfg.sumdb)
-	if len(f) == 0 {
+	// name is "" for an empty GOSUMDB, so that no guard below indexes f[0].
+	name := strings.Join(f[:min(1, len(f))], "")
+	if name == "" {
 		return nil, errors.New("GOSUMDB is empty")
 	}
-	if f[0] == "off" {
+	if name == "off" {
 		return nil, errors.New("GOSUMDB=off: there is no checksum database to wait for")
 	}
 	if len(f) > 2 {
 		return nil, errors.New("invalid GOSUMDB: too many fields")
 	}
-	name := f[0]
 	if name == "sum.golang.google.cn" {
 		name, f = "sum.golang.org", []string{"sum.golang.org", "https://sum.golang.google.cn"}
 	}
@@ -215,10 +286,13 @@ func newTarget(cfg config) (*target, error) {
 		name = name[:i]
 	}
 	d, err := url.Parse("https://" + name)
-	if err != nil || d.Host == "" || strings.HasSuffix(name, "/") {
+	if err != nil {
+		d = new(url.URL) // no host: refused just below
+	}
+	if d.Host == "" || strings.HasSuffix(name, "/") {
 		return nil, fmt.Errorf("invalid sumdb name %q (must be host[/path])", name)
 	}
-	t := &target{name: name, direct: d.String()}
+	t := &target{name: name, direct: d.String(), ctx: context.Background()}
 	if len(f) == 2 {
 		if _, err := url.Parse(f[1]); err != nil {
 			return nil, fmt.Errorf("invalid GOSUMDB URL: %v", err)
@@ -259,12 +333,12 @@ const (
 	indexed
 )
 
-func get(rawurl string) (int, []byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+func get(parent context.Context, rawurl string) (int, []byte, error) {
+	ctx, cancel := context.WithTimeout(parent, callTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawurl, nil)
-	if err != nil {
-		return 0, nil, err
+	if err != nil || (req.URL.Scheme != "https" && !allowHTTP) {
+		return 0, nil, fmt.Errorf("refusing %q: only https is asked", rawurl)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -276,7 +350,7 @@ func get(rawurl string) (int, []byte, error) {
 		return resp.StatusCode, nil, err
 	}
 	if len(b) > maxBody {
-		return resp.StatusCode, nil, errors.New("body over 1 MiB")
+		return resp.StatusCode, nil, errors.New("body over 64 KiB")
 	}
 	return resp.StatusCode, b, nil
 }
@@ -300,7 +374,7 @@ func (t *target) resolve() error {
 			}
 			return fmt.Errorf("proxy %q is not an http(s) URL", p.url)
 		}
-		code, _, err := get(p.url + "/sumdb/" + t.name + "/supported")
+		code, _, err := get(t.ctx, p.url+"/sumdb/"+t.name+"/supported")
 		switch {
 		case err == nil && code == http.StatusOK:
 			t.base = p.url + "/sumdb/" + t.name
@@ -342,12 +416,12 @@ func (t *target) lookup(m module.Version) (answer, string) {
 		return unread, err.Error()
 	}
 	u := t.base + "/lookup/" + esc
-	code, body, err := get(u)
+	code, body, err := get(t.ctx, u)
 	switch {
 	case err != nil:
 		return unread, err.Error()
 	case code == http.StatusNotFound || code == http.StatusGone:
-		return notYet, ""
+		return notYet, excerpt(body)
 	case code != http.StatusOK:
 		return unread, fmt.Sprintf("HTTP %d from %s", code, u)
 	}
@@ -394,10 +468,13 @@ type state struct {
 	done   time.Duration
 }
 
-func wait(c *cobra.Command, mods []module.Version, timeout, interval time.Duration) error {
+func wait(c *cobra.Command, mods []module.Version, timeout, interval time.Duration, server string) error {
 	cfg, err := goEnv()
 	if err != nil {
 		return cli.Unanswerable("cannot read the go environment: %v", err)
+	}
+	if server != "" {
+		cfg.sumdb = "sum.golang.org " + server
 	}
 	for _, m := range mods {
 		if module.MatchPrefixPatterns(cfg.nosumdb, m.Path) {
@@ -409,6 +486,9 @@ func wait(c *cobra.Command, mods []module.Version, timeout, interval time.Durati
 		return cli.Unanswerable("%v", err)
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	t.ctx = ctx
 	begin := now()
 	deadline := begin.Add(timeout)
 	limit := int(timeout/interval) + 1
@@ -418,6 +498,7 @@ func wait(c *cobra.Command, mods []module.Version, timeout, interval time.Durati
 	for i, m := range mods {
 		st[i] = &state{m: m, ans: notYet}
 	}
+	last := false
 	for n := 1; ; n++ {
 		pending := 0
 		for _, s := range st {
@@ -435,14 +516,20 @@ func wait(c *cobra.Command, mods []module.Version, timeout, interval time.Durati
 		if pending == 0 {
 			return nil
 		}
-		if n >= limit || now().Add(interval).After(deadline) {
-			return finish(c, st, now().Sub(begin), n)
+		delay := backoff(interval, n)
+		remaining := deadline.Sub(now())
+		if n >= limit || last || remaining <= 2*finalMargin {
+			return finish(c, st, now(), now().Sub(begin), n)
 		}
-		sleep(interval)
+		if delay > remaining-finalMargin {
+			// One last round shortly before the deadline, then stop.
+			delay, last = remaining-finalMargin, true
+		}
+		sleep(delay)
 	}
 }
 
-func finish(c *cobra.Command, st []*state, elapsed time.Duration, rounds int) error {
+func finish(c *cobra.Command, st []*state, at time.Time, elapsed time.Duration, rounds int) error {
 	out := cli.Out(c)
 	var absent, unreadMods []string
 	for _, s := range st {
@@ -450,7 +537,7 @@ func finish(c *cobra.Command, st []*state, elapsed time.Duration, rounds int) er
 		switch s.ans {
 		case notYet:
 			absent = append(absent, id)
-			fmt.Fprintf(out, "sumwait: %s still 404 (not yet indexed)\n", id)
+			fmt.Fprintf(out, "sumwait: %s still 404 (not yet indexed), last body: %q\n", id, s.detail)
 		case unread:
 			unreadMods = append(unreadMods, id)
 			fmt.Fprintf(out, "sumwait: %s UNREAD, last answer: %s\n", id, s.detail)
@@ -461,5 +548,6 @@ func finish(c *cobra.Command, st []*state, elapsed time.Duration, rounds int) er
 	if len(unreadMods) > 0 {
 		return cli.Unanswerable("unread is not absent: %s could not be read", strings.Join(unreadMods, ", "))
 	}
-	return cli.Found("the timeout passed with %s still not indexed", strings.Join(absent, ", "))
+	fmt.Fprintf(out, "sumwait: blocked until at least %s\n", at.UTC().Format(time.RFC3339))
+	return cli.Found("the deadline passed with %s still not indexed", strings.Join(absent, ", "))
 }
