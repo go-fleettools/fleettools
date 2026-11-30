@@ -63,8 +63,9 @@ func TestMainDispatchesClockAndRunsTheCommand(t *testing.T) {
 
 	os.Args = []string{"replystamp", "--transcript", filepath.Join(t.TempDir(), "absent.jsonl")}
 	main()
-	if exited != 2 {
-		t.Errorf("an unreadable transcript exited %d, want 2", exited)
+	// 2 would BLOCK the reply of a Stop hook: it is reported as 1.
+	if exited != 1 {
+		t.Errorf("an unreadable transcript exited %d, want 1", exited)
 	}
 }
 

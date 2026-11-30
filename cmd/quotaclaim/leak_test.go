@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 )
@@ -34,6 +35,21 @@ func runMain(m *testing.M) int {
 		return 2
 	}
 	defer os.RemoveAll(scratch)
+	// No mutant may read (or write) the real ~/.claude/projects or the real
+	// config directory: HOME and the config roots are an empty directory.
+	home, err := os.MkdirTemp("", "quotaclaim-home-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "mkdtemp:", err)
+		return 2
+	}
+	defer os.RemoveAll(home)
+	for _, k := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "AppData"} {
+		os.Setenv(k, home)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".claude", "projects"), 0o755); err != nil {
+		fmt.Fprintln(os.Stderr, "mkdir:", err)
+		return 2
+	}
 	if err := os.Chdir(scratch); err != nil {
 		fmt.Fprintln(os.Stderr, "chdir:", err)
 		return 2

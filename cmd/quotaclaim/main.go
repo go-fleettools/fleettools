@@ -75,11 +75,14 @@ limit. Text inside quotation marks, « », inline code spans and fenced blocks i
 NOT read, so a claim written there passes. Negations, hedges, conditions and
 questions are not parsed either: a false refusal costs one aiquota status. It allows whenever it cannot read or cannot count, refuses at most
 --max-blocks times a turn, and is always status 0 under --hook.
-Exit status otherwise: 0 clean, 1 a finding, 2 the question could not be put.`
+Exit status otherwise: 0 clean, 1 a finding OR a question that could not be put
+(never 2: a Stop hook that exits 2 BLOCKS the reply). A panic is recovered and
+allows; a runtime fatal error (out of memory, a concurrent map write) and
+SIGQUIT cannot be recovered and still exit 2.`
 
 func main() {
 	fleet.WarnIfStale(os.Stderr)
-	serve(os.Args[1:], os.Stdout, os.Stderr, func() { cli.Run(RootCmd()) })
+	serve(os.Args[1:], os.Stdout, os.Stderr, func() { cli.RunStopHook(RootCmd()) })
 }
 
 // serve answers a hook invocation itself: a command that fails under --hook
@@ -332,7 +335,15 @@ func findingID(uuid, sentence string) string {
 // in skip (already refused).
 func (t turn) claims(skip map[string]bool) []finding {
 	var out []finding
-	for _, x := range t.texts {
+	// Only the last maxTurnBytes of the turn are judged (the newest texts, the
+	// oldest cut), so that a 64 MiB turn cannot outlast the hook's timeout.
+	budget := maxTurnBytes
+	first := len(t.texts)
+	for first > 0 && budget > 0 {
+		first--
+		budget -= quotapat.Judged(len(t.texts[first].s))
+	}
+	for _, x := range t.texts[first:] {
 		for _, c := range quotapat.Claims(x.s) {
 			if skip[findingID(x.uuid, c.Sentence)] {
 				continue
@@ -342,6 +353,11 @@ func (t turn) claims(skip map[string]bool) []finding {
 	}
 	return out
 }
+
+// maxTurnBytes is how much of a turn's text is judged: 4 x quotapat.MaxText,
+// counted as the head plus the tail a text yields (quotapat.Judged), which
+// measured well under the hook's 60 s timeout (see round9_test.go).
+var maxTurnBytes = 4 * quotapat.MaxText
 
 // judge is the verdict: nothing when a usage-limit error came back in the turn.
 func (t turn) judge(skip map[string]bool) []finding {
@@ -494,6 +510,11 @@ func statePath(session string) (string, bool) {
 }
 
 func runHook(cmd *cobra.Command, maxBlocks int) error {
+	// On every call, not only on a refusal: a refusal is rare, a session file is
+	// written on each one, and the listing of one small directory is cheap.
+	if dir, err := stateDir(); err == nil {
+		pruneSessions(filepath.Join(dir, "sessions"), sessionMaxAge)
+	}
 	raw, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), 1<<20))
 	if err != nil {
 		return allow(cmd, "cannot read the hook payload: %v", err)
@@ -556,6 +577,24 @@ func runHook(cmd *cobra.Command, maxBlocks int) error {
 	}
 	recordDeny(p.SessionID, p.TranscriptPath, fs)
 	return answer(cmd, hookAnswer{Decision: "block", Reason: reason(fs)})
+}
+
+// sessionMaxAge is how long the state file of a session is kept: a turn's state
+// matters for minutes, and one file per session would otherwise pile up.
+const sessionMaxAge = 30 * 24 * time.Hour
+
+// pruneSessions removes the *.json state files of dir not modified for maxAge.
+// It never fails the caller.
+func pruneSessions(dir string, maxAge time.Duration) {
+	es, _ := os.ReadDir(dir) // a directory that cannot be read has nothing to prune
+	for _, e := range es {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		if info, err := e.Info(); err == nil && now().Sub(info.ModTime()) > maxAge {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
 }
 
 // ------------------------------------------------------------ the deny log

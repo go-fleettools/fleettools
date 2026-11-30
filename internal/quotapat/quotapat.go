@@ -5,6 +5,8 @@ package quotapat
 
 import (
 	"regexp"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/go-fleettools/fleettools/internal/textprose"
 )
@@ -25,8 +27,10 @@ var (
 	// holds a Claude model word AND a cap word is a claim, wherever the two
 	// stand in it and whatever else it names: no clause split, no window, no
 	// subject filter (each one was an escape the reviews found).
-	modelTok = word(`claude|opus|sonnet|haiku|fable`)
-	capTok   = word(`limits?|limites?|quotas?|429|caps?|capped|rate[- ]limited|throttled|exhausted|out\s+of\s+(?:usage|quota|credits?)|credits?|crédits?|unavailable|indisponible\p{L}*|plafon\p{L}*|épuisé\p{L}*|quota\s+dépassé|limite\s+de\s+débit`)
+	// A model name may be glued to its version ("Opus4.5") and may be plural
+	// ("the sonnets").
+	modelTok = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])(?:claude|opus(?:es)?|sonnets?|haikus?|fable)(?:$|[^\p{L}\p{N}]|\d)`)
+	capTok   = word(`limits?|limites?|límites?|limited|quotas?|cuotas?|429|caps?|capped|rate-limit\p{L}*|rate\s+limit(?:ed|é\p{L}*|ait|aient)|throttled|exhausted|agotad\p{L}*|maxed|max\s+out|out\s+of\s+(?:usage|quota|credits?)|credits?|crédits?|unavailable|indisponible\p{L}*|plafon\p{L}*|épuisé\p{L}*|quota\s+dépassé|limite\s+de\s+débit`)
 
 	// strong: only a Claude usage limit is spelled like this.
 	strong = []*regexp.Regexp{
@@ -36,13 +40,16 @@ var (
 		word(`hit\s+your\s+[^.\n]{0,40}limit`),
 		word(`usage[- ]limit\p{L}*|limite\s+d['’]usage|quota\s+d['’]usage`),
 		word(`plafon\p{L}*\s+(?:hebdo\p{L}*|weekly)`),
+		word(`límite\s+semanal|cuota\s+semanal`),
 		word(`out\s+of\s+(?:claude\s+)?(?:credits?|usage|quota)\p{L}*`),
 		word(`claude\s+(?:usage|credits?|quota)\s+(?:is\s+|are\s+|est\s+)?(?:exhausted|used\s+up|depleted|épuisé\p{L}*)`),
 	}
 	// weak: spelled the same for GitHub, a disk or a RAM; a claim only when the
 	// sentence names none of those.
 	weak = []*regexp.Regexp{
-		word(`rate[- ]limit\p{L}*`),
+		// "rate limiting" (a space) is a feature being built, "rate limited" a
+		// state; the hyphenated forms and the French inflections are states.
+		word(`rate-limit\p{L}*|rate\s+limit(?:s|ed|é\p{L}*|ait|aient)?`),
 		// an HTTP status, not a PR number (#429) or a rate (429 Ko/s)
 		word(`(?:error|erreur|http|status|code|got|returned|hit|a|the|un|une|le|la)\s+429|429\s+(?:error|erreur|response|from|too|status)|\(429\b`),
 		word(`resets?\s+(?:at|on|in|le|à|\d)[\p{L}\p{N}]*|se\s+réinitialise\p{L}*|réinitialisation`),
@@ -57,7 +64,9 @@ var (
 	weakNoun = word(`usage|weekly|hebdo\p{L}*|5-hour|five-hour|quota\p{L}*|credits?|crédits?|limit\p{L}*|limite\p{L}*|plafon\p{L}*|plafond|429|unavailable|indisponible\p{L}*`)
 	// numericCap: "a weekly limit of 10 PRs" is someone's budget, not Claude's.
 	numericCap = regexp.MustCompile(`(?i)\b(?:limit|quota|cap|limite|plafond)\p{L}*\s+(?:of|de)\s+\d`)
-	claudeCtx  = word(`agents?|sub-?agents?|sonnet|opus|haiku|fable|claude|anthropic|session|weekly|hebdo\p{L}*|5-hour|5 ?h|7-day|7 jours|plan|compte|account|team|modèle|model`)
+	// hyphenWord is word() for a token a hyphen glues to another ("arrière-plan"
+	// is not "plan"): the hyphen is a letter.
+	claudeCtx = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}-])(?:agents?|sub-?agents?|sonnet|opus|haiku|fable|claude|anthropic|session|session-wide|weekly|hebdo\p{L}*|5-hour|5 ?h|7-day|7 jours|plan|compte|account|team|modèle|model)(?:$|[^\p{L}\p{N}-])`)
 	// other: the sentence is about something else that has a quota or a limit.
 	other = word(`github|gh|rest|graphql|api\.github\.com|secondary|renovate|prwait|ghmerge|ghrelease|ghrun|ghscopes|disk|disque|ram|mémoire|memory|cpu|storage|stockage|inode|fd|ulimit|goroutines?|context|contexte|upload|bande passante|bandwidth|proxy|docker|registry|cluster|namespace|vm|runner|runners|connectors?|connecteurs?|oauth|mcp|aws|vllm|gateway|passerelle|retry|retries|backoff|terms of use|release|releases`)
 )
@@ -73,15 +82,79 @@ var (
 	linkTarget = regexp.MustCompile(`\]\([^)\s]*\)`)
 	fileName   = regexp.MustCompile(`[\w./~-]+\.(?:md|go|json|jsonl|txt|ya?ml|toml|sh|js|ts|py|html|csv|log)\b`)
 	camelCase  = regexp.MustCompile(`\b[a-z]+(?:[A-Z][A-Za-z]*)+\b`)
+	// domain: claude.ai is a site, not a model.
+	domain = regexp.MustCompile(`(?i)\bclaude\.(?:ai|com)\b`)
+	// reflexive: the French verb "se limite à", not a limit.
+	reflexive = regexp.MustCompile(`(?i)(^|[^\p{L}\p{N}])(?:se|s['’])\s*limit\p{L}*`)
+	// ceiling: "un plafond de workers", "ils plafonnent": a ceiling of something
+	// or the verb, not the noun of a usage cap ("plafond hebdomadaire" stays).
+	// "plafond de quota" and "plafond d'usage" stay too: ceilingNoun blanks a
+	// "plafond de X" only when X is not a quota, usage or model word.
+	ceiling     = regexp.MustCompile(`(?i)(^|[^\p{L}\p{N}])plafonn(?:ent|er|ons|ez|e|ait|aient)(?:$|[^\p{L}\p{N}])`)
+	ceilingNoun = regexp.MustCompile(`(?i)(^|[^\p{L}\p{N}])plafond\s+(?:(?:de|du|des)\s+|d['’])(\p{L}*)`)
+	ceilingKeep = regexp.MustCompile(`(?i)^(?:quotas?|usage|limites?|limits?|débit|modèles?|models?|sessions?|claude|opus|sonnet|haiku|fable|agents?|crédits?|credits?)$`)
+	// dashes: the hyphens that are not -, so "rate‑limited" reads as one word.
+	dashes = strings.NewReplacer("‐", "-", "‑", "-", "‒", "-", "–", "-", "−", "-")
 )
 
-// stripRefs blanks the link targets, file names, code spans and identifiers of a
-// text.
+// stripRefs blanks the link targets, file names, code spans, identifiers and
+// look-alikes (domain, French reflexive verb, ceiling of a thing) of a text.
 func stripRefs(text string) string {
-	for _, re := range []*regexp.Regexp{linkTarget, fileName, camelCase} {
+	text = dashes.Replace(text)
+	for _, re := range []*regexp.Regexp{linkTarget, fileName, camelCase, domain} {
 		text = re.ReplaceAllString(text, " ")
 	}
-	return text
+	text = reflexive.ReplaceAllString(text, "$1 ")
+	text = ceilingNoun.ReplaceAllStringFunc(text, func(m string) string {
+		sub := ceilingNoun.FindStringSubmatch(m)
+		if ceilingKeep.MatchString(sub[2]) {
+			return m
+		}
+		return sub[1] + " "
+	})
+	return ceiling.ReplaceAllString(text, "$1 ")
+}
+
+// MaxText bounds what Claims judges: the FIRST MaxText bytes and the LAST
+// MaxText bytes of a text (the whole of it when it is shorter than twice that).
+// A claim is made at the start of a long reply as much as at its end, and the
+// cost of the judgement must not grow with a 64 MiB turn (the hook has 60 s).
+const MaxText = 256 << 10
+
+// headTail returns s when it is at most 2*MaxText bytes, else its first and its
+// last MaxText bytes, each cut at a rune start and separated by a blank line so
+// that no sentence runs from one into the other.
+func headTail(s string) string {
+	if len(s) <= 2*MaxText {
+		return s
+	}
+	return head(s, MaxText) + "\n\n" + tail(s, MaxText)
+}
+
+// Judged is how many bytes of a text of n bytes Claims judges.
+func Judged(n int) int {
+	return min(n, 2*MaxText)
+}
+
+// head returns the first n bytes of s, without a rune cut in two at the end.
+func head(s string, n int) string {
+	s = s[:min(n, len(s))]
+	for len(s) > 0 {
+		if r, size := utf8.DecodeLastRuneInString(s); r != utf8.RuneError || size != 1 {
+			break
+		}
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
+// tail returns the last n bytes of s, cut at a rune start.
+func tail(s string, n int) string {
+	s = s[len(s)-min(n, len(s)):]
+	for len(s) > 0 && !utf8.RuneStart(s[0]) {
+		s = s[1:]
+	}
+	return s
 }
 
 // Claim is a sentence that states a Claude usage limit.
@@ -92,9 +165,31 @@ type Claim struct {
 
 // Claims returns the sentences of text, outside code and quotations, that
 // state a Claude usage limit as a fact.
+//
+// The text is read twice: with its soft-wrapped lines joined, so that a claim
+// split by a newline is found, and line by line, so that the join cannot hand a
+// claim the subject of the next line that exempts it.
 func Claims(text string) []Claim {
+	prose := textprose.Prose(unquoteAsserted(stripRefs(headTail(text))))
+	out := claimsOf(textprose.SentencesStrict(prose))
+	seen := map[string]bool{}
+	for _, c := range out {
+		seen[c.Sentence] = true
+	}
+	for _, c := range claimsOf(textprose.SentencesLines(prose)) {
+		if !seen[c.Sentence] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func claimsOf(sentences []string) []Claim {
 	var out []Claim
-	for _, s := range textprose.SentencesStrict(textprose.Prose(unquoteAsserted(stripRefs(text)))) {
+	for _, s := range sentences {
+		// There is no reading exemption: a percentage in a turn WITHOUT a probe
+		// is a reading from an earlier turn, and a probe anywhere in the turn
+		// already clears it before this runs.
 		// Purely lexical, per SENTENCE: conditions, questions, negations and
 		// clause structure are NOT parsed (it never converges).
 		// A model word and a cap word in one sentence: a claim, whatever else
@@ -128,13 +223,18 @@ var (
 	// assertedQuote: a quotation that is the PREDICATE of the sentence, as in
 	// `Opus is "at its weekly limit"`. Scare quotes assert; a quotation after a
 	// colon or a verb of saying (the usual way to quote a message) does not.
-	assertedQuote = regexp.MustCompile(`(?i)\b(is|are|was|were|est|sont|reste|remains|now)\s+["“«]\s*((?:at|à|over|out\s+of|hit|reached|capped|exhausted|atteint|épuisé)\b[^"”»\n]{0,80}?)\s*["”»]`)
+	assertedQuote = regexp.MustCompile(`(?i)\b(is|are|was|were|est|sont|reste|remains|now)\s+["“«]\s*((?:at|à|over|out\s+of|hit|reached|capped|exhausted|atteint|épuisé|plafonn[ée]\p{L}*|limit(?:ed|é)\p{L}*|throttled|maxed|blocked|bloqué\p{L}*|dépassé\p{L}*|past|near|close\s+to)(?:$|[^\p{L}])[^"”»\n]{0,80}?)\s*["”»]`)
+	// objectQuote: a quotation that is the OBJECT of a verb that reaches a cap,
+	// as in `Sonnet hit its "weekly limit"`.
+	objectQuote = regexp.MustCompile(`(?i)\b((?:hit|hits|reached|reaches|exceeded|exhausted|burned|atteint|dépassé|épuisé)\s+(?:(?:its|his|her|their|the|your|my|le|la|son|sa|leur)\s+)?)["“«]\s*([^"”»\n]{0,60}?)\s*["”»]`)
 )
 
 // unquoteAsserted removes the quotation marks around a quotation that is a
-// sentence's predicate, so that what it says is judged as prose.
+// sentence's predicate or the object of a verb that reaches a cap, so that what
+// it says is judged as prose.
 func unquoteAsserted(text string) string {
-	return assertedQuote.ReplaceAllString(text, "$1 $2")
+	text = assertedQuote.ReplaceAllString(text, "$1 $2")
+	return objectQuote.ReplaceAllString(text, "$1$2")
 }
 
 func match(res []*regexp.Regexp, s string) string {
