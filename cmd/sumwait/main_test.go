@@ -129,7 +129,7 @@ func rig(t *testing.T, cfg config, steps ...step) (*time.Duration, func() []call
 		// A loop that outlives every bound a test sets is the defect, and it
 		// must fail at once, as an assertion, rather than run to the suite's
 		// timeout (the drive is on the test goroutine, so Fatalf unwinds it).
-		if total > 30*time.Hour || sleeps > 1000 || d < 0 {
+		if total > 30*time.Hour || sleeps > 150 || d < 0 {
 			t.Fatalf("sumwait slept past every bound: %d sleeps, %s, last %s", sleeps, total, d)
 		}
 	}
@@ -648,7 +648,17 @@ func FuzzParseArg(f *testing.F) {
 // realClock undoes rig's fake clock: these tests measure elapsed time.
 func realClock(t *testing.T) {
 	t.Helper()
-	now, sleep = time.Now, time.Sleep
+	// Real time, but a loop that outlives its bound (a negative or endless
+	// delay after the hard end) fails at once instead of spinning to the
+	// suite's timeout.
+	sleeps := 0
+	now = time.Now
+	sleep = func(d time.Duration) {
+		if sleeps++; d < 0 || sleeps > 100 {
+			t.Fatalf("sumwait slept past every bound: %d sleeps, last %s", sleeps, d)
+		}
+		time.Sleep(d)
+	}
 	jitter = func(d time.Duration) time.Duration { return d }
 }
 
