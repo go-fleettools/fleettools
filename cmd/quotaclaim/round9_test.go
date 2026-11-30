@@ -188,17 +188,24 @@ func TestHookPrunesOldSessions(t *testing.T) {
 // A Stop hook that exits 2 BLOCKS the reply: a missing --hook or a bad flag in
 // settings.json once blocked every session of the machine (2026-11-29 19:20).
 func TestInvocationErrorsNeverExitTwo(t *testing.T) {
-	for name, args := range map[string][]string{
-		"no flags":     nil,
-		"unknown flag": {"--bogus"},
-		"bad value":    {"--max-blocks=x"},
-		"unknown verb": {"nope"},
-		"no file":      {"--transcript", filepath.Join(t.TempDir(), "none")},
+	// A flag-less call allows (0) with a usage note; a real error is 1.
+	for name, c := range map[string]struct {
+		args []string
+		want int
+	}{
+		"no flags":     {nil, 0},
+		"unknown flag": {[]string{"--bogus"}, 1},
+		"bad value":    {[]string{"--max-blocks=x"}, 1},
+		"unknown verb": {[]string{"nope"}, 0},
+		"no file":      {[]string{"--transcript", filepath.Join(t.TempDir(), "none")}, 1},
 	} {
 		var out, errb strings.Builder
-		code := cli.StopHookStatus(cli.Drive(RootCmd(), args, &out, &errb))
-		if code != 1 {
-			t.Errorf("%s: exit %d, want 1 (stderr %q)", name, code, errb.String())
+		code := cli.StopHookStatus(cli.Drive(RootCmd(), c.args, &out, &errb))
+		if code != c.want {
+			t.Errorf("%s: exit %d, want %d (stderr %q)", name, code, c.want, errb.String())
+		}
+		if errb.Len() == 0 {
+			t.Errorf("%s: silent: the transcript was unread and nothing says so", name)
 		}
 	}
 }

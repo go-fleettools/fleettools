@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -40,6 +41,35 @@ func TestFlaglessGarbageStdinAllows(t *testing.T) {
 		if err != nil || strings.Contains(out, `"block"`) {
 			t.Fatalf("%s: out=%q err=%v", name, out, err)
 		}
+	}
+}
+
+// A transcript the hook cannot read allows the stop, status 0, and SAYS so on
+// stderr: never a silent clean verdict. A readable one with a real claim blocks.
+func TestUnreadableTranscriptAllowsWithNote(t *testing.T) {
+	redirectState(t)
+	dir := t.TempDir()
+	truncated := filepath.Join(dir, "trunc.jsonl")
+	if err := os.WriteFile(truncated, []byte(`{"type":"user","message":{"role":"us`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]string{
+		"missing":   filepath.Join(dir, "none.jsonl"),
+		"directory": dir,
+		"truncated": truncated,
+	}
+	for name, p := range cases {
+		out, errs, err := run(t, payload(p, "uf-"+name), "--hook")
+		if err != nil || strings.Contains(out, `"block"`) {
+			t.Errorf("%s: must allow: out=%q err=%v", name, out, err)
+		}
+		if !strings.Contains(errs, "allowing:") {
+			t.Errorf("%s: no stderr note: %q", name, errs)
+		}
+	}
+	p := write(t, t.TempDir(), user(t, "u1", "go"), assistant(t, "a1", claim))
+	if out, _, _ := run(t, payload(p, "uf-real"), "--hook"); !strings.Contains(out, `"block"`) {
+		t.Fatalf("a real unprobed claim must still block: %q", out)
 	}
 }
 
