@@ -8,44 +8,57 @@
 // bypassed (GONOSUMDB, GOFLAGS=-insecure), and a shell loop is refused by
 // guard-bash, so the fleet needed a program that waits.
 //
-// ⛔ IT ASKS THE WAY THE go COMMAND DOES, so that its answer is about the same
-// cache `go install` hits. Source: cmd/go/internal/modfetch/sumdb.go (Go 1.27.4)
-// dbDial/initBase, and golang.org/x/mod/sumdb/client.go (lookup URL =
-// "/lookup/" + EscapePath(path) + "@" + EscapeVersion(version)):
-//   - GOSUMDB "off" refuses; "name [url]" or "key [url]"; an explicit URL
-//     bypasses every proxy;
-//   - otherwise each GOPROXY entry is probed at <proxy>/sumdb/<name>/supported;
-//     a 200 means the proxied access ONLY, a 404/410 moves to the next entry
-//     (any error moves on after a "|", never after a ","), and "direct", "off"
-//     or the end of the list means https://<name> directly.
+// ⛔ THE go COMMAND IS THE ORACLE, NOT A RE-IMPLEMENTATION OF IT. Two rounds
+// re-implemented GOPROXY/GOSUMDB resolution here and both diverged from cmd/go
+// (an http:// entry skipped, a "|" list that go fails but sumwait answered, a
+// redirect to http followed...). Each round now runs the real toolchain, with
+// the user's environment, on a throwaway module:
 //
-// ⛔ THREE ANSWERS, NEVER TWO. 200 with a well-formed record is INDEXED; 404 and
-// 410 are NOT YET; anything else (another status, a network error, a body that
-// is not a record) is UNREAD. An unread answer is not an absence, so a run
-// whose last answer for a module was unread exits 2, never 1.
+//	go mod download -json <path>@<version>
 //
-// ⛔ THE RECORD'S SIGNATURE IS NOT VERIFIED here: the go command does that when
-// it installs. This command answers "does the database hold a record", and the
-// record's shape is checked (id, the module's two go.sum lines, a signed tree).
+// Why that call answers what `go get`/`go install` answer (Go 1.27.4 source):
+//   - modfetch/fetch.go:480 hashZip and :856 checkGoMod call checkModSum for
+//     the zip and for the go.mod; checkModSum (:863-894) returns early ONLY when
+//     go.sum already lists the pair (:876, :884), else calls useSumDB then
+//     checkSumDB (:958) -> lookupSumDB (sumdb.go:70) -> db.Lookup, which dials
+//     the database through dbDial/initBase (sumdb.go:88, :176: GOSUMDB, the
+//     /sumdb/<name>/supported probe, TryProxies with proxy.go:138 semantics,
+//     web.DefaultSecurity redirects and http rules, GOPROXY bare hosts...).
+//   - So the two shortcuts are closed: the throwaway module has no go.sum (it
+//     is removed before every call), and every call has a FRESH GOMODCACHE, so
+//     neither a cached zip nor a cached sumdb lookup (dbClient.ReadCache,
+//     sumdb.go:288, reads GOMODCACHE/cache/download/sumdb) can answer for it.
+//   - The module's JSON carries Sum and GoModSum only once both were hashed AND
+//     checked, with no Error: that is the verdict VERIFIED.
+//
+// ⛔ THREE ANSWERS, NEVER TWO. VERIFIED (exit 0 and no Error) ; ABSENT (the
+// checksum database or the proxy answered 404/410 for THAT module@version:
+// go's message names the module and the status) ; anything else is UNREAD,
+// with go's message quoted (bounded and sanitised). An unread answer is not an
+// absence, so a run whose last answer for a module was unread exits 2, never 1.
+// Classification reads go's own message (the JSON Error field is a string, and
+// go prints no status code), so it accepts only the shapes cmd/go emits for a
+// 404/410 about THIS module@version; a message it does not recognise is unread.
 //
 // ⛔ THE LOOP IS BOUNDED BY A COUNT AND A DEADLINE, BOTH COMPUTED BEFORE THE
 // FIRST ROUND (#327): what the database answers is not a bound this command
-// controls. See cmd/waitload.
+// controls. The run ends by --deadline + killMargin + waitDelay at the latest:
+// every go call runs under one context that kills its process group.
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"io/fs"
 	"math/rand/v2"
-	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -60,24 +73,31 @@ const (
 	minInterval = 15 * time.Second
 	maxTimeout  = 24 * time.Hour
 	maxBackoff  = 10 * time.Minute
-	callTimeout = 30 * time.Second
-	maxBody     = 64 << 10
 	excerptLen  = 200
 	finalMargin = 5 * time.Second
+	// waitDelay bounds how long a killed go call's pipes are waited for.
+	waitDelay = 2 * time.Second
+	maxOutput = 256 << 10
 )
 
 // The seams, replaced by tests and by nothing in main.
 var (
-	now    = time.Now
-	sleep  = time.Sleep
-	goEnv  = readGoEnv
-	client = &http.Client{Timeout: callTimeout}
+	now      = time.Now
+	sleep    = time.Sleep
+	goEnv    = readGoEnv
+	goCmd    = "go"
+	cacheDir = os.UserCacheDir
+	// goTimeout bounds ONE go call (a download included).
+	goTimeout = 2 * time.Minute
+	// killMargin is how far past --deadline a go call started in the last round
+	// may run before its process group is killed: a slow 404 (the database
+	// fetching from the origin) must not be cut at the deadline and turned into
+	// UNREAD. The whole run therefore ends by --deadline + killMargin + waitDelay.
+	killMargin = 10 * time.Second
 	// jitter lengthens a delay by up to a quarter, so that agents started
 	// together do not hit the shared database in step. It never shortens it:
 	// the round count is bounded by deadline/interval.
 	jitter = func(d time.Duration) time.Duration { return d + rand.N(d/4+1) }
-	// allowHTTP is true only in tests, which serve plain http on loopback.
-	allowHTTP = false
 )
 
 // backoff is the delay after round n (1-based): interval doubled each round,
@@ -93,7 +113,7 @@ func backoff(interval time.Duration, n int) time.Duration {
 	return jitter(d)
 }
 
-// excerpt is a bounded, printable-ASCII, single-line view of a response body.
+// excerpt is a bounded, printable-ASCII, single-line view of a message.
 func excerpt(b []byte) string {
 	if len(b) > excerptLen {
 		b = b[:excerptLen]
@@ -121,38 +141,43 @@ func main() {
 func RootCmd() *cobra.Command {
 	c := cli.New("sumwait [--deadline D] [--interval D] module@version...",
 		"Block until the Go checksum database has recorded each module@version",
-		`Blocks until the checksum database holds a record for every module@version
-named, asking the way the go command does: GOPROXY, GOSUMDB, GONOSUMDB and
-GOPRIVATE are read from `+"`go env`"+`; by default the proxy's
-/sumdb/sum.golang.org/ is used after its /supported probe answers 200, and the
-database is reached directly otherwise. The database is never bypassed.
+		`Blocks until the go command can verify every module@version named against the
+checksum database. Each round RUNS the go command (`+"`go mod download -json`"+` on a
+throwaway module with no go.sum and an empty module cache), with your
+environment, so GOPROXY, GOSUMDB, GOFLAGS and the rest are interpreted by the
+toolchain itself and the answer is the one `+"`go install`"+` would get. The
+database is never bypassed.
 
 For about 30 minutes after a tag, `+"`go install mod/cmd/x@vN`"+` fails with
 "verifying module: ... 404 Not Found". Run this first:
 
   sumwait github.com/go-slides/slides@v0.31.0 && GOBIN=~/.local/bin go install github.com/go-slides/slides/cmd/slides@v0.31.0
 
-Each answer is one of three. INDEXED: 200 with a well-formed record (the
-signature is the go command's to verify). NOT YET: 404 or 410. UNREAD: any other
-status, a network error or a body that is not a record; it is retried, reported
-distinctly, and never counted as "not indexed".
+Each answer is one of three. VERIFIED: go downloaded and checked the module.
+ABSENT: go reported 404 or 410 from the checksum database or the proxy for
+that module@version. UNREAD: anything else (go's message is quoted, bounded
+and sanitised); it is retried, reported distinctly, and never counted as
+"not indexed". The proxy is asked as well, so a version the proxy does not
+know yet waits like a sumdb lag does; check the module path if it never ends.
 
---deadline (default 90m, at most 24h) is a hard bound in elapsed time and in
-rounds, enforced by a context that also cuts a request in flight. --interval
-(default 1m, at least 15s) is the first delay between rounds; it doubles each
-round up to 10m, plus up to a quarter of jitter. --server URL asks that https
-base instead of the one GOPROXY/GOSUMDB name (http is refused everywhere).
-Every response body is read up to 64 KiB.
+--deadline (default 90m, at most 24h) bounds the run: no new round starts
+after it, and a go call still running is killed (with its process group) at
+the deadline plus a 10s margin, so a run ends within --deadline + 12s.
+--interval (default 1m, at least 15s) is the first delay between rounds; it
+doubles each round up to 10m, plus up to a quarter of jitter. --server URL
+sets GOSUMDB to "sum.golang.org URL" for the go calls (an https base).
 
 Refused with status 2, because there is nothing to wait for and that is not a
-pass: GOSUMDB=off, and a module that GONOSUMDB or GOPRIVATE matches.
+pass: GOSUMDB=off, a module that GONOSUMDB, GOPRIVATE or GOINSECURE matches,
+-insecure in GOFLAGS, and a set GONOSUMCHECK. A go message that names a
+configuration error (an invalid proxy URL or GOSUMDB) also ends the run.
 
-exit 0 every module is indexed; one line per module with the elapsed time
-exit 1 the deadline passed with some module still 404 or 410; they are named,
-       with the last body excerpt and "blocked until at least <time>"
+exit 0 every module is verified; one line per module with the elapsed time
+exit 1 the deadline passed with some module still absent; they are named,
+       with go's message and "blocked until at least <time>"
 exit 2 a usage error, a refusal, or a module whose LAST answer was unread
        (named: unread is not absent)`)
-	timeout := c.Flags().Duration("deadline", 90*time.Minute, "give up after this long (at most 24h)")
+	timeout := c.Flags().Duration("deadline", 90*time.Minute, "stop after this long (at most 24h)")
 	interval := c.Flags().Duration("interval", time.Minute, "first delay between rounds, doubled each round (at least 15s)")
 	server := c.Flags().String("server", "", "https base of the checksum database, instead of GOPROXY/GOSUMDB")
 	c.RunE = func(c *cobra.Command, args []string) error {
@@ -163,7 +188,7 @@ exit 2 a usage error, a refusal, or a module whose LAST answer was unread
 			return cli.Unanswerable("--deadline %s must be in (0, %s]", *timeout, maxTimeout)
 		}
 		if *server != "" {
-			if u, err := url.Parse(*server); err != nil || u.Scheme != "https" || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+			if u, err := url.Parse(*server); err != nil || u.Scheme != "https" || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(*server, " \t\r\n") {
 				return cli.Unanswerable("--server %q must be an https URL with a host", *server)
 			}
 		}
@@ -209,17 +234,21 @@ func parseArg(a string) (module.Version, error) {
 	return m, nil
 }
 
-// config is what `go env` says about the checksum database.
+// config is what `go env` (and the environment) says about the checks that
+// would make a wait meaningless. It is read only to REFUSE; the go calls
+// interpret the same variables themselves.
 type config struct {
-	proxy, sumdb, nosumdb string
+	sumdb, nosumdb, insecure, flags, nosumcheck string
 }
 
 func readGoEnv() (config, error) {
-	out, err := exec.Command("go", "env", "-json", "GOPROXY", "GOSUMDB", "GONOSUMDB", "GOPRIVATE").Output()
+	out, err := exec.Command(goCmd, "env", "-json", "GOSUMDB", "GONOSUMDB", "GOPRIVATE", "GOINSECURE", "GOFLAGS").Output()
 	if err != nil {
 		return config{}, fmt.Errorf("go env: %v", err)
 	}
-	return parseGoEnv(out)
+	c, err := parseGoEnv(out)
+	c.nosumcheck = os.Getenv("GONOSUMCHECK")
+	return c, err
 }
 
 // parseGoEnv reads the JSON `go env -json` prints.
@@ -228,7 +257,7 @@ func parseGoEnv(out []byte) (config, error) {
 	if err := json.Unmarshal(out, &m); err != nil {
 		return config{}, fmt.Errorf("go env: %v", err)
 	}
-	c := config{proxy: m["GOPROXY"], sumdb: m["GOSUMDB"], nosumdb: m["GONOSUMDB"]}
+	c := config{sumdb: m["GOSUMDB"], nosumdb: m["GONOSUMDB"], insecure: m["GOINSECURE"], flags: m["GOFLAGS"]}
 	// cmd/go: GONOSUMDB defaults to GOPRIVATE; both are checked here, which is
 	// the safe side (a refusal, never a wrong pass).
 	if p := m["GOPRIVATE"]; p != "" && p != c.nosumdb {
@@ -240,96 +269,33 @@ func parseGoEnv(out []byte) (config, error) {
 	return c, nil
 }
 
-// target is where lookups go: either a fixed base, or a proxy list to probe.
-type target struct {
-	name     string
-	direct   string // https://<name>
-	explicit string // GOSUMDB's own URL, bypassing proxies
-	proxies  []proxyEntry
-	base     string          // resolved once a probe answered
-	ctx      context.Context // bounds every request
-	fatal    error           // a configuration refusal: no later round can differ
-}
-
-// errConfig marks a refusal that comes from the configuration alone (an entry
-// that is not https, not an http(s) URL): retrying cannot change it.
-var errConfig = errors.New("configuration refused")
-
-type proxyEntry struct {
-	url      string
-	fallback bool // a "|" follows: any error moves on
-}
-
-// newTarget never returns a nil target, so that a caller which drops the
-// error check fails an assertion (an unusable target answers "unread") rather
-// than a nil dereference.
-func newTarget(cfg config) (*target, error) {
-	t, err := parseTarget(cfg)
-	if t == nil {
-		t = &target{ctx: context.Background()}
+// refusal says why there is nothing to wait for, or "".
+func refusal(cfg config, mods []module.Version) string {
+	if f := strings.Fields(cfg.sumdb); len(f) == 0 {
+		return "GOSUMDB is empty: there is no checksum database to wait for"
+	} else if f[0] == "off" {
+		return "GOSUMDB=off: there is no checksum database to wait for"
 	}
-	return t, err
-}
-
-func parseTarget(cfg config) (*target, error) {
-	f := strings.Fields(cfg.sumdb)
-	// name is "" for an empty GOSUMDB, so that no guard below indexes f[0].
-	name := strings.Join(f[:min(1, len(f))], "")
-	if name == "" {
-		return nil, errors.New("GOSUMDB is empty")
-	}
-	if name == "off" {
-		return nil, errors.New("GOSUMDB=off: there is no checksum database to wait for")
-	}
-	if len(f) > 2 {
-		return nil, errors.New("invalid GOSUMDB: too many fields")
-	}
-	if name == "sum.golang.google.cn" {
-		name, f = "sum.golang.org", []string{"sum.golang.org", "https://sum.golang.google.cn"}
-	}
-	if i := strings.Index(name, "+"); i >= 0 { // a full verifier key: name+hash+key
-		name = name[:i]
-	}
-	d, err := url.Parse("https://" + name)
-	if err != nil {
-		d = new(url.URL) // no host: refused just below
-	}
-	if d.Host == "" || strings.HasSuffix(name, "/") {
-		return nil, fmt.Errorf("invalid sumdb name %q (must be host[/path])", name)
-	}
-	t := &target{name: name, direct: d.String(), ctx: context.Background()}
-	if len(f) == 2 {
-		if _, err := url.Parse(f[1]); err != nil {
-			return nil, fmt.Errorf("invalid GOSUMDB URL: %v", err)
+	for _, f := range strings.Fields(cfg.flags) {
+		if f == "-insecure" || f == "--insecure" || strings.HasPrefix(f, "-insecure=") || strings.HasPrefix(f, "--insecure=") {
+			return "GOFLAGS has -insecure: the checksum database would be bypassed"
 		}
-		t.explicit = strings.TrimRight(f[1], "/")
-		return t, nil
 	}
-	t.proxies = splitProxies(cfg.proxy)
-	return t, nil
+	if cfg.nosumcheck != "" {
+		return "GONOSUMCHECK is set: the checksum database may be bypassed"
+	}
+	for _, m := range mods {
+		if module.MatchPrefixPatterns(cfg.nosumdb, m.Path) {
+			return fmt.Sprintf("%s matches GONOSUMDB/GOPRIVATE (%s): the go command will not consult the checksum database for it, so there is nothing to wait for", m.Path, cfg.nosumdb)
+		}
+		if module.MatchPrefixPatterns(cfg.insecure, m.Path) {
+			return fmt.Sprintf("%s matches GOINSECURE (%s): the go command fetches it without verification, so there is nothing to wait for", m.Path, cfg.insecure)
+		}
+	}
+	return ""
 }
 
-func splitProxies(s string) []proxyEntry {
-	var out []proxyEntry
-	for s != "" {
-		i := strings.IndexAny(s, ",|")
-		e := proxyEntry{}
-		var p string
-		if i < 0 {
-			p, s = s, ""
-		} else {
-			p, e.fallback, s = s[:i], s[i] == '|', s[i+1:]
-		}
-		if p = strings.TrimSpace(p); p == "" {
-			continue
-		}
-		e.url = strings.TrimRight(p, "/")
-		out = append(out, e)
-	}
-	return out
-}
-
-// answer is one reading of the database about one module.
+// answer is one reading of the go command about one module.
 type answer int
 
 const (
@@ -338,146 +304,181 @@ const (
 	indexed
 )
 
-func get(parent context.Context, rawurl string) (int, []byte, error) {
-	ctx, cancel := context.WithTimeout(parent, callTimeout)
+// downloadJSON is the part of `go mod download -json` that sumwait reads.
+type downloadJSON struct {
+	Path, Version, Error, Sum, GoModSum string
+}
+
+// permanent lists go messages about the configuration alone: no later round
+// can differ, so the run ends instead of retrying for the whole deadline.
+var permanent = []string{
+	"invalid proxy URL scheme",
+	"GOPROXY list is not the empty string",
+	"disabled by GOPROXY=off",
+	"invalid GOSUMDB",
+	"missing GOSUMDB",
+	"checksum database disabled by GOSUMDB=off",
+}
+
+// classify reads one go call. fatal is a message that no retry can change.
+func classify(m module.Version, stdout, stderr []byte, runErr error) (ans answer, detail, fatal string) {
+	if errors.Is(runErr, exec.ErrNotFound) || errors.Is(runErr, fs.ErrNotExist) {
+		return unread, runErr.Error(), runErr.Error()
+	}
+	var j downloadJSON
+	if err := json.NewDecoder(bytes.NewReader(stdout)).Decode(&j); err != nil {
+		d := "go printed no result"
+		if runErr != nil {
+			d += " (" + runErr.Error() + ")"
+		}
+		if s := excerpt(stderr); s != "" {
+			d += ": " + s
+		}
+		return unread, d, ""
+	}
+	if j.Path != m.Path || j.Version != m.Version {
+		return unread, fmt.Sprintf("go answered for %s@%s, not for this module", j.Path, j.Version), ""
+	}
+	if j.Error == "" {
+		if runErr == nil && j.Sum != "" && j.GoModSum != "" {
+			return indexed, "", ""
+		}
+		return unread, "go reported neither an error nor the module's checksums", ""
+	}
+	for _, p := range permanent {
+		if strings.Contains(j.Error, p) {
+			return unread, excerpt([]byte(j.Error)), excerpt([]byte(j.Error))
+		}
+	}
+	if isAbsent(m, j.Error) {
+		return notYet, excerpt([]byte(j.Error)), ""
+	}
+	return unread, excerpt([]byte(j.Error)), ""
+}
+
+// isAbsent reports whether go's message is a 404 or 410 about THIS module,
+// in one of the shapes cmd/go emits (module.VersionError prefixes the message
+// with "<path>@<version>: "):
+//
+//	<m>: verifying module|go.mod: reading <db>/lookup/<esc path>@<esc ver>: 404 Not Found
+//	<m>: reading <proxy>/<esc path>/@v/<esc ver>.<ext>: 404 Not Found | 410 Gone
+//	<m>: invalid version: unknown revision <ver>
+//
+// (web.HTTPError.Error, modfetch/fetch.go:978 and :968, modfetch/proxy.go).
+func isAbsent(m module.Version, msg string) bool {
+	first, _, _ := strings.Cut(msg, "\n")
+	rest, ok := strings.CutPrefix(first, m.Path+"@"+m.Version+": ")
+	if !ok {
+		return false
+	}
+	// parseArg accepted the pair, so it escapes (FuzzParseArg holds that); a
+	// pair that did not would give "" and match no url.
+	ep, _ := module.EscapePath(m.Path)
+	ev, _ := module.EscapeVersion(m.Version)
+	// The go.mod check nests the module's own error: "verifying go.mod:
+	// <m>/go.mod: reading ..." (fetch.go:853, observed with go 1.27.4).
+	for _, noun := range []string{
+		"verifying module: reading ",
+		"verifying go.mod: reading ",
+		"verifying go.mod: " + m.Path + "@" + m.Version + "/go.mod: reading ",
+	} {
+		if r, ok := strings.CutPrefix(rest, noun); ok {
+			return notFoundRead(r, "/lookup/"+ep+"@"+ev)
+		}
+	}
+	if r, ok := strings.CutPrefix(rest, "reading "); ok {
+		return notFoundRead(r, "/"+ep+"/@v/"+ev+".")
+	}
+	return rest == "invalid version: unknown revision "+m.Version
+}
+
+// notFoundRead checks "<url>: 404 Not Found" (or 410 Gone) whose url holds needle.
+func notFoundRead(r, needle string) bool {
+	for _, st := range []string{": 404 Not Found", ": 410 Gone"} {
+		if u, ok := strings.CutSuffix(r, st); ok {
+			return strings.Contains(u, needle) && !strings.ContainsAny(u, " \t")
+		}
+	}
+	return false
+}
+
+// capped keeps the first max bytes written to it and accepts the rest.
+type capped struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *capped) Write(p []byte) (int, error) {
+	if room := c.max - c.buf.Len(); room > 0 {
+		c.buf.Write(p[:min(room, len(p))])
+	}
+	return len(p), nil
+}
+
+// runner owns the throwaway module and runs the go calls.
+type runner struct {
+	dir     string // holds go.mod; removed at the end of the run
+	env     []string
+	timeout time.Duration
+}
+
+func newRunner(cfg config, server string) (*runner, error) {
+	base, err := cacheDir()
+	if err != nil {
+		return nil, fmt.Errorf("no durable directory for the throwaway module: %v", err)
+	}
+	base = filepath.Join(base, "sumwait")
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		return nil, err
+	}
+	dir, err := os.MkdirTemp(base, "run-")
+	if err != nil {
+		return nil, err
+	}
+	env := append(os.Environ(),
+		"GOWORK=off",        // a go.work above would hold go.sum lines
+		"GOTOOLCHAIN=local", // the installed go is the oracle; no toolchain switch
+		"GOFLAGS="+strings.TrimSpace(cfg.flags+" -modcacherw"), // so the cache can be removed
+	)
+	if server != "" {
+		env = append(env, "GOSUMDB=sum.golang.org "+server)
+	}
+	return &runner{dir: dir, env: env}, nil
+}
+
+func (r *runner) close() { os.RemoveAll(r.dir) }
+
+// check runs one go call for m. ctx bounds it (and kills its process group).
+func (r *runner) check(ctx context.Context, m module.Version) (answer, string, string) {
+	// A go.sum that lists the pair would end the check before the database
+	// (fetch.go:884), and a cached zip would not be hashed again: neither
+	// survives from one call to the next.
+	os.Remove(filepath.Join(r.dir, "go.sum"))
+	if err := os.WriteFile(filepath.Join(r.dir, "go.mod"), []byte("module sumwait.invalid\n"), 0o600); err != nil {
+		return unread, err.Error(), ""
+	}
+	cache, err := os.MkdirTemp(r.dir, "modcache-")
+	if err != nil {
+		return unread, err.Error(), ""
+	}
+	defer os.RemoveAll(cache)
+	cctx, cancel := context.WithTimeout(ctx, goTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawurl, nil)
-	if err != nil || (req.URL.Scheme != "https" && !allowHTTP) {
-		return 0, nil, fmt.Errorf("%w: refusing %q: only https is asked", errConfig, rawurl)
-	}
-	resp, err := client.Do(req)
-	if resp == nil { // always so on error; keeps the guard below panic-free
-		resp = &http.Response{Body: http.NoBody}
-	}
-	defer resp.Body.Close()
-	if err != nil {
-		return 0, nil, err
-	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
-	if err != nil {
-		return resp.StatusCode, nil, err
-	}
-	if len(b) > maxBody {
-		return resp.StatusCode, nil, errors.New("body over 64 KiB")
-	}
-	return resp.StatusCode, b, nil
-}
-
-// resolve fixes the base URL as initBase does. An error is UNREAD.
-func (t *target) resolve() error {
-	if t.base != "" {
-		return nil
-	}
-	if t.explicit != "" {
-		t.base = t.explicit
-		return nil
-	}
-	for _, p := range t.proxies {
-		if p.url == "direct" || p.url == "off" {
-			break
-		}
-		if p.url == "noproxy" || !strings.HasPrefix(p.url, "http://") && !strings.HasPrefix(p.url, "https://") {
-			if p.fallback {
-				continue
-			}
-			return fmt.Errorf("%w: proxy %q is not an http(s) URL", errConfig, p.url)
-		}
-		code, _, err := get(t.ctx, p.url+"/sumdb/"+t.name+"/supported")
-		switch {
-		case errors.Is(err, errConfig) && !p.fallback:
-			// Only https is asked here (the go command would also use http):
-			// a "," entry cannot be skipped without answering from another
-			// server than the go command, so this is refused, not retried.
-			return err
-		case err == nil && code == http.StatusOK:
-			t.base = p.url + "/sumdb/" + t.name
-			return nil
-		case err == nil && (code == http.StatusNotFound || code == http.StatusGone):
-			continue
-		case p.fallback:
-			continue
-		case err != nil:
-			return fmt.Errorf("%s/sumdb/%s/supported: %v", p.url, t.name, err)
-		default:
-			return fmt.Errorf("%s/sumdb/%s/supported: HTTP %d", p.url, t.name, code)
+	c := exec.CommandContext(cctx, goCmd, "mod", "download", "-json", m.Path+"@"+m.Version)
+	c.Dir = r.dir
+	c.Env = append(append([]string(nil), r.env...), "GOMODCACHE="+cache)
+	out, errb := &capped{max: maxOutput}, &capped{max: maxOutput}
+	c.Stdout, c.Stderr = out, errb
+	c.WaitDelay = waitDelay
+	ownProcessGroup(c)
+	runErr := c.Run()
+	if runErr != nil && cctx.Err() != nil {
+		runErr = fmt.Errorf("go call cut after %s: %v", goTimeout, runErr)
+		if ctx.Err() != nil {
+			runErr = fmt.Errorf("go call killed at the run's hard end: %v", runErr)
 		}
 	}
-	t.base = t.direct
-	return nil
-}
-
-// escapes is the lookup's path element, as x/mod sumdb/client.go builds it.
-func escapes(m module.Version) (string, error) {
-	ep, err := module.EscapePath(m.Path)
-	if err != nil {
-		return "", err
-	}
-	ev, err := module.EscapeVersion(m.Version)
-	if err != nil {
-		return "", err
-	}
-	return ep + "@" + ev, nil
-}
-
-// lookup asks about one module. The detail explains an unread.
-func (t *target) lookup(m module.Version) (answer, string) {
-	if err := t.resolve(); err != nil {
-		if errors.Is(err, errConfig) {
-			t.fatal = err
-		}
-		return unread, err.Error()
-	}
-	esc, err := escapes(m)
-	if err != nil {
-		return unread, err.Error()
-	}
-	u := t.base + "/lookup/" + esc
-	code, body, err := get(t.ctx, u)
-	switch {
-	case errors.Is(err, errConfig):
-		t.fatal = err
-		return unread, err.Error()
-	case err != nil:
-		return unread, err.Error()
-	case code == http.StatusNotFound || code == http.StatusGone:
-		return notYet, excerpt(body)
-	case code != http.StatusOK:
-		return unread, fmt.Sprintf("HTTP %d from %s", code, u)
-	}
-	if err := checkRecord(m, body); err != nil {
-		return unread, fmt.Sprintf("malformed record from %s: %v", u, err)
-	}
-	return indexed, ""
-}
-
-// checkRecord checks the shape of a /lookup body (x/mod sumdb/server.go):
-// "<id>\n<go.sum line>\n<go.mod line>\n\n<signed tree note>".
-func checkRecord(m module.Version, body []byte) error {
-	head, tree, ok := strings.Cut(string(body), "\n\n")
-	if !ok || strings.TrimSpace(tree) == "" {
-		return errors.New("no signed tree after the records")
-	}
-	lines := strings.Split(head, "\n")
-	if _, err := strconv.ParseUint(lines[0], 10, 63); err != nil {
-		return errors.New("first line is not a record id")
-	}
-	var zip, gomod bool
-	for _, l := range lines[1:] {
-		f := strings.Fields(l)
-		if len(f) != 3 || f[0] != m.Path || !strings.HasPrefix(f[2], "h1:") {
-			continue
-		}
-		switch f[1] {
-		case m.Version:
-			zip = true
-		case m.Version + "/go.mod":
-			gomod = true
-		}
-	}
-	if !zip || !gomod {
-		return errors.New("the module's go.sum lines are missing")
-	}
-	return nil
+	return classify(m, out.buf.Bytes(), errb.buf.Bytes(), runErr)
 }
 
 type state struct {
@@ -495,19 +496,18 @@ func wait(c *cobra.Command, mods []module.Version, timeout, interval time.Durati
 	if server != "" {
 		cfg.sumdb = "sum.golang.org " + server
 	}
-	for _, m := range mods {
-		if module.MatchPrefixPatterns(cfg.nosumdb, m.Path) {
-			return cli.Unanswerable("%s matches GONOSUMDB/GOPRIVATE (%s): the go command will not consult the checksum database for it, so there is nothing to wait for", m.Path, cfg.nosumdb)
-		}
+	if why := refusal(cfg, mods); why != "" {
+		return cli.Unanswerable("%s", why)
 	}
-	t, err := newTarget(cfg)
+	r, err := newRunner(cfg, server)
 	if err != nil {
 		return cli.Unanswerable("%v", err)
 	}
+	defer r.close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	// The hard end is on the REAL clock: it kills what the seams cannot.
+	ctx, cancel := context.WithTimeout(context.Background(), timeout+killMargin)
 	defer cancel()
-	t.ctx = ctx
 	begin := now()
 	deadline := begin.Add(timeout)
 	// Delays are never under the interval, so the rounds that fit the deadline
@@ -522,28 +522,21 @@ func wait(c *cobra.Command, mods []module.Version, timeout, interval time.Durati
 	last := false
 	for n := 1; ; n++ {
 		pending := 0
-		if last {
-			// The last round starts shortly before the deadline, and a slow 404
-			// (the database fetching from the origin) must not be cut by it and
-			// turned into UNREAD: it gets a full call timeout of its own.
-			var stop context.CancelFunc
-			t.ctx, stop = context.WithTimeout(context.Background(), callTimeout)
-			defer stop()
-		}
 		for _, s := range st {
 			if s.ans == indexed {
 				continue
 			}
-			s.ans, s.detail = t.lookup(s.m)
+			var fatal string
+			s.ans, s.detail, fatal = r.check(ctx, s.m)
+			if fatal != "" {
+				return cli.Unanswerable("%s@%s: %s: nothing to wait for", s.m.Path, s.m.Version, fatal)
+			}
 			if s.ans == indexed {
 				s.done = now().Sub(begin)
-				fmt.Fprintf(out, "sumwait: %s@%s indexed after %s\n", s.m.Path, s.m.Version, s.done.Round(time.Second))
+				fmt.Fprintf(out, "sumwait: %s@%s verified after %s\n", s.m.Path, s.m.Version, s.done.Round(time.Second))
 				continue
 			}
 			pending++
-		}
-		if t.fatal != nil {
-			return cli.Unanswerable("%v: nothing to wait for", t.fatal)
 		}
 		if pending == 0 {
 			return nil
@@ -551,7 +544,7 @@ func wait(c *cobra.Command, mods []module.Version, timeout, interval time.Durati
 		delay := backoff(interval, n)
 		remaining := deadline.Sub(now())
 		if n >= limit || last || remaining <= 2*finalMargin {
-			return finish(c, t, st, now(), now().Sub(begin), n)
+			return finish(c, st, now(), now().Sub(begin), n)
 		}
 		if delay > remaining-finalMargin {
 			// One last round shortly before the deadline, then stop.
@@ -561,42 +554,7 @@ func wait(c *cobra.Command, mods []module.Version, timeout, interval time.Durati
 	}
 }
 
-// proxyNote says whether the first usable GOPROXY entry lists the module, from
-// one bounded GET of <proxy>/<escaped path>/@v/list (the GOPROXY protocol's
-// list endpoint). It is informational: a misspelled path waits as long as lag
-// does, and this is what tells them apart. "" when there is no proxy to ask.
-func (t *target) proxyNote(m module.Version) string {
-	if t.explicit != "" {
-		return ""
-	}
-	for _, p := range t.proxies {
-		if p.url == "direct" || p.url == "off" {
-			return ""
-		}
-		if p.url == "noproxy" || !strings.HasPrefix(p.url, "http://") && !strings.HasPrefix(p.url, "https://") {
-			continue
-		}
-		ep, err := module.EscapePath(m.Path)
-		if err != nil {
-			return ""
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
-		defer cancel()
-		code, _, err := get(ctx, p.url+"/"+ep+"/@v/list")
-		switch {
-		case err != nil:
-			return fmt.Sprintf("proxy %s could not be asked whether it lists this module: %v", p.url, err)
-		case code == http.StatusNotFound || code == http.StatusGone:
-			return fmt.Sprintf("proxy %s does not list this module: check the path", p.url)
-		case code == http.StatusOK:
-			return fmt.Sprintf("proxy %s lists this module: the path is known, so this is lag", p.url)
-		}
-		return fmt.Sprintf("proxy %s answered HTTP %d about this module", p.url, code)
-	}
-	return ""
-}
-
-func finish(c *cobra.Command, t *target, st []*state, at time.Time, elapsed time.Duration, rounds int) error {
+func finish(c *cobra.Command, st []*state, at time.Time, elapsed time.Duration, rounds int) error {
 	out := cli.Out(c)
 	var absent, unreadMods []string
 	for _, s := range st {
@@ -604,10 +562,7 @@ func finish(c *cobra.Command, t *target, st []*state, at time.Time, elapsed time
 		switch s.ans {
 		case notYet:
 			absent = append(absent, id)
-			fmt.Fprintf(out, "sumwait: %s still 404 (not yet indexed), last body: %q\n", id, s.detail)
-			if n := t.proxyNote(s.m); n != "" {
-				fmt.Fprintf(out, "sumwait: %s: %s\n", id, n)
-			}
+			fmt.Fprintf(out, "sumwait: %s still absent (not yet verifiable), go said: %q\n", id, s.detail)
 		case unread:
 			unreadMods = append(unreadMods, id)
 			fmt.Fprintf(out, "sumwait: %s UNREAD, last answer: %s\n", id, s.detail)
@@ -619,5 +574,5 @@ func finish(c *cobra.Command, t *target, st []*state, at time.Time, elapsed time
 		return cli.Unanswerable("unread is not absent: %s could not be read", strings.Join(unreadMods, ", "))
 	}
 	fmt.Fprintf(out, "sumwait: blocked until at least %s\n", at.UTC().Format(time.RFC3339))
-	return cli.Found("the deadline passed with %s still not indexed", strings.Join(absent, ", "))
+	return cli.Found("the deadline passed with %s still not verifiable", strings.Join(absent, ", "))
 }
