@@ -22,7 +22,7 @@ func TestReview513cPanicOutsideHookIsUnanswerable(t *testing.T) {
 // OPERANDS of brief is the child's, not this command's, and the child's 2
 // must be passed through unchanged.
 func TestReview513cHookArgsStopsAtFirstOperand(t *testing.T) {
-	if HookArgs([]string{"-n", "5", "quotaclaim", "--hook"}) {
+	if hookArgs(nil, []string{"-n", "5", "quotaclaim", "--hook"}) {
 		t.Fatal("HookArgs read an operand's --hook as this command's flag")
 	}
 	c := New("brief", "x", "")
@@ -36,7 +36,7 @@ func TestReview513cHookArgsStopsAtFirstOperand(t *testing.T) {
 
 // ctxgate --precompact is a hook flag too; a flag error there must not be 2.
 func TestReview513cPrecompactIsAHookFlag(t *testing.T) {
-	if !HookArgs([]string{"--precompact", "--bogus"}) {
+	if !hookArgs(nil, []string{"--precompact", "--bogus"}) {
 		t.Fatal("--precompact not recognised as a hook invocation")
 	}
 }

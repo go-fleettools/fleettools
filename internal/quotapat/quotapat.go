@@ -64,7 +64,7 @@ var (
 	weakNoun = word(`usage|weekly|hebdo\p{L}*|5-hour|five-hour|quota\p{L}*|credits?|crédits?|limit\p{L}*|limite\p{L}*|plafon\p{L}*|plafond|429|unavailable|indisponible\p{L}*`)
 	// numericCap: "a weekly limit of 10 PRs" is someone's budget, not Claude's.
 	numericCap = regexp.MustCompile(`(?i)\b(?:limit|quota|cap|limite|plafond)\p{L}*\s+(?:of|de)\s+\d`)
-	// hyphenWord is word() for a token a hyphen glues to another ("arrière-plan"
+	// claudeCtx is word() for a token a hyphen glues to another ("arrière-plan"
 	// is not "plan"): the hyphen is a letter.
 	claudeCtx = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}-])(?:agents?|sub-?agents?|sonnet|opus|haiku|fable|claude|anthropic|session|session-wide|weekly|hebdo\p{L}*|5-hour|5 ?h|7-day|7 jours|plan|compte|account|team|modèle|model)(?:$|[^\p{L}\p{N}-])`)
 	// other: the sentence is about something else that has a quota or a limit.
@@ -166,19 +166,21 @@ type Claim struct {
 // Claims returns the sentences of text, outside code and quotations, that
 // state a Claude usage limit as a fact.
 //
-// The text is read twice: with its soft-wrapped lines joined, so that a claim
-// split by a newline is found, and line by line, so that the join cannot hand a
-// claim the subject of the next line that exempts it.
+// The text is read four ways (textprose.Readings): with its soft-wrapped lines
+// joined, so that a claim split by a newline is found, and line by line, so that
+// the join cannot hand a claim the subject of the next line that exempts it;
+// each with and without the bold merge, for the same reason. A claim in any
+// reading is a claim.
 func Claims(text string) []Claim {
 	prose := textprose.Prose(unquoteAsserted(stripRefs(headTail(text))))
-	out := claimsOf(textprose.SentencesStrict(prose))
+	var out []Claim
 	seen := map[string]bool{}
-	for _, c := range out {
-		seen[c.Sentence] = true
-	}
-	for _, c := range claimsOf(textprose.SentencesLines(prose)) {
-		if !seen[c.Sentence] {
-			out = append(out, c)
+	for _, reading := range textprose.Readings(prose) {
+		for _, c := range claimsOf(reading) {
+			if !seen[c.Sentence] {
+				seen[c.Sentence] = true
+				out = append(out, c)
+			}
 		}
 	}
 	return out

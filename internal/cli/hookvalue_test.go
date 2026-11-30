@@ -72,7 +72,7 @@ func TestDrivePanicUnderHookIsOne(t *testing.T) {
 }
 
 func TestHookArgsPrecompactBare(t *testing.T) {
-	if !HookArgs([]string{"--precompact"}) || HookArgs([]string{"--precompact=false"}) {
+	if !hookArgs(nil, []string{"--precompact"}) || hookArgs(nil, []string{"--precompact=false"}) {
 		t.Fatal("--precompact must be a hook flag, --precompact=false must not")
 	}
 }
