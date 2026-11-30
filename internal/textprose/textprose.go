@@ -93,21 +93,32 @@ func split(rs []rune) []string {
 		}
 		cur = cur[:0]
 	}
+	// bold: inside an unclosed ** or __ span of the current sentence. A dot there
+	// does not end it: "**… à 15h.** À ce rythme …" is one claim, and emphasis
+	// must not hide it by cutting the model word from the cap word.
+	bold := false
 	for i, r := range rs {
 		switch r {
 		case '\n':
+			bold = false
 			emit()
 		case '!', '?':
 			cur = append(cur, r)
 			if i+1 == len(rs) || unicode.IsSpace(rs[i+1]) {
+				bold = false
 				emit()
 			}
 		case '.':
 			cur = append(cur, r)
-			if dotEnds(rs, i) {
+			if !bold && dotEnds(rs, i) {
 				emit()
 			}
 		default:
+			// a run of two or more marker characters ("**", "***") is ONE toggle
+			if (r == '*' || r == '_') && len(cur) > 0 && cur[len(cur)-1] == r &&
+				(len(cur) < 2 || cur[len(cur)-2] != r) {
+				bold = !bold
+			}
 			cur = append(cur, r)
 		}
 	}

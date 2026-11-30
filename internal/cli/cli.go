@@ -43,6 +43,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 // An Exit carries the status a command should end with, and the reason.
@@ -209,17 +210,11 @@ func Run(c *cobra.Command) {
 // blocks every reply of the machine in a loop (2026-11-29 19:20). A status of 2
 // is reported as 1; the message on stderr is unchanged.
 //
-// A panic is not a returned status: the Go runtime would exit 2 itself. It is
-// recovered, printed to stderr, and reported as 1, so the stop is ALLOWED. What
+// A panic is not a returned status: the Go runtime would exit 2 itself. Drive
+// recovers it, prints it to stderr, and reports 1, so the stop is ALLOWED. What
 // no recover can catch (a runtime fatal error such as an out-of-memory or a
 // concurrent map write, a SIGQUIT, a panic in another goroutine) still exits 2.
 func RunStopHook(c *cobra.Command) {
-	defer func() {
-		if r := recover(); r != nil {
-			fmt.Fprintf(os.Stderr, "%s: panic: %v\n", c.Name(), r)
-			OsExit(1)
-		}
-	}()
 	if code := StopHookStatus(Drive(c, os.Args[1:], os.Stdout, os.Stderr)); code != 0 {
 		OsExit(code)
 	}
@@ -237,16 +232,43 @@ func StopHookStatus(code int) int {
 // HookArgs reports whether the raw arguments ask for a hook mode: a flag named
 // pretool or ending in "hook" (hook, agent-hook), bare or with a value. Only an
 // explicit, parseable false is "not a hook".
-func HookArgs(args []string) bool {
-	for _, a := range args {
+func HookArgs(args []string) bool { return hookArgs(nil, args) }
+
+// takesValue reports whether the flag spelled a (as typed, without a value) is
+// declared on c with a separate value argument, so that the argument after it
+// is not mistaken for the first operand.
+func takesValue(c *cobra.Command, a string) bool {
+	if c == nil || strings.Contains(a, "=") {
+		return false
+	}
+	var f *pflag.Flag
+	name := strings.TrimLeft(a, "-")
+	if strings.HasPrefix(a, "--") {
+		f = c.Flags().Lookup(name)
+	} else if len(name) == 1 {
+		f = c.Flags().ShorthandLookup(name)
+	} else {
+		f = c.Flags().Lookup(name)
+	}
+	return f != nil && f.Value.Type() != "bool" && f.NoOptDefVal == ""
+}
+
+func hookArgs(c *cobra.Command, args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if a == "--" {
 			return false
 		}
 		if !strings.HasPrefix(a, "-") {
-			continue
+			// Flags stop at the first operand (SetInterspersed(false)): what
+			// follows belongs to a child command.
+			return false
 		}
 		name, value, _ := strings.Cut(strings.TrimLeft(a, "-"), "=")
-		if name != "pretool" && !strings.HasSuffix(name, "hook") {
+		if name != "pretool" && name != "precompact" && !strings.HasSuffix(name, "hook") {
+			if takesValue(c, a) {
+				i++
+			}
 			continue
 		}
 		if on, err := strconv.ParseBool(value); err != nil || on {
@@ -335,9 +357,9 @@ func complain(c *cobra.Command, err error) {
 // ever reached.
 //
 // A panic is recovered here, once for every caller: it is written to errOut and
-// the status is 1, never the 2 the runtime exits with. The hook wrappers turn
-// any non-zero status into an allow (`{}`, exit 0), because a Stop or
-// PreToolUse hook reads 2 as BLOCK and a crash must never be a refusal.
+// the status is 2 (unanswerable: outside a hook 1 means "found", so a crash must
+// not read as a finding). Under a hook flag the 2 becomes 1 below, because a
+// Stop or PreToolUse hook reads 2 as BLOCK and a crash must never be a refusal.
 //
 // Under a hook flag (--hook, --agent-hook, --pretool, any spelling pflag
 // accepts, an unparseable value included) a usage or flag error is status 1,
@@ -348,9 +370,10 @@ func Drive(c *cobra.Command, args []string, out, errOut io.Writer) (code int) {
 	defer func() {
 		if r := recover(); r != nil {
 			fmt.Fprintf(errOut, "⛔ %s: panic: %v\n", c.Name(), r)
-			code = 1
+			// Unanswerable, not "found": outside a hook 1 means a finding.
+			code = 2
 		}
-		if code == 2 && HookArgs(args) {
+		if code == 2 && hookArgs(c, args) {
 			code = 1
 		}
 	}()
