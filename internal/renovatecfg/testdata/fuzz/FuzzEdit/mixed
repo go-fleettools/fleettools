@@ -1,0 +1,2 @@
+go test fuzz v1
+string("{\n  \"$schema\": \"x\",\n  \"extends\": [\"config:base\", \"github>acme/.github\"],\n  \"labels\": [\"deps\"]\n}\n")

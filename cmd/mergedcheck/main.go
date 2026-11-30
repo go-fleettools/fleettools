@@ -94,12 +94,16 @@ Wire it beside replystamp in the Stop hooks: ~/.local/bin/mergedcheck --hook
 
 Like the other hooks it allows whatever it cannot read, refuses a given reply
 once, stands down on stop_hook_active, and is always exit 0 under --hook.
-Outside --hook: exit 0 allowed, 1 refused, 2 the question could not be put.`
+Outside --hook: exit 0 allowed, 1 refused or the question could not be put
+(never 2: a Stop hook reads 2 as BLOCK; a panic is recovered and exits 1; under
+--hook it is recovered, logged on stderr and ALLOWED: "{}", exit 0). A
+runtime fatal error (out of memory, a concurrent map write) and SIGQUIT cannot
+be recovered and still exit 2.`
 
 func main() {
 	serve(os.Args[1:], os.Stdout, os.Stderr, func() {
 		fleet.WarnIfStale(os.Stderr) // not in hook mode: it is a network call
-		cli.Run(RootCmd())
+		cli.RunStopHook(RootCmd())
 	})
 }
 

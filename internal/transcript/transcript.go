@@ -45,6 +45,9 @@ type Entry struct {
 	IsCompactSummary bool   `json:"isCompactSummary"`
 	TurnOrigin       string `json:"turnOrigin"`
 	PromptSource     string `json:"promptSource"`
+	// Attachment is the payload of an "attachment" entry: a task notification
+	// that arrived DURING a turn is recorded there (type queued_command).
+	Attachment json.RawMessage `json:"attachment"`
 }
 
 // Message is an entry's message.

@@ -3,12 +3,15 @@ package main
 import (
 	"fmt"
 	"regexp"
+
+	"github.com/go-fleettools/fleettools/internal/quotapat"
 )
 
 // quotaRE finds a waiver reason that cites a limit, a quota, a 429, a reset or
 // an unavailable model (English and French). Such a reason describes a PAST
-// state: the agent that hit it may be answering again.
-var quotaRE = regexp.MustCompile(`(?i)\b(limit\w*|quota\w*|429|resets?|unavailable|indisponible\w*)\b`)
+// state: the agent that hit it may be answering again. The words are shared
+// with quotaclaim, which refuses the same claim made in prose.
+var quotaRE = quotapat.Loose
 
 // probeRE is the evidence a quota waiver must carry: the time of a probe and
 // what it returned, "probe: 14:05 still 429 after SendMessage".

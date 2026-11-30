@@ -25,7 +25,7 @@ type Finding struct {
 
 var exposure = map[string]int{
 	"unit-env": 4, "unit-flag": 4,
-	"flag": 3, "url-userinfo": 3,
+	"flag": 3, "url-userinfo": 3, "persisted-field": 4,
 	"env": 2, "config-field": 2, "env-const": 2, "env-implicit": 2,
 	"sample": 1, "doc": 1,
 }
@@ -37,6 +37,7 @@ func newFinding(kind, source string, class Class, name, file string, line int) F
 // GoScan is what one Go source file says.
 type GoScan struct {
 	Findings     []Finding
+	Waivers      []Waiver // in-source `secretscan:waive` fields, one name each
 	Imports      []string
 	HasMain      bool // declares func main
 	Serves       bool // listens, serves, or waits for a signal: a daemon marker
@@ -121,19 +122,39 @@ func ScanGo(rel string, src []byte) (GoScan, error) {
 	for _, m := range awsExplicit {
 		explicitAWS = explicitAWS || bytes.Contains(src, []byte(m))
 	}
+	// companions holds every spelling of `<NAME>_FROM` the file contains: a
+	// string literal, or a const's name joined to the literal "_FROM".
+	companions := map[string]bool{}
+	constVals := map[string]string{}
+	var joined []string // consts joined to "_FROM", resolved once all consts are known
 	ast.Inspect(f, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.ValueSpec:
-			for _, v := range x.Values {
+			for i, v := range x.Values {
 				envConst(v)
+				if lit, ok := v.(*ast.BasicLit); ok && lit.Kind == token.STRING && i < len(x.Names) {
+					constVals[x.Names[i].Name], _ = strconv.Unquote(lit.Value)
+				}
 			}
 		case *ast.AssignStmt:
 			for _, v := range x.Rhs {
 				envConst(v)
 			}
+		case *ast.BinaryExpr:
+			// `envPassword + "_FROM"`
+			if id, ok := x.X.(*ast.Ident); ok && x.Op == token.ADD {
+				if lit, ok := x.Y.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					if suffix, _ := strconv.Unquote(lit.Value); suffix == "_FROM" {
+						joined = append(joined, id.Name)
+					}
+				}
+			}
 		case *ast.BasicLit:
 			// a number or a rune literal does not unquote to a URL.
 			s, _ := strconv.Unquote(x.Value)
+			if strings.HasSuffix(s, "_FROM") {
+				companions[s] = true
+			}
 			if scheme, pw, ok := URLSecret(s); ok {
 				line := fset.Position(x.Pos()).Line
 				if placeholder(pw) {
@@ -167,6 +188,41 @@ func ScanGo(rel string, src []byte) (GoScan, error) {
 		}
 		return true
 	})
+	// a name the file also reads by reference (`<NAME>_FROM`, through a
+	// secretsource resolver) is received by reference: the plain name is the
+	// fallback, not a plaintext input the gate should refuse.
+	for _, id := range joined {
+		if v, ok := constVals[id]; ok {
+			companions[v+"_FROM"] = true
+		}
+	}
+	kept := gs.Findings[:0]
+	for _, fd := range gs.Findings {
+		if (fd.Source == "env-const" || fd.Source == "env") && companions[fd.Name+"_FROM"] {
+			continue
+		}
+		kept = append(kept, fd)
+	}
+	// a stored secret field is reported once, as persisted, and a field with a
+	// reasoned waiver is not reported at all.
+	persisted, waivers := persistedFields(fset, f, rel)
+	gs.Waivers = waivers
+	waived := map[int]bool{}
+	for _, w := range waivers {
+		waived[w.Line] = true
+	}
+	onLine := map[int]bool{}
+	for _, p := range persisted {
+		onLine[p.Line] = true
+	}
+	final := make([]Finding, 0, len(kept)+len(persisted))
+	for _, fd := range kept {
+		if fd.Source == "config-field" && (onLine[fd.Line] || waived[fd.Line]) {
+			continue
+		}
+		final = append(final, fd)
+	}
+	gs.Findings = append(final, persisted...)
 	return gs, nil
 }
 

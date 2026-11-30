@@ -93,6 +93,19 @@ func inWidgets(p *types.Package) bool {
 		strings.HasPrefix(p.Path(), toolkitPath+"/") || strings.HasPrefix(p.Path(), painterPath+"/"))
 }
 
+// importsWidgets: the package directly imports the toolkit or the painter (or
+// one of their subpackages).
+func importsWidgets(p *packages.Package) bool {
+	for path := range p.Imports {
+		for _, root := range []string{toolkitPath, painterPath} {
+			if path == root || strings.HasPrefix(path, root+"/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // loadPackages is a variable so a test can make the driver itself fail.
 var loadPackages = packages.Load
 
@@ -220,6 +233,12 @@ func auditRepo(dir string) Audit {
 			}
 		}
 		if p.TypesInfo == nil {
+			continue
+		}
+		// ⛔ Scope is the PACKAGE, not the module: a package that imports neither
+		// the toolkit nor the painter (an image-size computation in a module that
+		// requires go-widgets/vt) is not a go-widgets UI package.
+		if !importsWidgets(p) {
 			continue
 		}
 		an := &analyzer{fset: p.Fset, info: p.TypesInfo, tainted: map[types.Object]bool{}, seen: map[ast.Node]bool{}}

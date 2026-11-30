@@ -5,7 +5,7 @@
 //	wfaudit -api DIR...   # also ask GitHub what a job with no permissions gets
 //	wfaudit -fail DIR...  # exit 1 if anything at MEDIUM or above is found
 //
-// Four rules, after GitHub Security Lab's "Keeping your GitHub Actions and
+// Five rules, after GitHub Security Lab's "Keeping your GitHub Actions and
 // workflows secure" series and the audits of the same names in zizmor:
 //
 //   - dangerous-trigger: pull_request_target or workflow_run, which run with
@@ -19,6 +19,18 @@
 //     workspace as an artifact publishes that token (HIGH).
 //   - secrets-under-privileged-trigger: a secret read in a workflow with a
 //     privileged trigger (MEDIUM).
+//   - go-run-version: a run: step executing `go run <pkg>@<version>`. It
+//     checks the deprecation of the module's LATEST release against
+//     sum.golang.org, so a fresh tag sumdb has not indexed (404) turns CI
+//     red with every test green (MEDIUM). Fix: a `tool` directive in a side
+//     module and `go tool X`. See go.dev/ref/mod#go-run-version and
+//     go.dev/doc/modules/managing-dependencies#tools.
+//   - go-install-version: the same for `go install <pkg>@<version>` (MEDIUM).
+//     The fix is the same side module, installed with `go -C DIR install`.
+//
+// `wfaudit --fix DIR` rewrites ONE repository: it creates a tools/<name> side
+// module per distinct pinned version (the workflow's own pins, each kept),
+// commits nothing unless --commit is given, and rewrites each step. See fix.go.
 //
 // Template injection -- an untrusted ${{ github.event... }} expanded inside
 // run: -- is NOT checked here: actionlint already reports it, and two tools
@@ -71,11 +83,20 @@ func RootCmd() *cobra.Command { return command(defaultTokenPermission) }
 // tests must not reach GitHub, and that injection is the only reason run keeps
 // a signature of its own.
 func command(tokenPerm func(dir string) (string, error)) *cobra.Command {
-	var api, failOn bool
+	var api, failOn, fix, commit bool
 	c := cli.New("wfaudit [flags] DIR...", "What a workflow job can reach", longHelp)
 	c.RunE = func(cmd *cobra.Command, args []string) error {
+		if fix {
+			return cli.FromStatus(runFix(cli.Out(cmd), cli.Err(cmd), commit, args))
+		}
+		if commit {
+			return cli.FromStatus(usageError(cli.Err(cmd), "--commit needs --fix"))
+		}
 		return cli.FromStatus(audit(cli.Out(cmd), cli.Err(cmd), tokenPerm, api, failOn, args))
 	}
+	c.Flags().BoolVar(&fix, "fix", false,
+		"rewrite ONE repository: move every go run/go install pkg@version of a run: step into a tools/<name> side module (tool directive) and read it with -modfile")
+	c.Flags().BoolVar(&commit, "commit", false, "with --fix: commit the side modules and the rewritten workflows on the current branch")
 	f := c.Flags()
 	f.BoolVar(&api, "api", false,
 		"ask GitHub each repository's default token permission (one call per repository)")

@@ -1,0 +1,4 @@
+# Runtime state of the hook (denials.jsonl, sessions/<id>.json) belongs under
+# os.UserConfigDir(); a mutant of the state path once committed it here.
+*.jsonl
+sessions/

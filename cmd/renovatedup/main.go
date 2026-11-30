@@ -15,7 +15,8 @@
 // Cost: ONE GraphQL query per organisation page of 100 repositories, with each
 // repository's candidate config files as `object(expression: "HEAD:<path>")`
 // aliases and the .github repository's config.js beside them. GraphQL has its
-// own budget, separate from the REST one other sessions exhaust.
+// own budget, separate from the REST one other sessions exhaust. The query goes
+// out with the fleet's token FILE (internal/ghclient), never through `gh`.
 //
 // Exit status: 0 no duplicate and everything read, 1 at least one duplicate,
 // 2 something could not be read -- an organisation's query failed, a config is
@@ -30,9 +31,13 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/go-fleettools/fleettools/internal/cli"
 	"github.com/go-fleettools/fleettools/internal/fleet"
+	"github.com/go-fleettools/fleettools/internal/ghclient"
+	"github.com/go-fleettools/fleettools/internal/ghtoken"
+	"github.com/go-fleettools/fleettools/internal/renovatecfg"
 	"github.com/spf13/cobra"
 )
 
@@ -51,13 +56,16 @@ Per hit: STUB (the file holds only that extends, and maybe $schema: the whole
 file is removable) or MIXED (other keys or presets too: remove only the entry).
 Archived repositories and forks are skipped.
 
-Renovate's config files are read in its order (renovate.json, renovate.json5,
-.github/renovate.json, .github/renovate.json5, .gitlab/renovate.json,
-.renovaterc, .renovaterc.json, .renovaterc.json5); the first one present is the
-one judged. The "renovate" key of package.json is NOT read. Files are parsed as
+Renovate's config files are read in its order on GitHub (renovate.json,
+renovate.jsonc, renovate.json5, .github/renovate.json{,c,5}, .renovaterc,
+.renovaterc.json{,c,5}; the .gitlab/ files are not read on GitHub); the first
+one present is the one judged. The "renovate" key of package.json is NOT read. Files are parsed as
 strict JSON: JSON5 features make a file UNREAD, with the reason.
 
 Cost: one GraphQL query per 100 repositories of each organisation; no REST.
+When GitHub answers HTTP 502 or 504 (its GraphQL time limit), the same page is
+asked again with half as many repositories, down to one, and each halving is
+printed; the smaller size is kept for the rest of that organisation.
 
 Exit status: 0 no duplicate and everything read, 1 a duplicate found, 2 something
 could not be read (a failed query, an unparsable config, no organisation) --
@@ -106,101 +114,69 @@ func orgList(flagValue string, all func() ([]string, error)) ([]string, error) {
 	return out, nil
 }
 
-// fetchFunc runs the organisation query for one page and returns the raw JSON.
-type fetchFunc func(org, cursor string) ([]byte, error)
+// The scan lives in internal/renovatecfg, shared with renovatededup; these are
+// its names as this command has always spelled them.
+type (
+	fetchFunc = renovatecfg.FetchFunc
+	Inherited = renovatecfg.Inherited
+	Kind      = renovatecfg.Kind
+)
 
-const fileFragment = `fragment B on Blob { text isTruncated }`
+const (
+	None  = renovatecfg.None
+	Stub  = renovatecfg.Stub
+	Mixed = renovatecfg.Mixed
+)
 
-func buildQuery() string {
-	var b strings.Builder
-	b.WriteString(`query($org: String!, $cursor: String) { organization(login: $org) {
- cfg: repository(name: ".github") { object(expression: "HEAD:config.js") { ...B } }
- repositories(first: 100, after: $cursor) {
-  pageInfo { hasNextPage endCursor }
-  nodes { name isArchived isFork`)
-	for i, p := range candidates {
-		fmt.Fprintf(&b, "\n   f%d: object(expression: \"HEAD:%s\") { ...B }", i, p)
+var (
+	candidates     = renovatecfg.Candidates
+	Classify       = renovatecfg.Classify
+	ParseOrgConfig = renovatecfg.ParseOrgConfig
+	gatewayGaveUp  = renovatecfg.GatewayGaveUp
+	fetchShrinking = renovatecfg.FetchShrinking
+	decodePage     = renovatecfg.DecodePage
+)
+
+func buildQuery() string { return renovatecfg.BuildQuery(false) }
+
+// graphQL is the transport seam; a test replaces it. The default sends the
+// query with the token file, through one client for the whole run so that its
+// budget guard sees every call.
+var graphQL = func(query string, vars map[string]any) ([]byte, error) {
+	c, err := defaultClient()
+	if err != nil {
+		return nil, err
 	}
-	b.WriteString("\n  } } } }\n" + fileFragment)
-	return b.String()
+	return c.GraphQL(query, vars)
 }
 
-// ghAnswer is the gh seam; a test replaces it.
-var ghAnswer = fleet.GHAnswer
+// readToken is the seam a test replaces: the real one reads the token file.
+var readToken = ghtoken.Read
 
-func fetchGraphQL(org, cursor string) ([]byte, error) {
-	args := []string{"api", "graphql", "-f", "query=" + buildQuery(), "-f", "org=" + org}
+// defaultClient builds the one client of the run, once; a test replaces it.
+var defaultClient = sync.OnceValues(newClient)
+
+func newClient() (*ghclient.Client, error) {
+	tok, err := readToken("")
+	if err != nil {
+		return nil, err
+	}
+	return ghclient.New(tok, fleet.DefaultReserve), nil
+}
+
+func fetchGraphQL(org, cursor string, first int) ([]byte, error) {
+	// first is an Int!: it must travel as a JSON number, not a string.
+	vars := map[string]any{"org": org, "first": first}
 	if cursor != "" {
-		args = append(args, "-f", "cursor="+cursor)
+		vars["cursor"] = cursor
 	}
-	out, err := ghAnswer(args...)
-	if err != nil && json.Valid(out) {
-		// gh exits non-zero when the answer carries `errors`, but prints the
-		// answer all the same: decodePage judges which errors are tolerable.
-		return out, nil
-	}
-	return out, err
-}
-
-type blob struct {
-	Text        *string `json:"text"`
-	IsTruncated bool    `json:"isTruncated"`
-}
-
-type page struct {
-	Data struct {
-		Organization *struct {
-			Cfg *struct {
-				Object *blob `json:"object"`
-			} `json:"cfg"`
-			Repositories struct {
-				PageInfo struct {
-					HasNextPage bool   `json:"hasNextPage"`
-					EndCursor   string `json:"endCursor"`
-				} `json:"pageInfo"`
-				Nodes []map[string]json.RawMessage `json:"nodes"`
-			} `json:"repositories"`
-		} `json:"organization"`
-	} `json:"data"`
-	Errors []struct {
-		Type    string `json:"type"`
-		Message string `json:"message"`
-		Path    []any  `json:"path"`
-	} `json:"errors"`
-
-	// noGithub: the answer carried the one tolerated error, NOT_FOUND on
-	// organization.cfg -- the organisation has no .github repository.
-	noGithub bool
-}
-
-// isNoGithub: exactly NOT_FOUND at ["organization","cfg"].
-func isNoGithub(typ string, path []any) bool {
-	return typ == "NOT_FOUND" && len(path) == 2 && path[0] == "organization" && path[1] == "cfg"
-}
-
-func decodePage(b []byte) (*page, error) {
-	var p page
-	if err := json.Unmarshal(b, &p); err != nil {
-		return nil, fmt.Errorf("decoding the GraphQL answer: %w", err)
-	}
-	for _, e := range p.Errors {
-		if !isNoGithub(e.Type, e.Path) {
-			return nil, fmt.Errorf("GraphQL: %s", e.Message)
-		}
-		p.noGithub = true
-	}
-	if p.Data.Organization == nil {
-		return nil, errors.New("GraphQL answered no organisation")
-	}
-	if p.noGithub && p.Data.Organization.Cfg != nil {
-		return nil, errors.New("GraphQL: NOT_FOUND on .github yet a .github answer")
-	}
-	return &p, nil
+	return graphQL(buildQuery(), vars)
 }
 
 type tally struct {
 	orgsRead, orgsUnread, orgsInherit int
 	repos, stub, mixed, unread        int
+	noWorkflow                        int // STUB or MIXED with no workflow file: harmless, not counted above
 }
 
 func run(orgs []string, stdout, stderr io.Writer, fetch fetchFunc) int {
@@ -218,8 +194,8 @@ func run(orgs []string, stdout, stderr io.Writer, fetch fetchFunc) int {
 		}
 		t.orgsRead++
 	}
-	fmt.Fprintf(stdout, "\n%d org(s) read, %d unread, %d with inheritConfig, %d repo(s) read, %d STUB, %d MIXED, %d UNREAD\n",
-		t.orgsRead, t.orgsUnread, t.orgsInherit, t.repos, t.stub, t.mixed, t.unread)
+	fmt.Fprintf(stdout, "\n%d org(s) read, %d unread, %d with inheritConfig, %d repo(s) read, %d STUB, %d MIXED, %d UNREAD, %d more STUB or MIXED with no workflow (harmless)\n",
+		t.orgsRead, t.orgsUnread, t.orgsInherit, t.repos, t.stub, t.mixed, t.unread, t.noWorkflow)
 	switch {
 	case t.orgsUnread > 0 || t.unread > 0:
 		return 2
@@ -239,9 +215,10 @@ func scanOrg(org string, stdout io.Writer, t *tally, fetch fetchFunc) error {
 		cursor string
 		inh    Inherited
 		on     bool
+		size   = renovatecfg.PageSize
 	)
 	for first := true; ; first = false {
-		raw, err := fetch(org, cursor)
+		raw, err := fetchShrinking(fetch, org, cursor, &size, stdout)
 		if err != nil {
 			return err
 		}
@@ -251,7 +228,7 @@ func scanOrg(org string, stdout io.Writer, t *tally, fetch fetchFunc) error {
 		}
 		o := p.Data.Organization
 		if first {
-			if p.noGithub {
+			if p.NoGithub {
 				fmt.Fprintf(stdout, "%s  no .github repository (nothing inherited, nothing to duplicate)\n", org)
 				return nil
 			}
@@ -290,47 +267,53 @@ func scanOrg(org string, stdout io.Writer, t *tally, fetch fetchFunc) error {
 	t.repos += local.repos
 	t.stub += local.stub
 	t.mixed += local.mixed
+	t.noWorkflow += local.noWorkflow
 	t.unread += local.unread
 	return nil
 }
 
+// tag is the label of a finding. A repository with no workflow file keeps it
+// but says so: the duplicate costs nothing there (no customManager has a file
+// to match) and renovatededup skips it, so it is not actionable.
+func tag(kind string, r renovatecfg.Repo) string {
+	if r.NoWorkflow {
+		return kind + " (no workflow)"
+	}
+	return kind
+}
+
 func scanRepo(org string, n map[string]json.RawMessage, in Inherited, t *tally, lines *[]string) {
-	var name string
-	var archived, fork bool
-	_ = json.Unmarshal(n["name"], &name)
-	_ = json.Unmarshal(n["isArchived"], &archived)
-	_ = json.Unmarshal(n["isFork"], &fork)
-	if archived || fork {
+	r := renovatecfg.ParseRepo(n, in)
+	if r.Archived || r.Fork {
 		return
 	}
-	full := org + "/" + name
-	for i, path := range candidates {
-		var b *blob
-		if json.Unmarshal(n[fmt.Sprintf("f%d", i)], &b) != nil || b == nil {
-			continue // absent (null) -- or a key the answer lacks, which decodes to nil too
-		}
-		// First file present is the one Renovate uses.
-		if b.IsTruncated || b.Text == nil {
-			t.unread++
-			*lines = append(*lines, fmt.Sprintf("%s  UNREAD  %s: truncated or binary", full, path))
-			return
-		}
-		kind, entry, err := Classify(*b.Text, in)
-		if err != nil {
-			t.unread++
-			*lines = append(*lines, fmt.Sprintf("%s  UNREAD  %s: %v", full, path, err))
-			return
-		}
+	full := org + "/" + r.Name
+	switch {
+	case r.Path == "":
+		t.repos++ // no Renovate config file of its own: read, and clean
+	case r.Truncated:
+		t.unread++
+		*lines = append(*lines, fmt.Sprintf("%s  UNREAD  %s: truncated or binary", full, r.Path))
+	case r.Err != nil:
+		t.unread++
+		*lines = append(*lines, fmt.Sprintf("%s  UNREAD  %s: %v", full, r.Path, r.Err))
+	default:
 		t.repos++
-		switch kind {
+		switch r.Kind {
 		case Stub:
-			t.stub++
-			*lines = append(*lines, fmt.Sprintf("%s  STUB  %s: extends %q duplicates the inherited %s -- remove the file", full, path, entry, in.File))
+			if r.NoWorkflow {
+				t.noWorkflow++
+			} else {
+				t.stub++
+			}
+			*lines = append(*lines, fmt.Sprintf("%s  %s  %s: extends %q duplicates the inherited %s -- remove the entry, keep the file (requireConfig)", full, tag("STUB", r), r.Path, r.Entry, in.File))
 		case Mixed:
-			t.mixed++
-			*lines = append(*lines, fmt.Sprintf("%s  MIXED  %s: extends %q duplicates the inherited %s -- remove that entry only", full, path, entry, in.File))
+			if r.NoWorkflow {
+				t.noWorkflow++
+			} else {
+				t.mixed++
+			}
+			*lines = append(*lines, fmt.Sprintf("%s  %s  %s: extends %q duplicates the inherited %s -- remove that entry only (by hand if a preset precedes it: precedence)", full, tag("MIXED", r), r.Path, r.Entry, in.File))
 		}
-		return
 	}
-	t.repos++ // no Renovate config file of its own: read, and clean
 }

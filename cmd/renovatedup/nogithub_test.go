@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -74,28 +75,46 @@ func TestNotFoundOnCfgWithACfgAnswerIsUnread(t *testing.T) {
 	}
 }
 
-// fetchGraphQL: gh exits non-zero with the answer on stdout; that answer is
-// kept when it is JSON, and the failure kept when it is not.
-func TestFetchGraphQLKeepsTheAnswerGhPrintsWithItsFailure(t *testing.T) {
-	old := ghAnswer
-	t.Cleanup(func() { ghAnswer = old })
-	fail := errors.New("gh: Could not resolve")
+// fetchGraphQL sends the query and its variables through the token-file
+// client's seam: $first travels as a number, the cursor only when there is one,
+// and a failure is returned as it came.
+func TestFetchGraphQLSendsTheVariablesAndKeepsTheFailure(t *testing.T) {
+	old := graphQL
+	t.Cleanup(func() { graphQL = old })
+	fail := errors.New("HTTP 502: Bad Gateway")
 
-	ghAnswer = func(args ...string) ([]byte, error) { return []byte(`{"data":{}}`), fail }
-	if b, err := fetchGraphQL("acme", ""); err != nil || string(b) != `{"data":{}}` {
-		t.Errorf("a JSON answer with a failing exit gave %q, %v", b, err)
+	var q string
+	var seen map[string]any
+	graphQL = func(query string, vars map[string]any) ([]byte, error) {
+		q, seen = query, vars
+		return []byte(`{"data":{}}`), nil
 	}
-	ghAnswer = func(args ...string) ([]byte, error) { return []byte(`<html>`), fail }
-	if _, err := fetchGraphQL("acme", ""); err != fail {
-		t.Errorf("a non-JSON answer gave %v, want the failure", err)
+	if b, err := fetchGraphQL("acme", "CUR", 25); err != nil || string(b) != `{"data":{}}` ||
+		seen["cursor"] != "CUR" || seen["first"] != 25 || seen["org"] != "acme" || q != buildQuery() {
+		t.Errorf("a clean answer: %q, %v, vars %v", b, err, seen)
 	}
-	ghAnswer = func(args ...string) ([]byte, error) { return nil, fail }
-	if _, err := fetchGraphQL("acme", ""); err != fail {
-		t.Errorf("no answer gave %v, want the failure", err)
+	if _, err := fetchGraphQL("acme", "", 100); err != nil {
+		t.Fatal(err)
 	}
-	var seen []string
-	ghAnswer = func(args ...string) ([]byte, error) { seen = args; return []byte(`{}`), nil }
-	if _, err := fetchGraphQL("acme", "CUR"); err != nil || !strings.Contains(strings.Join(seen, " "), "cursor=CUR") {
-		t.Errorf("a clean answer: %v, args %v", err, seen)
+	if _, ok := seen["cursor"]; ok {
+		t.Errorf("no cursor on the first page, got %v", seen)
+	}
+	graphQL = func(string, map[string]any) ([]byte, error) { return nil, fail }
+	if _, err := fetchGraphQL("acme", "", 100); err != fail {
+		t.Errorf("a failing transport gave %v, want the failure", err)
+	}
+}
+
+// realGraphQL is the transport as shipped, captured before any test swaps it.
+var realGraphQL = graphQL
+
+func TestTheDefaultTransportFailsWhenTheTokenFileCannotBeRead(t *testing.T) {
+	oldTok, oldClient := readToken, defaultClient
+	t.Cleanup(func() { readToken, defaultClient = oldTok, oldClient })
+	readToken = func(string) (string, error) { return "", errors.New("token file unreadable") }
+	defaultClient = sync.OnceValues(newClient)
+	b, err := realGraphQL("query", nil)
+	if err == nil || !strings.Contains(err.Error(), "token file unreadable") || b != nil {
+		t.Fatalf("got %q, %v; want the token failure and no answer", b, err)
 	}
 }

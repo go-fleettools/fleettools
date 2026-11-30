@@ -36,6 +36,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/go-fleettools/fleettools/internal/cli"
@@ -54,6 +55,10 @@ verbs of any cobra command it defines.
 
 --match keeps only the symbols whose NAME or whose documentation mentions the
 word, which is the question this answers: does anything here already do X?
+It also reads each cobra command's Long help and every flag's name and usage,
+and a flag hit names the flag ("flag ghget --output: download mode, ..."). A
+Long or usage that is not a string literal cannot be read; it is listed as
+"not searched".
 
 --text asks a WEAKER question as well: does the word appear in the source at
 all? A format handled through a lookup table has no exported symbol named
@@ -86,7 +91,7 @@ func RootCmd() *cobra.Command {
 		return cli.FromStatus(report(cli.Out(cmd), cli.Err(cmd), o, args))
 	}
 	f := c.Flags()
-	f.StringVar(&o.match, "match", "", "keep only symbols whose name or documentation mentions this")
+	f.StringVar(&o.match, "match", "", "keep only symbols, commands (summary or Long help) and flags (name or usage) that mention this")
 	f.BoolVar(&o.text, "text", false, "also say where the word appears in the source, which is weaker")
 	f.BoolVar(&o.cliOnly, "cli", false, "print only the cobra verbs, not the exported API")
 	f.BoolVar(&o.quiet, "quiet", false, "do not print the tally of what was read and skipped")
@@ -118,9 +123,13 @@ type tally struct {
 	files    int
 	symbols  int
 	verbs    int
+	flags    int
 	mentions int
 	// skipped names what could not be read, with the reason.
 	skipped []string
+	// unsearched names the Long help and flag usages that were found but could
+	// not be read statically, so a --match zero cannot claim to have searched them.
+	unsearched []string
 }
 
 func report(out, errOut io.Writer, o options, args []string) int {
@@ -150,6 +159,9 @@ func report(out, errOut io.Writer, o options, args []string) int {
 		for _, s := range t.skipped {
 			fmt.Fprintf(out, "  not read: %s\n", s)
 		}
+		for _, s := range t.unsearched {
+			fmt.Fprintf(out, "  not searched: %s\n", s)
+		}
 		// ⛔ A ZERO MUST SAY WHAT IT DID NOT SEARCH. --match reads NAMES and
 		// DOCUMENTATION, which is the strong question ("does anything here already
 		// do X?"). Printed alone, its zero reads as "nothing here does X" — and
@@ -161,11 +173,14 @@ func report(out, errOut io.Writer, o options, args []string) int {
 		//
 		// The help explains the two questions. The OUTPUT did not, and the output
 		// is what is read at the moment the answer is believed.
-		if o.match != "" && !o.text && t.symbols == 0 && t.verbs == 0 && t.packages > 0 {
-			fmt.Fprintf(out, "  ⛔ 0 of %d package(s) name or document %q, which is the STRONG question.\n",
+		if o.match != "" && !o.text && t.symbols == 0 && t.verbs == 0 && t.flags == 0 && t.packages > 0 {
+			fmt.Fprintf(out, "  ⛔ 0 of %d package(s) name or document %q (symbols, command Long help, flag names and usages), which is the STRONG question.\n",
 				t.packages, o.match)
 			fmt.Fprintln(out, "     The source itself was NOT searched: --text asks that weaker question,")
 			fmt.Fprintln(out, "     and a capability reached through a table has no symbol named for it.")
+			if len(t.unsearched) > 0 {
+				fmt.Fprintf(out, "  ⛔ %d Long help or flag usage(s) could NOT be read (not string literals): see \"not searched\" above.\n", len(t.unsearched))
+			}
 			if alert {
 				fmt.Fprintln(out, "  ⛔ ALSO: a clone read above is STALE, DIVERGED or UNREAD (see its line): this zero may be a measurement of old code.")
 			}
@@ -265,7 +280,7 @@ func readPackage(out io.Writer, dir string, paths []string, o options, t *tally)
 	// by hand, pagetext, builds its command in an EXPORTED function — so the
 	// single case that worked was the single case go/doc keeps. PreserveAST
 	// stays as well, so nothing below reads a tree somebody else has edited.
-	verbs := verbsOf(files, o)
+	verbs, flags := verbsOf(files, o, dir, t)
 
 	d, err := doc.NewFromFiles(fset, files, dir, doc.PreserveAST)
 	if err != nil {
@@ -278,14 +293,18 @@ func readPackage(out io.Writer, dir string, paths []string, o options, t *tally)
 	mentions, total := mentionsOf(paths, o)
 	t.symbols += countKind(lines)
 	t.verbs += len(verbs)
+	t.flags += len(flags)
 	t.mentions += total
-	if len(lines) == 0 && len(verbs) == 0 && total == 0 {
+	if len(lines) == 0 && len(verbs) == 0 && len(flags) == 0 && total == 0 {
 		return
 	}
 
 	fmt.Fprintf(out, "\n== %s (package %s) ==\n", dir, d.Name)
 	for _, v := range verbs {
 		fmt.Fprintf(out, "  verb %s\n", v)
+	}
+	for _, fl := range flags {
+		fmt.Fprintf(out, "  flag %s\n", fl)
 	}
 	if !o.cliOnly {
 		for _, l := range lines {
@@ -415,26 +434,155 @@ func signature(fset *token.FileSet, decl *ast.FuncDecl) string {
 // has drifted — and a tool that quietly understood five homegrown table shapes
 // would hide that drift instead of showing it. What it does not recognise, it
 // does not count, and the tally says how much was read.
-func verbsOf(files []*ast.File, o options) []string {
-	var out []string
+//
+// ⛔ --match ALSO READS EACH COMMAND'S LONG HELP AND ITS FLAGS' NAMES AND USAGES.
+// On 2026-11-28 `--match log` and `--match download` found no tool that fetches
+// CI job logs, and a release was stopped on that answer; `ghget --output` does
+// exactly that, in a flag usage no one-line summary mentions. A flag hit names
+// the flag. What cannot be read statically (a Long or usage that is not a
+// string literal or a package-level string constant) is counted in t.unsearched
+// and printed, so a zero says it.
+func verbsOf(files []*ast.File, o options, dir string, t *tally) (verbs, flags []string) {
+	consts := stringConsts(files)
+	bin := filepath.Base(dir)
 	for _, f := range files {
 		ast.Inspect(f, func(n ast.Node) bool {
-			use, short, ok := commandOf(n)
+			if name, usage, ok, readable := flagOf(n, consts); ok {
+				if !readable {
+					t.unsearched = append(t.unsearched,
+						fmt.Sprintf("%s: usage of flag --%s is not a string literal", dir, name))
+				} else if o.match != "" && keeps(o.match, "--"+name, usage) {
+					flags = append(flags, fmt.Sprintf("%s --%s: %s", bin, name, usage))
+				}
+				return true
+			}
+			use, short, long, longOK, ok := commandOf(n, consts)
 			if !ok {
 				return true
+			}
+			if !longOK {
+				t.unsearched = append(t.unsearched,
+					fmt.Sprintf("%s: Long help of %q is not a string literal", dir, use))
 			}
 			line := use
 			if short != "" {
 				line += " — " + short
 			}
-			if keeps(o.match, use, short) {
-				out = append(out, line)
+			switch {
+			case keeps(o.match, use, short):
+				verbs = append(verbs, line)
+			case keeps(o.match, "", long):
+				verbs = append(verbs, line+" (Long help: "+longLine(long, o.match)+")")
 			}
 			return true
 		})
 	}
-	sort.Strings(out)
-	return out
+	sort.Strings(verbs)
+	sort.Strings(flags)
+	return verbs, flags
+}
+
+// longLine is the first line of a Long help that mentions the word, trimmed to
+// a readable length, so a hit shows WHERE the help says it (an example such as
+// "ghget --output job.log ...") and not only that it does.
+func longLine(long, match string) string {
+	want := strings.ToLower(match)
+	lines := strings.Split(long, "\n")
+	for i, l := range lines {
+		if strings.Contains(strings.ToLower(l), want) {
+			// The next line is kept too: a help that introduces an example
+			// ends its line with a colon, and the example names the flag.
+			for _, next := range lines[i+1:] {
+				if strings.TrimSpace(next) != "" {
+					l += " " + next
+					break
+				}
+			}
+			l = strings.Join(strings.Fields(l), " ")
+			if r := []rune(l); len(r) > 150 {
+				l = string(r[:150]) + "…"
+			}
+			return l
+		}
+	}
+	return ""
+}
+
+// stringConsts maps the package-level string constants and variables that are
+// a single string literal, so a Long given as an identifier can be read.
+func stringConsts(files []*ast.File) map[string]string {
+	m := map[string]string{}
+	for _, f := range files {
+		for _, d := range f.Decls {
+			g, ok := d.(*ast.GenDecl)
+			if !ok || (g.Tok != token.CONST && g.Tok != token.VAR) {
+				continue
+			}
+			for _, s := range g.Specs {
+				vs, ok := s.(*ast.ValueSpec)
+				if !ok || len(vs.Names) != len(vs.Values) {
+					continue
+				}
+				for i, name := range vs.Names {
+					if lit, ok := vs.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						m[name.Name] = stringOf(lit)
+					}
+				}
+			}
+		}
+	}
+	return m
+}
+
+// textOf reads a string literal or a known string constant.
+func textOf(e ast.Expr, consts map[string]string) (string, bool) {
+	if lit, ok := e.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+		return stringOf(lit), true
+	}
+	if id, ok := e.(*ast.Ident); ok {
+		s, ok := consts[id.Name]
+		return s, ok
+	}
+	return "", false
+}
+
+// flagTypes are the pflag value types, each of which has the four spellings
+// T, TVar, TP and TVarP.
+var flagTypes = []string{"String", "Bool", "Int", "Int64", "Int32", "Uint", "Uint64",
+	"Duration", "Float64", "Float32", "StringSlice", "StringArray", "IntSlice", "Count", "BytesHex"}
+
+var flagMethods = func() map[string]bool {
+	m := map[string]bool{"Var": true, "VarP": true}
+	for _, t := range flagTypes {
+		for _, suffix := range []string{"", "Var", "P", "VarP"} {
+			m[t+suffix] = true
+		}
+	}
+	return m
+}()
+
+// flagOf recognises f.StringVar(&x, "name", "def", "usage") and its siblings.
+// ok says the node is a flag definition; readable says its usage was a string.
+func flagOf(n ast.Node, consts map[string]string) (name, usage string, ok, readable bool) {
+	call, isCall := n.(*ast.CallExpr)
+	if !isCall {
+		return "", "", false, false
+	}
+	sel, isSel := call.Fun.(*ast.SelectorExpr)
+	if !isSel || !flagMethods[sel.Sel.Name] || len(call.Args) < 3 {
+		return "", "", false, false
+	}
+	at := 0
+	if strings.Contains(sel.Sel.Name, "Var") {
+		at = 1
+	}
+	lit, isLit := call.Args[at].(*ast.BasicLit)
+	if !isLit || lit.Kind != token.STRING {
+		return "", "", false, false
+	}
+	name = stringOf(lit)
+	usage, readable = textOf(call.Args[len(call.Args)-1], consts)
+	return name, usage, true, readable
 }
 
 // commandOf reads a command out of one node, in either of the two shapes this
@@ -445,22 +593,43 @@ func verbsOf(files []*ast.File, o options) []string {
 // sets `Use: use` — an IDENTIFIER, not a string — so a reader that only
 // understands literals finds the fleet's own commands invisible and says so
 // with a confident zero. The words a person types are at the CALL SITE.
-func commandOf(n ast.Node) (use, short string, ok bool) {
+func commandOf(n ast.Node, consts map[string]string) (use, short, long string, longOK, ok bool) {
+	longOK = true
 	switch v := n.(type) {
 	case *ast.CompositeLit:
 		if !isCobraCommand(v.Type) {
-			return "", "", false
+			return "", "", "", true, false
 		}
 		use, short = fieldString(v, "Use"), fieldString(v, "Short")
+		if e := fieldExpr(v, "Long"); e != nil {
+			long, longOK = textOf(e, consts)
+		}
 	case *ast.CallExpr:
 		if !isCommandConstructor(v.Fun) || len(v.Args) < 2 {
-			return "", "", false
+			return "", "", "", true, false
 		}
 		use, short = stringOf(v.Args[0]), stringOf(v.Args[1])
+		if len(v.Args) >= 3 {
+			long, longOK = textOf(v.Args[2], consts)
+		}
 	default:
-		return "", "", false
+		return "", "", "", true, false
 	}
-	return use, short, use != ""
+	return use, short, long, longOK, use != ""
+}
+
+// fieldExpr is one field's expression out of a composite literal, or nil.
+func fieldExpr(lit *ast.CompositeLit, name string) ast.Expr {
+	for _, el := range lit.Elts {
+		kv, ok := el.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		if key, ok := kv.Key.(*ast.Ident); ok && key.Name == name {
+			return kv.Value
+		}
+	}
+	return nil
 }
 
 // isCommandConstructor matches cli.New, the constructor this fleet's commands
@@ -481,6 +650,9 @@ func stringOf(e ast.Expr) string {
 	s, ok := e.(*ast.BasicLit)
 	if !ok || s.Kind != token.STRING {
 		return ""
+	}
+	if u, err := strconv.Unquote(s.Value); err == nil {
+		return u
 	}
 	return strings.Trim(s.Value, "`\"")
 }
