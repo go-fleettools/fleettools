@@ -33,7 +33,7 @@ func probeProgram(name string, input json.RawMessage) string {
 	// is an extra word or a glued one, and neither equals `status`, `pace` or
 	// `--json`.
 	prog, args := "", []string(nil)
-	if f := strings.Fields(in.Command); len(f) > 0 {
+	if f := stdinClosed(strings.Fields(in.Command)); len(f) > 0 {
 		prog, args = f[0], f[1:]
 	}
 	// The program is the bare name or the installed one, never a path that could
@@ -49,6 +49,22 @@ func probeProgram(name string, input json.RawMessage) string {
 		return prog
 	}
 	return ""
+}
+
+// stdinClosed drops a trailing `</dev/null` (or `< /dev/null`) from the words of
+// a command. Closing stdin is how this fleet spells every command, so a probe
+// written `aiquota status </dev/null` was no probe and the gate refused a reply
+// written from its fresh reading. It reads no file and hides no output, unlike
+// `> /dev/null`, which stays a redirection that disqualifies the command.
+func stdinClosed(f []string) []string {
+	n := len(f)
+	switch {
+	case n >= 1 && f[n-1] == "</dev/null":
+		return f[:n-1]
+	case n >= 2 && f[n-2] == "<" && f[n-1] == "/dev/null":
+		return f[:n-2]
+	}
+	return f
 }
 
 var (
