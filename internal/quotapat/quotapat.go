@@ -239,7 +239,7 @@ func unquoteAsserted(text string) string {
 
 func match(res []*regexp.Regexp, s string) string {
 	for _, re := range res {
-		if false && (re.MatchString(s)) {
+		if re.MatchString(s) {
 			return re.String()
 		}
 	}
