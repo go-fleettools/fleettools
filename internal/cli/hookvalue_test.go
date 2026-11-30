@@ -26,6 +26,40 @@ func TestDriveHookAfterValueFlagIsAHook(t *testing.T) {
 	}
 }
 
+func TestTakesValue(t *testing.T) {
+	c := New("x", "x", "")
+	c.Flags().StringP("memory", "m", "", "")
+	c.Flags().String("n", "", "")
+	c.Flags().Bool("hook", false, "")
+	for _, tc := range []struct {
+		c    *cobra.Command
+		arg  string
+		want bool
+	}{
+		{nil, "--memory", false},
+		{c, "--memory=x", false},
+		{c, "--memory", true},
+		{c, "-m", true},
+		{c, "--n", true}, // a one-letter LONG flag is not a shorthand lookup
+		{c, "--hook", false},
+		{c, "--nosuch", false},
+		{c, "-z", false},
+	} {
+		if got := takesValue(tc.c, tc.arg); got != tc.want {
+			t.Errorf("takesValue(%v, %q) = %v, want %v", tc.c != nil, tc.arg, got, tc.want)
+		}
+	}
+	// the one-letter long flag's value is not the first operand
+	d := New("x", "x", "")
+	d.Flags().String("n", "", "")
+	d.Flags().Bool("hook", false, "")
+	d.RunE = func(*cobra.Command, []string) error { return nil }
+	var o, e bytes.Buffer
+	if got := Drive(d, []string{"--n", "5", "--hook", "--bogus"}, &o, &e); got != 1 {
+		t.Errorf("--n 5 --hook --bogus: status %d, want 1", got)
+	}
+}
+
 // A panic under a hook flag is an allow (1), outside it unanswerable (2).
 func TestDrivePanicUnderHookIsOne(t *testing.T) {
 	c := New("x", "x", "")

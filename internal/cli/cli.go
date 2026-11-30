@@ -211,7 +211,7 @@ func Run(c *cobra.Command) {
 // is reported as 1; the message on stderr is unchanged.
 //
 // A panic is not a returned status: the Go runtime would exit 2 itself. Drive
-// recovers it, prints it to stderr, and reports 1, so the stop is ALLOWED. What
+// recovers it, prints it to stderr, and reports 2, which is mapped to 1 here, so the stop is ALLOWED. What
 // no recover can catch (a runtime fatal error such as an out-of-memory or a
 // concurrent map write, a SIGQUIT, a panic in another goroutine) still exits 2.
 func RunStopHook(c *cobra.Command) {
