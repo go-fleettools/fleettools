@@ -76,8 +76,10 @@ NOT read, so a claim written there passes. Negations, hedges, conditions and
 questions are not parsed either: a false refusal costs one aiquota status. It allows whenever it cannot read or cannot count, refuses at most
 --max-blocks times a turn, and is always status 0 under --hook.
 With no flag at all, a Stop payload on stdin is judged as --hook would; anything
-else prints a usage note (the transcript was NOT read) and exits 0, because a
-status other than 0 blocks a hook.
+else prints a usage note on stderr only (stdout stays empty; the transcript was
+NOT read) and exits 0, because a status other than 0 blocks a hook. That read
+gives up after a few seconds, so a stdin that is never closed does not hang it;
+from a script, close it: quotaclaim </dev/null.
 Exit status otherwise: 0 clean, 1 a finding OR a question that could not be put
 (never 2: a Stop hook that exits 2 BLOCKS the reply). A panic is recovered and
 allows; a runtime fatal error (out of memory, a concurrent map write) and
@@ -521,14 +523,49 @@ const usageNote = "no --transcript and no Stop payload on stdin; pass --transcri
 func flagless(cmd *cobra.Command, maxBlocks int) error {
 	if f, ok := cmd.InOrStdin().(*os.File); ok {
 		if isTerminal(f) {
-			return allow(cmd, "%s", usageNote)
+			return note(cmd, "%s", usageNote)
 		}
 	}
-	raw, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), 1<<20))
+	raw, err := readWithin(cmd.InOrStdin(), flaglessWait)
 	if err != nil || !looksLikeStopPayload(raw) {
-		return allow(cmd, "%s", usageNote)
+		return note(cmd, "%s", usageNote)
 	}
 	return runHookPayload(cmd, raw, maxBlocks)
+}
+
+// note is the stderr line of an invocation that read no payload: stdout stays
+// empty, because `{}` there answers a hook protocol nobody spoke.
+func note(cmd *cobra.Command, format string, a ...any) error {
+	fmt.Fprintf(cli.Err(cmd), "quotaclaim: allowing: "+format+"\n", a...)
+	return nil
+}
+
+// flaglessWait bounds the flag-less read of stdin: Claude Code closes a hook's
+// stdin, so only a stdin nobody closes ever waits this long.
+var flaglessWait = 3 * time.Second
+
+var errReadTimeout = errors.New("stdin not closed in time")
+
+// readWithin reads at most 1 MiB from r, and gives up after d. The reader
+// goroutine is left to the process exit.
+func readWithin(r io.Reader, d time.Duration) ([]byte, error) {
+	type result struct {
+		raw []byte
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		raw, err := io.ReadAll(io.LimitReader(r, 1<<20))
+		ch <- result{raw, err}
+	}()
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case res := <-ch:
+		return res.raw, res.err
+	case <-t.C:
+		return nil, errReadTimeout
+	}
 }
 
 // isTerminal is the seam a test sets: a character device is not read, because

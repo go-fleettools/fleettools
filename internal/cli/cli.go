@@ -229,11 +229,6 @@ func StopHookStatus(code int) int {
 	return code
 }
 
-// HookArgs reports whether the raw arguments ask for a hook mode: a flag named
-// pretool or ending in "hook" (hook, agent-hook), bare or with a value. Only an
-// explicit, parseable false is "not a hook".
-func HookArgs(args []string) bool { return hookArgs(nil, args) }
-
 // takesValue reports whether the flag spelled a (as typed, without a value) is
 // declared on c with a separate value argument, so that the argument after it
 // is not mistaken for the first operand.
@@ -241,18 +236,36 @@ func takesValue(c *cobra.Command, a string) bool {
 	if c == nil || strings.Contains(a, "=") {
 		return false
 	}
-	var f *pflag.Flag
 	name := strings.TrimLeft(a, "-")
-	if strings.HasPrefix(a, "--") {
-		f = c.Flags().Lookup(name)
-	} else if len(name) == 1 {
-		f = c.Flags().ShorthandLookup(name)
-	} else {
-		f = c.Flags().Lookup(name)
+	f := c.Flags().Lookup(name)
+	if f == nil && !strings.HasPrefix(a, "--") {
+		// -m is a cluster of one; pflag reads -vn as -v -n: a cluster takes a
+		// separate value when its LAST letter is a value flag (a value flag
+		// earlier in it takes the rest of the cluster as its value).
+		for k := 0; k < len(name); k++ {
+			s := c.Flags().ShorthandLookup(name[k : k+1])
+			if valueFlag(s) {
+				if k == len(name)-1 {
+					f = s
+				}
+				break
+			}
+			if s == nil {
+				break
+			}
+		}
 	}
+	return valueFlag(f)
+}
+
+// valueFlag: the flag exists and takes a separate value argument.
+func valueFlag(f *pflag.Flag) bool {
 	return f != nil && f.Value.Type() != "bool" && f.NoOptDefVal == ""
 }
 
+// hookArgs reports whether the raw arguments ask for a hook mode: a flag named
+// pretool or ending in "hook" (hook, agent-hook), bare or with a value. Only an
+// explicit, parseable false is "not a hook".
 func hookArgs(c *cobra.Command, args []string) bool {
 	for i := 0; i < len(args); i++ {
 		a := args[i]

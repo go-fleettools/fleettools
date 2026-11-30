@@ -73,7 +73,18 @@ func Sentences(text string) []string {
 // except a soft wrap: a line that stops short of a terminator, is not a heading
 // and is followed by a line that starts in lowercase continues.
 func SentencesStrict(text string) []string {
-	return split(softWrap([]rune(text)))
+	return split(softWrap([]rune(text)), true)
+}
+
+// Readings are every way a claim gate must read text: SentencesStrict and
+// SentencesLines, each with and without the bold merge. A merge can hand a
+// claim the subject of the next sentence that exempts it, and can also be the
+// only reading in which a model word meets its cap word; a gate refuses on the
+// union of the four.
+func Readings(text string) [][]string {
+	rs := []rune(text)
+	wrapped := softWrap(rs)
+	return [][]string{split(wrapped, true), split(rs, true), split(wrapped, false), split(rs, false)}
 }
 
 // SentencesLines is SentencesStrict without the soft-wrap join: every newline
@@ -81,10 +92,13 @@ func SentencesStrict(text string) []string {
 // join can hand a claim a subject that exempts it ("…the usage limit" + "while
 // the GitHub sweep ran").
 func SentencesLines(text string) []string {
-	return split([]rune(text))
+	return split([]rune(text), true)
 }
 
-func split(rs []rune) []string {
+// split cuts rs into sentences. With merge, a dot that ends a bold span (the
+// dot is the last character before the closing ** or __) does not end the
+// sentence; without it every dot is judged by dotEnds alone.
+func split(rs []rune, merge bool) []string {
 	var out []string
 	var cur []rune
 	emit := func() {
@@ -93,9 +107,11 @@ func split(rs []rune) []string {
 		}
 		cur = cur[:0]
 	}
-	// bold: inside an unclosed ** or __ span of the current sentence. A dot there
-	// does not end it: "**… à 15h.** À ce rythme …" is one claim, and emphasis
-	// must not hide it by cutting the model word from the cap word.
+	// bold: inside an open ** or __ span of the current sentence (an unclosed
+	// "2**20" never closes, so merges nothing; a dot that closes the span does
+	// not end the sentence, a dot in the middle of it ends it as anywhere else):
+	// "**… à 15h.** À ce rythme …" is one claim, and emphasis must not hide it
+	// by cutting the model word from the cap word.
 	bold := false
 	for i, r := range rs {
 		switch r {
@@ -110,7 +126,7 @@ func split(rs []rune) []string {
 			}
 		case '.':
 			cur = append(cur, r)
-			if !bold && dotEnds(rs, i) {
+			if !(merge && bold && closesSpan(rs, i)) && dotEnds(rs, i) {
 				emit()
 			}
 		default:
@@ -124,6 +140,13 @@ func split(rs []rune) []string {
 	}
 	emit()
 	return out
+}
+
+// closesSpan: the dot at rs[i] is directly followed by a run of two or more
+// ** or __ markers.
+func closesSpan(rs []rune, i int) bool {
+	rest := rs[i+1:]
+	return len(rest) >= 2 && (rest[0] == '*' || rest[0] == '_') && rest[1] == rest[0]
 }
 
 // softWrap replaces by a space the newline of a paragraph that is only wrapped.
