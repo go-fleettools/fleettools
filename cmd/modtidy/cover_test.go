@@ -121,7 +121,7 @@ func TestDriveHookTurnsAFailureIntoAnAllow(t *testing.T) {
 	if o.String() != "{}\n" {
 		t.Errorf("stdout = %q", o.String())
 	}
-	if !strings.Contains(e.String(), "modtidy: allowing: the command itself failed (status 2)") {
+	if !strings.Contains(e.String(), "modtidy: allowing: the command itself failed (status 1)") {
 		t.Errorf("stderr = %q", e.String())
 	}
 }

@@ -39,6 +39,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -233,6 +234,28 @@ func StopHookStatus(code int) int {
 	return code
 }
 
+// HookArgs reports whether the raw arguments ask for a hook mode: a flag named
+// pretool or ending in "hook" (hook, agent-hook), bare or with a value. Only an
+// explicit, parseable false is "not a hook".
+func HookArgs(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if !strings.HasPrefix(a, "-") {
+			continue
+		}
+		name, value, _ := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		if name != "pretool" && !strings.HasSuffix(name, "hook") {
+			continue
+		}
+		if on, err := strconv.ParseBool(value); err != nil || on {
+			return true
+		}
+	}
+	return false
+}
+
 // Exec is Drive for a caller that wants the ERROR rather than a status: it
 // applies the argument shim, runs the command, and returns whatever came back
 // without printing it.
@@ -315,10 +338,19 @@ func complain(c *cobra.Command, err error) {
 // the status is 1, never the 2 the runtime exits with. The hook wrappers turn
 // any non-zero status into an allow (`{}`, exit 0), because a Stop or
 // PreToolUse hook reads 2 as BLOCK and a crash must never be a refusal.
+//
+// Under a hook flag (--hook, --agent-hook, --pretool, any spelling pflag
+// accepts, an unparseable value included) a usage or flag error is status 1,
+// never 2: a Stop or PreToolUse hook reads 2 as BLOCK, so a typo in the
+// settings file must not refuse every reply or tool call. Outside hook mode
+// the status is unchanged.
 func Drive(c *cobra.Command, args []string, out, errOut io.Writer) (code int) {
 	defer func() {
 		if r := recover(); r != nil {
 			fmt.Fprintf(errOut, "⛔ %s: panic: %v\n", c.Name(), r)
+			code = 1
+		}
+		if code == 2 && HookArgs(args) {
 			code = 1
 		}
 	}()
