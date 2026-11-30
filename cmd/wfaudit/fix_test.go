@@ -73,7 +73,7 @@ func TestFixRewritesAndKeepsEachPin(t *testing.T) {
 	dir := fixtureRepo(t, fixtureWorkflow)
 	var calls []call
 	var out bytes.Buffer
-	changed, err := fixRepo(&out, dir, "github.com/o/r", fakeGo(&calls))
+	changed, _, err := fixRepo(&out, dir, "github.com/o/r", fakeGo(&calls))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +142,7 @@ func TestFixRewritesAndKeepsEachPin(t *testing.T) {
 		}
 	}
 	out.Reset()
-	if _, err := fixRepo(&out, dir, "github.com/o/r", fakeGo(&calls)); err != nil {
+	if _, _, err := fixRepo(&out, dir, "github.com/o/r", fakeGo(&calls)); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "nothing to fix") {
@@ -164,7 +164,7 @@ func TestFixTwoVersionsOfOneToolKeepBoth(t *testing.T) {
 		"      - run: go install example.com/m/cmd/t@v1.0.0\n"+
 		"      - run: go install example.com/m/cmd/t@v2.0.0\n")
 	var calls []call
-	if _, err := fixRepo(&bytes.Buffer{}, dir, "github.com/o/r", fakeGo(&calls)); err != nil {
+	if _, _, err := fixRepo(&bytes.Buffer{}, dir, "github.com/o/r", fakeGo(&calls)); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(filepath.Join(dir, ".github", "workflows", "ci.yml"))
@@ -179,7 +179,7 @@ func TestFixLeavesAMixedVersionCommandAlone(t *testing.T) {
 	dir := fixtureRepo(t, src)
 	var out bytes.Buffer
 	var calls []call
-	if _, err := fixRepo(&out, dir, "github.com/o/r", fakeGo(&calls)); err != nil {
+	if _, _, err := fixRepo(&out, dir, "github.com/o/r", fakeGo(&calls)); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(filepath.Join(dir, ".github", "workflows", "ci.yml"))
@@ -201,7 +201,7 @@ func TestFixRefusesTwoDirectoriesAndTouchesNeither(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out, errw bytes.Buffer
-	code := runFixWith(&out, &errw, false, []string{a, b}, fakeGo(new([]call)))
+	code := runFixWith(&out, &errw, fixOpts{}, []string{a, b}, fakeGo(new([]call)))
 	if code != 2 || !strings.Contains(errw.String(), "exactly one") {
 		t.Errorf("two directories: %d %q", code, errw.String())
 	}
@@ -268,7 +268,7 @@ func TestRunFixCommits(t *testing.T) {
 	git(dir, "init", "-q")
 	var calls []call
 	var out, errw bytes.Buffer
-	if code := runFixWith(&out, &errw, true, []string{dir}, fakeGo(&calls)); code != 0 {
+	if code := runFixWith(&out, &errw, fixOpts{commit: true}, []string{dir}, fakeGo(&calls)); code != 0 {
 		t.Fatalf("exit %d: %s", code, errw.String())
 	}
 	if !strings.Contains(out.String(), "committed 3 file(s)") {
@@ -331,7 +331,7 @@ func TestFixWithRealGoThenRunOffline(t *testing.T) {
 	t.Setenv("GOTOOLCHAIN", "local")
 
 	dir := fixtureRepo(t, "on: push\njobs:\n  j:\n    runs-on: x\n    steps:\n      - run: go run example.com/tool/cmd/hi@v1.0.0\n")
-	if _, err := fixRepo(&bytes.Buffer{}, dir, "github.com/o/r", execGo); err != nil {
+	if _, _, err := fixRepo(&bytes.Buffer{}, dir, "github.com/o/r", execGo); err != nil {
 		t.Fatal(err)
 	}
 	mod, err := os.ReadFile(filepath.Join(dir, "tools", "hi", "go.mod"))
@@ -413,7 +413,7 @@ func TestFixStopsAtEachFailingGoCall(t *testing.T) {
 			}
 			return fakeGo(new([]call))(d, args...)
 		}
-		if _, err := fixRepo(&bytes.Buffer{}, dir, "github.com/o/r", runner); err == nil {
+		if _, _, err := fixRepo(&bytes.Buffer{}, dir, "github.com/o/r", runner); err == nil {
 			t.Errorf("failing call %d: no error", n)
 		}
 		b, _ := os.ReadFile(filepath.Join(dir, ".github", "workflows", "ci.yml"))
@@ -426,7 +426,7 @@ func TestFixStopsAtEachFailingGoCall(t *testing.T) {
 func TestFixFileErrors(t *testing.T) {
 	// A workflow that is not YAML.
 	dir := fixtureRepo(t, "a: [\n")
-	if _, err := fixRepo(&bytes.Buffer{}, dir, "m", fakeGo(new([]call))); err == nil {
+	if _, _, err := fixRepo(&bytes.Buffer{}, dir, "m", fakeGo(new([]call))); err == nil {
 		t.Error("unparsable workflow: no error")
 	}
 	// A directory that matches *.yml cannot be read.
@@ -434,7 +434,7 @@ func TestFixFileErrors(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, ".github", "workflows", "d.yml"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixRepo(&bytes.Buffer{}, dir, "m", fakeGo(new([]call))); err == nil {
+	if _, _, err := fixRepo(&bytes.Buffer{}, dir, "m", fakeGo(new([]call))); err == nil {
 		t.Error("unreadable workflow: no error")
 	}
 	// tools exists as a file, so the side module cannot be made.
@@ -443,7 +443,7 @@ func TestFixFileErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A runner that writes nothing, so MkdirAll is the only step that can fail.
-	if _, err := fixRepo(&bytes.Buffer{}, dir, "m", func(string, ...string) error { return nil }); err == nil {
+	if _, _, err := fixRepo(&bytes.Buffer{}, dir, "m", func(string, ...string) error { return nil }); err == nil {
 		t.Error("tools is a file: no error")
 	}
 	wf := func(dir string) string { return filepath.Join(dir, ".github", "workflows", "ci.yml") }
@@ -451,7 +451,7 @@ func TestFixFileErrors(t *testing.T) {
 	dir = fixtureRepo(t, onePinWorkflow)
 	lock := func(d string, args ...string) error { return os.Chmod(wf(dir), 0o444) }
 	if os.Geteuid() != 0 {
-		if _, err := fixRepo(&bytes.Buffer{}, dir, "m", lock); err == nil {
+		if _, _, err := fixRepo(&bytes.Buffer{}, dir, "m", lock); err == nil {
 			t.Error("read-only workflow: no error")
 		}
 	}
@@ -505,7 +505,7 @@ func TestCommitFailures(t *testing.T) {
 	if b, err := exec.Command("git", "-C", wfdir, "init", "-q").CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, b)
 	}
-	if code := runFixWith(&bytes.Buffer{}, &errw, true, []string{wfdir}, fakeGo(new([]call))); code != 2 || !strings.Contains(errw.String(), "git commit") {
+	if code := runFixWith(&bytes.Buffer{}, &errw, fixOpts{commit: true}, []string{wfdir}, fakeGo(new([]call))); code != 2 || !strings.Contains(errw.String(), "git commit") {
 		t.Errorf("exit %d: %s", code, errw.String())
 	}
 }
@@ -526,7 +526,7 @@ func TestFixFlagWiring(t *testing.T) {
 	// --commit alone is a usage error, not an audit (which would exit 0 here).
 	out.Reset()
 	errw.Reset()
-	if code := run([]string{"--commit", clean}, &out, &errw, nil); code != 2 || !strings.Contains(errw.String(), "--commit needs --fix") {
+	if code := run([]string{"--commit", clean}, &out, &errw, nil); code != 2 || !strings.Contains(errw.String(), "--commit and --trailer need --fix") {
 		t.Errorf("--commit alone: exit %d, %q", code, errw.String())
 	}
 }
