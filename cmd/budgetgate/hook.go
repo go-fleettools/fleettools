@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"os/exec"
 	"path/filepath"
@@ -232,7 +235,7 @@ func splitSources(top, base, rev, d string, ren map[string]string) (map[string]s
 	dirs := map[string]bool{}
 	for nw, old := range ren {
 		pathMap[old] = nw
-		if filepath.Dir(nw) == d && filepath.Dir(old) != d {
+		if filepath.Dir(nw) == d && filepath.Dir(old) != d && !skippedPath(filepath.Dir(old)) {
 			dirs[filepath.Dir(old)] = true
 		}
 	}
@@ -260,7 +263,11 @@ func splitSources(top, base, rev, d string, ren map[string]string) (map[string]s
 			}
 			if rel, err := filepath.Rel(top, findingDir(f)); err == nil && filepath.ToSlash(rel) == od {
 				for _, n := range budgetNames(f) {
-					if _, ok := out[n]; !ok {
+					moved, err := budgetMoved(top, base, rev, od, d, n, ren)
+					if err != nil {
+						return nil, err
+					}
+					if moved {
 						out[n] = od
 					}
 				}
@@ -268,6 +275,77 @@ func splitSources(top, base, rev, d string, ren map[string]string) (map[string]s
 		}
 	}
 	return out, nil
+}
+
+// budgetMoved: the budget type n of package od travelled to d. True only when
+// od no longer declares n at rev, or the file declaring n in d is itself a rename
+// target from a file of od that declared n at base. A same-named type written
+// fresh in d, or an unrelated file moved, proves nothing.
+func budgetMoved(top, base, rev, od, d, n string, ren map[string]string) (bool, error) {
+	was, err := goFilesAt(top, rev, od)
+	if err != nil {
+		return false, err
+	}
+	still := false
+	for _, f := range was {
+		ok, err := declaresType(top, rev, f, n)
+		if err != nil {
+			return false, err
+		}
+		still = still || ok
+	}
+	if !still {
+		return true, nil
+	}
+	var news []string
+	for nw := range ren {
+		news = append(news, nw)
+	}
+	sort.Strings(news)
+	for _, nw := range news {
+		old := ren[nw]
+		if filepath.Dir(nw) != d || filepath.Dir(old) != od {
+			continue
+		}
+		in, err := declaresType(top, rev, nw, n)
+		if err != nil {
+			return false, err
+		}
+		if !in {
+			continue
+		}
+		was, err := declaresType(top, base, old, n)
+		if err != nil {
+			return false, err
+		}
+		if was {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// declaresType: the Go file path at rev declares a package-level type n.
+func declaresType(top, rev, path, n string) (bool, error) {
+	// A file git cannot show reads as empty, which does not parse: the error
+	// comes back from ParseFile.
+	s, _ := gitIn(top, "show", rev+":"+path)
+	f, err := parser.ParseFile(token.NewFileSet(), path, s, 0)
+	if err != nil {
+		return false, err
+	}
+	for _, dc := range f.Decls {
+		g, ok := dc.(*ast.GenDecl)
+		if !ok {
+			continue
+		}
+		for _, sp := range g.Specs {
+			if ts, ok := sp.(*ast.TypeSpec); ok && ts.Name.Name == n {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // budgetNames are the budget types a no-ampl-test finding names ("declares A, B and
@@ -306,9 +384,18 @@ func dropSplit(top, rev, d string, bases []string, renCache map[string]map[strin
 			}
 		}
 		p, hit := split["*"]
-		for _, n := range budgetNames(f) {
-			if q, ok := split[n]; ok {
-				p, hit = q, true
+		if !hit {
+			// dropped only when EVERY named budget moved; a name that did not
+			// is still judged.
+			names := budgetNames(f)
+			hit = len(names) > 0
+			for _, n := range names {
+				q, ok := split[n]
+				if !ok {
+					hit = false
+					break
+				}
+				p = q
 			}
 		}
 		if hit {
