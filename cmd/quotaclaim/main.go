@@ -75,6 +75,9 @@ limit. Text inside quotation marks, « », inline code spans and fenced blocks i
 NOT read, so a claim written there passes. Negations, hedges, conditions and
 questions are not parsed either: a false refusal costs one aiquota status. It allows whenever it cannot read or cannot count, refuses at most
 --max-blocks times a turn, and is always status 0 under --hook.
+With no flag at all, a Stop payload on stdin is judged as --hook would; anything
+else prints a usage note (the transcript was NOT read) and exits 0, because a
+status other than 0 blocks a hook.
 Exit status otherwise: 0 clean, 1 a finding OR a question that could not be put
 (never 2: a Stop hook that exits 2 BLOCKS the reply). A panic is recovered and
 allows; a runtime fatal error (out of memory, a concurrent map write) and
@@ -88,7 +91,7 @@ func main() {
 // serve answers a hook invocation itself: a command that fails under --hook
 // still answers "{}", because a status other than 0 is a block.
 func serve(args []string, stdout, stderr io.Writer, plain func()) {
-	if !hookMode(args) {
+	if !hookMode(args) && len(args) > 0 {
 		plain()
 		return
 	}
@@ -153,7 +156,7 @@ func RootCmd() *cobra.Command {
 			return runHook(cmd, maxBlocks)
 		}
 		if tr == "" {
-			return cli.Unanswerable("no transcript: pass --transcript <file>, or --hook to read a Stop payload on stdin")
+			return flagless(cmd, maxBlocks)
 		}
 		t, err := lastTurnOfFile(tr)
 		if err != nil {
@@ -509,6 +512,44 @@ func statePath(session string) (string, bool) {
 	return filepath.Join(dir, "sessions", session+".json"), true
 }
 
+const usageNote = "no --transcript and no Stop payload on stdin; pass --transcript <file>, or --hook (the settings line should say `quotaclaim --hook`)"
+
+// flagless answers an invocation with neither --transcript nor --hook. It is
+// most likely a Stop hook whose settings line lacks --hook, so: a Stop payload
+// on stdin is judged as --hook would; anything else is a usage note and an
+// ALLOW, because a status other than 0 blocks a Stop hook and re-opens the turn.
+func flagless(cmd *cobra.Command, maxBlocks int) error {
+	if f, ok := cmd.InOrStdin().(*os.File); ok {
+		if isTerminal(f) {
+			return allow(cmd, "%s", usageNote)
+		}
+	}
+	raw, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), 1<<20))
+	if err != nil || !looksLikeStopPayload(raw) {
+		return allow(cmd, "%s", usageNote)
+	}
+	return runHookPayload(cmd, raw, maxBlocks)
+}
+
+// isTerminal is the seam a test sets: a character device is not read, because
+// a person typing at a prompt is not a hook.
+var isTerminal = func(f *os.File) bool {
+	st, err := f.Stat()
+	return err != nil || st.Mode()&os.ModeCharDevice != 0
+}
+
+// looksLikeStopPayload is true for a JSON object naming a transcript_path or a
+// hook_event_name.
+func looksLikeStopPayload(raw []byte) bool {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil {
+		return false
+	}
+	_, a := m["transcript_path"]
+	_, b := m["hook_event_name"]
+	return a || b
+}
+
 func runHook(cmd *cobra.Command, maxBlocks int) error {
 	// On every call, not only on a refusal: a refusal is rare, a session file is
 	// written on each one, and the listing of one small directory is cheap.
@@ -519,6 +560,11 @@ func runHook(cmd *cobra.Command, maxBlocks int) error {
 	if err != nil {
 		return allow(cmd, "cannot read the hook payload: %v", err)
 	}
+	return runHookPayload(cmd, raw, maxBlocks)
+}
+
+func runHookPayload(cmd *cobra.Command, raw []byte, maxBlocks int) error {
+	var err error
 	var p stopPayload
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return allow(cmd, "the hook payload is not JSON: %v", err)
