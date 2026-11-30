@@ -102,6 +102,19 @@ func TestProvisionScriptFollowsCloudbase(t *testing.T) {
 	}
 }
 
+// Run 46305394801: sysprep was still removing Appx packages when a fixed
+// 10-minute sleep expired and the script declared failure.
+func TestProvisionScriptWaitsForSysprep(t *testing.T) {
+	for _, want := range []string{"Start-Process", "sysprep still running after", "$sp.WaitForExit(60000)", "-ge 90"} {
+		if !strings.Contains(provisionScript, want) {
+			t.Errorf("winprovision.ps1 lacks %q", want)
+		}
+	}
+	if strings.Contains(provisionScript, "/unattend:\"$cb\\conf\\Unattend.xml\"\n    Start-Sleep 600") {
+		t.Error("sysprep must be waited for, not followed by a fixed sleep")
+	}
+}
+
 func TestBuilderBlockDevices(t *testing.T) {
 	bd := builderBlockDevices("root", "boot", "iso", "ans")
 	if len(bd) != 4 {
