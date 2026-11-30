@@ -86,8 +86,8 @@ func TestHelpAndUsage(t *testing.T) {
 		t.Fatalf("%q %q %v", out, errs, err)
 	}
 	_, _, err = run(t, "")
-	if err == nil || !strings.Contains(err.Error(), "no transcript") {
-		t.Fatalf("%v", err)
+	if err != nil {
+		t.Fatalf("flagless must allow: %v", err)
 	}
 }
 
