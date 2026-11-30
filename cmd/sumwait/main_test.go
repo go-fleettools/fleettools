@@ -347,12 +347,14 @@ func TestRefusals(t *testing.T) {
 		{config{sumdb: "  "}, "GOSUMDB is empty"},
 		{config{sumdb: "sum.golang.org", nosumdb: "example.com"}, "matches GONOSUMDB"},
 		{config{sumdb: "sum.golang.org", nosumdb: "foo.org,example.com/Mod"}, "matches GONOSUMDB"},
-		{config{sumdb: "sum.golang.org", insecure: "example.com"}, "matches GOINSECURE"},
 		{config{sumdb: "sum.golang.org", flags: "-mod=mod -insecure"}, "-insecure"},
+		{config{sumdb: "sum.golang.org", flags: "-modfile=x.mod"}, "-modfile"},
+		{config{sumdb: "sum.golang.org", flags: "--modfile=x.mod"}, "-modfile"},
+		{config{sumdb: "sum.golang.org", flags: "-mod=mod -modfile"}, "-modfile"},
+		{config{sumdb: "sum.golang.org", flags: "--modfile"}, "-modfile"},
 		{config{sumdb: "sum.golang.org", flags: "--insecure"}, "-insecure"},
 		{config{sumdb: "sum.golang.org", flags: "-insecure=true"}, "-insecure"},
 		{config{sumdb: "sum.golang.org", flags: "--insecure=1"}, "-insecure"},
-		{config{sumdb: "sum.golang.org", nosumcheck: "1"}, "GONOSUMCHECK"},
 	}
 	for _, c := range cases {
 		rig(t, c.cfg) // the fake go fails the test if it is run (exit 98)
@@ -363,7 +365,7 @@ func TestRefusals(t *testing.T) {
 	}
 	// Patterns that do not match, and flags that merely look alike, do not refuse.
 	for _, cfg := range []config{
-		{sumdb: "sum.golang.org", nosumdb: "example.org", insecure: "other.com/x", flags: "-mod=mod -insecurely"},
+		{sumdb: "sum.golang.org", nosumdb: "example.org", flags: "-mod=mod -insecurely -modfiles=x"},
 		{sumdb: "sum.golang.org", nosumdb: "example.com/Mo"},
 	} {
 		rig(t, cfg, verifiedOut(mod+"@v1.0.0"))
@@ -557,12 +559,17 @@ func TestReadGoEnvAsksGo(t *testing.T) {
 	t.Setenv("GOPRIVATE", "b.com")
 	t.Setenv("GOINSECURE", "c.com")
 	t.Setenv("GOFLAGS", "-mod=mod")
-	t.Setenv("GONOSUMCHECK", "1")
 	cfg, err := readGoEnv()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg != (config{sumdb: "sum.example", nosumdb: "a.com,b.com", insecure: "c.com", flags: "-mod=mod", nosumcheck: "1"}) {
+	if cfg.goroot == "" {
+		t.Fatalf("go env GOROOT not read: %+v", cfg)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.goroot, "bin", "go"+exeSuffix())); err != nil {
+		t.Fatalf("the resolved GOROOT has no go: %v", err)
+	}
+	if want := (config{sumdb: "sum.example", nosumdb: "a.com,b.com", flags: "-mod=mod", goroot: cfg.goroot}); cfg != want {
 		t.Fatalf("%+v", cfg)
 	}
 	t.Setenv("GONOSUMDB", "")

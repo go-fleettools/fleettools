@@ -31,6 +31,13 @@
 //   - The module's JSON carries Sum and GoModSum only once both were hashed AND
 //     checked, with no Error: that is the verdict VERIFIED.
 //
+// ⛔ THE USER'S TOOLCHAIN, RESOLVED ONCE. Every round runs with GOTOOLCHAIN=local
+// (a switch would download a toolchain per round), so a `go` on PATH older than
+// the module's `go` line answers "requires go >= X" forever. The user's
+// effective toolchain is therefore resolved ONCE with `go env GOROOT` (run with
+// the user's environment, so GOTOOLCHAIN switching applies) and every round
+// runs <GOROOT>/bin/go. "requires go >=" is permanent (exit 2), never retried.
+//
 // ⛔ THREE ANSWERS, NEVER TWO. VERIFIED (exit 0 and no Error) ; ABSENT (the
 // checksum database or the proxy answered 404/410 for THAT module@version:
 // go's message names the module and the status) ; anything else is UNREAD,
@@ -57,9 +64,11 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/go-fleettools/fleettools/internal/cli"
@@ -168,8 +177,9 @@ doubles each round up to 10m, plus up to a quarter of jitter. --server URL
 sets GOSUMDB to "sum.golang.org URL" for the go calls (an https base).
 
 Refused with status 2, because there is nothing to wait for and that is not a
-pass: GOSUMDB=off, a module that GONOSUMDB, GOPRIVATE or GOINSECURE matches,
--insecure in GOFLAGS, and a set GONOSUMCHECK. A go message that names a
+pass: GOSUMDB=off, a module that GONOSUMDB or GOPRIVATE matches, and -insecure
+or -modfile in GOFLAGS. The toolchain your environment selects (GOTOOLCHAIN
+included) is resolved once and run for every round. A go message that names a
 configuration error (an invalid proxy URL or GOSUMDB) also ends the run.
 
 exit 0 every module is verified; one line per module with the elapsed time
@@ -238,17 +248,25 @@ func parseArg(a string) (module.Version, error) {
 // would make a wait meaningless. It is read only to REFUSE; the go calls
 // interpret the same variables themselves.
 type config struct {
-	sumdb, nosumdb, insecure, flags, nosumcheck string
+	sumdb, nosumdb, flags string
+	// goroot is the GOROOT of the toolchain the USER's environment selects
+	// (GOTOOLCHAIN switching applied by `go env`); "" means run goCmd as is.
+	goroot string
 }
 
 func readGoEnv() (config, error) {
-	out, err := exec.Command(goCmd, "env", "-json", "GOSUMDB", "GONOSUMDB", "GOPRIVATE", "GOINSECURE", "GOFLAGS").Output()
+	// `go env` goes through toolchain selection, so GOROOT is the root of the
+	// toolchain a plain `go install` would run (GOTOOLCHAIN=go1.27.4+auto
+	// included), resolved once for the whole run.
+	out, err := exec.Command(goCmd, "env", "-json", "GOSUMDB", "GONOSUMDB", "GOPRIVATE", "GOFLAGS", "GOROOT").Output()
 	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return config{}, fmt.Errorf("go env: %v: %s", err, excerpt(ee.Stderr))
+		}
 		return config{}, fmt.Errorf("go env: %v", err)
 	}
-	c, err := parseGoEnv(out)
-	c.nosumcheck = os.Getenv("GONOSUMCHECK")
-	return c, err
+	return parseGoEnv(out)
 }
 
 // parseGoEnv reads the JSON `go env -json` prints.
@@ -257,7 +275,7 @@ func parseGoEnv(out []byte) (config, error) {
 	if err := json.Unmarshal(out, &m); err != nil {
 		return config{}, fmt.Errorf("go env: %v", err)
 	}
-	c := config{sumdb: m["GOSUMDB"], nosumdb: m["GONOSUMDB"], insecure: m["GOINSECURE"], flags: m["GOFLAGS"]}
+	c := config{sumdb: m["GOSUMDB"], nosumdb: m["GONOSUMDB"], flags: m["GOFLAGS"], goroot: m["GOROOT"]}
 	// cmd/go: GONOSUMDB defaults to GOPRIVATE; both are checked here, which is
 	// the safe side (a refusal, never a wrong pass).
 	if p := m["GOPRIVATE"]; p != "" && p != c.nosumdb {
@@ -280,16 +298,17 @@ func refusal(cfg config, mods []module.Version) string {
 		if f == "-insecure" || f == "--insecure" || strings.HasPrefix(f, "-insecure=") || strings.HasPrefix(f, "--insecure=") {
 			return "GOFLAGS has -insecure: the checksum database would be bypassed"
 		}
+		// -modfile=x makes go read x's .sum, a file this program cannot empty:
+		// a pair listed there would end the check before the database (a false 0).
+		if f == "-modfile" || f == "--modfile" || strings.HasPrefix(f, "-modfile=") || strings.HasPrefix(f, "--modfile=") {
+			return "GOFLAGS has -modfile: go would read that file's .sum and skip the checksum database"
+		}
 	}
-	if cfg.nosumcheck != "" {
-		return "GONOSUMCHECK is set: the checksum database may be bypassed"
-	}
+	// GOINSECURE does not disable checksum validation (cmd/go alldocs.go), so
+	// it is not a reason to refuse.
 	for _, m := range mods {
 		if module.MatchPrefixPatterns(cfg.nosumdb, m.Path) {
 			return fmt.Sprintf("%s matches GONOSUMDB/GOPRIVATE (%s): the go command will not consult the checksum database for it, so there is nothing to wait for", m.Path, cfg.nosumdb)
-		}
-		if module.MatchPrefixPatterns(cfg.insecure, m.Path) {
-			return fmt.Sprintf("%s matches GOINSECURE (%s): the go command fetches it without verification, so there is nothing to wait for", m.Path, cfg.insecure)
 		}
 	}
 	return ""
@@ -318,6 +337,9 @@ var permanent = []string{
 	"invalid GOSUMDB",
 	"missing GOSUMDB",
 	"checksum database disabled by GOSUMDB=off",
+	// A module whose go line is above the user's toolchain (GOTOOLCHAIN=local
+	// is forced for the calls): no later round can differ.
+	"requires go >=",
 }
 
 // classify reads one go call. fatal is a message that no retry can change.
@@ -417,9 +439,26 @@ func (c *capped) Write(p []byte) (int, error) {
 
 // runner owns the throwaway module and runs the go calls.
 type runner struct {
-	dir     string // holds go.mod; removed at the end of the run
-	env     []string
-	timeout time.Duration
+	dir string // holds go.mod; removed at the end of the run
+	bin string // the go binary every round runs
+	env []string
+}
+
+// staleAfter is how old a run-* directory must be to be a dead run's: a live
+// run lasts at most maxTimeout plus its kill margin.
+const staleAfter = maxTimeout + time.Hour
+
+// sweepStale removes the run-* directories a killed run left behind.
+func sweepStale(base string) {
+	ents, _ := os.ReadDir(base) // unreadable: nothing to sweep
+	for _, e := range ents {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "run-") {
+			continue
+		}
+		if info, err := e.Info(); err == nil && now().Sub(info.ModTime()) > staleAfter {
+			os.RemoveAll(filepath.Join(base, e.Name()))
+		}
+	}
 }
 
 func newRunner(cfg config, server string) (*runner, error) {
@@ -431,22 +470,47 @@ func newRunner(cfg config, server string) (*runner, error) {
 	if err := os.MkdirAll(base, 0o700); err != nil {
 		return nil, err
 	}
+	sweepStale(base)
 	dir, err := os.MkdirTemp(base, "run-")
 	if err != nil {
 		return nil, err
 	}
+	// The user's effective toolchain, resolved once (cfg.goroot), is run with
+	// GOTOOLCHAIN=local: a module whose go line is above the PATH go still
+	// downloads, as it does for `go install` under GOTOOLCHAIN=...+auto.
+	bin := goCmd
+	if cfg.goroot != "" {
+		bin = filepath.Join(cfg.goroot, "bin", "go")
+	}
 	env := append(os.Environ(),
 		"GOWORK=off",        // a go.work above would hold go.sum lines
-		"GOTOOLCHAIN=local", // the installed go is the oracle; no toolchain switch
+		"GOTOOLCHAIN=local", // already resolved: no second switch per round
 		"GOFLAGS="+strings.TrimSpace(cfg.flags+" -modcacherw"), // so the cache can be removed
 	)
 	if server != "" {
 		env = append(env, "GOSUMDB=sum.golang.org "+server)
 	}
-	return &runner{dir: dir, env: env}, nil
+	return &runner{dir: dir, bin: bin, env: env}, nil
 }
 
 func (r *runner) close() { os.RemoveAll(r.dir) }
+
+// exit is os.Exit, replaceable by tests.
+var exit = os.Exit
+
+// cleanOnSignal removes the run directory and exits 130 when a signal arrives
+// (a sleep between rounds is not interruptible, so the work is done here).
+// Closing stop ends the watch.
+func (r *runner) cleanOnSignal(sig <-chan os.Signal, stop <-chan struct{}) {
+	go func() {
+		select {
+		case <-sig:
+			r.close()
+			exit(130)
+		case <-stop:
+		}
+	}()
+}
 
 // check runs one go call for m. ctx bounds it (and kills its process group).
 func (r *runner) check(ctx context.Context, m module.Version) (answer, string, string) {
@@ -464,7 +528,7 @@ func (r *runner) check(ctx context.Context, m module.Version) (answer, string, s
 	defer os.RemoveAll(cache)
 	cctx, cancel := context.WithTimeout(ctx, goTimeout)
 	defer cancel()
-	c := exec.CommandContext(cctx, goCmd, "mod", "download", "-json", m.Path+"@"+m.Version)
+	c := exec.CommandContext(cctx, r.bin, "mod", "download", "-json", m.Path+"@"+m.Version)
 	c.Dir = r.dir
 	c.Env = append(append([]string(nil), r.env...), "GOMODCACHE="+cache)
 	out, errb := &capped{max: maxOutput}, &capped{max: maxOutput}
@@ -504,6 +568,11 @@ func wait(c *cobra.Command, mods []module.Version, timeout, interval time.Durati
 		return cli.Unanswerable("%v", err)
 	}
 	defer r.close()
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	stop := make(chan struct{})
+	defer func() { signal.Stop(sig); close(stop) }()
+	r.cleanOnSignal(sig, stop)
 
 	// The hard end is on the REAL clock: it kills what the seams cannot.
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+killMargin)
