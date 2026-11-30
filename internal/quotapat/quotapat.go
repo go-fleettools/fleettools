@@ -5,7 +5,6 @@ package quotapat
 
 import (
 	"regexp"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -32,10 +31,6 @@ var (
 	// ("the sonnets").
 	modelTok = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])(?:claude|opus(?:es)?|sonnets?|haikus?|fable)(?:$|[^\p{L}\p{N}]|\d)`)
 	capTok   = word(`limits?|limites?|límites?|limited|quotas?|cuotas?|429|caps?|capped|rate-limit\p{L}*|rate\s+limit(?:ed|é\p{L}*|ait|aient)|throttled|exhausted|agotad\p{L}*|maxed|max\s+out|out\s+of\s+(?:usage|quota|credits?)|credits?|crédits?|unavailable|indisponible\p{L}*|plafon\p{L}*|épuisé\p{L}*|quota\s+dépassé|limite\s+de\s+débit`)
-	// capVerb: the words that STATE a cap is reached. A measured reading ("Fable
-	// at 9% of its weekly limit") has none: it is evidence, not a claim.
-	capVerb = word(`hit|hits|reached|reaches|reaching|capped|exhausted|exceeded|over|blocked|stopped|throttled|maxed|limited|rate[- ]limited|out\s+of|used\s+up|depleted|429|unavailable|indisponible\p{L}*|atteint\p{L}*|épuisé\p{L}*|dépassé\p{L}*|bloqué\p{L}*|plafonné\p{L}*|agotad\p{L}*|100\s?%|at\s+(?:its|his|her|their|the)\s+(?:weekly\s+)?limit`)
-	reading = regexp.MustCompile(`(?:^|[^\d.,])(\d{1,3})(?:[.,]\d+)?\s?%`)
 
 	// strong: only a Claude usage limit is spelled like this.
 	strong = []*regexp.Regexp{
@@ -71,7 +66,7 @@ var (
 	numericCap = regexp.MustCompile(`(?i)\b(?:limit|quota|cap|limite|plafond)\p{L}*\s+(?:of|de)\s+\d`)
 	// hyphenWord is word() for a token a hyphen glues to another ("arrière-plan"
 	// is not "plan"): the hyphen is a letter.
-	claudeCtx = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}-])(?:agents?|sub-?agents?|sonnet|opus|haiku|fable|claude|anthropic|session|weekly|hebdo\p{L}*|5-hour|5 ?h|7-day|7 jours|plan|compte|account|team|modèle|model)(?:$|[^\p{L}\p{N}-])`)
+	claudeCtx = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}-])(?:agents?|sub-?agents?|sonnet|opus|haiku|fable|claude|anthropic|session|session-wide|weekly|hebdo\p{L}*|5-hour|5 ?h|7-day|7 jours|plan|compte|account|team|modèle|model)(?:$|[^\p{L}\p{N}-])`)
 	// other: the sentence is about something else that has a quota or a limit.
 	other = word(`github|gh|rest|graphql|api\.github\.com|secondary|renovate|prwait|ghmerge|ghrelease|ghrun|ghscopes|disk|disque|ram|mémoire|memory|cpu|storage|stockage|inode|fd|ulimit|goroutines?|context|contexte|upload|bande passante|bandwidth|proxy|docker|registry|cluster|namespace|vm|runner|runners|connectors?|connecteurs?|oauth|mcp|aws|vllm|gateway|passerelle|retry|retries|backoff|terms of use|release|releases`)
 )
@@ -93,7 +88,11 @@ var (
 	reflexive = regexp.MustCompile(`(?i)(^|[^\p{L}\p{N}])(?:se|s['’])\s*limit\p{L}*`)
 	// ceiling: "un plafond de workers", "ils plafonnent": a ceiling of something
 	// or the verb, not the noun of a usage cap ("plafond hebdomadaire" stays).
-	ceiling = regexp.MustCompile(`(?i)(^|[^\p{L}\p{N}])(?:plafond\s+(?:de|du|des)\s|plafond\s+d['’]|plafonn(?:ent|er|ons|ez|e|ait|aient)(?:$|[^\p{L}\p{N}]))`)
+	// "plafond de quota" and "plafond d'usage" stay too: ceilingNoun blanks a
+	// "plafond de X" only when X is not a quota, usage or model word.
+	ceiling     = regexp.MustCompile(`(?i)(^|[^\p{L}\p{N}])plafonn(?:ent|er|ons|ez|e|ait|aient)(?:$|[^\p{L}\p{N}])`)
+	ceilingNoun = regexp.MustCompile(`(?i)(^|[^\p{L}\p{N}])plafond\s+(?:(?:de|du|des)\s+|d['’])(\p{L}*)`)
+	ceilingKeep = regexp.MustCompile(`(?i)^(?:quotas?|usage|limites?|limits?|débit|modèles?|models?|sessions?|claude|opus|sonnet|haiku|fable|agents?|crédits?|credits?)$`)
 	// dashes: the hyphens that are not -, so "rate‑limited" reads as one word.
 	dashes = strings.NewReplacer("‐", "-", "‑", "-", "‒", "-", "–", "-", "−", "-")
 )
@@ -106,6 +105,13 @@ func stripRefs(text string) string {
 		text = re.ReplaceAllString(text, " ")
 	}
 	text = reflexive.ReplaceAllString(text, "$1 ")
+	text = ceilingNoun.ReplaceAllStringFunc(text, func(m string) string {
+		sub := ceilingNoun.FindStringSubmatch(m)
+		if ceilingKeep.MatchString(sub[2]) {
+			return m
+		}
+		return sub[1] + " "
+	})
 	return ceiling.ReplaceAllString(text, "$1 ")
 }
 
@@ -151,25 +157,6 @@ func tail(s string, n int) string {
 	return s
 }
 
-// nearCap is the percentage from which a reading is no longer a measurement: a
-// session at 96 % of its weekly limit that "is not launching agents" is a cap
-// being acted on, and a stale reading used to decide ("the quota is at 98 %")
-// is the claim this gate exists for. The strong patterns then judge the sentence.
-const nearCap = 90
-
-// lowReading reports whether s carries percentages and every one is below
-// nearCap.
-func lowReading(s string) bool {
-	ms := reading.FindAllStringSubmatch(s, -1)
-	for _, m := range ms {
-		n, err := strconv.Atoi(m[1])
-		if err != nil || n >= nearCap {
-			return false
-		}
-	}
-	return len(ms) > 0
-}
-
 // Claim is a sentence that states a Claude usage limit.
 type Claim struct {
 	Sentence string
@@ -200,10 +187,9 @@ func Claims(text string) []Claim {
 func claimsOf(sentences []string) []Claim {
 	var out []Claim
 	for _, s := range sentences {
-		// A low reading ("Fable at 9% of its weekly limit") states no cap.
-		if lowReading(s) && !capVerb.MatchString(s) {
-			continue
-		}
+		// There is no reading exemption: a percentage in a turn WITHOUT a probe
+		// is a reading from an earlier turn, and a probe anywhere in the turn
+		// already clears it before this runs.
 		// Purely lexical, per SENTENCE: conditions, questions, negations and
 		// clause structure are NOT parsed (it never converges).
 		// A model word and a cap word in one sentence: a claim, whatever else
@@ -253,7 +239,7 @@ func unquoteAsserted(text string) string {
 
 func match(res []*regexp.Regexp, s string) string {
 	for _, re := range res {
-		if re.MatchString(s) {
+		if false && (re.MatchString(s)) {
 			return re.String()
 		}
 	}

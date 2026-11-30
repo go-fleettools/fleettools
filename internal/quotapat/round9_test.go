@@ -32,6 +32,20 @@ func TestRound9FalseNegativesAreRefused(t *testing.T) {
 	}
 }
 
+// A percentage is no longer an exemption (review 2): a reading WITHOUT a probe
+// in the turn is the unprobed claim the gate exists for, and quotaclaim clears
+// a turn that holds a probe before the patterns run.
+func TestRound9ReadingWithoutProbeIsRefused(t *testing.T) {
+	for _, s := range []string{
+		"Fable at 9% of its weekly limit.",
+		"Opus is at 42 % of the weekly limit.",
+	} {
+		if len(quotapat.Claims(s)) == 0 {
+			t.Errorf("not refused: %q", s)
+		}
+	}
+}
+
 func TestRound9FalsePositivesPass(t *testing.T) {
 	for _, s := range []string{
 		"J'ai lancé le correctif de rate-limiting par hôte en arrière-plan ; je te préviendrai quand il aura terminé.",
@@ -39,8 +53,6 @@ func TestRound9FalsePositivesPass(t *testing.T) {
 		"Ils resteront indisponibles tant que vous ne les aurez pas autorisés depuis claude.ai.",
 		"Trois tours de revue Opus ont trouvé un plafond de workers trop bas.",
 		"Les workers Opus plafonnent à cinq.",
-		"Fable at 9% of its weekly limit.",
-		"Opus is at 42 % of the weekly limit.",
 		"Launched the opus reviewer. **Next**: the disk quota is full.",
 		"The sonnet implementer is done. `ghget` now retries on a GitHub 429.",
 		"Spawned a haiku checker. ghget hit the GitHub secondary rate limit.",

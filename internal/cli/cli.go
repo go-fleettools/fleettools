@@ -310,7 +310,18 @@ func complain(c *cobra.Command, err error) {
 // becomes the REAL surface: pflag parsing, the compatibility shim, the exit
 // status mapping. Before this they drove a hand-rolled FlagSet that no user
 // ever reached.
-func Drive(c *cobra.Command, args []string, out, errOut io.Writer) int {
+//
+// A panic is recovered here, once for every caller: it is written to errOut and
+// the status is 1, never the 2 the runtime exits with. The hook wrappers turn
+// any non-zero status into an allow (`{}`, exit 0), because a Stop or
+// PreToolUse hook reads 2 as BLOCK and a crash must never be a refusal.
+func Drive(c *cobra.Command, args []string, out, errOut io.Writer) (code int) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(errOut, "⛔ %s: panic: %v\n", c.Name(), r)
+			code = 1
+		}
+	}()
 	c.SetOut(out)
 	c.SetErr(errOut)
 	shimmed, err := Compat(c, args, errOut)

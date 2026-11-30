@@ -160,8 +160,9 @@ flag. A refusal is not a verdict.
 
 Exit status: 0 stamped, 1 not stamped or the question could not be put (never 2:
 a Stop hook reads 2 as BLOCK; a panic is recovered and exits 1). Under --hook
-and --pretool the status is the hook protocol's and is always 0; the verdict is
-the JSON on stdout. A runtime fatal error (out of memory, a concurrent map
+and --pretool the status is the hook protocol's and is always 0, and a panic is
+recovered, logged on stderr and ALLOWED ("{}", no deny); the verdict is the
+JSON on stdout. A runtime fatal error (out of memory, a concurrent map
 write) and SIGQUIT cannot be recovered and still exit 2.`
 
 func main() {

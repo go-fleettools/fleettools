@@ -94,7 +94,8 @@ It allows whenever it cannot read (unreadable transcript, no reply, a payload
 of another event), refuses a given reply once, and stands down on
 stop_hook_active. Under --hook the status is always 0; the verdict is the JSON.
 Exit status otherwise: 0 clean, 1 a finding or a question that could not be put
-(never 2: a Stop hook reads 2 as BLOCK; a panic is recovered and exits 1). A
+(never 2: a Stop hook reads 2 as BLOCK; a panic is recovered and exits 1; under
+--hook it is recovered, logged on stderr and ALLOWED: "{}", exit 0). A
 runtime fatal error (out of memory, a concurrent map write) and SIGQUIT cannot
 be recovered and still exit 2.`
 
