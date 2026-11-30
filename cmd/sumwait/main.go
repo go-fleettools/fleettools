@@ -341,10 +341,13 @@ func get(parent context.Context, rawurl string) (int, []byte, error) {
 		return 0, nil, fmt.Errorf("refusing %q: only https is asked", rawurl)
 	}
 	resp, err := client.Do(req)
+	if resp == nil { // always so on error; keeps the guard below panic-free
+		resp = &http.Response{Body: http.NoBody}
+	}
+	defer resp.Body.Close()
 	if err != nil {
 		return 0, nil, err
 	}
-	defer resp.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
 		return resp.StatusCode, nil, err
