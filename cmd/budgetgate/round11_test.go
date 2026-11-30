@@ -77,53 +77,7 @@ func TestRVi_TestdataSourceExempts(t *testing.T) {
 	}
 }
 
-// A source file that cannot be parsed at rev makes the split unreadable: NOT
-// JUDGED with a note, never a denial and never a silent pass.
-func TestR11_UnparsableSourceIsNotJudgedWithANote(t *testing.T) {
-	repo := repoWith(t, map[string]string{
-		"a/a.go":    readTestdata(t, "loop/loop.go"),
-		"a/keep.go": "package loop\n\nfunc Keep() {}\n",
-	})
-	r7git(t, repo, "update-ref", "refs/remotes/origin/main", "HEAD")
-	r7git(t, repo, "rm", "-q", "a/keep.go")
-	if err := writeFile(repo, "a/bad.go", "package loop\n\nfunc (\n"); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeFile(repo, "c/keep.go", "package loop\n\nfunc Keep() {}\n"); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeFile(repo, "c/b.go", "package loop\n\ntype Budget struct{ used int }\n\nfunc (b *Budget) Charge(n int) error { b.used += n; return nil }\n"); err != nil {
-		t.Fatal(err)
-	}
-	r6commit(t, repo, "move keep, add budget, a/ has an unparsable file")
-	_, out, e := hookRun(t, repo, "gitpush origin HEAD")
-	if strings.Contains(out, `"deny"`) || !strings.Contains(e, "a package split could not be read") {
-		t.Errorf("want NOT JUDGED with a note: out=%q\n%.600s", out, e)
-	}
-}
-
 const r11budget = "type Budget struct{ used int }\n\nfunc (b *Budget) Charge(n int) error { b.used += n; return nil }\n"
-
-// The source no longer declares Budget at rev (rewritten in the destination while
-// a sibling file is renamed there): the budget moved, NOT JUDGED.
-func TestR11_SourceNoLongerDeclaresExempts(t *testing.T) {
-	repo := repoWith(t, map[string]string{
-		"a/a.go":    readTestdata(t, "loop/loop.go"),
-		"a/keep.go": "package loop\n\nfunc Keep() {}\n",
-	})
-	r7git(t, repo, "update-ref", "refs/remotes/origin/main", "HEAD")
-	r7git(t, repo, "rm", "-q", "a/a.go", "a/keep.go")
-	if err := writeFile(repo, "c/keep.go", "package loop\n\nfunc Keep() {}\n"); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeFile(repo, "c/b.go", "package loop\n\n"+r11budget); err != nil {
-		t.Fatal(err)
-	}
-	r6commit(t, repo, "budget rewritten in c, source gone")
-	if _, out, e := hookRun(t, repo, "gitpush origin HEAD"); strings.Contains(out, `"deny"`) {
-		t.Errorf("a budget gone from its source was denied: %q\n%.500s", out, e)
-	}
-}
 
 // The source still declares Budget (a build-tagged twin), and the file that
 // declared it is renamed into c: the renamed declaring file carries the budget.
@@ -149,16 +103,18 @@ func TestR11_RenamedDeclaringFileExempts(t *testing.T) {
 // an exemption and never a denial.
 func TestR11_BudgetMovedErrorsAreReturned(t *testing.T) {
 	repo := repoWith(t, map[string]string{
-		"a/a.go": readTestdata(t, "loop/loop.go"),
-		"c/a.go": readTestdata(t, "loop/loop.go"),
+		"a/a.go":   readTestdata(t, "loop/loop.go"),
+		"c/a.go":   readTestdata(t, "loop/loop.go"),
+		"c/bad.go": "package c\n\nfunc (\n",
 	})
 	for name, tc := range map[string]struct {
 		rev string
 		ren map[string]string
 	}{
-		"unreadable rev":      {"no-such-rev", nil},
-		"missing destination": {"HEAD", map[string]string{"c/ghost.go": "a/a.go"}},
-		"missing base source": {"HEAD", map[string]string{"c/a.go": "a/ghost.go"}},
+		"unreadable rev":         {"no-such-rev", map[string]string{"c/a.go": "a/a.go"}},
+		"missing destination":    {"HEAD", map[string]string{"c/ghost.go": "a/a.go"}},
+		"unparsable destination": {"HEAD", map[string]string{"c/bad.go": "a/a.go"}},
+		"missing base source":    {"HEAD", map[string]string{"c/a.go": "a/ghost.go"}},
 	} {
 		if moved, err := budgetMoved(repo, "HEAD", tc.rev, "a", "c", "Budget", tc.ren); err == nil || moved {
 			t.Errorf("%s: moved=%v err=%v, want an error", name, moved, err)

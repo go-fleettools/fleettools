@@ -278,25 +278,10 @@ func splitSources(top, base, rev, d string, ren map[string]string) (map[string]s
 }
 
 // budgetMoved: the budget type n of package od travelled to d. True only when
-// od no longer declares n at rev, or the file declaring n in d is itself a rename
-// target from a file of od that declared n at base. A same-named type written
-// fresh in d, or an unrelated file moved, proves nothing.
+// the file declaring n in d is itself a rename target from a file of od that
+// declared n at base. A same-named type written fresh in d, an unrelated file
+// moved, or a type renamed away in od proves nothing.
 func budgetMoved(top, base, rev, od, d, n string, ren map[string]string) (bool, error) {
-	was, err := goFilesAt(top, rev, od)
-	if err != nil {
-		return false, err
-	}
-	still := false
-	for _, f := range was {
-		ok, err := declaresType(top, rev, f, n)
-		if err != nil {
-			return false, err
-		}
-		still = still || ok
-	}
-	if !still {
-		return true, nil
-	}
 	var news []string
 	for nw := range ren {
 		news = append(news, nw)
@@ -327,9 +312,10 @@ func budgetMoved(top, base, rev, od, d, n string, ren map[string]string) (bool, 
 
 // declaresType: the Go file path at rev declares a package-level type n.
 func declaresType(top, rev, path, n string) (bool, error) {
-	// A file git cannot show reads as empty, which does not parse: the error
-	// comes back from ParseFile.
-	s, _ := gitIn(top, "show", rev+":"+path)
+	s, err := gitIn(top, "show", rev+":"+path)
+	if err != nil {
+		return false, err
+	}
 	f, err := parser.ParseFile(token.NewFileSet(), path, s, 0)
 	if err != nil {
 		return false, err
