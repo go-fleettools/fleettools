@@ -119,7 +119,7 @@ func main() {
 
 // RootCmd is the command, driven by the tests through cli.Drive.
 func RootCmd() *cobra.Command {
-	c := cli.New("sumwait [--timeout D] [--interval D] module@version...",
+	c := cli.New("sumwait [--deadline D] [--interval D] module@version...",
 		"Block until the Go checksum database has recorded each module@version",
 		`Blocks until the checksum database holds a record for every module@version
 named, asking the way the go command does: GOPROXY, GOSUMDB, GONOSUMDB and
@@ -248,7 +248,12 @@ type target struct {
 	proxies  []proxyEntry
 	base     string          // resolved once a probe answered
 	ctx      context.Context // bounds every request
+	fatal    error           // a configuration refusal: no later round can differ
 }
+
+// errConfig marks a refusal that comes from the configuration alone (an entry
+// that is not https, not an http(s) URL): retrying cannot change it.
+var errConfig = errors.New("configuration refused")
 
 type proxyEntry struct {
 	url      string
@@ -338,7 +343,7 @@ func get(parent context.Context, rawurl string) (int, []byte, error) {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawurl, nil)
 	if err != nil || (req.URL.Scheme != "https" && !allowHTTP) {
-		return 0, nil, fmt.Errorf("refusing %q: only https is asked", rawurl)
+		return 0, nil, fmt.Errorf("%w: refusing %q: only https is asked", errConfig, rawurl)
 	}
 	resp, err := client.Do(req)
 	if resp == nil { // always so on error; keeps the guard below panic-free
@@ -375,10 +380,15 @@ func (t *target) resolve() error {
 			if p.fallback {
 				continue
 			}
-			return fmt.Errorf("proxy %q is not an http(s) URL", p.url)
+			return fmt.Errorf("%w: proxy %q is not an http(s) URL", errConfig, p.url)
 		}
 		code, _, err := get(t.ctx, p.url+"/sumdb/"+t.name+"/supported")
 		switch {
+		case errors.Is(err, errConfig) && !p.fallback:
+			// Only https is asked here (the go command would also use http):
+			// a "," entry cannot be skipped without answering from another
+			// server than the go command, so this is refused, not retried.
+			return err
 		case err == nil && code == http.StatusOK:
 			t.base = p.url + "/sumdb/" + t.name
 			return nil
@@ -412,6 +422,9 @@ func escapes(m module.Version) (string, error) {
 // lookup asks about one module. The detail explains an unread.
 func (t *target) lookup(m module.Version) (answer, string) {
 	if err := t.resolve(); err != nil {
+		if errors.Is(err, errConfig) {
+			t.fatal = err
+		}
 		return unread, err.Error()
 	}
 	esc, err := escapes(m)
@@ -421,6 +434,9 @@ func (t *target) lookup(m module.Version) (answer, string) {
 	u := t.base + "/lookup/" + esc
 	code, body, err := get(t.ctx, u)
 	switch {
+	case errors.Is(err, errConfig):
+		t.fatal = err
+		return unread, err.Error()
 	case err != nil:
 		return unread, err.Error()
 	case code == http.StatusNotFound || code == http.StatusGone:
@@ -494,7 +510,9 @@ func wait(c *cobra.Command, mods []module.Version, timeout, interval time.Durati
 	t.ctx = ctx
 	begin := now()
 	deadline := begin.Add(timeout)
-	limit := int(timeout/interval) + 1
+	// Delays are never under the interval, so the rounds that fit the deadline
+	// number at most timeout/interval, plus the last one scheduled before it.
+	limit := int(timeout/interval) + 2
 	out := cli.Out(c)
 
 	st := make([]*state, len(mods))
@@ -504,6 +522,14 @@ func wait(c *cobra.Command, mods []module.Version, timeout, interval time.Durati
 	last := false
 	for n := 1; ; n++ {
 		pending := 0
+		if last {
+			// The last round starts shortly before the deadline, and a slow 404
+			// (the database fetching from the origin) must not be cut by it and
+			// turned into UNREAD: it gets a full call timeout of its own.
+			var stop context.CancelFunc
+			t.ctx, stop = context.WithTimeout(context.Background(), callTimeout)
+			defer stop()
+		}
 		for _, s := range st {
 			if s.ans == indexed {
 				continue
@@ -516,13 +542,16 @@ func wait(c *cobra.Command, mods []module.Version, timeout, interval time.Durati
 			}
 			pending++
 		}
+		if t.fatal != nil {
+			return cli.Unanswerable("%v: nothing to wait for", t.fatal)
+		}
 		if pending == 0 {
 			return nil
 		}
 		delay := backoff(interval, n)
 		remaining := deadline.Sub(now())
 		if n >= limit || last || remaining <= 2*finalMargin {
-			return finish(c, st, now(), now().Sub(begin), n)
+			return finish(c, t, st, now(), now().Sub(begin), n)
 		}
 		if delay > remaining-finalMargin {
 			// One last round shortly before the deadline, then stop.
@@ -532,7 +561,42 @@ func wait(c *cobra.Command, mods []module.Version, timeout, interval time.Durati
 	}
 }
 
-func finish(c *cobra.Command, st []*state, at time.Time, elapsed time.Duration, rounds int) error {
+// proxyNote says whether the first usable GOPROXY entry lists the module, from
+// one bounded GET of <proxy>/<escaped path>/@v/list (the GOPROXY protocol's
+// list endpoint). It is informational: a misspelled path waits as long as lag
+// does, and this is what tells them apart. "" when there is no proxy to ask.
+func (t *target) proxyNote(m module.Version) string {
+	if t.explicit != "" {
+		return ""
+	}
+	for _, p := range t.proxies {
+		if p.url == "direct" || p.url == "off" {
+			return ""
+		}
+		if p.url == "noproxy" || !strings.HasPrefix(p.url, "http://") && !strings.HasPrefix(p.url, "https://") {
+			continue
+		}
+		ep, err := module.EscapePath(m.Path)
+		if err != nil {
+			return ""
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+		defer cancel()
+		code, _, err := get(ctx, p.url+"/"+ep+"/@v/list")
+		switch {
+		case err != nil:
+			return fmt.Sprintf("proxy %s could not be asked whether it lists this module: %v", p.url, err)
+		case code == http.StatusNotFound || code == http.StatusGone:
+			return fmt.Sprintf("proxy %s does not list this module: check the path", p.url)
+		case code == http.StatusOK:
+			return fmt.Sprintf("proxy %s lists this module: the path is known, so this is lag", p.url)
+		}
+		return fmt.Sprintf("proxy %s answered HTTP %d about this module", p.url, code)
+	}
+	return ""
+}
+
+func finish(c *cobra.Command, t *target, st []*state, at time.Time, elapsed time.Duration, rounds int) error {
 	out := cli.Out(c)
 	var absent, unreadMods []string
 	for _, s := range st {
@@ -541,6 +605,9 @@ func finish(c *cobra.Command, st []*state, at time.Time, elapsed time.Duration, 
 		case notYet:
 			absent = append(absent, id)
 			fmt.Fprintf(out, "sumwait: %s still 404 (not yet indexed), last body: %q\n", id, s.detail)
+			if n := t.proxyNote(s.m); n != "" {
+				fmt.Fprintf(out, "sumwait: %s: %s\n", id, n)
+			}
 		case unread:
 			unreadMods = append(unreadMods, id)
 			fmt.Fprintf(out, "sumwait: %s UNREAD, last answer: %s\n", id, s.detail)

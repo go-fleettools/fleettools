@@ -214,9 +214,9 @@ func TestHTTPIsRefused(t *testing.T) {
 	defer srv.Close()
 	rig(t, direct(srv))
 	allowHTTP = false
-	code, out, _ := drive("--deadline", "15s", mod+"@v1.0.0")
-	if code != 2 || !strings.Contains(out, "only https") {
-		t.Fatalf("code %d out %q", code, out)
+	code, out, errs := drive("--deadline", "15s", mod+"@v1.0.0")
+	if code != 2 || !strings.Contains(errs, "only https") {
+		t.Fatalf("code %d out %q err %q", code, out, errs)
 	}
 }
 
