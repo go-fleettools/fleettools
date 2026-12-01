@@ -307,7 +307,7 @@ func budgetMoved(top, base, rev, od, d, n string, ren map[string]string) (bool, 
 			continue
 		}
 		// a fresh Budget written back into od after the rename is no move.
-		left, err := freshDeclared(top, base, rev, od, n)
+		left, err := sourceKeepsBudget(top, base, rev, od)
 		if err != nil {
 			return false, err
 		}
@@ -318,27 +318,66 @@ func budgetMoved(top, base, rev, od, d, n string, ren map[string]string) (bool, 
 	return false, nil
 }
 
-// freshDeclared: a non-test Go file directly in dir declares type n at rev and
-// is new or changed since base. A file that declared n before and is untouched
-// (a build-tagged twin) is not a fresh declaration.
-func freshDeclared(top, base, rev, dir, n string) (bool, error) {
+// oneFile is a package of a single file, read from a commit.
+type oneFile struct {
+	name string
+	b    []byte
+}
+
+func (o oneFile) goFiles() ([]string, error)  { return []string{o.name}, nil }
+func (o oneFile) read(string) ([]byte, error) { return o.b, nil }
+
+// buildConstrained: the file carries a //go:build or // +build line before its
+// package clause.
+func buildConstrained(f *ast.File) bool {
+	for _, cg := range f.Comments {
+		if cg.End() >= f.Package {
+			break
+		}
+		for _, c := range cg.List {
+			if strings.HasPrefix(c.Text, "//go:build") || strings.HasPrefix(c.Text, "// +build") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sourceKeepsBudget: the package dir still holds a counting budget (any name,
+// including a charge method added to a type of another file) in a non-test
+// file at rev that is new or changed since base, or that has no build
+// constraint. Only an untouched, build-constrained twin (the other half of one
+// budget declared per platform) is left out.
+func sourceKeepsBudget(top, base, rev, dir string) (bool, error) {
 	fs, err := goFilesAt(top, rev, dir)
 	if err != nil {
 		return false, err
 	}
 	for _, f := range fs {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
 		nb, err := gitIn(top, "rev-parse", rev+":"+f)
 		if err != nil {
 			return false, err
 		}
+		changed := true
 		if ob, err := gitIn(top, "rev-parse", base+":"+f); err == nil && ob == nb {
-			continue
+			changed = false
 		}
-		in, err := declaresType(top, rev, f, n)
+		s, err := gitIn(top, "show", rev+":"+f)
 		if err != nil {
 			return false, err
 		}
-		if in {
+		p, err := loadFrom(dir, oneFile{filepath.Base(f), []byte(s)})
+		if err != nil {
+			return false, err
+		}
+		counts := false
+		for _, c := range p.budgets {
+			counts = counts || c
+		}
+		if counts && (changed || !buildConstrained(p.files[0])) {
 			return true, nil
 		}
 	}
@@ -397,16 +436,32 @@ func dropSplit(top, rev, d string, bases []string, renCache map[string]map[strin
 			continue
 		}
 		if split == nil {
+			// a budget is a split's only when EVERY base says it moved: one base
+			// that does not (the upstream of a branch, say) is a base against
+			// which d's budget is new.
 			split = map[string]string{}
-			for _, base := range bases {
+			unreadable := false
+			for i, base := range bases {
 				ss, err := splitSources(top, base, rev, d, renCache[base])
 				if err != nil {
 					*notes = append(*notes, "budgetgate: NOT JUDGED ["+f.Rule+"] in "+d+" (a package split could not be read: "+err.Error()+"); allowed")
-					ss = map[string]string{"*": "an unreadable package"}
+					unreadable = true
+					continue
 				}
-				for n, p := range ss {
-					split[n] = p
+				if i == 0 {
+					for n, p := range ss {
+						split[n] = p
+					}
+					continue
 				}
+				for n := range split {
+					if _, ok := ss[n]; !ok {
+						delete(split, n)
+					}
+				}
+			}
+			if unreadable {
+				split["*"] = "an unreadable package"
 			}
 		}
 		p, hit := split["*"]
