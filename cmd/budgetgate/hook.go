@@ -566,7 +566,7 @@ func dropSplit(top, rev, d string, bases []string, renCache map[string]map[strin
 			p = q
 		}
 		if hit {
-			*notes = append(*notes, "budgetgate: NOT JUDGED ["+f.Rule+"] in "+d+" (files were renamed there from "+p+", which declared the same budget at the merge-base: the finding may have moved with them); allowed")
+			*notes = append(*notes, "budgetgate: package-split EXEMPTION ["+f.Rule+"] in "+d+": files were renamed there from "+p+", which declared the same budget at the merge-base, so the finding is ASSUMED to have moved with them and is NOT counted against this push (inferred from the renames, not verified)")
 			continue
 		}
 		kept = append(kept, f)

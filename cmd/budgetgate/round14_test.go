@@ -134,6 +134,29 @@ func TestR14DropSplitNeedsEveryBase(t *testing.T) {
 	}
 }
 
+// The exemption says what it is: an assumption that exempts, not a judgment.
+func TestR19SplitExemptionNoticeIsAccurate(t *testing.T) {
+	repo := r14repo(t, nil)
+	f := Finding{Rule: RuleNoAmplTest, File: filepath.Join(repo, "c"),
+		Msg: "declares Budget and no test of the amplification shape"}
+	cache := map[string]map[string]string{"HEAD~1": {"c/a.go": "a/a.go"}}
+	var notes, unjudged []string
+	if got := dropSplit(repo, "HEAD", "c", []string{"HEAD~1"}, cache, []Finding{f}, &notes, &unjudged); len(got) != 0 || len(notes) != 1 {
+		t.Fatalf("kept %v notes %v", got, notes)
+	}
+	n := notes[0]
+	for _, want := range []string{"package-split EXEMPTION", "[" + RuleNoAmplTest + "]", "in c", "from a", "ASSUMED", "NOT counted against this push", "not verified"} {
+		if !strings.Contains(n, want) {
+			t.Errorf("notice lacks %q: %s", want, n)
+		}
+	}
+	for _, bad := range []string{"NOT JUDGED", "allowed"} {
+		if strings.Contains(n, bad) {
+			t.Errorf("notice still says %q: %s", bad, n)
+		}
+	}
+}
+
 // A package that moved WHOLLY is no split source (its findings follow the
 // directory); one that kept a file is.
 func TestR14SplitSourcesSkipsAWhollyMovedPackage(t *testing.T) {
