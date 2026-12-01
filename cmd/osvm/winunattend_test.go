@@ -113,8 +113,24 @@ func TestProvisionScriptWaitsForSysprep(t *testing.T) {
 	// Run 46662461965: sysprep said "Unable to parse command-line arguments"
 	// for /unattend:"<path with spaces>"; the whole argument must be quoted,
 	// as PowerShell does for a native command (the form run 46305394801 ran).
-	if !strings.Contains(provisionScript, "\"`\"/unattend:$cb\\conf\\Unattend.xml`\"\"") {
-		t.Error("the whole /unattend:<path> argument must be quoted, not only the path")
+	const argLine = `$spArgs = "/generalize /oobe /shutdown /unattend:$ua"`
+	if !strings.Contains(provisionScript, argLine) {
+		t.Errorf("winprovision.ps1 lacks %q", argLine)
+	}
+	if !strings.Contains(provisionScript, `$ua = 'C:\Windows\Temp\osvm-unattend.xml'`) {
+		t.Error("the answer file must be copied to a path without spaces")
+	}
+	// The argument string and the path must need no quoting at all.
+	if strings.ContainsAny(`/generalize /oobe /shutdown /unattend:C:\Windows\Temp\osvm-unattend.xml`, "\"'`") {
+		t.Error("sysprep arguments must hold no quote character")
+	}
+	if strings.Contains(`C:\Windows\Temp\osvm-unattend.xml`, " ") {
+		t.Error("the answer file path must hold no space")
+	}
+	for _, want := range []string{`Say "sysprep arguments: $spArgs"`, "Unable to parse"} {
+		if !strings.Contains(provisionScript, want) {
+			t.Errorf("winprovision.ps1 lacks %q", want)
+		}
 	}
 	if strings.Contains(provisionScript, "/unattend:\"$cb\\conf\\Unattend.xml\"\n    Start-Sleep 600") {
 		t.Error("sysprep must be waited for, not followed by a fixed sleep")

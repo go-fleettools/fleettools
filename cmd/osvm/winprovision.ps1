@@ -141,11 +141,20 @@ try {
     # Generalize removes every provisioned Appx package one by one (run 46305394801:
     # 22:15 to past 22:25 and still removing), so wait for it, with a heartbeat,
     # up to 90 minutes: the machine powers off by itself when it is done.
-    $sp = Start-Process -FilePath "$env:windir\System32\Sysprep\sysprep.exe" -ArgumentList '/generalize', '/oobe', '/shutdown', "`"/unattend:$cb\conf\Unattend.xml`"" -PassThru
+    # The answer file is copied to a path without spaces so that no argument
+    # needs a quote (run 46662461965: sysprep could not parse /unattend:"C:\Program Files\...").
+    $ua = 'C:\Windows\Temp\osvm-unattend.xml'
+    Copy-Item "$cb\conf\Unattend.xml" $ua -Force
+    $spArgs = "/generalize /oobe /shutdown /unattend:$ua"
+    Say "sysprep arguments: $spArgs"
+    $sp = Start-Process -FilePath "$env:windir\System32\Sysprep\sysprep.exe" -ArgumentList $spArgs -PassThru
     $n = 0
     while (-not $sp.WaitForExit(60000)) {
         $n++
         Say "sysprep still running after $n min"
+        # sysprep shows a modal dialog and stays alive after a parse error.
+        $serr = 'C:\Windows\System32\Sysprep\Panther\setuperr.log'
+        if ((Test-Path $serr) -and (Select-String -Path $serr -Pattern 'Unable to parse' -Quiet)) { throw 'sysprep could not parse its command line' }
         if ($n -ge 90) { throw 'sysprep still running after 90 min' }
     }
     Start-Sleep 600
