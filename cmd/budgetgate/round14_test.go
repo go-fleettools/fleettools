@@ -126,8 +126,8 @@ func TestR14DropSplitNeedsEveryBase(t *testing.T) {
 		{[]string{"HEAD~1", "HEAD"}, 1},
 		{[]string{"HEAD", "HEAD~1"}, 1},
 	} {
-		var notes []string
-		got := dropSplit(repo, "HEAD", "c", tc.bases, cache, []Finding{f}, &notes)
+		var notes, unjudged []string
+		got := dropSplit(repo, "HEAD", "c", tc.bases, cache, []Finding{f}, &notes, &unjudged)
 		if len(got) != tc.kept {
 			t.Errorf("bases %v: kept %d findings, want %d (%s)", tc.bases, len(got), tc.kept, strings.Join(notes, "|"))
 		}
@@ -152,16 +152,16 @@ func TestR14SplitSourcesSkipsAWhollyMovedPackage(t *testing.T) {
 	}
 }
 
-// An unreadable split denies nothing it should not judge, but a finding of
-// another rule is never part of a split: it stays judged.
+// An unreadable split waives NOTHING (fail closed, flipped in round 18): every
+// finding stays judged and the split is reported unjudged.
 func TestR14DropSplitKeepsOtherRulesWhenSplitUnreadable(t *testing.T) {
 	repo := r14repo(t, nil)
 	cache := map[string]map[string]string{"nope": {"c/a.go": "a/a.go"}}
 	other := Finding{Rule: RulePerItem, File: filepath.Join(repo, "c", "a.go"), Msg: "per item"}
 	ampl := Finding{Rule: RuleNoAmplTest, File: filepath.Join(repo, "c"), Msg: "declares Budget and no test"}
-	var notes []string
-	got := dropSplit(repo, "HEAD", "c", []string{"nope"}, cache, []Finding{other, ampl}, &notes)
-	if len(got) != 1 || got[0].Rule != RulePerItem {
-		t.Errorf("kept %v, want only the per-item finding (%s)", got, strings.Join(notes, "|"))
+	var notes, unjudged []string
+	got := dropSplit(repo, "HEAD", "c", []string{"nope"}, cache, []Finding{other, ampl}, &notes, &unjudged)
+	if len(got) != 2 || len(unjudged) == 0 {
+		t.Errorf("kept %v unjudged %v, want both findings and a reason (%s)", got, unjudged, strings.Join(notes, "|"))
 	}
 }

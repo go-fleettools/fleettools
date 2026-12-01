@@ -105,7 +105,8 @@ func TestZZ12_UnreadableRenameTargetNotJudgedWithANote(t *testing.T) {
 	}
 	t.Cleanup(func() { t.Logf("reads of c/keep.go: %d", reads) })
 	_, out, e := hookRun(t, repo, "gitpush origin HEAD")
-	if strings.Contains(out, `"deny"`) || !strings.Contains(e, "a package split could not be read") {
-		t.Errorf("want NOT JUDGED with a split note: out=%q\n%.700s", out, e)
+	// flipped in round 18: an unreadable split waives nothing, the push is refused.
+	if !strings.Contains(out, `"deny"`) || !strings.Contains(out, "a package split could not be read") {
+		t.Errorf("want a refusal naming the unreadable split: out=%q\n%.700s", out, e)
 	}
 }

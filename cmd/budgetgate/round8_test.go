@@ -72,6 +72,15 @@ func notJudged(t *testing.T, out, e, what string) {
 	}
 }
 
+// unjudgedRefused: a commit that cannot be judged is REFUSED (round 18), the
+// reason on stdout as the deny reason.
+func unjudgedRefused(t *testing.T, out, what string) {
+	t.Helper()
+	if !strings.Contains(out, `"deny"`) || !strings.Contains(out, "NOT JUDGED") {
+		t.Errorf("%s: not refused as unjudged: %q", what, out)
+	}
+}
+
 // Control: one base, a second per-item site in perItem is denied.
 func TestR7ControlOneBaseDenies(t *testing.T) {
 	repo := r7base(t)
@@ -152,7 +161,8 @@ func TestR7FuncRenameDenies(t *testing.T) {
 	}
 	r6commit(t, repo, "rename func")
 	_, out, e := hookRun(t, repo, "git push origin HEAD")
-	notJudged(t, out, e, "a function rename")
+	_ = e
+	unjudgedRefused(t, out, "a function rename")
 }
 
 // Rename detection that fails is NOT JUDGED.
@@ -161,7 +171,8 @@ func TestR8RenameDetectionErrorNotJudged(t *testing.T) {
 	r7addSecond(t, repo)
 	failGit(t, errors.New("boom"), "-M")
 	_, out, e := hookRun(t, repo, "git push origin HEAD")
-	notJudged(t, out, e, "rename detection error")
+	_ = e
+	unjudgedRefused(t, out, "rename detection error")
 }
 
 // A rename list git cannot be read as is NOT JUDGED.
@@ -259,9 +270,10 @@ func TestR8GitErrorsNotJudged(t *testing.T) {
 		r7addSecond(t, repo)
 		failGit(t, realExit(t), words...)
 		_, out, e := hookRun(t, repo, "git push origin HEAD")
-		notJudged(t, out, e, name)
-		if !strings.Contains(e, "the merge-base could not be found") {
-			t.Errorf("%s: the note does not say the error: %q", name, e)
+		_ = e
+		unjudgedRefused(t, out, name)
+		if !strings.Contains(out, "the merge-base could not be found") {
+			t.Errorf("%s: the refusal does not say the error: %q", name, out)
 		}
 		gitIn = realGit
 	}
@@ -347,7 +359,8 @@ func TestR8DeadlineInThePackageLoop(t *testing.T) {
 	judgeUntil = time.Now().Add(-time.Second)
 	t.Cleanup(func() { gitIn = real; judgeUntil = time.Time{} })
 	refused, notice := judgeRef(repo, "HEAD", false)
-	if refused != "" || !strings.Contains(notice, "2 package(s) from a on") || !strings.Contains(notice, "time budget") {
+	_ = notice
+	if !strings.Contains(refused, "2 package(s) from a on") || !strings.Contains(refused, "time budget") {
 		t.Errorf("refused %q notice %q", refused, notice)
 	}
 	judgeUntil = time.Now().Add(time.Minute)

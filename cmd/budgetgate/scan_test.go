@@ -484,7 +484,8 @@ func TestHookSaysSoWhenItCannotListTheRange(t *testing.T) {
 	if err := os.Remove(obj); err != nil {
 		t.Fatal(err)
 	}
-	if r, n := judge(repo, false); r != "" || !strings.Contains(n, "could not list the range") {
+	// flipped in round 18: refused, the reason in the refusal
+	if r, n := judge(repo, false); n != "" || !strings.Contains(r, "could not list the range") {
 		t.Fatalf("an unreadable range was not announced: %q %q", r, n)
 	}
 }

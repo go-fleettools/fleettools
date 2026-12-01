@@ -362,18 +362,19 @@ func buildConstrained(fset *token.FileSet, f *ast.File) bool {
 	return constraintLine(fset, f) != nil
 }
 
-// neverBuilt: the go tool builds the file under no tag set it is told about:
-// its constraint is false with the tag "ignore" off whether every other tag is
-// on or every other tag is off. Such a file is not part of the package and need
-// not even parse.
+// neverBuilt: the file is skipped (it need not even parse) only under the
+// documented `//go:build ignore` convention: the constraint is exactly the tag
+// ignore. Every other constraint, however improbable (darwin && !ios, tools,
+// go1.99), is treated as BUILT: wrongly judging a file is acceptable, silently
+// skipping one is not. Go's constraint syntax: pkg.go.dev/go/build/constraint.
 func neverBuilt(src []byte) bool {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "x.go", src, parser.PackageClauseOnly|parser.ParseComments)
 	if err != nil {
 		return false
 	}
-	e := constraintLine(fset, f)
-	return e != nil && !e.Eval(func(tag string) bool { return false }) && !e.Eval(func(tag string) bool { return tag != "ignore" })
+	t, ok := constraintLine(fset, f).(*constraint.TagExpr)
+	return ok && t.Tag == "ignore"
 }
 
 // touches: the file declares the budget type m or a charge method of it.
@@ -426,9 +427,10 @@ func sourceKeepsBudget(top, base, rev, dir string) (bool, error) {
 			return false, err
 		}
 		blob[f] = id
-		// a failed show leaves s empty, which the parse below refuses: the
-		// read error is returned there, so it is not checked twice.
-		s, _ := gitIn(top, "show", rev+":"+f)
+		s, err := gitIn(top, "show", rev+":"+f)
+		if err != nil {
+			return false, err
+		}
 		mem.names = append(mem.names, filepath.Base(f))
 		mem.b[filepath.Base(f)] = []byte(s)
 	}
@@ -466,9 +468,13 @@ func declaresType(top, rev, path, n string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	// the loader's own predicate and typed error: one parse path.
+	if neverBuilt([]byte(s)) {
+		return false, nil
+	}
 	f, err := parser.ParseFile(token.NewFileSet(), path, s, 0)
 	if err != nil {
-		return false, err
+		return false, &parseError{fmt.Errorf("%s: %w", path, err)}
 	}
 	for _, dc := range f.Decls {
 		g, ok := dc.(*ast.GenDecl)
@@ -497,8 +503,9 @@ func budgetNames(f Finding) []string {
 
 // dropSplit removes from fs (the fresh findings of d) every package-level
 // finding whose rule a split source had at a base: NOT JUDGED, with a note naming
-// both packages. A split that cannot be read is NOT JUDGED too, never a denial.
-func dropSplit(top, rev, d string, bases []string, renCache map[string]map[string]string, fs []Finding, notes *[]string) []Finding {
+// both packages. A split that cannot be read waives NOTHING: the findings stay
+// (refused) and the unreadable split is added to unjudged.
+func dropSplit(top, rev, d string, bases []string, renCache map[string]map[string]string, fs []Finding, notes, unjudged *[]string) []Finding {
 	var split map[string]string
 	var kept []Finding
 	for _, f := range fs {
@@ -511,17 +518,12 @@ func dropSplit(top, rev, d string, bases []string, renCache map[string]map[strin
 			// that does not (the upstream of a branch, say) is a base against
 			// which d's budget is new.
 			split = map[string]string{}
-			unreadable, unparsable := false, false
 			for i, base := range bases {
 				ss, err := splitSources(top, base, rev, d, renCache[base])
-				var pe *parseError
-				if errors.As(err, &pe) {
-					unparsable = true
-				}
 				if err != nil {
-					*notes = append(*notes, "budgetgate: NOT JUDGED ["+f.Rule+"] in "+d+" (a package split could not be read: "+err.Error()+"); allowed")
-					unreadable = true
-					continue
+					*unjudged = append(*unjudged, "package "+d+": a package split could not be read: "+err.Error())
+					split = map[string]string{}
+					break
 				}
 				if i == 0 {
 					for n, p := range ss {
@@ -535,28 +537,19 @@ func dropSplit(top, rev, d string, bases []string, renCache map[string]map[strin
 					}
 				}
 			}
-			if unreadable {
-				split["*"] = "an unreadable package"
-			}
-			if unparsable {
-				// a BUILT file that does not parse proves no move: judged, never waived.
-				split = map[string]string{}
-			}
 		}
-		p, hit := split["*"]
-		if !hit {
-			// dropped only when EVERY named budget moved; a name that did not
-			// is still judged.
-			names := budgetNames(f)
-			hit = len(names) > 0
-			for _, n := range names {
-				q, ok := split[n]
-				if !ok {
-					hit = false
-					break
-				}
-				p = q
+		var p string
+		// dropped only when EVERY named budget moved; a name that did not
+		// is still judged.
+		names := budgetNames(f)
+		hit := len(names) > 0
+		for _, n := range names {
+			q, ok := split[n]
+			if !ok {
+				hit = false
+				break
 			}
+			p = q
 		}
 		if hit {
 			*notes = append(*notes, "budgetgate: NOT JUDGED ["+f.Rule+"] in "+d+" (files were renamed there from "+p+", which declared the same budget at the merge-base: the finding may have moved with them); allowed")
@@ -695,36 +688,62 @@ func safeScan(top, rev, rel string, o Options) (fs []Finding, err error) {
 	return scanRev(top, rev, rel, o)
 }
 
+// unjudgedVerdict: what a push that cannot be judged gets. Refused, with the
+// reasons; under the per-push override BUDGETGATE_SKIP=1 it passes with a stamped
+// notice that names every reason.
+func unjudgedVerdict(where string, reasons []string, skip bool) (string, string) {
+	body := "  NOT JUDGED, so refused: " + strings.Join(reasons, "\n  NOT JUDGED, so refused: ")
+	if skip {
+		return "", "budgetgate WAIVED by " + skipEnv + "=1 in " + where + " -- pushed unjudged:\n" + body
+	}
+	return "in " + where + ":\n" + body + "\n\nA push budgetgate cannot judge is refused, never allowed. Fix the cause, or waive THIS push with " + skipEnv + "=1 gitpush ... (stamped).", ""
+}
+
 // judgeRef returns (refusal, notice) for pushing the commit ref names from dir.
+//
+// FAIL CLOSED: whatever cannot be judged (a git read, a file that does not parse,
+// a spent time budget) is a refusal that names it, never an allow. The only
+// override is the per-push BUDGETGATE_SKIP=1, which is stamped in the notice.
 func judgeRef(dir, ref string, skip bool) (string, string) {
+	early := func(where, why string) (string, string) {
+		return unjudgedVerdict(where, []string{why}, skip)
+	}
 	top, err := gitIn(dir, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return "", "budgetgate: NOT JUDGED in " + dir + " (" + err.Error() + "); allowed"
+		if exitCode(err) == 128 { // not a repository: no commit is being pushed from here
+			return "", "budgetgate: NOT JUDGED in " + dir + " (" + err.Error() + "); allowed"
+		}
+		return early(dir, err.Error())
 	}
 	top = strings.TrimSpace(top)
 	// The commit being pushed: what a push sends is that commit, not the
 	// working tree and not necessarily HEAD.
 	rev := ""
 	if !strings.HasPrefix(ref, "-") {
-		if s, err := gitIn(top, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
+		s, err := gitIn(top, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+		switch {
+		case err == nil:
 			rev = strings.TrimSpace(s)
+		case exitCode(err) != 1: // 1 is the documented "no such commit"
+			return early(top, err.Error())
 		}
 	}
 	if rev == "" {
+		// no commit to judge (a deletion, a typo): git refuses or sends nothing.
 		return "", "budgetgate: NOT JUDGED in " + top + " (`" + ref + "` is not a commit here); allowed"
 	}
 	bases, err := baseCandidates(top, rev, ref)
 	if err != nil {
-		return "", "budgetgate: NOT JUDGED in " + top + " (the merge-base could not be found: " + err.Error() + "); allowed"
+		return early(top, "the merge-base could not be found: "+err.Error())
 	}
 	if len(bases) == 0 {
-		return "", "budgetgate: NOT JUDGED in " + top + " (no origin/HEAD, origin/main or origin/master); allowed"
+		return early(top, "no origin/HEAD, origin/main or origin/master to measure against")
 	}
 	seen := map[string]bool{}
 	for _, base := range bases {
 		list, err := gitIn(top, "diff", "-z", "--name-only", "--diff-filter=AMCR", base, rev, "--", "*.go")
 		if err != nil {
-			return "", "budgetgate: NOT JUDGED in " + top + " (could not list the range); allowed"
+			return early(top, "could not list the range: "+err.Error())
 		}
 		for _, f := range strings.Split(list, "\x00") {
 			if d := filepath.Dir(f); f != "" && !skippedPath(d) {
@@ -737,23 +756,22 @@ func judgeRef(dir, ref string, skip bool) (string, string) {
 		dirs = append(dirs, d)
 	}
 	sort.Strings(dirs)
-	var refused, warned, notes []string
+	var refused, warned, notes, unjudged []string
 	renCache := map[string]map[string]string{} // the rename list of each base, read once
 	for i, d := range dirs {
 		if !judgeUntil.IsZero() && time.Now().After(judgeUntil) {
-			notes = append(notes, fmt.Sprintf("budgetgate: NOT JUDGED %d package(s) from %s on (the %v time budget is spent); allowed", len(dirs)-i, d, hookBudget))
+			unjudged = append(unjudged, fmt.Sprintf("%d package(s) from %s on (the %v time budget is spent)", len(dirs)-i, d, hookBudget))
 			break
 		}
 		fs, err := safeScan(top, rev, d, Options{Rules: AllRules()})
 		if err != nil {
-			// Not a verdict: say so, the push is not judged in this package.
-			notes = append(notes, "budgetgate: NOT JUDGED package "+d+" ("+err.Error()+"); allowed")
+			unjudged = append(unjudged, "package "+d+": "+err.Error())
 			continue
 		}
 		if len(fs) > 0 {
 			// Only what this push brings is judged: a finding already at ANY
 			// base is old news and must not stop an unrelated push. Any
-			// uncertainty about a base is NOT JUDGED, never a denial.
+			// uncertainty about a base leaves the package unjudged: refused.
 			var perBase [][]Finding
 			var uncertain error
 			for _, base := range bases {
@@ -775,20 +793,20 @@ func judgeRef(dir, ref string, skip bool) (string, string) {
 				perBase = append(perBase, bfs)
 			}
 			if uncertain != nil {
-				notes = append(notes, "budgetgate: NOT JUDGED package "+d+" (the merge-base could not be read: "+uncertain.Error()+"); allowed")
+				unjudged = append(unjudged, "package "+d+": the merge-base could not be read: "+uncertain.Error())
 				continue
 			}
 			var old []Finding
 			var why string
 			fs, old, why = newAgainst(fs, perBase)
 			if why != "" {
-				notes = append(notes, "budgetgate: NOT JUDGED package "+d+" ("+why+"); allowed")
+				unjudged = append(unjudged, "package "+d+": "+why)
 				continue
 			}
 			for _, f := range old {
 				notes = append(notes, "budgetgate: already at the merge-base, not judged: "+f.String())
 			}
-			fs = dropSplit(top, rev, d, bases, renCache, fs, &notes)
+			fs = dropSplit(top, rev, d, bases, renCache, fs, &notes, &unjudged)
 		}
 		for _, f := range fs {
 			if f.Warn {
@@ -804,6 +822,9 @@ func judgeRef(dir, ref string, skip bool) (string, string) {
 			return b
 		}
 		return a + "\n" + b
+	}
+	for _, u := range unjudged {
+		refused = append(refused, "NOT JUDGED, so refused: "+u)
 	}
 	all := append(append([]string{}, refused...), warned...)
 	switch {
@@ -855,10 +876,14 @@ func hookMode(out, errOut io.Writer, stdin io.Reader) (code int) {
 	case !certain && mentions:
 		notes = append(notes, "budgetgate: NOT JUDGED `"+short(p.ToolInput.Command)+"`: the hook denies only a command that is one plain git/gitpush push; allowed")
 	case certain && pu.why != "":
+		// The READER cannot tell which refs this push sends (--tags, an unknown
+		// option, a push config): there is no commit to judge, so this is the
+		// one NOT JUDGED that stays a notice. Every failure to judge a commit
+		// that IS named is a refusal (judgeRef).
 		notes = append(notes, "budgetgate: NOT JUDGED push from "+pu.dir+" ("+pu.why+"); allowed")
 	case certain:
 		for _, ref := range pu.refs {
-			r, n := judgeFn(pu.dir, ref, pu.skip)
+			r, n := safeJudge(pu.dir, ref, pu.skip)
 			if r != "" {
 				deny = append(deny, r)
 			}
@@ -878,6 +903,17 @@ func hookMode(out, errOut io.Writer, stdin io.Reader) (code int) {
 		fmt.Fprintln(errOut, strings.Join(notes, "\n"))
 	}
 	return 0
+}
+
+// safeJudge is judgeFn that turns a panic into an unjudged verdict: a push that
+// crashed the judge is refused, not allowed.
+func safeJudge(dir, ref string, skip bool) (r, n string) {
+	defer func() {
+		if p := recover(); p != nil {
+			r, n = unjudgedVerdict(dir, []string{fmt.Sprintf("the judge failed: %v", p)}, skip)
+		}
+	}()
+	return judgeFn(dir, ref, skip)
 }
 
 // short bounds a command echoed in a notice.

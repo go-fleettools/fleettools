@@ -44,7 +44,7 @@ func TestR15NeverBuilt(t *testing.T) {
 		want      bool
 	}{
 		{"ignore", "//go:build ignore\n\npackage a\n\nfunc (\n", true},
-		{"ignore and linux", "//go:build ignore && linux\n\npackage a\n", true},
+		{"ignore and linux", "//go:build ignore && linux\n\npackage a\n", false}, // flipped in round 18: only the sole term ignore
 		{"plus build ignore", "// +build ignore\n\npackage a\n", true},
 		{"not linux", "//go:build !linux\n\npackage a\n", false},
 		{"linux", "//go:build linux\n\npackage a\n", false},
@@ -113,7 +113,7 @@ func TestR16ScannerSkipsNeverBuiltFile(t *testing.T) {
 	dir := t.TempDir()
 	for n, s := range map[string]string{
 		"a.go":     "package a\n\n" + r11budget + r12pad,
-		"tools.go": "//go:build ignore && tools\n\npackage a\n\nfunc (\n",
+		"tools.go": "//go:build ignore\n\npackage a\n\nfunc (\n",
 	} {
 		if err := writeFile(dir, n, s); err != nil {
 			t.Fatal(err)

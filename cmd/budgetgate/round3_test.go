@@ -33,18 +33,19 @@ func TestAPanicInTheHookIsANoticeAndExitZero(t *testing.T) {
 	// a reader that panics in one package: that package is NOT JUDGED
 	scanRev = func(string, string, string, Options) ([]Finding, error) { panic("boom") }
 	var out, errOut strings.Builder
-	if code := hookMode(&out, &errOut, strings.NewReader(hookJSON(t, repo, "git push"))); code != 0 || out.Len() != 0 ||
-		!strings.Contains(errOut.String(), "NOT JUDGED package a") || !strings.Contains(errOut.String(), "boom") {
+	// (flipped in round 18: a panic is a REFUSAL naming it, still exit 0)
+	if code := hookMode(&out, &errOut, strings.NewReader(hookJSON(t, repo, "git push"))); code != 0 ||
+		!strings.Contains(out.String(), `"deny"`) || !strings.Contains(out.String(), "NOT JUDGED, so refused: package a") || !strings.Contains(out.String(), "boom") {
 		t.Fatalf("package panic: exit %d, stdout %q, stderr %q", code, out.String(), errOut.String())
 	}
 
-	// a panic anywhere else in the hook: caught at the top
+	// a panic anywhere else in the judge: refused too
 	scanRev = oldScan
 	judgeFn = func(string, string, bool) (string, string) { panic("kaboom") }
 	out.Reset()
 	errOut.Reset()
-	if code := hookMode(&out, &errOut, strings.NewReader(hookJSON(t, repo, "git push"))); code != 0 || out.Len() != 0 ||
-		!strings.Contains(errOut.String(), "NOT JUDGED") || !strings.Contains(errOut.String(), "kaboom") {
+	if code := hookMode(&out, &errOut, strings.NewReader(hookJSON(t, repo, "git push"))); code != 0 ||
+		!strings.Contains(out.String(), `"deny"`) || !strings.Contains(out.String(), "kaboom") {
 		t.Fatalf("hook panic: exit %d, stdout %q, stderr %q", code, out.String(), errOut.String())
 	}
 }
@@ -87,8 +88,9 @@ func TestEachNotJudgedNoticeSaysWhy(t *testing.T) {
 	if _, err := gitIn(repo, "update-ref", "-d", "refs/remotes/origin/main"); err != nil {
 		t.Fatal(err)
 	}
-	if _, n := judgeRef(repo, "HEAD", false); !strings.Contains(n, "no origin/HEAD, origin/main or origin/master") {
-		t.Errorf("no base: %q", n)
+	// flipped in round 18: no base is a refusal, not a notice
+	if r, _ := judgeRef(repo, "HEAD", false); !strings.Contains(r, "no origin/HEAD, origin/main or origin/master") {
+		t.Errorf("no base: %q", r)
 	}
 	// a push of a tag-only remote form
 	refs, why := pushRefs([]string{"--tags", "origin"})

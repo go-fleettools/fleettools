@@ -369,16 +369,17 @@ func TestHookNoticesAreExactlyWhatHappened(t *testing.T) {
 	if r, n := judge(warn, false); r != "" || !strings.HasPrefix(n, "budgetgate: warnings (not refused), in ") || strings.Contains(n, "NOT JUDGED") {
 		t.Fatalf("warnings alone: %q %q", r, n)
 	}
-	// a package that does not parse beside a package with warnings: both said
+	// a package that does not parse beside a package with warnings: REFUSED
+	// (fail closed, flipped in round 18), and the warnings are said too
 	both := repoWith(t, map[string]string{"a/a.go": srv, "a/a_test.go": ampl, "b/b.go": "package b\n\nfunc (\n"})
 	r, n := judge(both, false)
-	if r != "" || !strings.HasPrefix(n, "budgetgate: NOT JUDGED package b (") || !strings.Contains(n, "\nbudgetgate: warnings (not refused)") {
+	if n != "" || !strings.Contains(r, "NOT JUDGED, so refused: package b") || !strings.Contains(r, "per-item warning") {
 		t.Fatalf("a broken package beside warnings: %q %q", r, n)
 	}
-	// ... and beside a refusal: the refusal is returned, the notice kept
+	// ... and beside a refusal: both are returned
 	bad := repoWith(t, map[string]string{"a/a.go": readTestdata(t, "bgcombo/plan.go"), "b/b.go": "package b\n\nfunc (\n"})
-	if r, n := judge(bad, false); !strings.Contains(r, "one budget per item") || !strings.HasPrefix(n, "budgetgate: NOT JUDGED package b (") {
-		t.Fatalf("a broken package beside a refusal: %q %q", r, n)
+	if r, _ := judge(bad, false); !strings.Contains(r, "one budget per item") || !strings.Contains(r, "NOT JUDGED, so refused: package b") {
+		t.Fatalf("a broken package beside a refusal: %q", r)
 	}
 }
 
@@ -467,7 +468,7 @@ func TestNoPathOfTheHookEmitsAllow(t *testing.T) {
 		{"git -C is not judged", norepo, "git -C " + bad + " push", false, "NOT JUDGED"},
 		{"waived force push", bad, "BUDGETGATE_SKIP=1 git push --force", false, "WAIVED"},
 		{"warnings only", warn, "git push", false, "warnings (not refused)"},
-		{"a package that does not parse", broken, "gitpush", false, "NOT JUDGED package"},
+		{"a package that does not parse", broken, "gitpush", true, ""}, // flipped: fail closed
 		{"not a repository", norepo, "gitpush", false, "NOT JUDGED"},
 		{"clean", clean, "gitpush", false, ""},
 		{"not a push", bad, "go test ./...", false, ""},

@@ -196,7 +196,8 @@ func TestAnOverrunIsNotJudged(t *testing.T) {
 	hookBudget = time.Nanosecond
 	defer func() { hookBudget = old }()
 	code, out, errOut := hookRun(t, repo, "git push origin HEAD")
-	if code != 0 || out != "" || !strings.Contains(errOut, "time budget") {
+	// flipped in round 18: an overrun is a refusal that says so
+	if code != 0 || !strings.Contains(out, `"deny"`) || !strings.Contains(out, "time budget") {
 		t.Errorf("an overrun is not said: exit %d %q %q", code, out, errOut)
 	}
 }

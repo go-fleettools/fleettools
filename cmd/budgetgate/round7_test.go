@@ -64,8 +64,9 @@ func TestR6BaseScanErrorDenies(t *testing.T) {
 		t.Fatal(err)
 	}
 	r6commit(t, repo, "fix the syntax error only")
-	if _, out, _ := hookRun(t, repo, "git push origin HEAD"); strings.Contains(out, `"deny"`) {
-		t.Errorf("unreadable merge-base -> old debt denied: %.300s", out)
+	// flipped in round 18: an unreadable merge-base is a refusal (uncertainty denies)
+	if _, out, _ := hookRun(t, repo, "git push origin HEAD"); !strings.Contains(out, `"deny"`) || !strings.Contains(out, "NOT JUDGED, so refused") {
+		t.Errorf("unreadable merge-base not refused: %.300s", out)
 	}
 }
 
@@ -190,7 +191,8 @@ func TestR7ASlowGitIsKilledAndNotJudged(t *testing.T) {
 	defer func() { hookBudget = old }()
 	start := time.Now()
 	code, out, errOut := hookRun(t, repo, "git push origin review-td")
-	if code != 0 || out != "" || !strings.Contains(errOut, "NOT JUDGED") || !strings.Contains(errOut, "time budget") {
+	// flipped in round 18: a refusal, not a notice
+	if code != 0 || !strings.Contains(out, `"deny"`) || !strings.Contains(out, "NOT JUDGED") || !strings.Contains(out, "time budget") {
 		t.Errorf("a slow git is not said: %d %q %q", code, out, errOut)
 	}
 	if d := time.Since(start); d > 10*time.Second {

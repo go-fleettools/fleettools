@@ -41,7 +41,9 @@ that is deliberate carries a comment  //budgetgate:ok <reason>  on it or above i
 
 --hook is the push gate: as a PreToolUse hook on Bash it refuses a gitpush whose
 commits touch a package with a finding, unless BUDGETGATE_SKIP=1 gitpush ...
-waives it (shown). What it cannot read, it allows and says so.
+waives it (shown). FAIL CLOSED: a named commit it cannot judge (a git error, a
+package that does not parse, a rename it cannot follow, a spent time budget) is
+REFUSED with the reason; BUDGETGATE_SKIP=1 on that push waives it and stamps it.
 
 A finding that rests on a name or a guess (a function called from a loop, a loop
 over something named like pushes/requests/connections, a literal that sets a
@@ -79,13 +81,14 @@ branch upstream) has. Renamed files and moved packages are followed by git's own
 detection (a package-level finding follows a package only when it moved wholly);
 a function moved to another file of its package is the same finding, but removing
 a site and adding one in ANOTHER function of the same package cannot be told from a
-renamed function and is NOT JUDGED (this covers the whole package, in any file: a
-known way to escape the gate). A package split (some files renamed out of a package,
-others left) is NOT JUDGED for a no-ampl-test finding that names a budget the source
-package declared at the base: it may have moved with the file. Every uncertainty is
-NOT JUDGED (a stderr note, exit 0, empty stdout), never a denial and never silent: a
-git error, a rename list that cannot be read, --tags or --follow-tags, a push with no
-refspec while remote.<name>.push is set or push.default is matching.
+renamed function and is REFUSED as not judged (this covers the whole package, in any
+file). A package split (some files renamed out of a package, others left) whose
+split cannot be read is REFUSED too. Every uncertainty about a NAMED commit is a
+refusal that gives its reason (a git error, a rename list that cannot be read, no
+base, a package that does not parse, a spent time budget, a panic). Only when the
+reader cannot know the refs does it allow with a stderr NOT JUDGED notice: --tags,
+--follow-tags, --all, a push with no refspec while remote.<name>.push is set or
+push.default is matching, a path remote, a directory that is not a repository.
 
 Exit status: 0 nothing refused (warnings may be printed), 1 something refused,
 2 nothing could be read.`
