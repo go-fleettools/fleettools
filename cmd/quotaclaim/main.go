@@ -184,8 +184,8 @@ type text struct{ uuid, s string }
 type turn struct {
 	anchor string
 	// opened is false for the first, partial turn of a tail window.
-	opened   bool
-	texts    []text
+	opened bool
+	texts  []text
 	// evidence: a usage-limit error came back, which excuses every claim of the
 	// turn. A probe excuses only the claims written AFTER it (probed, probeAt:
 	// the index in texts of the first text it excuses), because a reply written
@@ -218,7 +218,7 @@ func turnsOf(r io.Reader) ([]turn, error) {
 	probes := map[string]string{}
 	// probePos is where a probe's tool_use stands among the texts of the turn.
 	probePos := map[string]int{}
-	err :=transcript.Scan(r, func(e transcript.Entry, m transcript.Message) {
+	err := transcript.Scan(r, func(e transcript.Entry, m transcript.Message) {
 		switch {
 		case e.Type == "user" && userTurn(e, m) && (harnessNotification(e) || e.IsCompactSummary):
 			// A task notification and the resume after a compaction are written by
