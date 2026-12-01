@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"strings"
 	"time"
 
@@ -80,7 +81,7 @@ func rebootCmd(cloud *string) *cobra.Command {
 	f.StringVar(&o.Server, "server", "", "server name (exact, required, must match the id's server)")
 	f.BoolVar(&o.Hard, "hard", false, "HARD reboot (power cycle) instead of the default SOFT one (guest OS restart)")
 	f.BoolVar(&o.Confirm, "confirm", false, "act; without it the target is printed and nothing is sent")
-	f.BoolVar(&o.Wait, "wait", false, "wait until the server is ACTIVE again, with evidence that the reboot ran; exits nonzero when --timeout passes first")
+	f.BoolVar(&o.Wait, "wait", false, "wait until the server is ACTIVE again, with evidence that Nova accepted and processed the request (not that the reboot itself ran); exits nonzero when --timeout passes first")
 	f.StringSliceVar(&o.AllowStatus, "allow-status", nil, "also reboot a server in these statuses (comma-separated, e.g. SHUTOFF,ERROR); by default only ACTIVE")
 	f.DurationVar(&o.Timeout, "timeout", 10*time.Minute, "bound of the --wait")
 	return c
@@ -147,7 +148,7 @@ func actionVerdict(ctx context.Context, c *clients, srvID, reqID string) string 
 	}
 	ic := *c.compute
 	ic.Microversion = actionEventsVersion
-	d, err := instanceactions.Get(ctx, &ic, srvID, reqID).Extract()
+	d, err := instanceactions.Get(ctx, &ic, srvID, url.PathEscape(reqID)).Extract()
 	if err != nil || d.Events == nil || len(*d.Events) == 0 {
 		return ""
 	}
@@ -164,8 +165,9 @@ func actionVerdict(ctx context.Context, c *clients, srvID, reqID string) string 
 	return "ok"
 }
 
-// waitRebooted polls until the server is ACTIVE with a witness that the reboot
-// ran: the status was seen away from ACTIVE (REBOOT, HARD_REBOOT), or the
+// waitRebooted polls until the server is ACTIVE with a witness that Nova
+// accepted and processed our request (Nova swallows a failed reboot of a running
+// server, so Success does not prove the guest restarted): the status was seen away from ACTIVE (REBOOT, HARD_REBOOT), or the
 // instance action of our request id reports all its events successful. A 202
 // that fails on the compute node leaves the server ACTIVE and shows an Error
 // event, which ends the wait with a failure. A read error is kept and retried
@@ -177,13 +179,31 @@ func waitRebooted(ctx context.Context, c *clients, srv servers.Server, reqID str
 	var lastStatus string
 	var lastErr error
 	away := false
+	// A server that started away from ACTIVE shows that status before, during and
+	// after the reboot as far as Nova's state map goes (an ERROR server keeps
+	// reporting ERROR while it reboots), so only its instance action can witness.
+	startedAway := srv.Status != "ACTIVE"
 	for {
 		cur, err := servers.Get(dctx, c.compute, srv.ID).Extract()
 		switch {
 		case err != nil:
-			lastErr = err
+			// A read cut short by our own deadline must not hide the real error.
+			if lastErr == nil || dctx.Err() == nil {
+				lastErr = err
+			}
 		case cur.Status == "ERROR":
-			return fmt.Errorf("server %s is in status ERROR after the reboot", srv.Name)
+			lastErr = nil
+			lastStatus = cur.Status
+			if srv.Status != "ERROR" {
+				return fmt.Errorf("server %s is in status ERROR after the reboot", srv.Name)
+			}
+			// Started in ERROR: keep polling while the action is unfinished.
+			switch actionVerdict(dctx, c, srv.ID, reqID) {
+			case "failed":
+				return fmt.Errorf("the reboot of %s failed: its instance action %s reports an Error event", srv.Name, reqID)
+			case "ok":
+				return fmt.Errorf("server %s is in status ERROR after the reboot", srv.Name)
+			}
 		default:
 			lastErr = nil
 			lastStatus = cur.Status
@@ -194,7 +214,7 @@ func waitRebooted(ctx context.Context, c *clients, srv servers.Server, reqID str
 				if v == "failed" {
 					return fmt.Errorf("the reboot of %s failed: its instance action %s reports an Error event", srv.Name, reqID)
 				}
-				if away || v == "ok" {
+				if v == "ok" || (away && !startedAway) {
 					fmt.Fprintf(w, "rebooted: %s is ACTIVE\n", srv.Name)
 					return nil
 				}
@@ -202,8 +222,11 @@ func waitRebooted(ctx context.Context, c *clients, srv servers.Server, reqID str
 		}
 		select {
 		case <-dctx.Done():
-			if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.Canceled) {
 				return fmt.Errorf("wait for %s cancelled: %w", srv.Name, ctx.Err())
+			}
+			if ctx.Err() != nil {
+				return fmt.Errorf("wait for %s ended by the caller's deadline: %w", srv.Name, ctx.Err())
 			}
 			msg := fmt.Sprintf("timeout after %s: server %s did not become ACTIVE again with evidence of a reboot (last status %q, status seen away from ACTIVE: %t", timeout, srv.Name, lastStatus, away)
 			if lastErr != nil && !errors.Is(lastErr, context.DeadlineExceeded) {
