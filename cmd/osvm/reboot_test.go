@@ -12,7 +12,9 @@ import (
 
 func init() { rebootPoll = 10 * time.Millisecond }
 
-var rebootArgs = []string{cloudArg, "reboot", "--id=s1", "--server=vm"}
+// The short --timeout makes a mutant that waits without --wait fail fast
+// instead of waiting the default ten minutes.
+var rebootArgs = []string{cloudArg, "reboot", "--id=s1", "--server=vm", "--timeout=300ms"}
 
 func TestRebootDryRunSendsNothing(t *testing.T) {
 	f := newFake(t)

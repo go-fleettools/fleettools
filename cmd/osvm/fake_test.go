@@ -55,7 +55,11 @@ type fakeCloud struct {
 	rebootStatus string
 	// computeReqID answers the reboot with X-Compute-Request-Id only.
 	computeReqID bool
-	noRequestID  bool // the reboot answer carries no request id header
+	// actionEarly: the action reads finished while rebootStatus is still shown.
+	actionEarly bool
+	// rebootReads is how many status reads show the reboot (default 2).
+	rebootReads int
+	noRequestID bool // the reboot answer carries no request id header
 	// groupsByName answers a security-group listing filtered by ?name=.
 	groupsByName map[string]string
 	// track makes a deleted server, volume, floating IP or group disappear
@@ -263,7 +267,7 @@ func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 		reply(200, serverBody)
 	case "GET /compute/v2.1/servers/s1/os-instance-actions/req-reboot1":
 		f.mu.Lock()
-		pending := f.rebootStatus != "" && f.rebooting >= 0
+		pending := f.rebootStatus != "" && !f.actionEarly && f.rebooting >= 0
 		f.mu.Unlock()
 		// Below 2.51 a non-admin caller sees no events: the fake refuses.
 		if f.actionResult == "" || pending || !atLeast251(r.Header.Get("X-OpenStack-Nova-API-Version")) {
@@ -294,6 +298,9 @@ func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 			f.created = append(f.created, "POST "+r.URL.Path+" "+b.String())
 			if !f.rebootHidden {
 				f.rebooting = 2
+				if f.rebootReads > 0 {
+					f.rebooting = f.rebootReads
+				}
 			}
 			f.mu.Unlock()
 			if !f.noRequestID {

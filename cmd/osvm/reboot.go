@@ -81,7 +81,7 @@ func rebootCmd(cloud *string) *cobra.Command {
 	f.StringVar(&o.Server, "server", "", "server name (exact, required, must match the id's server)")
 	f.BoolVar(&o.Hard, "hard", false, "HARD reboot (power cycle) instead of the default SOFT one (guest OS restart)")
 	f.BoolVar(&o.Confirm, "confirm", false, "act; without it the target is printed and nothing is sent")
-	f.BoolVar(&o.Wait, "wait", false, "wait until the server is ACTIVE again, with evidence that Nova accepted and processed the request (not that the reboot itself ran); exits nonzero when --timeout passes first")
+	f.BoolVar(&o.Wait, "wait", false, "wait until the server is ACTIVE again, with evidence that Nova accepted and processed the request (not that the reboot itself ran); a server not ACTIVE at the start is witnessed by its instance action alone, which needs compute microversion 2.51, so below it the wait times out; exits nonzero when --timeout passes first")
 	f.StringSliceVar(&o.AllowStatus, "allow-status", nil, "also reboot a server in these statuses (comma-separated, e.g. SHUTOFF,ERROR); by default only ACTIVE")
 	f.DurationVar(&o.Timeout, "timeout", 10*time.Minute, "bound of the --wait")
 	return c
@@ -178,7 +178,7 @@ func waitRebooted(ctx context.Context, c *clients, srv servers.Server, reqID str
 	defer cancel()
 	var lastStatus string
 	var lastErr error
-	away := false
+	away, errAfterOK := false, false
 	// A server that started away from ACTIVE shows that status before, during and
 	// after the reboot as far as Nova's state map goes (an ERROR server keeps
 	// reporting ERROR while it reboots), so only its instance action can witness.
@@ -202,7 +202,13 @@ func waitRebooted(ctx context.Context, c *clients, srv servers.Server, reqID str
 			case "failed":
 				return fmt.Errorf("the reboot of %s failed: its instance action %s reports an Error event", srv.Name, reqID)
 			case "ok":
-				return fmt.Errorf("server %s is in status ERROR after the reboot", srv.Name)
+				// Nova sets ACTIVE and only then finishes the event, so an ERROR read
+				// just before an ok action read may be a race: read the status once
+				// more before failing.
+				if errAfterOK {
+					return fmt.Errorf("server %s is in status ERROR after the reboot", srv.Name)
+				}
+				errAfterOK = true
 			}
 		default:
 			lastErr = nil

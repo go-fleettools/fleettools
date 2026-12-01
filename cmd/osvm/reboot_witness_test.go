@@ -99,6 +99,33 @@ func TestRebootRequestIDFromComputeHeader(t *testing.T) {
 	}
 }
 
+// Nova sets ACTIVE and only then finishes the event: an ERROR status read next to
+// an already successful action is re-read once before the wait fails.
+func TestRebootErrorReadRacingTheActionIsReread(t *testing.T) {
+	f := newFake(t)
+	f.serversBody = srvWith("ERROR", "f1")
+	f.rebootStatus = "ERROR"
+	f.actionEarly = true
+	f.rebootReads = 1
+	f.actionResult = "Success"
+	out, err := run(waitArgs("--hard", "--allow-status=ERROR")...)
+	if err != nil || !strings.Contains(out, "rebooted: vm is ACTIVE") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+// Without --wait the status of the server is never read, whatever its status.
+func TestRebootWithoutWaitReadsNoStatus(t *testing.T) {
+	f := newFake(t)
+	f.serversBody = srvWith("SHUTOFF", "f1")
+	if _, err := run(append(append([]string{}, rebootArgs...), "--hard", "--confirm", "--allow-status=SHUTOFF")...); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.calls["GET /compute/v2.1/servers/s1"]; n != 0 {
+		t.Errorf("%d status reads without --wait", n)
+	}
+}
+
 // A parent context that ran out of time is not reported as a cancellation.
 func TestRebootWaitParentDeadlineIsNotCancelled(t *testing.T) {
 	newFake(t)
