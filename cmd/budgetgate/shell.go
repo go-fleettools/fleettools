@@ -20,11 +20,12 @@ import (
 
 // push is the one push the hook is certain about.
 type push struct {
-	dir  string
-	skip bool
-	refs []string
-	why  string // when set, the push is read but its refs cannot be known: NOT JUDGED
-	bare bool   // no refspec: the configuration says what is sent
+	dir     string
+	skip    string // the reason of a valid BUDGETGATE_SKIP=<reason> prefix ("" none)
+	skipBad bool   // a BUDGETGATE_SKIP prefix with no usable reason: it waives nothing
+	refs    []string
+	why     string // when set, the push is read but its refs cannot be known: NOT JUDGED
+	bare    bool   // no refspec: the configuration says what is sent
 }
 
 // dynamic: the word holds something the shell expands.
@@ -181,8 +182,13 @@ func readPush(command, cwd string) (p push, certain, mentions bool) {
 	if !ok || cwd == "" {
 		return p, false, mentions
 	}
-	for len(words) > 0 && words[0] == skipEnv+"=1" {
-		p.skip = true
+	for len(words) > 0 && isSkipWord(words[0]) {
+		// one bad word voids the waiver, whatever else is said
+		if r, ok := skipReason(strings.TrimPrefix(words[0], skipEnv+"=")); ok && !p.skipBad {
+			p.skip = r
+		} else {
+			p.skip, p.skipBad = "", true
+		}
 		words = words[1:]
 	}
 	if len(words) < 1 {
@@ -226,10 +232,13 @@ func simpleWords(command string) ([]string, bool) {
 		words = words[:len(words)-1]
 	}
 	for i, w := range words {
-		if i == 0 && w == skipEnv+"=1" {
+		if i == 0 && isSkipWord(w) {
+			if !plainWord(w) {
+				return nil, false
+			}
 			continue
 		}
-		if i == 0 || (i == 1 && words[0] == skipEnv+"=1") {
+		if i == 0 || (i == 1 && isSkipWord(words[0])) {
 			// the program word is judged whole by knownProgram: git or gitpush,
 			// bare or by the ~/.local/bin path, and nothing else
 			continue

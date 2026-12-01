@@ -159,19 +159,26 @@ func TestHookReadsPushesAndAllowsWhatItCannotRead(t *testing.T) {
 		t.Fatalf("a cd is not a certain push: %v %v", ok, men)
 	}
 	p, ok, _ := readPush("gitpush -u origin b", "/w")
-	if !ok || p.dir != "/w" || p.skip || strings.Join(p.refs, ",") != "b" {
+	if !ok || p.dir != "/w" || p.skip != "" || p.skipBad || strings.Join(p.refs, ",") != "b" {
 		t.Fatalf("push = %+v %v", p, ok)
 	}
-	p, ok, _ = readPush("BUDGETGATE_SKIP=1 git push", "/w")
-	if !ok || p.dir != "/w" || !p.skip {
+	p, ok, _ = readPush("BUDGETGATE_SKIP=release-fix git push", "/w")
+	if !ok || p.dir != "/w" || p.skip != "release-fix" || p.skipBad {
 		t.Fatalf("push = %+v %v", p, ok)
+	}
+	// 1, an empty value and a repeated waiver without a reason waive nothing.
+	for _, c := range []string{"BUDGETGATE_SKIP=1 git push", "BUDGETGATE_SKIP= git push", "BUDGETGATE_SKIP=release-fix BUDGETGATE_SKIP=1 git push"} {
+		p, ok, _ = readPush(c, "/w")
+		if !ok || !p.skipBad || p.skip != "" {
+			t.Errorf("%q: push = %+v %v", c, p, ok)
+		}
 	}
 	if _, ok, men := readPush("go test ./...", "/w"); ok || men {
 		t.Fatalf("a test run read as a push: %v %v", ok, men)
 	}
 	for _, in := range []string{"not json", `{"tool_name":"Read"}`, `{"tool_name":"Bash","cwd":"/nonexistent","tool_input":{"command":"gitpush"}}`} {
 		var out, errOut bytes.Buffer
-		if code := hookMode(&out, &errOut, strings.NewReader(in)); code != 0 {
+		if code := callHook(&out, &errOut, strings.NewReader(in)); code != 0 {
 			t.Fatalf("hook exited %d on %q", code, in)
 		}
 		if strings.Contains(out.String(), `"deny"`) {
@@ -210,13 +217,13 @@ func TestHookDeniesAPushThatTouchesABadPackage(t *testing.T) {
 		return string(b)
 	}
 	var out, errOut bytes.Buffer
-	hookMode(&out, &errOut, strings.NewReader(body("gitpush origin main")))
+	callHook(&out, &errOut, strings.NewReader(body("gitpush origin main")))
 	if !strings.Contains(out.String(), `"deny"`) || !strings.Contains(out.String(), "one budget per item") {
 		t.Fatalf("a push of a bad package was not refused: %s", out.String())
 	}
 	out.Reset()
 	errOut.Reset()
-	hookMode(&out, &errOut, strings.NewReader(body("BUDGETGATE_SKIP=1 gitpush origin main")))
+	callHook(&out, &errOut, strings.NewReader(body("BUDGETGATE_SKIP=ship-it gitpush origin main")))
 	if out.Len() != 0 || !strings.Contains(errOut.String(), "WAIVED") {
 		t.Fatalf("the waiver was not honoured and shown on stderr, with no decision: %q %q", out.String(), errOut.String())
 	}
@@ -303,8 +310,8 @@ func TestHookFlagReachesTheHook(t *testing.T) {
 	if err := c.Execute(); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(errOut.String(), "could not decode") {
-		t.Fatalf("--hook did not read stdin: %q", errOut.String())
+	if !strings.Contains(out.String(), "could not decode") || errOut.Len() != 0 {
+		t.Fatalf("--hook did not read stdin: %q %q", out.String(), errOut.String())
 	}
 }
 
@@ -314,12 +321,12 @@ func (failingReader) Read([]byte) (int, error) { return 0, os.ErrClosed }
 
 func TestHookSaysWhyItAllowed(t *testing.T) {
 	var out, errOut bytes.Buffer
-	hookMode(&out, &errOut, failingReader{})
+	callHook(&out, &errOut, failingReader{})
 	if !strings.Contains(errOut.String(), "could not read") || out.Len() != 0 {
 		t.Fatalf("an unreadable payload: %q %q", out.String(), errOut.String())
 	}
 	errOut.Reset()
-	hookMode(&out, &errOut, strings.NewReader("{"))
+	callHook(&out, &errOut, strings.NewReader("{"))
 	if !strings.Contains(errOut.String(), "could not decode") {
 		t.Fatalf("an undecodable payload: %q", errOut.String())
 	}
@@ -327,7 +334,7 @@ func TestHookSaysWhyItAllowed(t *testing.T) {
 
 func TestHookJudgesOnlyBashAndOnlyWhatItCanRead(t *testing.T) {
 	// not a repository
-	if r, n := judge(t.TempDir(), false); r != "" || !strings.Contains(n, "NOT JUDGED") {
+	if r, n := judge(t.TempDir(), ""); r != "" || !strings.Contains(n, "NOT JUDGED") {
 		t.Fatalf("a non-repository was judged: %q %q", r, n)
 	}
 	// a repository with no origin to measure the range from
@@ -335,12 +342,12 @@ func TestHookJudgesOnlyBashAndOnlyWhatItCanRead(t *testing.T) {
 	if _, err := gitIn(repo, "init", "-q", "-b", "main"); err != nil {
 		t.Fatal(err)
 	}
-	if r, n := judge(repo, false); r != "" || !strings.Contains(n, "NOT JUDGED") {
+	if r, n := judge(repo, ""); r != "" || !strings.Contains(n, "NOT JUDGED") {
 		t.Fatalf("a repository with no base was judged: %q %q", r, n)
 	}
 	// only Bash is read
 	var out, errOut bytes.Buffer
-	hookMode(&out, &errOut, strings.NewReader(`{"tool_name":"Read","cwd":"`+repo+`","tool_input":{"command":"gitpush"}}`))
+	callHook(&out, &errOut, strings.NewReader(`{"tool_name":"Read","cwd":"`+repo+`","tool_input":{"command":"gitpush"}}`))
 	if out.Len() != 0 || errOut.Len() != 0 {
 		t.Fatalf("a Read call was judged: %q %q", out.String(), errOut.String())
 	}
@@ -366,7 +373,7 @@ func TestHookIsSilentOnACleanPush(t *testing.T) {
 	}
 	git("add", ".")
 	git("commit", "-q", "-m", "clean")
-	if r, n := judge(repo, false); r != "" || n != "" {
+	if r, n := judge(repo, ""); r != "" || n != "" {
 		t.Fatalf("a clean push was not silent: %q %q", r, n)
 	}
 }
@@ -485,7 +492,7 @@ func TestHookSaysSoWhenItCannotListTheRange(t *testing.T) {
 		t.Fatal(err)
 	}
 	// flipped in round 18: refused, the reason in the refusal
-	if r, n := judge(repo, false); n != "" || !strings.Contains(r, "could not list the range") {
+	if r, n := judge(repo, ""); n != "" || !strings.Contains(r, "could not list the range") {
 		t.Fatalf("an unreadable range was not announced: %q %q", r, n)
 	}
 }

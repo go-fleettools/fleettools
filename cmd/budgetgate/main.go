@@ -40,10 +40,14 @@ works on a tree that does not compile, and it follows NAMES, not types. A line
 that is deliberate carries a comment  //budgetgate:ok <reason>  on it or above it.
 
 --hook is the push gate: as a PreToolUse hook on Bash it refuses a gitpush whose
-commits touch a package with a finding, unless BUDGETGATE_SKIP=1 gitpush ...
-waives it (shown). FAIL CLOSED: a named commit it cannot judge (a git error, a
-package that does not parse, a rename it cannot follow, a spent time budget) is
-REFUSED with the reason; BUDGETGATE_SKIP=1 on that push waives it and stamps it.
+commits touch a package with a finding, unless BUDGETGATE_SKIP="<reason>" gitpush
+... waives it. The reason must say why: empty, blanks and 1 waive nothing. The
+waiver is stamped, with its reason, in a systemMessage (stdout JSON; stderr of an
+exit-0 hook is not shown). In --hook the reason is ONE word (BUDGETGATE_SKIP=reason);
+a quoted reason makes the command not simple, so the hook does not judge it. FAIL
+CLOSED: a named commit it cannot judge (a git error, a package that does not parse,
+a rename it cannot follow, a spent time budget) is REFUSED with the reason; a
+waiver on that push lets it through and stamps it.
 
 A finding that rests on a name or a guess (a function called from a loop, a loop
 over something named like pushes/requests/connections, a literal that sets a
@@ -67,7 +71,7 @@ working tree, and only for a command that is ONE simple command: no ; & && || | 
 $ backtick { } heredoc, quote, backslash or newline; whose program is literally git
 or gitpush (bare, or the ~/.local/bin path) and whose first argument is literally
 push; with no -C, --git-dir, --work-tree or -c option, no GIT_DIR or GIT_WORK_TREE,
-and no env prefix but BUDGETGATE_SKIP=1. The directory is the cwd of the hook
+and no env prefix but BUDGETGATE_SKIP=<reason>. The directory is the cwd of the hook
 payload. Everything else that mentions push is NOT JUDGED: a stderr notice, exit 0,
 an empty stdout (so cd dir && git push, git -C dir push, bash -c, env, sudo, xargs,
 ssh, pushd, aliases, variables and the like are not judged; there is no shell
@@ -117,7 +121,7 @@ func RootCmd() *cobra.Command {
 	f := c.Flags()
 	f.StringVar(&rules, "rules", "", "comma-separated subset of per-item,no-ampl-test,charge-after (default all)")
 	f.BoolVar(&hook, "hook", false, "answer a Claude Code PreToolUse payload on stdin: refuse a gitpush whose commits touch a\n"+
-		"package with a finding (BUDGETGATE_SKIP=1 waives, shown)")
+		"package with a finding (BUDGETGATE_SKIP=\"<reason>\" waives, shown)")
 	return c
 }
 

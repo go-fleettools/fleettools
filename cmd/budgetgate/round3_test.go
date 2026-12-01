@@ -19,7 +19,7 @@ func TestAReceiverlessMethodDoesNotCrashTheReader(t *testing.T) {
 	}
 	repo := repoWith(t, map[string]string{"a/a.go": readTestdata(t, "norecv/n.go")})
 	var out, errOut strings.Builder
-	if code := hookMode(&out, &errOut, strings.NewReader(hookJSON(t, repo, "git push"))); code != 0 || out.Len() != 0 {
+	if code := callHook(&out, &errOut, strings.NewReader(hookJSON(t, repo, "git push"))); code != 0 || out.Len() != 0 {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, out.String(), errOut.String())
 	}
 }
@@ -34,17 +34,17 @@ func TestAPanicInTheHookIsANoticeAndExitZero(t *testing.T) {
 	scanRev = func(string, string, string, Options) ([]Finding, error) { panic("boom") }
 	var out, errOut strings.Builder
 	// (flipped in round 18: a panic is a REFUSAL naming it, still exit 0)
-	if code := hookMode(&out, &errOut, strings.NewReader(hookJSON(t, repo, "git push"))); code != 0 ||
+	if code := callHook(&out, &errOut, strings.NewReader(hookJSON(t, repo, "git push"))); code != 0 ||
 		!strings.Contains(out.String(), `"deny"`) || !strings.Contains(out.String(), "NOT JUDGED, so refused: package a") || !strings.Contains(out.String(), "boom") {
 		t.Fatalf("package panic: exit %d, stdout %q, stderr %q", code, out.String(), errOut.String())
 	}
 
 	// a panic anywhere else in the judge: refused too
 	scanRev = oldScan
-	judgeFn = func(string, string, bool) (string, string) { panic("kaboom") }
+	judgeFn = func(string, string, string) (string, string) { panic("kaboom") }
 	out.Reset()
 	errOut.Reset()
-	if code := hookMode(&out, &errOut, strings.NewReader(hookJSON(t, repo, "git push"))); code != 0 ||
+	if code := callHook(&out, &errOut, strings.NewReader(hookJSON(t, repo, "git push"))); code != 0 ||
 		!strings.Contains(out.String(), `"deny"`) || !strings.Contains(out.String(), "kaboom") {
 		t.Fatalf("hook panic: exit %d, stdout %q, stderr %q", code, out.String(), errOut.String())
 	}
@@ -79,17 +79,17 @@ func TestRecvNameGuardsAnEmptyReceiverList(t *testing.T) {
 
 func TestEachNotJudgedNoticeSaysWhy(t *testing.T) {
 	repo := repoWith(t, map[string]string{"a/a.go": "package a\n"})
-	if _, n := judgeRef(repo, "nosuch", false); !strings.Contains(n, "is not a commit here") {
+	if _, n := judgeRef(repo, "nosuch", ""); !strings.Contains(n, "is not a commit here") {
 		t.Errorf("unknown ref: %q", n)
 	}
-	if _, n := judgeRef(repo, "-x", false); !strings.Contains(n, "is not a commit here") {
+	if _, n := judgeRef(repo, "-x", ""); !strings.Contains(n, "is not a commit here") {
 		t.Errorf("option-like ref: %q", n)
 	}
 	if _, err := gitIn(repo, "update-ref", "-d", "refs/remotes/origin/main"); err != nil {
 		t.Fatal(err)
 	}
 	// flipped in round 18: no base is a refusal, not a notice
-	if r, _ := judgeRef(repo, "HEAD", false); !strings.Contains(r, "no origin/HEAD, origin/main or origin/master") {
+	if r, _ := judgeRef(repo, "HEAD", ""); !strings.Contains(r, "no origin/HEAD, origin/main or origin/master") {
 		t.Errorf("no base: %q", r)
 	}
 	// a push of a tag-only remote form
@@ -215,7 +215,7 @@ func TestThePushedBranchIsJudgedNotHEAD(t *testing.T) {
 		{"git push origin bad bad bad", true, ""},
 	} {
 		var out, errOut strings.Builder
-		code := hookMode(&out, &errOut, strings.NewReader(hookJSON(t, repo, tc.cmd)))
+		code := callHook(&out, &errOut, strings.NewReader(hookJSON(t, repo, tc.cmd)))
 		if code != 0 || strings.Contains(out.String(), `"deny"`) != tc.deny || (tc.note != "" && !strings.Contains(errOut.String(), tc.note)) {
 			t.Errorf("%q: exit %d deny=%v want %v; stdout %q stderr %q", tc.cmd, code, strings.Contains(out.String(), `"deny"`), tc.deny, out.String(), errOut.String())
 		}
@@ -230,7 +230,7 @@ func TestANonASCIIFileNameIsRead(t *testing.T) {
 	if err != nil || len(fs) == 0 {
 		t.Fatalf("a package whose directory and file are not ASCII was skipped: %v %v", fs, err)
 	}
-	if r, _ := judge(repo, false); !strings.Contains(r, "one budget per item") {
+	if r, _ := judge(repo, ""); !strings.Contains(r, "one budget per item") {
 		t.Fatalf("the hook did not list or read it: %q", r)
 	}
 }

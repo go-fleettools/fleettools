@@ -358,13 +358,13 @@ func TestR8DeadlineInThePackageLoop(t *testing.T) {
 	}
 	judgeUntil = time.Now().Add(-time.Second)
 	t.Cleanup(func() { gitIn = real; judgeUntil = time.Time{} })
-	refused, notice := judgeRef(repo, "HEAD", false)
+	refused, notice := judgeRef(repo, "HEAD", "")
 	_ = notice
 	if !strings.Contains(refused, "2 package(s) from a on") || !strings.Contains(refused, "time budget") {
 		t.Errorf("refused %q notice %q", refused, notice)
 	}
 	judgeUntil = time.Now().Add(time.Minute)
-	if refused, _ = judgeRef(repo, "HEAD", false); refused == "" {
+	if refused, _ = judgeRef(repo, "HEAD", ""); refused == "" {
 		t.Error("inside the deadline the same push is not refused")
 	}
 }
@@ -484,7 +484,7 @@ func TestR9RenamesReadOncePerBase(t *testing.T) {
 		return real(dir, args...)
 	}
 	t.Cleanup(func() { gitIn = real })
-	judgeRef(repo, "HEAD", false)
+	judgeRef(repo, "HEAD", "")
 	if n != 1 {
 		t.Errorf("git diff -M ran %d times for one base, want 1", n)
 	}

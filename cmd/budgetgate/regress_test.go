@@ -359,26 +359,26 @@ func TestGuardsKeepTheScannerFromCrashing(t *testing.T) {
 
 func TestHookNoticesAreExactlyWhatHappened(t *testing.T) {
 	// not a repository: the notice says that, and not "no origin"
-	if r, n := judge(t.TempDir(), false); r != "" || !strings.HasPrefix(n, "budgetgate: NOT JUDGED in ") || strings.Contains(n, "no origin") {
+	if r, n := judge(t.TempDir(), ""); r != "" || !strings.HasPrefix(n, "budgetgate: NOT JUDGED in ") || strings.Contains(n, "no origin") {
 		t.Fatalf("a non-repository: %q %q", r, n)
 	}
 	ampl := "package a\n\nimport (\n\t\"strings\"\n\t\"testing\"\n)\n\nfunc TestBound(t *testing.T) {\n\tin := strings.Repeat(\"a\", 10)\n\tif err := f(in); err == nil {\n\t\tt.Fatal()\n\t}\n}\n"
 	srv := strings.Replace(readTestdata(t, "bgaccept/srv.go"), "package srv", "package a", 1)
 	// warnings alone: one notice, starting with the warning, no blank first line
 	warn := repoWith(t, map[string]string{"a/a.go": srv, "a/a_test.go": ampl})
-	if r, n := judge(warn, false); r != "" || !strings.HasPrefix(n, "budgetgate: warnings (not refused), in ") || strings.Contains(n, "NOT JUDGED") {
+	if r, n := judge(warn, ""); r != "" || !strings.HasPrefix(n, "budgetgate: warnings (not refused), in ") || strings.Contains(n, "NOT JUDGED") {
 		t.Fatalf("warnings alone: %q %q", r, n)
 	}
 	// a package that does not parse beside a package with warnings: REFUSED
 	// (fail closed, flipped in round 18), and the warnings are said too
 	both := repoWith(t, map[string]string{"a/a.go": srv, "a/a_test.go": ampl, "b/b.go": "package b\n\nfunc (\n"})
-	r, n := judge(both, false)
+	r, n := judge(both, "")
 	if n != "" || !strings.Contains(r, "NOT JUDGED, so refused: package b") || !strings.Contains(r, "per-item warning") {
 		t.Fatalf("a broken package beside warnings: %q %q", r, n)
 	}
 	// ... and beside a refusal: both are returned
 	bad := repoWith(t, map[string]string{"a/a.go": readTestdata(t, "bgcombo/plan.go"), "b/b.go": "package b\n\nfunc (\n"})
-	if r, _ := judge(bad, false); !strings.Contains(r, "one budget per item") || !strings.Contains(r, "NOT JUDGED, so refused: package b") {
+	if r, _ := judge(bad, ""); !strings.Contains(r, "one budget per item") || !strings.Contains(r, "NOT JUDGED, so refused: package b") {
 		t.Fatalf("a broken package beside a refusal: %q", r)
 	}
 }
@@ -462,11 +462,11 @@ func TestNoPathOfTheHookEmitsAllow(t *testing.T) {
 	for _, tc := range []struct {
 		name, cwd, cmd string
 		wantDeny       bool
-		wantStderr     string
+		wantMsg        string // in the systemMessage
 	}{
 		{"refused", bad, "gitpush origin main", true, ""},
 		{"git -C is not judged", norepo, "git -C " + bad + " push", false, "NOT JUDGED"},
-		{"waived force push", bad, "BUDGETGATE_SKIP=1 git push --force", false, "WAIVED"},
+		{"waived force push", bad, "BUDGETGATE_SKIP=release-fix git push --force", false, "WAIVED"},
 		{"warnings only", warn, "git push", false, "warnings (not refused)"},
 		{"a package that does not parse", broken, "gitpush", true, ""}, // flipped: fail closed
 		{"not a repository", norepo, "gitpush", false, "NOT JUDGED"},
@@ -483,26 +483,47 @@ func TestNoPathOfTheHookEmitsAllow(t *testing.T) {
 		if tc.wantDeny != strings.Contains(out.String(), `"deny"`) {
 			t.Errorf("%s: deny = %v, stdout %q", tc.name, !tc.wantDeny, out.String())
 		}
-		if !tc.wantDeny && out.Len() != 0 {
-			t.Errorf("%s: fail-open wrote on stdout: %q", tc.name, out.String())
+		if !tc.wantDeny && strings.Contains(out.String(), "hookSpecificOutput") {
+			t.Errorf("%s: fail-open made a decision: %q", tc.name, out.String())
 		}
-		if tc.wantStderr == "" && !tc.wantDeny && errOut.Len() != 0 {
-			t.Errorf("%s: a silent case spoke: %q", tc.name, errOut.String())
+		if tc.wantMsg == "" && !tc.wantDeny && out.Len() != 0 {
+			t.Errorf("%s: a silent case spoke: %q", tc.name, out.String())
 		}
-		if !strings.Contains(errOut.String(), tc.wantStderr) {
-			t.Errorf("%s: stderr %q lacks %q", tc.name, errOut.String(), tc.wantStderr)
+		// notices travel as a systemMessage, never on stderr
+		if errOut.Len() != 0 {
+			t.Errorf("%s: stderr %q", tc.name, errOut.String())
+		}
+		if tc.wantMsg != "" {
+			var v struct {
+				Msg string `json:"systemMessage"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &v); err != nil || !strings.Contains(v.Msg, tc.wantMsg) {
+				t.Errorf("%s: systemMessage %q (%v) lacks %q", tc.name, v.Msg, err, tc.wantMsg)
+			}
 		}
 	}
 }
 
 func TestWritesDecisionShape(t *testing.T) {
 	var out bytes.Buffer
-	writeDecision(&out, "deny", "why")
+	writeHookOutput(&out, "deny", "why", "note")
 	var v struct {
-		H map[string]string `json:"hookSpecificOutput"`
+		H   map[string]string `json:"hookSpecificOutput"`
+		Msg string            `json:"systemMessage"`
 	}
 	if err := json.Unmarshal(out.Bytes(), &v); err != nil || v.H["permissionDecision"] != "deny" ||
-		v.H["hookEventName"] != "PreToolUse" || v.H["permissionDecisionReason"] != "why" {
+		v.H["hookEventName"] != "PreToolUse" || v.H["permissionDecisionReason"] != "why" || v.Msg != "note" {
 		t.Fatalf("decision = %s %v", out.String(), err)
+	}
+	// a message alone makes no decision; nothing at all writes nothing
+	out.Reset()
+	writeHookOutput(&out, "", "", "note")
+	if s := out.String(); strings.Contains(s, "hookSpecificOutput") || !strings.Contains(s, `"systemMessage":"note"`) {
+		t.Errorf("message only = %q", s)
+	}
+	out.Reset()
+	writeHookOutput(&out, "", "", "")
+	if out.Len() != 0 {
+		t.Errorf("nothing to say wrote %q", out.String())
 	}
 }

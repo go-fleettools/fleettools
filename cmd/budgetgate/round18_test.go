@@ -64,8 +64,8 @@ func TestR18UnparsableFileRefusesAndTheSkipOverrideStampsIt(t *testing.T) {
 	if !strings.Contains(out, `"deny"`) || !strings.Contains(out, "NOT JUDGED, so refused: package a") {
 		t.Fatalf("not refused: %q", out)
 	}
-	code, out, e := hookRun(t, repo, "BUDGETGATE_SKIP=1 gitpush origin HEAD")
-	if code != 0 || out != "" || !strings.Contains(e, "WAIVED by BUDGETGATE_SKIP=1") || !strings.Contains(e, "NOT JUDGED, so refused: package a") {
+	code, out, e := hookRun(t, repo, "BUDGETGATE_SKIP=ship-it gitpush origin HEAD")
+	if code != 0 || out != "" || !strings.Contains(e, `WAIVED by BUDGETGATE_SKIP="ship-it"`) || !strings.Contains(e, "NOT JUDGED, so refused: package a") {
 		t.Errorf("the override is not stamped: %d %q %q", code, out, e)
 	}
 }
@@ -76,11 +76,11 @@ func TestR18GitReadFailureWaivesNothing(t *testing.T) {
 	if _, err := gitIn(repo, "update-ref", "-d", "refs/remotes/origin/main"); err != nil {
 		t.Fatal(err)
 	}
-	r, n := judgeRef(repo, "HEAD", false)
+	r, n := judgeRef(repo, "HEAD", "")
 	if r == "" || n != "" {
 		t.Errorf("no base: refused %q notice %q", r, n)
 	}
-	if r, n = judgeRef(repo, "HEAD", true); r != "" || !strings.Contains(n, "WAIVED") {
+	if r, n = judgeRef(repo, "HEAD", "release fix"); r != "" || !strings.Contains(n, "WAIVED") || !strings.Contains(n, `"release fix"`) {
 		t.Errorf("no base under the override: refused %q notice %q", r, n)
 	}
 }

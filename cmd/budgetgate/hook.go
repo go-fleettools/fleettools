@@ -20,6 +20,20 @@ import (
 
 const skipEnv = "BUDGETGATE_SKIP"
 
+// isSkipWord: a command word that sets the override, whatever its value.
+func isSkipWord(w string) bool { return strings.HasPrefix(w, skipEnv+"=") }
+
+// skipReason: the override is BUDGETGATE_SKIP="<reason>", a reason that says
+// why. An empty value, blanks, or the old "1" waive nothing: a flag that needs no
+// thought gets set once and stays.
+func skipReason(v string) (string, bool) {
+	r := strings.TrimSpace(v)
+	return r, r != "" && r != "1"
+}
+
+// skipRefusal is what is said of a BUDGETGATE_SKIP that carries no reason.
+const skipRefusal = "budgetgate: " + skipEnv + " needs a reason (" + skipEnv + "=\"<why>\"; empty, blanks and 1 are not one): nothing is waived"
+
 type payload struct {
 	ToolName  string `json:"tool_name"`
 	Cwd       string `json:"cwd"`
@@ -669,7 +683,7 @@ func absentAt(top, rev, d string) bool {
 }
 
 // judge returns (refusal, notice) for pushing HEAD from dir.
-func judge(dir string, skip bool) (string, string) { return judgeRef(dir, "HEAD", skip) }
+func judge(dir string, skip string) (string, string) { return judgeRef(dir, "HEAD", skip) }
 
 // scanRev and judgeFn are variables so that a test can make them fail.
 var (
@@ -689,22 +703,26 @@ func safeScan(top, rev, rel string, o Options) (fs []Finding, err error) {
 }
 
 // unjudgedVerdict: what a push that cannot be judged gets. Refused, with the
-// reasons; under the per-push override BUDGETGATE_SKIP=1 it passes with a stamped
-// notice that names every reason.
-func unjudgedVerdict(where string, reasons []string, skip bool) (string, string) {
+// reasons; under the per-push override BUDGETGATE_SKIP="<reason>" it passes with
+// a stamped notice that names the reason and every cause.
+func unjudgedVerdict(where string, reasons []string, skip string) (string, string) {
 	body := "  NOT JUDGED, so refused: " + strings.Join(reasons, "\n  NOT JUDGED, so refused: ")
-	if skip {
-		return "", "budgetgate WAIVED by " + skipEnv + "=1 in " + where + " -- pushed unjudged:\n" + body
+	if skip != "" {
+		return "", "budgetgate WAIVED by " + skipEnv + "=\"" + skip + "\" in " + where + " -- pushed unjudged:\n" + body
 	}
-	return "in " + where + ":\n" + body + "\n\nA push budgetgate cannot judge is refused, never allowed. Fix the cause, or waive THIS push with " + skipEnv + "=1 gitpush ... (stamped).", ""
+	return "in " + where + ":\n" + body + "\n\nA push budgetgate cannot judge is refused, never allowed. Fix the cause. " + skipHelp, ""
 }
+
+// skipHelp closes every refusal: the override comes LAST, and says what it needs.
+const skipHelp = "Only as a last resort, waive THIS one push with " + skipEnv + "=\"<reason>\" gitpush ... " +
+	"(a non-empty reason that says why; empty, blanks and 1 waive nothing; the reason is stamped in the notice)."
 
 // judgeRef returns (refusal, notice) for pushing the commit ref names from dir.
 //
 // FAIL CLOSED: whatever cannot be judged (a git read, a file that does not parse,
 // a spent time budget) is a refusal that names it, never an allow. The only
-// override is the per-push BUDGETGATE_SKIP=1, which is stamped in the notice.
-func judgeRef(dir, ref string, skip bool) (string, string) {
+// override is the per-push BUDGETGATE_SKIP="<reason>", stamped in the notice.
+func judgeRef(dir, ref string, skip string) (string, string) {
 	early := func(where, why string) (string, string) {
 		return unjudgedVerdict(where, []string{why}, skip)
 	}
@@ -830,13 +848,13 @@ func judgeRef(dir, ref string, skip bool) (string, string) {
 	switch {
 	case len(all) == 0:
 		return "", notice
-	case skip:
-		return "", join(notice, "budgetgate WAIVED by "+skipEnv+"=1 -- pushed with:\n  "+strings.Join(all, "\n  "))
+	case skip != "":
+		return "", join(notice, "budgetgate WAIVED by "+skipEnv+"=\""+skip+"\" -- pushed with:\n  "+strings.Join(all, "\n  "))
 	case len(refused) == 0:
 		return "", join(notice, "budgetgate: warnings (not refused), in "+top+":\n  "+strings.Join(warned, "\n  "))
 	}
 	return "in " + top + ":\n  " + strings.Join(all, "\n  ") + "\n\nOne budget per untrusted document, made at the entry and passed down, charged in bytes BEFORE the work " +
-		"(memory a-budget-per-call-multiplies). A deliberate line carries //budgetgate:ok <reason>; a whole push is waived by " + skipEnv + "=1 gitpush ...", notice
+		"(memory a-budget-per-call-multiplies). A deliberate line carries //budgetgate:ok <reason>. " + skipHelp, notice
 }
 
 func hookMode(out, errOut io.Writer, stdin io.Reader) (code int) {
@@ -844,24 +862,24 @@ func hookMode(out, errOut io.Writer, stdin io.Reader) (code int) {
 	// crash into one. Any panic is a NOT JUDGED notice and exit 0, no decision.
 	defer func() {
 		if r := recover(); r != nil {
-			fmt.Fprintf(errOut, "budgetgate: NOT JUDGED: the hook failed (%v); allowed (a refusal is not a verdict)\n", r)
+			writeHookOutput(out, "", "", fmt.Sprintf("budgetgate: NOT JUDGED: the hook failed (%v); allowed (a refusal is not a verdict)", r))
 			code = 0
 		}
 	}()
 	b, err := io.ReadAll(io.LimitReader(stdin, maxPayload+1))
 	if err != nil {
-		fmt.Fprintln(errOut, "budgetgate: could not read the hook payload; allowed (a refusal is not a verdict)")
+		writeHookOutput(out, "", "", "budgetgate: could not read the hook payload; allowed (a refusal is not a verdict)")
 		return 0
 	}
 	if len(b) > maxPayload {
-		fmt.Fprintf(errOut, "budgetgate: NOT JUDGED: the hook payload is over %d bytes; allowed\n", maxPayload)
+		writeHookOutput(out, "", "", fmt.Sprintf("budgetgate: NOT JUDGED: the hook payload is over %d bytes; allowed", maxPayload))
 		return 0
 	}
 	judgeUntil = time.Now().Add(hookBudget)
 	defer func() { judgeUntil = time.Time{} }()
 	var p payload
 	if err := json.Unmarshal(b, &p); err != nil {
-		fmt.Fprintf(errOut, "budgetgate: could not decode the hook payload (%v); allowed (a refusal is not a verdict)\n", err)
+		writeHookOutput(out, "", "", fmt.Sprintf("budgetgate: could not decode the hook payload (%v); allowed (a refusal is not a verdict)", err))
 		return 0
 	}
 	if p.ToolName != "" && p.ToolName != "Bash" {
@@ -872,6 +890,9 @@ func hookMode(out, errOut io.Writer, stdin io.Reader) (code int) {
 		pu.why = pushConfigWhy(pu.dir)
 	}
 	var deny, notes []string
+	if pu.skipBad {
+		notes = append(notes, skipRefusal)
+	}
 	switch {
 	case !certain && mentions:
 		notes = append(notes, "budgetgate: NOT JUDGED `"+short(p.ToolInput.Command)+"`: the hook denies only a command that is one plain git/gitpush push; allowed")
@@ -892,22 +913,25 @@ func hookMode(out, errOut io.Writer, stdin io.Reader) (code int) {
 			}
 		}
 	}
-	switch {
-	case len(deny) > 0:
-		writeDecision(out, "deny", "⛔ budgetgate: this push is refused.\n\n"+strings.Join(deny, "\n\n"))
+	// Fail-open is NO decision: the notes travel as a systemMessage (shown to the
+	// user; stderr of an exit-0 hook is not), and there is no permissionDecision,
+	// so the command goes through the normal permission flow. An "allow" here
+	// would approve the command itself.
+	reason := ""
+	if len(deny) > 0 {
+		reason = "⛔ budgetgate: this push is refused.\n\n" + strings.Join(deny, "\n\n")
 	}
-	// Fail-open is NO decision: the notes go to stderr and stdout stays empty, so
-	// the command goes through the normal permission flow. An "allow" here would
-	// approve the command itself (BUDGETGATE_SKIP=1 git push --force).
-	if len(notes) > 0 {
-		fmt.Fprintln(errOut, strings.Join(notes, "\n"))
+	decision := ""
+	if reason != "" {
+		decision = "deny"
 	}
+	writeHookOutput(out, decision, reason, strings.Join(notes, "\n"))
 	return 0
 }
 
 // safeJudge is judgeFn that turns a panic into an unjudged verdict: a push that
 // crashed the judge is refused, not allowed.
-func safeJudge(dir, ref string, skip bool) (r, n string) {
+func safeJudge(dir, ref string, skip string) (r, n string) {
 	defer func() {
 		if p := recover(); p != nil {
 			r, n = unjudgedVerdict(dir, []string{fmt.Sprintf("the judge failed: %v", p)}, skip)
@@ -924,11 +948,25 @@ func short(s string) string {
 	return s
 }
 
-func writeDecision(w io.Writer, decision, reason string) {
-	b, _ := json.Marshal(map[string]any{"hookSpecificOutput": map[string]string{
-		"hookEventName":            "PreToolUse",
-		"permissionDecision":       decision,
-		"permissionDecisionReason": reason,
-	}})
+// writeHookOutput writes the one JSON object of a PreToolUse hook: a decision
+// with its reason (decision "" writes none) and a systemMessage for the user
+// (message "" writes none). Neither: nothing is written. Docs:
+// https://code.claude.com/docs/en/hooks
+func writeHookOutput(w io.Writer, decision, reason, message string) {
+	o := map[string]any{}
+	if decision != "" {
+		o["hookSpecificOutput"] = map[string]string{
+			"hookEventName":            "PreToolUse",
+			"permissionDecision":       decision,
+			"permissionDecisionReason": reason,
+		}
+	}
+	if message != "" {
+		o["systemMessage"] = message
+	}
+	if len(o) == 0 {
+		return
+	}
+	b, _ := json.Marshal(o)
 	fmt.Fprintln(w, string(b))
 }

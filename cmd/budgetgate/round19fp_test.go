@@ -47,7 +47,7 @@ func TestRV18_FalsePositives(t *testing.T) {
 			continue
 		}
 		judgeUntil = time.Now().Add(hookBudget)
-		r, note := judgeRef(clone, c, false)
+		r, note := judgeRef(clone, c, "")
 		judgeUntil = time.Time{}
 		subj, _ := gitIn(clone, "log", "-1", "--format=%s", c)
 		switch {

@@ -143,14 +143,14 @@ func TestAPushIsJudgedOnTheCommitNotOnTheWorkingTree(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, "a", "a.go"), []byte(clean), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if r, _ := judge(repo, false); !strings.Contains(r, "one budget per item") {
+	if r, _ := judge(repo, ""); !strings.Contains(r, "one budget per item") {
 		t.Fatalf("a bad commit with a clean working tree was not refused: %q", r)
 	}
 	good := repoWith(t, map[string]string{"a/a.go": clean})
 	if err := os.WriteFile(filepath.Join(good, "a", "a.go"), []byte(bad), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if r, n := judge(good, false); r != "" || n != "" {
+	if r, n := judge(good, ""); r != "" || n != "" {
 		t.Fatalf("a clean commit was refused for an uncommitted edit: %q %q", r, n)
 	}
 }

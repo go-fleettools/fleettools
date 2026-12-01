@@ -14,7 +14,7 @@ import (
 func hookRun(t *testing.T, cwd, cmd string) (code int, out, errOut string) {
 	t.Helper()
 	var o, e strings.Builder
-	code = hookMode(&o, &e, strings.NewReader(hookJSON(t, cwd, cmd)))
+	code = callHook(&o, &e, strings.NewReader(hookJSON(t, cwd, cmd)))
 	return code, o.String(), e.String()
 }
 
@@ -113,7 +113,7 @@ func TestTheHookDeniesOnlyWhenItIsCertain(t *testing.T) {
 		t.Errorf("no cwd: exit %d stdout %q stderr %q", code, out, errOut)
 	}
 	// the waiver is the one env prefix there is
-	if code, out, errOut := hookRun(t, repo, "BUDGETGATE_SKIP=1 gitpush origin review-td"); code != 0 || out != "" || !strings.Contains(errOut, "WAIVED") {
+	if code, out, errOut := hookRun(t, repo, "BUDGETGATE_SKIP=ship-it gitpush origin review-td"); code != 0 || out != "" || !strings.Contains(errOut, "WAIVED") {
 		t.Errorf("waiver: exit %d stdout %q stderr %q", code, out, errOut)
 	}
 	if code, out, _ := hookRun(t, repo, "BUDGETGATE_SKIP=0 gitpush origin review-td"); code != 0 || out != "" {
@@ -141,7 +141,7 @@ func TestEachRefIsJudgedOnce(t *testing.T) {
 	old := judgeFn
 	defer func() { judgeFn = old }()
 	var got []string
-	judgeFn = func(dir, ref string, skip bool) (string, string) { got = append(got, dir+"|"+ref); return "", "" }
+	judgeFn = func(dir, ref string, skip string) (string, string) { got = append(got, dir+"|"+ref); return "", "" }
 	hookRun(t, repo, "git push origin a a b a HEAD:x b:y")
 	if strings.Join(got, ",") != repo+"|a,"+repo+"|b,"+repo+"|HEAD" {
 		t.Fatalf("judged %v", got)
@@ -156,7 +156,7 @@ func TestTheHookAndTheCommandLineShareOneDirectoryFilter(t *testing.T) {
 		files[d+"/f.go"] = bad
 	}
 	repo := repoWith(t, files)
-	if r, n := judge(repo, false); r != "" || n != "" {
+	if r, n := judge(repo, ""); r != "" || n != "" {
 		t.Fatalf("directories the go tool does not build were scanned: %q %q", r, n)
 	}
 	if code, out, errOut := hookRun(t, repo, "git push"); code != 0 || out != "" || errOut != "" {
@@ -174,7 +174,7 @@ func TestTheHookAndTheCommandLineShareOneDirectoryFilter(t *testing.T) {
 	}
 	// and a real package beside them is still refused
 	files["real/f.go"] = bad
-	if r, _ := judge(repoWith(t, files), false); !strings.Contains(r, "one budget per item") {
+	if r, _ := judge(repoWith(t, files), ""); !strings.Contains(r, "one budget per item") {
 		t.Fatalf("a real package was not refused: %q", r)
 	}
 }
@@ -182,7 +182,7 @@ func TestTheHookAndTheCommandLineShareOneDirectoryFilter(t *testing.T) {
 // Pushing THIS branch (the one that holds testdata with deliberate findings)
 // is not denied.
 func TestPushingThisBranchIsNotDenied(t *testing.T) {
-	if r, _ := judge("../..", false); r != "" {
+	if r, _ := judge("../..", ""); r != "" {
 		t.Fatalf("this module's own commit is refused: %s", r)
 	}
 }

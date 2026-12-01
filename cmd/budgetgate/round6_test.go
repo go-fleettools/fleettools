@@ -206,7 +206,7 @@ func TestAnOverrunIsNotJudged(t *testing.T) {
 func TestThePayloadAndTheGitAnswersAreBounded(t *testing.T) {
 	var o, e strings.Builder
 	big := `{"tool_name":"Bash","tool_input":{"command":"` + strings.Repeat("x", maxPayload+10) + `"}}`
-	if code := hookMode(&o, &e, strings.NewReader(big)); code != 0 || o.String() != "" || !strings.Contains(e.String(), "NOT JUDGED") {
+	if code := callHook(&o, &e, strings.NewReader(big)); code != 0 || o.String() != "" || !strings.Contains(e.String(), "NOT JUDGED") {
 		t.Errorf("a huge payload: %d %q %q", code, o.String(), e.String())
 	}
 	w := &capWriter{max: 4}
