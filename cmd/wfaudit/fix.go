@@ -356,10 +356,65 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 		return nil, nil, nil
 	}
 	pins = ok
-	mods, use, skipped := planModules(pins)
-	skip := map[pin]bool{}
+	// Rewrite in memory first and keep only the files whose rewrite parses, so
+	// that a side module is made only for a pin some written file will use.
+	var (
+		mods    []sideModule
+		use     map[string]string
+		skipped []pin
+		nexts   map[string][]byte
+		counts  map[string]int
+		order   []string
+	)
+	for {
+		mods, use, skipped = planModules(pins)
+		skip := map[pin]bool{}
+		for _, p := range skipped {
+			skip[p] = true
+		}
+		byFile := map[string][]pin{}
+		order = nil
+		for _, p := range pins {
+			if byFile[p.file] == nil {
+				order = append(order, p.file)
+			}
+			byFile[p.file] = append(byFile[p.file], p)
+		}
+		nexts, counts = map[string][]byte{}, map[string]int{}
+		bad := map[string]bool{}
+		for _, f := range order {
+			ps := byFile[f]
+			// Bottom-up, so a rewrite that changes the line count leaves the
+			// positions of the pins above it valid.
+			sort.SliceStable(ps, func(i, j int) bool { return ps[i].start > ps[j].start })
+			next, n := rewriteLines(srcs[f], ps, use, skip)
+			if n == 0 {
+				continue
+			}
+			var chk yaml.Node
+			if err := yaml.Unmarshal(next, &chk); err != nil {
+				fmt.Fprintf(out, "left alone: %s the rewrite does not parse as YAML (%v)\n", filepath.Base(f), err)
+				bad[f] = true
+				continue
+			}
+			nexts[f], counts[f] = next, n
+		}
+		if len(bad) == 0 {
+			break
+		}
+		var keep []pin
+		for _, p := range pins {
+			if !bad[p.file] {
+				keep = append(keep, p)
+			}
+		}
+		pins = keep
+		if len(pins) == 0 {
+			fmt.Fprintln(out, "nothing fixed: every step was left alone")
+			return nil, nil, nil
+		}
+	}
 	for _, p := range skipped {
-		skip[p] = true
 		fmt.Fprintf(out, "left alone: %s:%d mixes versions in one command (%s@%s)\n", filepath.Base(p.file), p.start+1, p.pkg, p.ver)
 	}
 	for _, m := range mods {
@@ -403,28 +458,12 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 		changed = append(changed, path.Join(rel, "go.mod"), path.Join(rel, "go.sum"))
 		fmt.Fprintf(out, "side module %s pins %s at %s\n", rel, strings.Join(m.pkgs, ", "), m.ver)
 	}
-	byFile := map[string][]pin{}
-	var order []string
-	for _, p := range pins {
-		if byFile[p.file] == nil {
-			order = append(order, p.file)
-		}
-		byFile[p.file] = append(byFile[p.file], p)
-	}
 	for _, f := range order {
-		ps := byFile[f]
-		// Bottom-up, so a rewrite that changes the line count leaves the
-		// positions of the pins above it valid.
-		sort.SliceStable(ps, func(i, j int) bool { return ps[i].start > ps[j].start })
-		next, n := rewriteLines(srcs[f], ps, use, skip)
-		if n == 0 {
+		next, ok := nexts[f]
+		if !ok {
 			continue
 		}
-		var chk yaml.Node
-		if err := yaml.Unmarshal(next, &chk); err != nil {
-			fmt.Fprintf(out, "left alone: %s the rewrite does not parse as YAML (%v)\n", filepath.Base(f), err)
-			continue
-		}
+		n := counts[f]
 		if err := os.WriteFile(f, next, 0o644); err != nil {
 			return nil, nil, err
 		}

@@ -89,9 +89,6 @@ func checkoutRefusal(st *yaml.Node) string {
 		return "its job's checkout has an if:, so it may be skipped"
 	}
 	_, with := get(st, "with")
-	if with == nil {
-		return ""
-	}
 	if k, _ := get(with, "<<"); k != nil {
 		return "its job's checkout takes with: from a merge key (<<:), which wfaudit does not resolve"
 	}
