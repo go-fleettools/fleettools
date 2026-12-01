@@ -49,7 +49,7 @@ func TestRebootSoftByDefaultHardOnRequest(t *testing.T) {
 func TestRebootWaitPollsUntilActive(t *testing.T) {
 	f := newFake(t)
 	f.serversBody = srvWith("ACTIVE", "f1")
-	out, err := run(append(rebootArgs, "--confirm", "--wait")...)
+	out, err := run(append(rebootArgs, "--confirm", "--wait", "--timeout=2s")...)
 	if err != nil || !strings.Contains(out, "rebooted: vm is ACTIVE") {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -69,7 +69,7 @@ func TestRebootWaitErrorStatusEndsAtOnce(t *testing.T) {
 	f := newFake(t)
 	f.serversBody = srvWith("ACTIVE", "f1")
 	f.srvStatus = "ERROR"
-	_, err := run(append(rebootArgs, "--confirm", "--wait")...)
+	_, err := run(append(rebootArgs, "--confirm", "--wait", "--timeout=2s")...)
 	if err == nil || !strings.Contains(err.Error(), "status ERROR") {
 		t.Fatalf("err = %v", err)
 	}
@@ -91,7 +91,7 @@ func TestRebootRefusals(t *testing.T) {
 		{"name mismatch", []string{cloudArg, "reboot", "--id=s1", "--server=other", "--confirm"}, nil, `is named "vm", not "other": refusing`},
 		{"list failure", rebootArgs, func(f *fakeCloud) { f.fail["GET /compute/v2.1/servers/detail"] = 0 }, "500"},
 		{"reboot failure", append(append([]string{}, rebootArgs...), "--confirm"), func(f *fakeCloud) { f.fail["POST /compute/v2.1/servers/s1/action"] = 0 }, "reboot vm"},
-		{"wait failure", append(append([]string{}, rebootArgs...), "--confirm", "--wait"), func(f *fakeCloud) { f.fail["GET /compute/v2.1/servers/s1"] = 0 }, "wait for vm"},
+		{"wait failure", append(append([]string{}, rebootArgs...), "--confirm", "--wait", "--timeout=2s"), func(f *fakeCloud) { f.fail["GET /compute/v2.1/servers/s1"] = 0 }, "wait for vm"},
 		{"auth", rebootArgs, func(f *fakeCloud) { f.denyAuth = true }, "authenticate"},
 	}
 	for _, c := range cases {
