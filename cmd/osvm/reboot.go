@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/instanceactions"
 	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/servers"
 	"github.com/spf13/cobra"
 )
@@ -16,9 +17,15 @@ import (
 // variable so tests do not sleep.
 var rebootPoll = 5 * time.Second
 
+// actionEventsVersion is the compute microversion from which the owner of a
+// server (not only an administrator) sees the events of an instance action:
+// https://docs.openstack.org/api-ref/compute/#show-server-action-details
+const actionEventsVersion = "2.51"
+
 type rebootOpts struct {
 	ID, Server          string
 	Hard, Confirm, Wait bool
+	AllowStatus         []string
 	Timeout             time.Duration
 }
 
@@ -37,11 +44,26 @@ func (o rebootOpts) validate() error {
 	return nil
 }
 
+// statusAllowed: an ACTIVE server is rebooted; any other status only when it is
+// named by --allow-status. A HARD reboot of a SHUTOFF server powers it on, and a
+// reboot in VERIFY_RESIZE or SHELVED_OFFLOADED is not what anyone asked for.
+func (o rebootOpts) statusAllowed(status string) bool {
+	if status == "ACTIVE" {
+		return true
+	}
+	for _, s := range o.AllowStatus {
+		if strings.EqualFold(strings.TrimSpace(s), status) {
+			return true
+		}
+	}
+	return false
+}
+
 func rebootCmd(cloud *string) *cobra.Command {
 	var o rebootOpts
 	c := &cobra.Command{
 		Use:   "reboot",
-		Short: "reboot one server by id and name (SOFT, or HARD with --hard); dry run unless --confirm; --wait until ACTIVE again",
+		Short: "reboot one ACTIVE server by id and name (SOFT, or HARD with --hard); dry run unless --confirm; --wait until ACTIVE again",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if *cloud == "" {
@@ -58,7 +80,8 @@ func rebootCmd(cloud *string) *cobra.Command {
 	f.StringVar(&o.Server, "server", "", "server name (exact, required, must match the id's server)")
 	f.BoolVar(&o.Hard, "hard", false, "HARD reboot (power cycle) instead of the default SOFT one (guest OS restart)")
 	f.BoolVar(&o.Confirm, "confirm", false, "act; without it the target is printed and nothing is sent")
-	f.BoolVar(&o.Wait, "wait", false, "poll until the server is ACTIVE again; exits nonzero when --timeout passes first")
+	f.BoolVar(&o.Wait, "wait", false, "wait until the server is ACTIVE again, with evidence that the reboot ran; exits nonzero when --timeout passes first")
+	f.StringSliceVar(&o.AllowStatus, "allow-status", nil, "also reboot a server in these statuses (comma-separated, e.g. SHUTOFF,ERROR); by default only ACTIVE")
 	f.DurationVar(&o.Timeout, "timeout", 10*time.Minute, "bound of the --wait")
 	return c
 }
@@ -88,6 +111,9 @@ func reboot(ctx context.Context, cloud string, o rebootOpts, w io.Writer) error 
 	if srv.Name != o.Server {
 		return fmt.Errorf("server %s is named %q, not %q: refusing", o.ID, srv.Name, o.Server)
 	}
+	if !o.statusAllowed(srv.Status) {
+		return fmt.Errorf("server %s is %s: only an ACTIVE server is rebooted (--allow-status %s to override)", srv.Name, srv.Status, srv.Status)
+	}
 	kind := servers.SoftReboot
 	if o.Hard {
 		kind = servers.HardReboot
@@ -97,43 +123,94 @@ func reboot(ctx context.Context, cloud string, o rebootOpts, w io.Writer) error 
 		fmt.Fprintln(w, "dry run: nothing sent; pass --confirm to act")
 		return nil
 	}
-	if err := servers.Reboot(ctx, c.compute, srv.ID, servers.RebootOpts{Type: kind}).ExtractErr(); err != nil {
+	res := servers.Reboot(ctx, c.compute, srv.ID, servers.RebootOpts{Type: kind})
+	if err := res.ExtractErr(); err != nil {
 		return fmt.Errorf("reboot %s: %w", srv.Name, err)
 	}
-	fmt.Fprintf(w, "reboot sent: %s %s id=%s\n", kind, srv.Name, srv.ID)
+	reqID := res.Header.Get("X-Openstack-Request-Id")
+	if reqID == "" {
+		reqID = res.Header.Get("X-Compute-Request-Id")
+	}
+	fmt.Fprintf(w, "reboot sent: %s %s id=%s request=%s\n", kind, srv.Name, srv.ID, reqID)
 	if !o.Wait {
 		return nil
 	}
-	return waitActiveAgain(ctx, c, srv, o.Timeout, w)
+	return waitRebooted(ctx, c, srv, reqID, o.Timeout, w)
 }
 
-// waitActiveAgain polls until the server is ACTIVE. Nova may still report
-// ACTIVE for a moment after accepting the action, so the first reading is
-// taken after one poll interval; an ERROR status ends the wait at once.
-func waitActiveAgain(ctx context.Context, c *clients, srv servers.Server, timeout time.Duration, w io.Writer) error {
+// actionVerdict reads the instance action of our own request: "ok" when it has
+// events and all succeeded, "failed" when one failed, "" when it says nothing yet
+// (no request id, no events, unreadable).
+func actionVerdict(ctx context.Context, c *clients, srvID, reqID string) string {
+	if reqID == "" {
+		return ""
+	}
+	ic := *c.compute
+	ic.Microversion = actionEventsVersion
+	d, err := instanceactions.Get(ctx, &ic, srvID, reqID).Extract()
+	if err != nil || d.Events == nil || len(*d.Events) == 0 {
+		return ""
+	}
+	for _, e := range *d.Events {
+		if strings.EqualFold(e.Result, "Error") {
+			return "failed"
+		}
+	}
+	for _, e := range *d.Events {
+		if !strings.EqualFold(e.Result, "Success") {
+			return ""
+		}
+	}
+	return "ok"
+}
+
+// waitRebooted polls until the server is ACTIVE with a witness that the reboot
+// ran: the status was seen away from ACTIVE (REBOOT, HARD_REBOOT), or the
+// instance action of our request id reports all its events successful. A 202
+// that fails on the compute node leaves the server ACTIVE and shows an Error
+// event, which ends the wait with a failure. A read error is kept and retried
+// until the deadline; the first read is taken at once, so even a --timeout
+// below the poll interval reads.
+func waitRebooted(ctx context.Context, c *clients, srv servers.Server, reqID string, timeout time.Duration, w io.Writer) error {
 	dctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	last := ""
+	var lastStatus string
+	var lastErr error
+	away := false
 	for {
+		cur, err := servers.Get(dctx, c.compute, srv.ID).Extract()
+		switch {
+		case err != nil:
+			lastErr = err
+		case cur.Status == "ERROR":
+			return fmt.Errorf("server %s is in status ERROR after the reboot", srv.Name)
+		default:
+			lastErr = nil
+			lastStatus = cur.Status
+			if cur.Status != "ACTIVE" {
+				away = true
+			} else {
+				v := actionVerdict(dctx, c, srv.ID, reqID)
+				if v == "failed" {
+					return fmt.Errorf("the reboot of %s failed: its instance action %s reports an Error event", srv.Name, reqID)
+				}
+				if away || v == "ok" {
+					fmt.Fprintf(w, "rebooted: %s is ACTIVE\n", srv.Name)
+					return nil
+				}
+			}
+		}
 		select {
 		case <-dctx.Done():
-			return fmt.Errorf("timeout after %s: server %s did not become ACTIVE again (last status %q)", timeout, srv.Name, last)
-		case <-time.After(rebootPoll):
-		}
-		cur, err := servers.Get(dctx, c.compute, srv.ID).Extract()
-		if err != nil {
-			if dctx.Err() != nil {
-				continue
+			if ctx.Err() != nil {
+				return fmt.Errorf("wait for %s cancelled: %w", srv.Name, ctx.Err())
 			}
-			return fmt.Errorf("wait for %s: %w", srv.Name, err)
-		}
-		last = cur.Status
-		if cur.Status == "ERROR" {
-			return fmt.Errorf("server %s is in status ERROR after the reboot", srv.Name)
-		}
-		if cur.Status == "ACTIVE" {
-			fmt.Fprintf(w, "rebooted: %s is ACTIVE\n", srv.Name)
-			return nil
+			msg := fmt.Sprintf("timeout after %s: server %s did not become ACTIVE again with evidence of a reboot (last status %q, status seen away from ACTIVE: %t", timeout, srv.Name, lastStatus, away)
+			if lastErr != nil && !errors.Is(lastErr, context.DeadlineExceeded) {
+				msg += fmt.Sprintf(", last read error: %v", lastErr)
+			}
+			return errors.New(msg + ")")
+		case <-time.After(rebootPoll):
 		}
 	}
 }

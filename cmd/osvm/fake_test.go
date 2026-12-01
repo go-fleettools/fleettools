@@ -45,6 +45,11 @@ type fakeCloud struct {
 	// stops answering it (a reboot that does not come back).
 	rebooting   int
 	rebootStuck bool
+	// rebootHidden: the reboot never shows in the status (a reboot too quick
+	// to be seen, or one that failed on the compute node); actionResult is the
+	// result of its os-instance-actions event ("" answers 404).
+	rebootHidden bool
+	actionResult string
 	// groupsByName answers a security-group listing filtered by ?name=.
 	groupsByName map[string]string
 	// track makes a deleted server, volume, floating IP or group disappear
@@ -246,6 +251,12 @@ func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reply(200, serverBody)
+	case "GET /compute/v2.1/servers/s1/os-instance-actions/req-reboot1":
+		if f.actionResult == "" {
+			reply(404, `{}`)
+			return
+		}
+		reply(200, `{"instanceAction":{"action":"reboot","instance_uuid":"s1","request_id":"req-reboot1","start_time":"2026-12-01T10:00:00.000000","events":[{"event":"compute_reboot_instance","result":`+strconv.Quote(f.actionResult)+`,"start_time":"2026-12-01T10:00:01.000000"}]}}`)
 	case "DELETE /compute/v2.1/servers/s1":
 		f.record(r)
 		f.mu.Lock()
@@ -267,8 +278,11 @@ func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(b.String(), `"reboot"`) {
 			f.mu.Lock()
 			f.created = append(f.created, "POST "+r.URL.Path+" "+b.String())
-			f.rebooting = 2
+			if !f.rebootHidden {
+				f.rebooting = 2
+			}
 			f.mu.Unlock()
+			w.Header().Set("X-Openstack-Request-Id", "req-reboot1")
 			reply(202, ``)
 			return
 		}

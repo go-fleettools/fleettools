@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/servers"
 )
 
 func init() { rebootPoll = 10 * time.Millisecond }
@@ -91,7 +95,8 @@ func TestRebootRefusals(t *testing.T) {
 		{"name mismatch", []string{cloudArg, "reboot", "--id=s1", "--server=other", "--confirm"}, nil, `is named "vm", not "other": refusing`},
 		{"list failure", rebootArgs, func(f *fakeCloud) { f.fail["GET /compute/v2.1/servers/detail"] = 0 }, "500"},
 		{"reboot failure", append(append([]string{}, rebootArgs...), "--confirm"), func(f *fakeCloud) { f.fail["POST /compute/v2.1/servers/s1/action"] = 0 }, "reboot vm"},
-		{"wait failure", append(append([]string{}, rebootArgs...), "--confirm", "--wait", "--timeout=2s"), func(f *fakeCloud) { f.fail["GET /compute/v2.1/servers/s1"] = 0 }, "wait for vm"},
+		{"wait failure", append(append([]string{}, rebootArgs...), "--confirm", "--wait", "--timeout=300ms"), func(f *fakeCloud) { f.fail["GET /compute/v2.1/servers/s1"] = 0 }, "last read error"},
+		{"shutoff", rebootArgs, func(f *fakeCloud) { f.serversBody = srvWith("SHUTOFF", "f1") }, "only an ACTIVE server is rebooted"},
 		{"auth", rebootArgs, func(f *fakeCloud) { f.denyAuth = true }, "authenticate"},
 	}
 	for _, c := range cases {
@@ -109,5 +114,102 @@ func TestRebootRefusals(t *testing.T) {
 				t.Errorf("sent an action: %v", actions(f))
 			}
 		})
+	}
+}
+
+func waitArgs(extra ...string) []string {
+	return append(append([]string{}, rebootArgs...), append([]string{"--confirm", "--wait", "--timeout=2s"}, extra...)...)
+}
+
+// A server that is not ACTIVE is refused unless --allow-status names its
+// status: a HARD reboot of a stopped server would power it on.
+func TestRebootStatusPrecondition(t *testing.T) {
+	for _, st := range []string{"SHUTOFF", "VERIFY_RESIZE", "SHELVED_OFFLOADED", "ERROR"} {
+		f := newFake(t)
+		f.serversBody = srvWith(st, "f1")
+		_, err := run(append(append([]string{}, rebootArgs...), "--hard", "--confirm")...)
+		if err == nil || !strings.Contains(err.Error(), "--allow-status "+st) || len(actions(f)) != 0 {
+			t.Errorf("status %s: err=%v actions=%v", st, err, actions(f))
+		}
+	}
+	f := newFake(t)
+	f.serversBody = srvWith("SHUTOFF", "f1")
+	if _, err := run(append(append([]string{}, rebootArgs...), "--hard", "--confirm", "--allow-status=error,shutoff")...); err != nil || len(actions(f)) != 1 {
+		t.Errorf("allowed status: %v %v", err, actions(f))
+	}
+	f = newFake(t)
+	f.serversBody = srvWith("SHUTOFF", "f1")
+	if _, err := run(append(append([]string{}, rebootArgs...), "--confirm", "--allow-status=ERROR")...); err == nil || len(actions(f)) != 0 {
+		t.Errorf("another status allowed: %v %v", err, actions(f))
+	}
+}
+
+// The wait needs a witness: a reboot that never shows in the status counts only
+// when its own instance action says Success; an Error event fails it.
+func TestRebootWaitNeedsAWitness(t *testing.T) {
+	f := newFake(t)
+	f.serversBody = srvWith("ACTIVE", "f1")
+	f.rebootHidden = true
+	out, err := run(waitArgs("--timeout=300ms")...)
+	if err == nil || !strings.Contains(err.Error(), "timeout after 300ms") || strings.Contains(out, "rebooted:") {
+		t.Fatalf("no witness: %v\n%s", err, out)
+	}
+	f = newFake(t)
+	f.serversBody = srvWith("ACTIVE", "f1")
+	f.rebootHidden = true
+	f.actionResult = "Success"
+	out, err = run(waitArgs()...)
+	if err != nil || !strings.Contains(out, "rebooted: vm is ACTIVE") || !strings.Contains(out, "request=req-reboot1") {
+		t.Fatalf("action success: %v\n%s", err, out)
+	}
+	f = newFake(t)
+	f.serversBody = srvWith("ACTIVE", "f1")
+	f.rebootHidden = true
+	f.actionResult = "Error"
+	out, err = run(waitArgs()...)
+	if err == nil || !strings.Contains(err.Error(), "failed") || strings.Contains(out, "rebooted:") {
+		t.Fatalf("action error: %v\n%s", err, out)
+	}
+}
+
+// One transient 500 on a status read does not end the wait.
+func TestRebootWaitSurvivesATransientReadFailure(t *testing.T) {
+	f := newFake(t)
+	f.serversBody = srvWith("ACTIVE", "f1")
+	f.failNth["GET /compute/v2.1/servers/s1"] = 1
+	out, err := run(waitArgs()...)
+	if err != nil || !strings.Contains(out, "rebooted:") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+// A --timeout below the poll interval still reads once, at once.
+func TestRebootTimeoutBelowPollIntervalStillReads(t *testing.T) {
+	old := rebootPoll
+	rebootPoll = 2 * time.Second
+	defer func() { rebootPoll = old }()
+	f := newFake(t)
+	f.serversBody = srvWith("ACTIVE", "f1")
+	f.rebootHidden = true
+	f.actionResult = "Success"
+	out, err := run(waitArgs("--timeout=500ms")...)
+	if err != nil || !strings.Contains(out, "rebooted:") || f.calls["GET /compute/v2.1/servers/s1"] != 1 {
+		t.Fatalf("%v reads=%d\n%s", err, f.calls["GET /compute/v2.1/servers/s1"], out)
+	}
+}
+
+// A cancelled context is reported as cancelled, not as a timeout.
+func TestRebootWaitCancelledIsNotATimeout(t *testing.T) {
+	newFake(t)
+	c, err := connect(context.Background(), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var out bytes.Buffer
+	err = waitRebooted(ctx, c, servers.Server{ID: "s1", Name: "vm"}, "", time.Minute, &out)
+	if err == nil || !strings.Contains(err.Error(), "cancelled") || strings.Contains(err.Error(), "timeout") {
+		t.Fatalf("err = %v", err)
 	}
 }
