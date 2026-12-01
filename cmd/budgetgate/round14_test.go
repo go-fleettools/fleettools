@@ -1,0 +1,135 @@
+package main
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// r14repo: a/a.go declares Budget; one commit moves it to c/a.go and adds the
+// extra files. Returns the repository; base is HEAD~1, the pushed rev HEAD.
+func r14repo(t *testing.T, extra map[string]string) string {
+	t.Helper()
+	repo := repoWith(t, map[string]string{
+		"a/a.go":    "package a\n\n" + r11budget + r12pad,
+		"a/keep.go": "package a\n\nfunc Keep() {}\n",
+		"y/a.go":    "package y\n\n" + r11budget + r12pad,
+	})
+	r7git(t, repo, "rm", "-q", "a/a.go")
+	if err := writeFile(repo, "c/a.go", "package c\n\n"+r11budget+r12pad); err != nil {
+		t.Fatal(err)
+	}
+	for p, s := range extra {
+		if err := writeFile(repo, p, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r6commit(t, repo, "move a/a.go to c")
+	return repo
+}
+
+func moved(t *testing.T, repo, od, d string, ren map[string]string) (bool, error) {
+	t.Helper()
+	return budgetMoved(repo, "HEAD~1", "HEAD", od, d, "Budget", ren)
+}
+
+// An untouched file after a "package" line is no build constraint.
+func TestR14ConstraintAfterPackageClauseIsNoConstraint(t *testing.T) {
+	twin := "package a\n\n" + r11budget + "\n//go:build linux\n"
+	repo := repoWith(t, map[string]string{
+		"a/a.go":    "package a\n\n" + r11budget + r12pad,
+		"a/twin.go": twin,
+	})
+	r7git(t, repo, "rm", "-q", "a/a.go")
+	if err := writeFile(repo, "c/a.go", "package c\n\n"+r11budget+r12pad); err != nil {
+		t.Fatal(err)
+	}
+	r6commit(t, repo, "move")
+	if m, err := moved(t, repo, "a", "c", map[string]string{"c/a.go": "a/a.go"}); err != nil || m {
+		t.Errorf("a trailing //go:build exempted the move: moved=%v err=%v", m, err)
+	}
+}
+
+// A twin with a real constraint, untouched, is the one exemption.
+func TestR14ConstrainedTwinIsExempt(t *testing.T) {
+	repo := repoWith(t, map[string]string{
+		"a/a.go":    "package a\n\n" + r11budget + r12pad,
+		"a/twin.go": "//go:build !linux\n\npackage a\n\n" + r11budget,
+	})
+	r7git(t, repo, "rm", "-q", "a/a.go")
+	if err := writeFile(repo, "c/a.go", "package c\n\n"+r11budget+r12pad); err != nil {
+		t.Fatal(err)
+	}
+	r6commit(t, repo, "move")
+	if m, err := moved(t, repo, "a", "c", map[string]string{"c/a.go": "a/a.go"}); err != nil || !m {
+		t.Errorf("a constrained untouched twin voided the move: moved=%v err=%v", m, err)
+	}
+}
+
+// A source file that does not parse is an error, never "not a move".
+func TestR14UnparsableSourceFileIsAnError(t *testing.T) {
+	repo := r14repo(t, map[string]string{"a/bad.go": "package a\n\nfunc (\n"})
+	if _, err := moved(t, repo, "a", "c", map[string]string{"c/a.go": "a/a.go"}); err == nil {
+		t.Error("an unparsable file of the source is swallowed")
+	}
+}
+
+// The unread file is an untouched one: its show fails.
+func TestR14UnreadableUntouchedSourceFileIsAnError(t *testing.T) {
+	repo := r14repo(t, nil)
+	failGit(t, realExit(t), "show", "HEAD:a/keep.go")
+	if _, err := moved(t, repo, "a", "c", map[string]string{"c/a.go": "a/a.go"}); err == nil {
+		t.Error("a failed read of an untouched source file is swallowed")
+	}
+}
+
+// Only a rename from od to d proves the move.
+func TestR14RenameOutsideTheTwoPackagesProvesNothing(t *testing.T) {
+	repo := r14repo(t, nil)
+	// target in another directory
+	if m, err := moved(t, repo, "a", "c", map[string]string{"x/a.go": "a/a.go"}); err == nil && m {
+		t.Error("a rename into another package proved the move into c")
+	}
+	// source in another directory: y/a.go declared Budget at base
+	if m, err := moved(t, repo, "a", "c", map[string]string{"c/a.go": "y/a.go"}); err == nil && m {
+		t.Error("a rename from another package proved a move out of a")
+	}
+}
+
+// The rename target declares the budget, but its source never did.
+func TestR14SourceThatNeverDeclaredTheBudgetProvesNothing(t *testing.T) {
+	repo := repoWith(t, map[string]string{
+		"a/a.go": "package a\n\n" + r11budget + r12pad,
+		"a/u.go": "package a\n\nfunc U() {}\n" + r12pad,
+	})
+	r7git(t, repo, "rm", "-q", "a/a.go", "a/u.go")
+	if err := writeFile(repo, "c/u.go", "package c\n\n"+r11budget+r12pad); err != nil {
+		t.Fatal(err)
+	}
+	r6commit(t, repo, "u.go becomes a budget file of c, a.go deleted")
+	if m, err := moved(t, repo, "a", "c", map[string]string{"c/u.go": "a/u.go"}); err != nil || m {
+		t.Errorf("a rename of a file that never declared Budget proved a move: moved=%v err=%v", m, err)
+	}
+}
+
+// A budget is a split's only when EVERY base says it moved.
+func TestR14DropSplitNeedsEveryBase(t *testing.T) {
+	repo := r14repo(t, nil)
+	f := Finding{Rule: RuleNoAmplTest, File: filepath.Join(repo, "c"),
+		Msg: "declares Budget and no test of the amplification shape"}
+	cache := map[string]map[string]string{"HEAD~1": {"c/a.go": "a/a.go"}, "HEAD": {}}
+	for _, tc := range []struct {
+		bases []string
+		kept  int
+	}{
+		{[]string{"HEAD~1"}, 0},
+		{[]string{"HEAD~1", "HEAD"}, 1},
+		{[]string{"HEAD", "HEAD~1"}, 1},
+	} {
+		var notes []string
+		got := dropSplit(repo, "HEAD", "c", tc.bases, cache, []Finding{f}, &notes)
+		if len(got) != tc.kept {
+			t.Errorf("bases %v: kept %d findings, want %d (%s)", tc.bases, len(got), tc.kept, strings.Join(notes, "|"))
+		}
+	}
+}

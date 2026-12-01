@@ -354,9 +354,6 @@ func sourceKeepsBudget(top, base, rev, dir string) (bool, error) {
 		return false, err
 	}
 	for _, f := range fs {
-		if strings.HasSuffix(f, "_test.go") {
-			continue
-		}
 		nb, err := gitIn(top, "rev-parse", rev+":"+f)
 		if err != nil {
 			return false, err
