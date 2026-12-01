@@ -106,11 +106,17 @@ func SentencesLines(text string) []string {
 func split(rs []rune, merge bool) []string {
 	var out []string
 	var cur []rune
+	// marked: a run of two or more * or _ stands earlier in the current sentence,
+	// whatever it can do. A closer "**" before whitespace after a dot then ends
+	// the span even when a stray marker has inverted the parity; with no marker
+	// before it ("Done.** Next one.") the dot ends the sentence as anywhere else.
+	marked := false
 	emit := func() {
 		if s := strings.TrimSpace(string(cur)); s != "" {
 			out = append(out, s)
 		}
 		cur = cur[:0]
+		marked = false
 	}
 	// bold: inside an open ** or __ span of the current sentence (an unclosed
 	// "2**20" never closes, so merges nothing; a dot that closes the span does
@@ -131,12 +137,24 @@ func split(rs []rune, merge bool) []string {
 			}
 		case '.':
 			cur = append(cur, r)
-			if !(merge && bold && closesSpan(rs, i)) && dotEnds(rs, i) {
+			// a dot before a ** that is followed by whitespace closes a span
+			// whatever the parity: a stray marker before it ("f(**kwargs)",
+			// "n ** 2") must not hide the claim. Readings are a union, so this
+			// can only add refusals.
+			closes, endsRun := closesSpan(rs, i)
+			if !(merge && closes && (bold || endsRun && marked)) && dotEnds(rs, i) {
 				emit()
 			}
 		default:
-			if delimiterAt(rs, i) {
-				bold = !bold
+			if (r == '*' || r == '_') && i > 0 && rs[i-1] == r {
+				marked = true
+			}
+			if open, close, ok := delimiterAt(rs, i); ok {
+				if bold && close {
+					bold = false
+				} else if !bold && open {
+					bold = true
+				}
 			}
 			cur = append(cur, r)
 		}
@@ -146,30 +164,70 @@ func split(rs []rune, merge bool) []string {
 }
 
 // delimiterAt: rs[i] is the second marker of a run of two or more * or _
-// ("**", "***": ONE toggle, taken at the second character) that can open or
-// close a span. A run with an alphanumeric character on both sides ("2**20",
-// "snake__case") is neither left- nor right-flanking in the CommonMark sense
-// (https://spec.commonmark.org/0.31.2/#left-flanking-delimiter-run) and
-// toggles nothing, so a stray one cannot invert the pairing of the later spans.
-func delimiterAt(rs []rune, i int) bool {
+// ("**", "***": ONE toggle, taken at the second character), and reports
+// whether the run can open and whether it can close a span, by the CommonMark
+// 0.31.2 definitions of a left- and a right-flanking delimiter run
+// (https://spec.commonmark.org/0.31.2/#left-flanking-delimiter-run), punctuation
+// and Unicode whitespace clauses included: "a ** b" is neither, "Voir**Opus" is
+// both, and for _ the intraword rule withdraws the ability. A backslash before
+// the first marker makes it a literal character that leaves the run.
+func delimiterAt(rs []rune, i int) (open, close, ok bool) {
 	r := rs[i]
-	if (r != '*' && r != '_') || i == 0 || rs[i-1] != r || i >= 2 && rs[i-2] == r {
-		return false
+	if (r != '*' && r != '_') || i == 0 || rs[i-1] != r {
+		return false, false, false
+	}
+	s := i - 1
+	for s > 0 && rs[s-1] == r {
+		s--
+	}
+	b := 0
+	for k := s; k > 0 && rs[k-1] == '\\'; k-- {
+		b++
+	}
+	if b%2 == 1 {
+		s++
+	}
+	if i != s+1 {
+		return false, false, false
 	}
 	e := i + 1
 	for e < len(rs) && rs[e] == r {
 		e++
 	}
-	return !(i >= 2 && alnum(rs[i-2]) && e < len(rs) && alnum(rs[e]))
+	// the start and the end of the text count as whitespace
+	prevSpace, nextSpace := s == 0 || isSpace(rs[s-1]), e == len(rs) || isSpace(rs[e])
+	prevPunct, nextPunct := s > 0 && isPunct(rs[s-1]), e < len(rs) && isPunct(rs[e])
+	left := !nextSpace && (!nextPunct || prevSpace || prevPunct)
+	right := !prevSpace && (!prevPunct || nextSpace || nextPunct)
+	if r == '*' {
+		return left, right, true
+	}
+	return left && (!right || prevPunct), right && (!left || nextPunct), true
 }
 
-func alnum(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
+// isSpace is CommonMark's Unicode whitespace: Zs, tab, line feed, form feed,
+// carriage return.
+func isSpace(r rune) bool {
+	return r == '\t' || r == '\n' || r == '\f' || r == '\r' || unicode.Is(unicode.Zs, r)
+}
+
+// isPunct is CommonMark 0.31's Unicode punctuation: the P and S categories.
+func isPunct(r rune) bool { return unicode.IsPunct(r) || unicode.IsSymbol(r) }
 
 // closesSpan: the dot at rs[i] is directly followed by a run of two or more
-// ** or __ markers.
-func closesSpan(rs []rune, i int) bool {
+// ** or __ markers. endsRun reports that the run is followed by whitespace or
+// the end of the text, which is how a bold span ends whatever the parity of the
+// markers before it.
+func closesSpan(rs []rune, i int) (closes, endsRun bool) {
 	rest := rs[i+1:]
-	return len(rest) >= 2 && (rest[0] == '*' || rest[0] == '_') && rest[1] == rest[0]
+	if len(rest) < 2 || (rest[0] != '*' && rest[0] != '_') || rest[1] != rest[0] {
+		return false, false
+	}
+	e := 0
+	for e < len(rest) && rest[e] == rest[0] {
+		e++
+	}
+	return true, e == len(rest) || isSpace(rest[e])
 }
 
 // softWrap replaces by a space the newline of a paragraph that is only wrapped.
