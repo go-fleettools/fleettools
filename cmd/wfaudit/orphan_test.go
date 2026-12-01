@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -22,6 +23,9 @@ func TestGuardLeavesNoOrphanModule(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "tools")); err == nil {
 		t.Errorf("tools/ was created for a rewrite that was not written")
+	}
+	if !strings.Contains(out.String(), "nothing fixed: every step was left alone") {
+		t.Errorf("no verdict when every file was dropped; out %q", out.String())
 	}
 }
 
