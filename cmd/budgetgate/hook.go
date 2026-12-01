@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"io"
@@ -316,29 +317,95 @@ func budgetMoved(top, base, rev, od, d, n string, ren map[string]string) (bool, 
 	return false, nil
 }
 
-// oneFile is a package of a single file, read from a commit.
-type oneFile struct {
-	name string
-	b    []byte
+// memFiles is a package read from memory: file base name -> content.
+type memFiles struct {
+	names []string
+	b     map[string][]byte
 }
 
-func (o oneFile) goFiles() ([]string, error)  { return []string{o.name}, nil }
-func (o oneFile) read(string) ([]byte, error) { return o.b, nil }
+func (m memFiles) goFiles() ([]string, error)    { return m.names, nil }
+func (m memFiles) read(n string) ([]byte, error) { return m.b[n], nil }
 
-// buildConstrained: the file carries a //go:build or // +build line before its
-// package clause.
-func buildConstrained(f *ast.File) bool {
+// constraintLine: the //go:build line of a file, or nil. Go's rules, through
+// go/build/constraint: the line sits before the package clause, after nothing but
+// blank lines and line comments; a // +build line counts only when a blank line
+// separates it from the package clause (otherwise it is package documentation).
+func constraintLine(fset *token.FileSet, f *ast.File) constraint.Expr {
+	var plus constraint.Expr
 	for _, cg := range f.Comments {
 		if cg.End() >= f.Package {
 			break
 		}
 		for _, c := range cg.List {
-			if strings.HasPrefix(c.Text, "//go:build") || strings.HasPrefix(c.Text, "// +build") {
+			if strings.HasPrefix(c.Text, "/*") {
+				return nil // a block comment ends the place a constraint may stand
+			}
+			if constraint.IsGoBuild(c.Text) {
+				e, err := constraint.Parse(c.Text)
+				if err != nil {
+					return nil
+				}
+				return e
+			}
+			if plus == nil && constraint.IsPlusBuild(c.Text) && fset.Position(f.Package).Line > fset.Position(cg.End()).Line+1 {
+				if e, err := constraint.Parse(c.Text); err == nil {
+					plus = e
+				}
+			}
+		}
+	}
+	return plus
+}
+
+// buildConstrained: the file carries a build constraint.
+func buildConstrained(fset *token.FileSet, f *ast.File) bool {
+	return constraintLine(fset, f) != nil
+}
+
+// neverBuilt: the go tool builds the file under no tag set it is told about:
+// its constraint is false with the tag "ignore" off whether every other tag is
+// on or every other tag is off. Such a file is not part of the package and need
+// not even parse.
+func neverBuilt(src []byte) bool {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "x.go", src, parser.PackageClauseOnly|parser.ParseComments)
+	if err != nil {
+		return false
+	}
+	e := constraintLine(fset, f)
+	return e != nil && !e.Eval(func(tag string) bool { return false }) && !e.Eval(func(tag string) bool { return tag != "ignore" })
+}
+
+// touches: the file declares the budget type m or a charge method of it.
+func touches(f *ast.File, m string) bool {
+	for _, d := range f.Decls {
+		switch d := d.(type) {
+		case *ast.GenDecl:
+			for _, s := range d.Specs {
+				if ts, ok := s.(*ast.TypeSpec); ok && ts.Name.Name == m {
+					return true
+				}
+			}
+		case *ast.FuncDecl:
+			if d.Recv != nil && chargeName.MatchString(d.Name.Name) && budgetEvidence(d) && recvName(d) == m {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// budgetsOf: the counting budgets of a package, name -> true (none when p is nil).
+func budgetsOf(p *pkgInfo) map[string]bool {
+	out := map[string]bool{}
+	if p != nil {
+		for n, c := range p.budgets {
+			if c {
+				out[n] = true
+			}
+		}
+	}
+	return out
 }
 
 // sourceKeepsBudget: the package dir still holds a counting budget (any name,
@@ -351,28 +418,41 @@ func sourceKeepsBudget(top, base, rev, dir string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	mem := memFiles{b: map[string][]byte{}}
+	blob := map[string]string{} // path -> blob id at rev
 	for _, f := range fs {
-		nb, err := gitIn(top, "rev-parse", rev+":"+f)
+		id, err := gitIn(top, "rev-parse", rev+":"+f)
 		if err != nil {
 			return false, err
 		}
-		changed := true
-		if ob, err := gitIn(top, "rev-parse", base+":"+f); err == nil && ob == nb {
-			changed = false
-		}
-		// a failed show leaves s empty, which loadFrom refuses: the read
-		// error is returned there, so it is not checked twice.
+		blob[f] = id
+		// a failed show leaves s empty, which the parse below refuses: the
+		// read error is returned there, so it is not checked twice.
 		s, _ := gitIn(top, "show", rev+":"+f)
-		p, err := loadFrom(dir, oneFile{filepath.Base(f), []byte(s)})
-		if err != nil {
-			return false, err
+		if neverBuilt([]byte(s)) {
+			continue
 		}
-		counts := false
-		for _, c := range p.budgets {
-			counts = counts || c
-		}
-		if counts && (changed || !buildConstrained(p.files[0])) {
-			return true, nil
+		mem.names = append(mem.names, filepath.Base(f))
+		mem.b[filepath.Base(f)] = []byte(s)
+	}
+	p, err := loadFrom(dir, mem)
+	if err != nil {
+		return false, err
+	}
+	// Judged per budget NAME over the whole package: a budget whose type or
+	// charge sits in any new or changed file, or in an unconstrained one, is
+	// kept. Only a budget held entirely by untouched, build-constrained files
+	// (the platform halves of one budget) is left out.
+	for m := range budgetsOf(p) {
+		for _, f := range p.files {
+			if !touches(f, m) {
+				continue
+			}
+			path := filepath.ToSlash(p.names[f])
+			ob, oerr := gitIn(top, "rev-parse", base+":"+path)
+			if oerr != nil || ob != blob[path] || !buildConstrained(p.fset, f) {
+				return true, nil
+			}
 		}
 	}
 	return false, nil
