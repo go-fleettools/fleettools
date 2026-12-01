@@ -38,6 +38,11 @@
 // the user's environment, so GOTOOLCHAIN switching applies) and every round
 // runs <GOROOT>/bin/go. "requires go >=" is permanent (exit 2), never retried.
 //
+// ⛔ A CHECKSUM MISMATCH ("SECURITY ERROR") IS A VERDICT: exit 3 at once, never
+// retried. GOFLAGS is split as cmd/go splits it (quoted.go), so a quoted
+// -modfile/-insecure is refused too. On SIGINT/SIGTERM the go call's process
+// group is killed and reaped before the run directory is removed (exit 130).
+//
 // ⛔ THREE ANSWERS, NEVER TWO. VERIFIED (exit 0 and no Error) ; ABSENT (the
 // checksum database or the proxy answered 404/410 for THAT module@version:
 // go's message names the module and the status) ; anything else is UNREAD,
@@ -68,6 +73,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -276,6 +283,11 @@ func parseGoEnv(out []byte) (config, error) {
 		return config{}, fmt.Errorf("go env: %v", err)
 	}
 	c := config{sumdb: m["GOSUMDB"], nosumdb: m["GONOSUMDB"], flags: m["GOFLAGS"], goroot: m["GOROOT"]}
+	if c.goroot == "" {
+		// One source of truth: the toolchain is whatever `go env GOROOT` says
+		// under the user's environment, never a guess from the process's.
+		return config{}, errors.New("go env printed no GOROOT")
+	}
 	// cmd/go: GONOSUMDB defaults to GOPRIVATE; both are checked here, which is
 	// the safe side (a refusal, never a wrong pass).
 	if p := m["GOPRIVATE"]; p != "" && p != c.nosumdb {
@@ -294,7 +306,14 @@ func refusal(cfg config, mods []module.Version) string {
 	} else if f[0] == "off" {
 		return "GOSUMDB=off: there is no checksum database to wait for"
 	}
-	for _, f := range strings.Fields(cfg.flags) {
+	// GOFLAGS is split as cmd/go splits it (quoted.Split): a word go reads as
+	// -modfile=x must not pass here as `"-modfile=x"`. What go cannot parse, go
+	// would not run either, and its words cannot be vouched for.
+	words, err := splitQuoted(cfg.flags)
+	if err != nil {
+		return "GOFLAGS cannot be parsed (" + err.Error() + "): the flags go would apply are unknown"
+	}
+	for _, f := range words {
 		if f == "-insecure" || f == "--insecure" || strings.HasPrefix(f, "-insecure=") || strings.HasPrefix(f, "--insecure=") {
 			return "GOFLAGS has -insecure: the checksum database would be bypassed"
 		}
@@ -340,7 +359,17 @@ var permanent = []string{
 	// A module whose go line is above the user's toolchain (GOTOOLCHAIN=local
 	// is forced for the calls): no later round can differ.
 	"requires go >=",
+	// GOFLAGS go cannot parse (refusal checks the same words first).
+	"parsing $GOFLAGS",
 }
+
+// securityMarker is what cmd/go prints when the checksum database and the
+// download disagree: not a wait, a verdict.
+const securityMarker = "SECURITY ERROR"
+
+// statusMismatch is the exit status of a checksum mismatch, apart from 2 (could
+// not look) and 1 (not yet): the module is NOT what the database recorded.
+const statusMismatch = 3
 
 // classify reads one go call. fatal is a message that no retry can change.
 func classify(m module.Version, stdout, stderr []byte, runErr error) (ans answer, detail, fatal string) {
@@ -366,6 +395,10 @@ func classify(m module.Version, stdout, stderr []byte, runErr error) (ans answer
 			return indexed, "", ""
 		}
 		return unread, "go reported neither an error nor the module's checksums", ""
+	}
+	if strings.Contains(j.Error, securityMarker) {
+		msg := excerpt([]byte(j.Error))
+		return unread, msg, securityMarker + ": the checksum database and the download disagree: " + msg
 	}
 	for _, p := range permanent {
 		if strings.Contains(j.Error, p) {
@@ -442,6 +475,9 @@ type runner struct {
 	dir string // holds go.mod; removed at the end of the run
 	bin string // the go binary every round runs
 	env []string
+
+	mu          sync.Mutex  // held by a go call for its whole life
+	interrupted atomic.Bool // a signal arrived: the process is about to exit
 }
 
 // staleAfter is how old a run-* directory must be to be a dead run's: a live
@@ -498,13 +534,19 @@ func (r *runner) close() { os.RemoveAll(r.dir) }
 // exit is os.Exit, replaceable by tests.
 var exit = os.Exit
 
-// cleanOnSignal removes the run directory and exits 130 when a signal arrives
-// (a sleep between rounds is not interruptible, so the work is done here).
-// Closing stop ends the watch.
-func (r *runner) cleanOnSignal(sig <-chan os.Signal, stop <-chan struct{}) {
+// cleanOnSignal ends the run when a signal arrives (a sleep between rounds is
+// not interruptible, so the work is done here): it cancels the run's context,
+// which kills the go call's process GROUP (that group is its own, so a
+// terminal ^C never reached it), waits for that call to return, and only then
+// removes the run directory, so nothing writes under a removed directory.
+// It exits 130. Closing stop ends the watch.
+func (r *runner) cleanOnSignal(sig <-chan os.Signal, stop <-chan struct{}, cancel context.CancelFunc) {
 	go func() {
 		select {
 		case <-sig:
+			r.interrupted.Store(true)
+			cancel()
+			r.mu.Lock() // a call in flight holds it until go is dead and reaped
 			r.close()
 			exit(130)
 		case <-stop:
@@ -514,6 +556,12 @@ func (r *runner) cleanOnSignal(sig <-chan os.Signal, stop <-chan struct{}) {
 
 // check runs one go call for m. ctx bounds it (and kills its process group).
 func (r *runner) check(ctx context.Context, m module.Version) (answer, string, string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.interrupted.Load() {
+		// The signal goroutine removes the run directory and exits.
+		return unread, "interrupted", ""
+	}
 	// A go.sum that lists the pair would end the check before the database
 	// (fetch.go:884), and a cached zip would not be hashed again: neither
 	// survives from one call to the next.
@@ -572,11 +620,10 @@ func wait(c *cobra.Command, mods []module.Version, timeout, interval time.Durati
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	stop := make(chan struct{})
 	defer func() { signal.Stop(sig); close(stop) }()
-	r.cleanOnSignal(sig, stop)
-
 	// The hard end is on the REAL clock: it kills what the seams cannot.
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+killMargin)
 	defer cancel()
+	r.cleanOnSignal(sig, stop, cancel)
 	begin := now()
 	deadline := begin.Add(timeout)
 	// Delays are never under the interval, so the rounds that fit the deadline
@@ -597,6 +644,12 @@ func wait(c *cobra.Command, mods []module.Version, timeout, interval time.Durati
 			}
 			var fatal string
 			s.ans, s.detail, fatal = r.check(ctx, s.m)
+			if r.interrupted.Load() {
+				<-stop // never: the signal goroutine removes the directory and exits 130
+			}
+			if strings.HasPrefix(fatal, securityMarker) {
+				return &cli.Exit{Code: statusMismatch, Err: fmt.Errorf("%s@%s: %s", s.m.Path, s.m.Version, fatal)}
+			}
 			if fatal != "" {
 				return cli.Unanswerable("%s@%s: %s: nothing to wait for", s.m.Path, s.m.Version, fatal)
 			}

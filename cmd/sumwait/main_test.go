@@ -586,8 +586,14 @@ func TestReadGoEnvAsksGo(t *testing.T) {
 	if _, err := readGoEnv(); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("no go on PATH: %v", err)
 	}
-	if _, err := parseGoEnv([]byte("not json")); err == nil || !strings.Contains(err.Error(), "go env") {
+	if _, err := parseGoEnv([]byte("not json")); err == nil || !strings.Contains(err.Error(), "go env") || strings.Contains(err.Error(), "no GOROOT") {
 		t.Fatalf("garbage: %v", err)
+	}
+	if _, err := parseGoEnv([]byte(`{"GOSUMDB":"sum.golang.org"}`)); err == nil || !strings.Contains(err.Error(), "no GOROOT") {
+		t.Fatalf("a go env without GOROOT must be refused, not run through the PATH go: %v", err)
+	}
+	if cfg, err := parseGoEnv([]byte(`{"GOROOT":"/r"}`)); err != nil || cfg.goroot != "/r" {
+		t.Fatalf("%+v %v", cfg, err)
 	}
 }
 

@@ -1,9 +1,6 @@
 package main
 
 import (
-	"bytes"
-	"fmt"
-	"io"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -12,10 +9,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"golang.org/x/mod/module"
-	"golang.org/x/mod/sumdb/dirhash"
-	modzip "golang.org/x/mod/zip"
 )
 
 func exeSuffix() string {
@@ -63,63 +56,30 @@ func TestRequiresGoIsPermanent(t *testing.T) {
 	}
 }
 
-// Review 516c: the go on PATH (1.27.3 on the reviewer's machine) is older than
-// the module's go line while the user's env selects go1.27.4+auto. go install
-// succeeds; sumwait must too. The go named here is the machine's own, outside
-// the PATH that `go test` prepends.
+// Review 516c/516d: the user's effective toolchain (what `go env GOROOT` says
+// under their environment, GOTOOLCHAIN switching included) runs the rounds,
+// not the go on PATH. Hermetic: the go on PATH is a name that does not exist,
+// so only <GOROOT>/bin/go of THIS test's toolchain can answer; the module and
+// the signed database are served in process, the caches are temporary, and
+// GOTOOLCHAIN=local forbids any toolchain download.
 func TestUserToolchainIsHonoured(t *testing.T) {
-	const pathGo = "/usr/local/bin/go"
-	if _, err := os.Stat(pathGo); err != nil {
-		t.Skip("no " + pathGo)
+	root := runtime.GOROOT()
+	if _, err := os.Stat(filepath.Join(root, "bin", "go"+exeSuffix())); err != nil {
+		t.Skip("no go under GOROOT: ", err)
 	}
-	// The user's module cache holds the toolchain; realGo's hermetic one does
-	// not. Only `go env` sees it: the rounds keep realGo's GOPATH, so the
-	// sumdb tree state they write never lands in the user's real GOPATH.
-	out, err := exec.Command(pathGo, "env", "GOMODCACHE").Output()
-	if err != nil {
-		t.Skip("go env GOMODCACHE: ", err)
-	}
-	userModCache := strings.TrimSpace(string(out))
-	goMod := []byte("module " + realPath + "\n\ngo 1.27.4\n")
-	files := []modzip.File{memFile{"go.mod", goMod}, memFile{"m.go", []byte("package m\n")}}
-	var zb bytes.Buffer
-	if err := modzip.Create(&zb, module.Version{Path: realPath, Version: realVer}, files); err != nil {
-		t.Fatal(err)
-	}
-	zf := filepath.Join(t.TempDir(), "m.zip")
-	if err := os.WriteFile(zf, zb.Bytes(), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	zh, _ := dirhash.HashZip(zf, dirhash.Hash1)
-	mh, _ := dirhash.Hash1([]string{"go.mod"}, func(string) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(goMod)), nil })
-	m := &realModule{goMod: goMod, zip: zb.Bytes(), gosum: []byte(fmt.Sprintf("%s %s %s\n%s %s/go.mod %s\n", realPath, realVer, zh, realPath, realVer, mh))}
+	m := newRealModule(t)
 	db := newDatabase(t, m, true)
 	dbSrv := httptest.NewServer(db.handler)
 	defer dbSrv.Close()
 	px := m.proxy(t, 0, "", nil)
 	realGo(t, db.vkey+" "+dbSrv.URL, px.URL)
-	// Switching toolchains verifies the toolchain module against GOSUMDB and
-	// GOPROXY, so `go env` runs with the user's defaults; the rounds keep the
-	// test's signed database.
-	userEnv := func() (config, error) {
-		sumdb, proxy := os.Getenv("GOSUMDB"), os.Getenv("GOPROXY")
-		os.Unsetenv("GOSUMDB")
-		os.Unsetenv("GOPROXY")
-		mc := os.Getenv("GOMODCACHE")
-		os.Setenv("GOMODCACHE", userModCache)
-		defer os.Setenv("GOMODCACHE", mc)
-		defer os.Setenv("GOSUMDB", sumdb)
-		defer os.Setenv("GOPROXY", proxy)
-		cfg, err := readGoEnv()
-		cfg.sumdb = sumdb
-		return cfg, err
-	}
-	goEnv = userEnv
-	goCmd = pathGo
-	t.Setenv("GOTOOLCHAIN", "go1.27.4+auto")
-	if cfg, err := userEnv(); err != nil || cfg.goroot == "" {
-		t.Skipf("toolchain go1.27.4 not resolvable here: %+v %v", cfg, err)
-	}
+	t.Setenv("GOTOOLCHAIN", "local")
+	t.Setenv("GOMODCACHE", t.TempDir())
+	cfg := cfgOK()
+	cfg.sumdb = os.Getenv("GOSUMDB")
+	cfg.goroot = root
+	goEnv = func() (config, error) { return cfg, nil }
+	goCmd = filepath.Join(t.TempDir(), "no-such-go")
 	code, o, errs := drive("--deadline", "20s", "--interval", "15s", realPath+"@"+realVer)
 	if code != 0 || !strings.Contains(o, "verified") {
 		t.Fatalf("code %d out %q err %q", code, o, errs)
@@ -196,7 +156,8 @@ func TestSignalCleansTheRunDirectoryAndExits130(t *testing.T) {
 	defer func() { exit = old }()
 	sig := make(chan os.Signal, 1)
 	stop := make(chan struct{})
-	r.cleanOnSignal(sig, stop)
+	cancelled := make(chan struct{})
+	r.cleanOnSignal(sig, stop, func() { close(cancelled) })
 	select {
 	case c := <-code:
 		t.Fatalf("exit %d without a signal", c)
@@ -211,6 +172,14 @@ func TestSignalCleansTheRunDirectoryAndExits130(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no exit after the signal")
 	}
+	select {
+	case <-cancelled:
+	default:
+		t.Fatal("the run's context was not cancelled (the go call would live on)")
+	}
+	if !r.interrupted.Load() {
+		t.Fatal("the runner does not know it was interrupted")
+	}
 	if _, err := os.Stat(r.dir); err == nil {
 		t.Fatal("the run directory survived the signal")
 	}
@@ -222,7 +191,7 @@ func TestSignalCleansTheRunDirectoryAndExits130(t *testing.T) {
 	defer r2.close()
 	stop2 := make(chan struct{})
 	sig2 := make(chan os.Signal, 1)
-	r2.cleanOnSignal(sig2, stop2)
+	r2.cleanOnSignal(sig2, stop2, func() { t.Error("a stopped watch cancelled the run") })
 	close(stop2)
 	time.Sleep(20 * time.Millisecond)
 	sig2 <- os.Interrupt
