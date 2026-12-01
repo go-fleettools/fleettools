@@ -257,6 +257,11 @@ func namesBound(e ast.Expr) bool {
 var intTypes = map[string]bool{"int": true, "int8": true, "int16": true, "int32": true, "int64": true,
 	"uint": true, "uint8": true, "uint16": true, "uint32": true, "uint64": true, "uintptr": true}
 
+// parseError: a file the go tool may build does not parse.
+type parseError struct{ error }
+
+func (e *parseError) Unwrap() error { return e.error }
+
 func loadFrom(dir string, src source) (*pkgInfo, error) {
 	names, err := src.goFiles()
 	if err != nil {
@@ -269,9 +274,12 @@ func loadFrom(dir string, src source) (*pkgInfo, error) {
 		if err != nil {
 			return nil, err
 		}
+		if neverBuilt(b) {
+			continue // the go tool builds it under no tag set: not part of the package
+		}
 		f, err := parser.ParseFile(p.fset, filepath.Join(dir, n), b, parser.ParseComments)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", filepath.Join(dir, n), err)
+			return nil, &parseError{fmt.Errorf("%s: %w", filepath.Join(dir, n), err)}
 		}
 		p.names[f] = filepath.Join(dir, n)
 		if strings.HasSuffix(n, "_test.go") {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"go/parser"
 	"go/token"
 	"testing"
@@ -103,5 +104,35 @@ func TestR15FreshTypeWithChargeInConstrainedTwinKeeps(t *testing.T) {
 	keeps, err := sourceKeepsBudget(repo, "HEAD~1", "HEAD", "a")
 	if err != nil || !keeps {
 		t.Errorf("keeps=%v err=%v, want true", keeps, err)
+	}
+}
+
+// The scanner skips a file the go tool never builds, so one that does not parse
+// leaves the package judged.
+func TestR16ScannerSkipsNeverBuiltFile(t *testing.T) {
+	dir := t.TempDir()
+	for n, s := range map[string]string{
+		"a.go":     "package a\n\n" + r11budget + r12pad,
+		"tools.go": "//go:build ignore && tools\n\npackage a\n\nfunc (\n",
+	} {
+		if err := writeFile(dir, n, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := loadDir(dir); err != nil {
+		t.Errorf("a never-built unparsable file broke the load: %v", err)
+	}
+}
+
+// A file that may be built and does not parse is a typed parse error.
+func TestR16BuiltUnparsableFileIsAParseError(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeFile(dir, "bad.go", "//go:build linux\n\npackage a\n\nfunc (\n"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := loadDir(dir)
+	var pe *parseError
+	if !errors.As(err, &pe) {
+		t.Errorf("err = %v, want a *parseError", err)
 	}
 }

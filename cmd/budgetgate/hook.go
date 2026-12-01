@@ -429,9 +429,6 @@ func sourceKeepsBudget(top, base, rev, dir string) (bool, error) {
 		// a failed show leaves s empty, which the parse below refuses: the
 		// read error is returned there, so it is not checked twice.
 		s, _ := gitIn(top, "show", rev+":"+f)
-		if neverBuilt([]byte(s)) {
-			continue
-		}
 		mem.names = append(mem.names, filepath.Base(f))
 		mem.b[filepath.Base(f)] = []byte(s)
 	}
@@ -514,9 +511,13 @@ func dropSplit(top, rev, d string, bases []string, renCache map[string]map[strin
 			// that does not (the upstream of a branch, say) is a base against
 			// which d's budget is new.
 			split = map[string]string{}
-			unreadable := false
+			unreadable, unparsable := false, false
 			for i, base := range bases {
 				ss, err := splitSources(top, base, rev, d, renCache[base])
+				var pe *parseError
+				if errors.As(err, &pe) {
+					unparsable = true
+				}
 				if err != nil {
 					*notes = append(*notes, "budgetgate: NOT JUDGED ["+f.Rule+"] in "+d+" (a package split could not be read: "+err.Error()+"); allowed")
 					unreadable = true
@@ -536,6 +537,10 @@ func dropSplit(top, rev, d string, bases []string, renCache map[string]map[strin
 			}
 			if unreadable {
 				split["*"] = "an unreadable package"
+			}
+			if unparsable {
+				// a BUILT file that does not parse proves no move: judged, never waived.
+				split = map[string]string{}
 			}
 		}
 		p, hit := split["*"]
