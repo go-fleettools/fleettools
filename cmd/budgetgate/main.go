@@ -39,7 +39,10 @@ The reading is syntactic (go/parser, one directory at a time, no build): it
 works on a tree that does not compile, and it follows NAMES, not types. A line
 that is deliberate carries a comment  //budgetgate:ok <reason>  on it or above it.
 
---hook is the push gate: as a PreToolUse hook on Bash it refuses a gitpush whose
+    budgetgate pre-push <remote> <url>   the git pre-push hook, the AUTHORITATIVE push gate
+                                         (refs on stdin; see "budgetgate pre-push --help")
+
+--hook is the early advisory in front of it: as a PreToolUse hook on Bash it refuses a gitpush whose
 commits touch a package with a finding, unless BUDGETGATE_SKIP="<reason>" gitpush
 ... waives it. The reason must say why: empty, blanks and 1 waive nothing. The
 waiver is stamped, with its reason, in a systemMessage (stdout JSON; stderr of an
@@ -129,6 +132,7 @@ func RootCmd() *cobra.Command {
 	f.StringVar(&rules, "rules", "", "comma-separated subset of per-item,no-ampl-test,charge-after (default all)")
 	f.BoolVar(&hook, "hook", false, "answer a Claude Code PreToolUse payload on stdin: refuse a gitpush whose commits touch a\n"+
 		"package with a finding (BUDGETGATE_SKIP=\"<reason>\" waives, shown)")
+	c.AddCommand(prePushCmd())
 	return c
 }
 

@@ -122,8 +122,11 @@ func findingKey(f Finding) string {
 // An error of git is NOT JUDGED (a base that cannot be read is no base), except
 // the two documented "none" answers: no upstream (rev-parse --verify --quiet
 // exits 1) and no common ancestor (merge-base exits 1).
-func baseCandidates(top, rev, ref string) ([]string, error) {
-	var cands []string
+//
+// extra are commits already known to be a base: the remote's own tip of the ref
+// being pushed (pre-push), which holds whatever the remote already has.
+func baseCandidates(top, rev, ref string, extra ...string) ([]string, error) {
+	cands := append([]string{}, extra...)
 	s, err := gitIn(top, "for-each-ref", "--format=%(refname)", "refs/remotes")
 	if err != nil {
 		return nil, err
@@ -133,7 +136,7 @@ func baseCandidates(top, rev, ref string) ([]string, error) {
 			cands = append(cands, r)
 		}
 	}
-	if !strings.HasPrefix(ref, "-") {
+	if ref != "" && !strings.HasPrefix(ref, "-") {
 		s, err := gitIn(top, "rev-parse", "--verify", "--quiet", ref+"@{upstream}")
 		switch {
 		case err == nil:
@@ -750,7 +753,18 @@ func judgeRef(dir, ref string, skip string) (string, string) {
 		// no commit to judge (a deletion, a typo): git refuses or sends nothing.
 		return "", "budgetgate: NOT JUDGED in " + top + " (`" + ref + "` is not a commit here); allowed"
 	}
-	bases, err := baseCandidates(top, rev, ref)
+	return judgeRev(top, rev, ref, skip)
+}
+
+// judgeRev is the ONE judging core, shared by the PreToolUse hook (judgeRef) and
+// the git pre-push hook (prePush): it judges the commit rev of the repository
+// top. ref names the pushed branch so that its upstream is a base too; "" or a
+// name beginning with "-" has none.
+func judgeRev(top, rev, ref string, skip string, extra ...string) (string, string) {
+	early := func(where, why string) (string, string) {
+		return unjudgedVerdict(where, []string{why}, skip)
+	}
+	bases, err := baseCandidates(top, rev, ref, extra...)
 	if err != nil {
 		return early(top, "the merge-base could not be found: "+err.Error())
 	}
