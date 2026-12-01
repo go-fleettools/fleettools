@@ -213,3 +213,31 @@ func TestRebootWaitCancelledIsNotATimeout(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// An action whose event has not finished is no witness, and without a request id
+// the instance action is not read at all.
+func TestRebootWaitUnfinishedActionAndMissingRequestID(t *testing.T) {
+	f := newFake(t)
+	f.serversBody = srvWith("ACTIVE", "f1")
+	f.rebootHidden = true
+	f.actionResult = "Pending"
+	out, err := run(waitArgs("--timeout=300ms")...)
+	if err == nil || !strings.Contains(err.Error(), "timeout after") || strings.Contains(out, "rebooted:") {
+		t.Fatalf("unfinished event: %v\n%s", err, out)
+	}
+	f = newFake(t)
+	f.serversBody = srvWith("ACTIVE", "f1")
+	f.rebootHidden = true
+	f.actionResult = "Success"
+	f.noRequestID = true
+	out, err = run(waitArgs("--timeout=300ms")...)
+	reads := 0
+	for k, n := range f.calls {
+		if strings.Contains(k, "os-instance-actions") {
+			reads += n
+		}
+	}
+	if err == nil || reads != 0 || strings.Contains(out, "rebooted:") {
+		t.Fatalf("no request id: %v, %d action reads\n%s", err, reads, out)
+	}
+}

@@ -50,6 +50,7 @@ type fakeCloud struct {
 	// result of its os-instance-actions event ("" answers 404).
 	rebootHidden bool
 	actionResult string
+	noRequestID  bool // the reboot answer carries no request id header
 	// groupsByName answers a security-group listing filtered by ?name=.
 	groupsByName map[string]string
 	// track makes a deleted server, volume, floating IP or group disappear
@@ -282,7 +283,9 @@ func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 				f.rebooting = 2
 			}
 			f.mu.Unlock()
-			w.Header().Set("X-Openstack-Request-Id", "req-reboot1")
+			if !f.noRequestID {
+				w.Header().Set("X-Openstack-Request-Id", "req-reboot1")
+			}
 			reply(202, ``)
 			return
 		}
