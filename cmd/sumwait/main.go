@@ -299,6 +299,26 @@ func parseGoEnv(out []byte) (config, error) {
 	return c, nil
 }
 
+const safeGoFlagsText = "-mod=mod|readonly|vendor, -modcacherw, -v, -x"
+
+// safeGoFlag reports whether a GOFLAGS word cannot change which .sum go reads
+// nor switch the checksum database off. Both the -flag and --flag spellings
+// are go's (flag package).
+func safeGoFlag(f string) bool {
+	if r, ok := strings.CutPrefix(f, "--"); ok {
+		f = r
+	} else if r, ok := strings.CutPrefix(f, "-"); ok {
+		f = r
+	} else {
+		return false
+	}
+	switch f {
+	case "mod=mod", "mod=readonly", "mod=vendor", "modcacherw", "v", "x":
+		return true
+	}
+	return false
+}
+
 // refusal says why there is nothing to wait for, or "".
 func refusal(cfg config, mods []module.Version) string {
 	if f := strings.Fields(cfg.sumdb); len(f) == 0 {
@@ -313,14 +333,14 @@ func refusal(cfg config, mods []module.Version) string {
 	if err != nil {
 		return "GOFLAGS cannot be parsed (" + err.Error() + "): the flags go would apply are unknown"
 	}
+	// An ALLOW-list: a flag that moves where go reads its .sum (-modfile,
+	// -overlay, whose "go.sum" key resolves against the run directory) or turns
+	// the database off (-insecure) would end a check before the database and give
+	// a false 0. A deny-list failed twice (-modfile, then -overlay), so every word
+	// not known to leave the check alone is refused, by name.
 	for _, f := range words {
-		if f == "-insecure" || f == "--insecure" || strings.HasPrefix(f, "-insecure=") || strings.HasPrefix(f, "--insecure=") {
-			return "GOFLAGS has -insecure: the checksum database would be bypassed"
-		}
-		// -modfile=x makes go read x's .sum, a file this program cannot empty:
-		// a pair listed there would end the check before the database (a false 0).
-		if f == "-modfile" || f == "--modfile" || strings.HasPrefix(f, "-modfile=") || strings.HasPrefix(f, "--modfile=") {
-			return "GOFLAGS has -modfile: go would read that file's .sum and skip the checksum database"
+		if !safeGoFlag(f) {
+			return "GOFLAGS has " + excerpt([]byte(f)) + ", which is not known to leave the checksum check alone (allowed: " + safeGoFlagsText + "): go could read another .sum or skip the checksum database"
 		}
 	}
 	// GOINSECURE does not disable checksum validation (cmd/go alldocs.go), so
@@ -396,12 +416,16 @@ func classify(m module.Version, stdout, stderr []byte, runErr error) (ans answer
 		}
 		return unread, "go reported neither an error nor the module's checksums", ""
 	}
-	if strings.Contains(j.Error, securityMarker) {
+	// Only go's own words decide: whatever follows "server response:" is the
+	// body of an HTTP error, written by a proxy or an origin, and could spell
+	// any marker (web.HTTPError.Error, cmd/go/internal/web/http.go).
+	own, _, _ := strings.Cut(j.Error, "server response:")
+	if strings.Contains(own, securityMarker) {
 		msg := excerpt([]byte(j.Error))
 		return unread, msg, securityMarker + ": the checksum database and the download disagree: " + msg
 	}
 	for _, p := range permanent {
-		if strings.Contains(j.Error, p) {
+		if strings.Contains(own, p) {
 			return unread, excerpt([]byte(j.Error)), excerpt([]byte(j.Error))
 		}
 	}

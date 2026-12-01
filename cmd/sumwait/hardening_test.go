@@ -66,8 +66,18 @@ func TestRefusalReadsGOFLAGSAsGoDoes(t *testing.T) {
 		{`'--insecure=true'`, "-insecure"},
 		{`"-a`, "cannot be parsed"},
 		{`-mod=mod 'x`, "cannot be parsed"},
-		{`-mod=mod "-trimpath"`, ""},
-		{`"-tags=insecure modfile"`, ""},
+		{`-mod=mod "-trimpath"`, "-trimpath"},
+		{`"-tags=insecure modfile"`, "-tags=insecure modfile"},
+		// An allow-list: -overlay maps go.sum, and -modfile/-insecure were the
+		// first two of an endless deny-list.
+		{`-overlay=/x/ov.json`, "-overlay=/x/ov.json"},
+		{`--overlay /x/ov.json`, "--overlay"},
+		{`"-overlay=/x/ov.json"`, "-overlay"},
+		{`-mod=mod ---x`, "---x"},
+		{`x`, "GOFLAGS has x"},
+		{``, ""},
+		{`-mod=mod`, ""},
+		{`-mod=readonly --mod=vendor -modcacherw --v -x`, ""},
 	} {
 		got := refusal(config{sumdb: "sum.golang.org", flags: c.flags}, mods)
 		if (c.refuse == "") != (got == "") || !strings.Contains(got, c.refuse) {

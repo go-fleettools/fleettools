@@ -355,6 +355,8 @@ func TestRefusals(t *testing.T) {
 		{config{sumdb: "sum.golang.org", flags: "--insecure"}, "-insecure"},
 		{config{sumdb: "sum.golang.org", flags: "-insecure=true"}, "-insecure"},
 		{config{sumdb: "sum.golang.org", flags: "--insecure=1"}, "-insecure"},
+		{config{sumdb: "sum.golang.org", flags: "-overlay=o.json"}, "-overlay"},
+		{config{sumdb: "sum.golang.org", flags: "-insecurely"}, "-insecurely"},
 	}
 	for _, c := range cases {
 		rig(t, c.cfg) // the fake go fails the test if it is run (exit 98)
@@ -365,7 +367,7 @@ func TestRefusals(t *testing.T) {
 	}
 	// Patterns that do not match, and flags that merely look alike, do not refuse.
 	for _, cfg := range []config{
-		{sumdb: "sum.golang.org", nosumdb: "example.org", flags: "-mod=mod -insecurely -modfiles=x"},
+		{sumdb: "sum.golang.org", nosumdb: "example.org", flags: "-mod=mod -modcacherw"},
 		{sumdb: "sum.golang.org", nosumdb: "example.com/Mo"},
 	} {
 		rig(t, cfg, verifiedOut(mod+"@v1.0.0"))
