@@ -53,7 +53,7 @@ const (
 const longHelp = `Pull-request writes, after showing the pull request.
 
   ghpr <owner/repo> create --head BRANCH --title T --body-file F [--base-branch B] [--draft]
-  ghpr <owner/repo> <n> edit [--title T] [--body-file F]
+  ghpr <owner/repo> <n> edit [--title T] [--body-file F] [--base-branch B]
   ghpr <owner/repo> <n> close | reopen | ready | draft | update-branch
   ghpr <owner/repo> <n> review --approve|--comment|--request-changes [--body-file F]
 
@@ -70,6 +70,11 @@ body whose issue references lack Closes/Refs (the merge gate's own parser, which
 would refuse the merge later) and a body or title naming a private file system.
 It prints the number and URL the API reports. --base-branch is the target branch
 because --base is the API URL; --dry-run sends only reads.
+
+edit --base-branch B retargets an open pull request (PATCH base), for a stack
+whose first pull request was merged and its branch kept. It reads
+branches/B first and refuses a branch that does not exist or that is the pull
+request's own head, and prints the base the API reports afterwards.
 
 update-branch pins expected_head_sha to the head just read, so it cannot update
 a head that moved. ready and draft (open, non-draft pull request back to draft)
@@ -128,7 +133,7 @@ func RootCmd() *cobra.Command {
 	f.StringVar(&o.parityWaiver, "parity-waiver", "", "why this body may defer a performance change because it breaks bit identity (STAMPED into the body; no waiver covers a title)")
 	f.StringVar(&o.privateWaiver, "allow-private-path", "", "why this body must name a private file system (STAMPED into the body; no waiver covers a title)")
 	f.StringVar(&o.head, "head", "", "create: the branch to merge (owner:branch for a fork)")
-	f.StringVar(&o.baseBranch, "base-branch", "", "create: the branch to merge into (default: the repository's default branch); --base is the API URL")
+	f.StringVar(&o.baseBranch, "base-branch", "", "create: the branch to merge into (default: the repository's default branch); edit: retarget to it; --base is the API URL")
 	f.BoolVar(&o.draft, "draft", false, "create: open as a draft")
 	f.BoolVar(&o.dryRun, "dry-run", false, "show the pull request and what would be sent; send nothing")
 	f.BoolVar(&o.approve, "approve", false, "review: approve")
@@ -176,14 +181,17 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 	if len(args) == 2 {
 		return runCreate(cmd, owner, repo, o)
 	}
-	if o.head != "" || o.baseBranch != "" || o.draft {
-		return errors.New("--head, --base-branch and --draft apply to create")
-	}
 	num, err := strconv.Atoi(args[1])
 	if err != nil || num <= 0 {
 		return fmt.Errorf("pull request number: %q is not a positive number", args[1])
 	}
 	verb := args[2]
+	if o.head != "" || o.draft {
+		return errors.New("--head and --draft apply to create")
+	}
+	if o.baseBranch != "" && verb != "edit" {
+		return errors.New("--base-branch applies to create and edit")
+	}
 	switch verb {
 	case "edit", "close", "reopen", "ready", "draft", "update-branch", "review":
 	default:
@@ -205,8 +213,8 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 	var title, body, event string
 	switch verb {
 	case "edit":
-		if !o.titleSet && o.bodyFile == "" {
-			return errors.New("edit: nothing to change; give --title and/or --body-file")
+		if !o.titleSet && o.bodyFile == "" && o.baseBranch == "" {
+			return errors.New("edit: nothing to change; give --title, --body-file and/or --base-branch")
 		}
 		if o.titleSet {
 			if title, err = checkTitle(o.title, o.privateWaiver); err != nil {
@@ -253,6 +261,18 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 
 	// Refuse what GitHub would accept and ignore, or accept and misreport.
 	switch verb {
+	case "edit":
+		if o.baseBranch != "" {
+			if p.State != "open" {
+				return fmt.Errorf("edit --base-branch: it is %s; only an open pull request can be retargeted", p.State)
+			}
+			if o.baseBranch == p.Head.Ref {
+				return fmt.Errorf("edit --base-branch: %q is the head of this pull request; a branch cannot be its own base", o.baseBranch)
+			}
+			if err := branchExists(c, o.base, tok, owner, repo, o.baseBranch); err != nil {
+				return err
+			}
+		}
 	case "close":
 		if p.State != "open" {
 			return fmt.Errorf("close: already %s", p.State)
@@ -297,6 +317,9 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 			if title != "" {
 				fmt.Fprintf(out, "would set title: %s\n", title)
 			}
+			if o.baseBranch != "" {
+				fmt.Fprintf(out, "would retarget: %s -> %s (was %s)\n", p.Head.Ref, o.baseBranch, p.Base.Ref)
+			}
 			if body != "" {
 				fmt.Fprintf(out, "\n-- body (%d bytes), NOT sent --\n%s\n", len(body), body)
 			}
@@ -325,6 +348,9 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 			if o.bodyFile != "" {
 				m["body"] = body
 			}
+			if o.baseBranch != "" {
+				m["base"] = o.baseBranch
+			}
 		case "close":
 			m["state"] = "closed"
 		case "reopen":
@@ -340,8 +366,14 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 			return errors.New("the reply did not say what the state is now")
 		}
 		fmt.Fprintf(out, "now: [%s] %s\n", stateWord(got), got.Title)
+		if verb == "edit" && o.baseBranch != "" {
+			fmt.Fprintf(out, "now base: %s\n", got.Base.Ref)
+		}
 		if verb == "edit" && o.titleSet && got.Title != title {
 			return fmt.Errorf("edit: accepted but the title reads %q, not %q", got.Title, title)
+		}
+		if verb == "edit" && o.baseBranch != "" && got.Base.Ref != o.baseBranch {
+			return fmt.Errorf("edit: accepted but the base reads %q, not %q", got.Base.Ref, o.baseBranch)
 		}
 		want := map[string]string{"close": "closed", "reopen": "open"}[verb]
 		if want != "" && got.State != want {
@@ -490,6 +522,16 @@ func getPull(c *http.Client, base, tok, owner, repo string, num int) (pull, erro
 		return p, errors.New("pull request: the reply carried no number")
 	}
 	return p, nil
+}
+
+// branchExists reads branches/{name}; a 404 is a refusal, as is any other
+// failure to read, since a base GitHub cannot confirm is not worth sending.
+func branchExists(c *http.Client, base, tok, owner, repo, name string) error {
+	_, err := do(c, http.MethodGet, reposURL(base, owner, repo)+"/branches/"+escapeRef(name), tok, nil, http.StatusOK)
+	if err != nil {
+		return fmt.Errorf("edit --base-branch: branch %q is not readable in %s/%s: %w", name, owner, repo, err)
+	}
+	return nil
 }
 
 func pullURL(base, owner, repo string, num int) string {

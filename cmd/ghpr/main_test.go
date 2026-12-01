@@ -31,7 +31,7 @@ func bodyFile(t *testing.T, s string) string {
 
 type server struct {
 	*httptest.Server
-	state, title                 string
+	state, title, base           string
 	draft, merged                bool
 	ignore                       bool // accept PATCH and ignore it
 	gqlErr                       bool
@@ -42,7 +42,7 @@ type server struct {
 
 func newServer(t *testing.T) *server {
 	t.Helper()
-	s := &server{state: "open", title: "a title"}
+	s := &server{state: "open", title: "a title", base: "main"}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/repos/o/r/pulls/7", func(w http.ResponseWriter, r *http.Request) {
 		s.record(r)
@@ -54,6 +54,9 @@ func newServer(t *testing.T) *server {
 			}
 			if v, ok := in["title"]; ok {
 				s.title = v
+			}
+			if v, ok := in["base"]; ok {
+				s.base = v
 			}
 		}
 		d := "false"
@@ -73,7 +76,16 @@ func newServer(t *testing.T) *server {
 			node = ""
 		}
 		_, _ = io.WriteString(w, `{"number":7,"state":"`+s.state+`","draft":`+d+`,"merged":`+m+`,"title":"`+s.title+
-			`","html_url":"https://github.com/o/r/pull/7","node_id":"`+node+`","head":{"ref":"feat","sha":"abc123"},"base":{"ref":"main"}}`)
+			`","html_url":"https://github.com/o/r/pull/7","node_id":"`+node+`","head":{"ref":"feat","sha":"abc123"},"base":{"ref":"`+s.base+`"}}`)
+	})
+	mux.HandleFunc("/repos/o/r/branches/", func(w http.ResponseWriter, r *http.Request) {
+		s.record(r)
+		name := strings.TrimPrefix(r.URL.Path, "/repos/o/r/branches/")
+		if name != "main" && name != "feat" && name != "release/1" {
+			http.Error(w, `{"message":"Branch not found"}`, http.StatusNotFound)
+			return
+		}
+		_, _ = io.WriteString(w, `{"name":"`+name+`"}`)
 	})
 	mux.HandleFunc("/repos/o/r/pulls/7/update-branch", func(w http.ResponseWriter, r *http.Request) {
 		s.record(r)
@@ -174,6 +186,60 @@ func TestEditTitleOnlyOmitsBody(t *testing.T) {
 	}
 	if last(s) != `{"title":"x"}` {
 		t.Errorf("sent %q", last(s))
+	}
+}
+
+func TestEditBaseBranchAlone(t *testing.T) {
+	s := newServer(t)
+	out, err := exec(t, s, "o/r", "7", "edit", "--base-branch", "release/1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last(s) != `{"base":"release/1"}` || s.methods[len(s.methods)-1] != "PATCH" {
+		t.Errorf("sent %s %q", s.methods[len(s.methods)-1], last(s))
+	}
+	if s.paths[1] != "/repos/o/r/branches/release/1" {
+		t.Errorf("branch read at %q", s.paths[1])
+	}
+	if !strings.Contains(out, "now base: release/1") {
+		t.Errorf("no reported base:\n%s", out)
+	}
+}
+
+func TestEditBaseBranchRefusals(t *testing.T) {
+	for name, br := range map[string]string{"missing branch": "nope", "own head": "feat"} {
+		s := newServer(t)
+		if _, err := exec(t, s, "o/r", "7", "edit", "--base-branch", br); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+		if s.writes() != 0 {
+			t.Errorf("%s: wrote %v", name, s.methods)
+		}
+	}
+	s := newServer(t)
+	if _, err := exec(t, s, "o/r", "7", "close", "--base-branch", "main"); err == nil {
+		t.Error("--base-branch on close accepted")
+	}
+	s = newServer(t)
+	s.state = "closed"
+	if _, err := exec(t, s, "o/r", "7", "edit", "--base-branch", "release/1"); err == nil || s.writes() != 0 {
+		t.Errorf("closed pull request retargeted: %v %v", err, s.methods)
+	}
+}
+
+func TestEditBaseBranchDryRunReadsOnly(t *testing.T) {
+	s := newServer(t)
+	out, err := exec(t, s, "o/r", "7", "edit", "--base-branch", "release/1", "--dry-run")
+	if err != nil || s.writes() != 0 || !strings.Contains(out, "would retarget: feat -> release/1 (was main)") {
+		t.Fatalf("%v %v\n%s", err, s.methods, out)
+	}
+}
+
+func TestEditBaseIgnoredIsAnError(t *testing.T) {
+	s := newServer(t)
+	s.ignore = true
+	if _, err := exec(t, s, "o/r", "7", "edit", "--base-branch", "release/1"); err == nil {
+		t.Fatal("an ignored retarget was reported as done")
 	}
 }
 
