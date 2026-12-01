@@ -571,7 +571,7 @@ func TestReadGoEnvAsksGo(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(cfg.goroot, "bin", "go"+exeSuffix())); err != nil {
 		t.Fatalf("the resolved GOROOT has no go: %v", err)
 	}
-	if want := (config{sumdb: "sum.example", nosumdb: "a.com,b.com", flags: "-mod=mod", goroot: cfg.goroot}); cfg != want {
+	if want := (config{sumdb: "sum.example", nosumdb: "a.com,b.com", flags: "-mod=mod", goroot: cfg.goroot, pinned: cfg.pinned}); cfg != want {
 		t.Fatalf("%+v", cfg)
 	}
 	t.Setenv("GONOSUMDB", "")

@@ -259,13 +259,28 @@ type config struct {
 	// goroot is the GOROOT of the toolchain the USER's environment selects
 	// (GOTOOLCHAIN switching applied by `go env`); "" means run goCmd as is.
 	goroot string
+	// pinned is the snapshot of every module-related variable (pinnedVars) as
+	// NUL-joined KEY=VALUE entries, so config stays comparable. Every round
+	// runs with GOENV=off and exactly these values: a `go env -w` by another
+	// session between rounds cannot change what a later round does.
+	pinned string
+}
+
+// pinnedVars are the variables that touch module fetching or verification and
+// that cmd/go reads from the GOENV file as well as the environment
+// (cmd/go/internal/cfg/cfg.go: Getenv/EnvOrAndChanged). GOFLAGS, GOWORK,
+// GOTOOLCHAIN and GOMODCACHE are set by the runner itself.
+var pinnedVars = []string{
+	"GOSUMDB", "GONOSUMDB", "GONOSUMCHECK", "GOPRIVATE", "GONOPROXY", "GOPROXY",
+	"GOINSECURE", "GOVCS", "GOAUTH", "GOPATH",
 }
 
 func readGoEnv() (config, error) {
 	// `go env` goes through toolchain selection, so GOROOT is the root of the
 	// toolchain a plain `go install` would run (GOTOOLCHAIN=go1.27.4+auto
 	// included), resolved once for the whole run.
-	out, err := exec.Command(goCmd, "env", "-json", "GOSUMDB", "GONOSUMDB", "GOPRIVATE", "GOFLAGS", "GOROOT").Output()
+	args := append([]string{"env", "-json", "GOFLAGS", "GOROOT"}, pinnedVars...)
+	out, err := exec.Command(goCmd, args...).Output()
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
@@ -288,6 +303,11 @@ func parseGoEnv(out []byte) (config, error) {
 		// under the user's environment, never a guess from the process's.
 		return config{}, errors.New("go env printed no GOROOT")
 	}
+	pins := make([]string, len(pinnedVars))
+	for i, k := range pinnedVars {
+		pins[i] = k + "=" + m[k]
+	}
+	c.pinned = strings.Join(pins, "\x00")
 	// cmd/go: GONOSUMDB defaults to GOPRIVATE; both are checked here, which is
 	// the safe side (a refusal, never a wrong pass).
 	if p := m["GOPRIVATE"]; p != "" && p != c.nosumdb {
@@ -542,15 +562,26 @@ func newRunner(cfg config, server string) (*runner, error) {
 	if cfg.goroot != "" {
 		bin = filepath.Join(cfg.goroot, "bin", "go")
 	}
+	return &runner{dir: dir, bin: bin, env: pinnedEnv(cfg, server)}, nil
+}
+
+// pinnedEnv is the environment of every round: the process's, then the
+// snapshot read at the start, with GOENV=off so the GOENV file is never read
+// again. Later entries win (os/exec keeps the last of a duplicate key).
+func pinnedEnv(cfg config, server string) []string {
 	env := append(os.Environ(),
+		"GOENV=off",         // the snapshot below is the whole configuration
 		"GOWORK=off",        // a go.work above would hold go.sum lines
 		"GOTOOLCHAIN=local", // already resolved: no second switch per round
 		"GOFLAGS="+strings.TrimSpace(cfg.flags+" -modcacherw"), // so the cache can be removed
 	)
+	if cfg.pinned != "" {
+		env = append(env, strings.Split(cfg.pinned, "\x00")...)
+	}
 	if server != "" {
 		env = append(env, "GOSUMDB=sum.golang.org "+server)
 	}
-	return &runner{dir: dir, bin: bin, env: env}, nil
+	return env
 }
 
 func (r *runner) close() { os.RemoveAll(r.dir) }
