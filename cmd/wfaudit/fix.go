@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/semver"
 )
 
 // The fixer for go-run-version and go-install-version. One repository: the
@@ -58,6 +60,60 @@ type pin struct {
 	verb       string
 	pkg, ver   string // pkg@ver split at the first @
 	start, end int    // 0-based file lines of the command
+	refuse     string // why the step cannot be rewritten; empty when it can
+}
+
+var gitMoveRE = regexp.MustCompile(`\bgit\s+(checkout|switch)\b`)
+
+// treeRefusal says why ${{ github.workspace }}/tools/<name> may not exist when
+// step si runs, or "" when it provably does. The side module is committed on the
+// triggering commit, so the step may use it only if every checkout before it
+// puts that commit at the workspace root and nothing moves the tree off it.
+// Refusing is the default: a rewritten path that does not exist breaks only the
+// jobs a pull request does not run (go-vcs/docs, a deploy job whose checkout had
+// `path:` and then switched to gh-pages).
+func treeRefusal(steps []*yaml.Node, si int, run string, line int) string {
+	checkouts := 0
+	for i := 0; i <= si; i++ {
+		_, uses := get(steps[i], "uses")
+		if uses != nil && strings.HasPrefix(uses.Value, "actions/checkout@") {
+			checkouts++
+			_, with := get(steps[i], "with")
+			if with != nil {
+				if _, v := get(with, "path"); v != nil {
+					return "its job's checkout uses path: " + v.Value + ", so the repository is not at the workspace root"
+				}
+				if _, v := get(with, "repository"); v != nil {
+					return "its job's checkout reads another repository"
+				}
+				if _, v := get(with, "ref"); v != nil {
+					r := strings.Join(strings.Fields(v.Value), "")
+					if r != "${{github.sha}}" && r != "${{github.ref}}" {
+						return "its job's checkout ref is " + v.Value + ", not the triggering commit"
+					}
+				}
+			}
+			continue
+		}
+		if checkouts == 0 {
+			continue
+		}
+		_, r := get(steps[i], "run")
+		if r == nil || r.Kind != yaml.ScalarNode {
+			continue
+		}
+		text := r.Value
+		if i == si {
+			text = strings.Join(strings.Split(run, "\n")[:line], "\n")
+		}
+		if gitMoveRE.MatchString(text) {
+			return "a step before it runs git checkout or git switch"
+		}
+	}
+	if checkouts == 0 {
+		return "its job has no actions/checkout, so tools/ is not in the workspace"
+	}
+	return ""
 }
 
 // sideModule is the module that will hold one version's tools.
@@ -105,19 +161,20 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 			if steps == nil || steps.Kind != yaml.SequenceNode {
 				continue
 			}
-			for _, st := range steps.Content {
+			for si, st := range steps.Content {
 				_, run := get(st, "run")
 				if run == nil || run.Kind != yaml.ScalarNode {
 					continue
 				}
 				base := runBase(run) - 1 // 0-based
 				for _, p := range goPinnedSteps(run.Value) {
+					why := treeRefusal(steps.Content, si, run.Value, p.Start)
 					for _, a := range p.Args {
 						pkg, ver, ok := splitPin(a)
 						if !ok {
 							continue
 						}
-						out = append(out, pin{f, p.Verb, pkg, ver, base + p.Start, base + p.End})
+						out = append(out, pin{f, p.Verb, pkg, ver, base + p.Start, base + p.End, why})
 					}
 				}
 			}
@@ -244,52 +301,111 @@ func rewriteLines(src []byte, pins []pin, use map[string]string, skip map[pin]bo
 	return []byte(strings.Join(lines, "\n")), n
 }
 
+// floating reports whether a version is a query (latest, master, v1) rather
+// than a canonical release: `go get -tool pkg@latest` resolves it to whatever
+// is newest today and go.mod keeps that.
+func floating(ver string) bool {
+	return semver.Canonical(ver) != ver
+}
+
+// resolvedVersion is the version go.mod requires for the module that holds pkg:
+// the longest required module path that is pkg or a parent of it.
+func resolvedVersion(gomod []byte, pkg string) (string, error) {
+	f, err := modfile.ParseLax("go.mod", gomod, nil)
+	if err != nil {
+		return "", err
+	}
+	best, ver := "", ""
+	for _, r := range f.Require {
+		p := r.Mod.Path
+		if (pkg == p || strings.HasPrefix(pkg, p+"/")) && len(p) > len(best) {
+			best, ver = p, r.Mod.Version
+		}
+	}
+	if best == "" {
+		return "", fmt.Errorf("go.mod requires no module that holds %s", pkg)
+	}
+	return ver, nil
+}
+
 // fixRepo rewrites one repository. It returns the paths it wrote or changed,
-// relative to dir.
-func fixRepo(out io.Writer, dir, module string, goRun goRunner) ([]string, error) {
+// relative to dir, and one "pinned pkg@query → version" line per tool that was
+// asked for at a floating version and so was frozen at what that resolved to.
+func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned []string, err error) {
 	wfs, _ := filepath.Glob(filepath.Join(dir, ".github", "workflows", "*.y*ml"))
 	sort.Strings(wfs)
 	if len(wfs) == 0 {
-		return nil, fmt.Errorf("no .github/workflows under %s", dir)
+		return nil, nil, fmt.Errorf("no .github/workflows under %s", dir)
 	}
 	pins, srcs, err := findPins(wfs)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(pins) == 0 {
 		fmt.Fprintln(out, "nothing to fix: no go run/go install pkg@version in a run: step")
-		return nil, nil
+		return nil, nil, nil
 	}
+	var ok []pin
+	said := map[[2]int]bool{}
+	for _, p := range pins {
+		if p.refuse == "" {
+			ok = append(ok, p)
+			continue
+		}
+		k := [2]int{p.start, p.end}
+		if !said[k] {
+			said[k] = true
+			fmt.Fprintf(out, "left alone: %s:%d %s (%s@%s)\n", filepath.Base(p.file), p.start+1, p.refuse, p.pkg, p.ver)
+		}
+	}
+	if len(ok) == 0 {
+		fmt.Fprintln(out, "nothing fixed: every step was left alone")
+		return nil, nil, nil
+	}
+	pins = ok
 	mods, use, skipped := planModules(pins)
 	skip := map[pin]bool{}
 	for _, p := range skipped {
 		skip[p] = true
 		fmt.Fprintf(out, "left alone: %s:%d mixes versions in one command (%s@%s)\n", filepath.Base(p.file), p.start+1, p.pkg, p.ver)
 	}
-	var changed []string
 	for _, m := range mods {
 		rel := path.Join("tools", m.name)
 		mdir := filepath.Join(dir, "tools", m.name)
 		if err := os.MkdirAll(mdir, 0o755); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if _, err := os.Stat(filepath.Join(mdir, "go.mod")); err != nil {
 			if err := goRun(mdir, "mod", "init", module+"/"+rel); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			// tool directives need Go 1.24; `go get` raises it further if the
 			// tool's own module asks for more.
 			if err := goRun(mdir, "mod", "edit", "-go=1.24"); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		for _, p := range m.pkgs {
 			if err := goRun(mdir, "get", "-tool", p+"@"+m.ver); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
+			if !floating(m.ver) {
+				continue
+			}
+			gm, err := os.ReadFile(filepath.Join(mdir, "go.mod"))
+			if err != nil {
+				return nil, nil, err
+			}
+			v, err := resolvedVersion(gm, p)
+			if err != nil {
+				return nil, nil, err
+			}
+			line := fmt.Sprintf("pinned %s@%s → %s", p, m.ver, v)
+			fmt.Fprintln(out, line)
+			pinned = append(pinned, line)
 		}
 		if err := goRun(mdir, "mod", "tidy"); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		changed = append(changed, path.Join(rel, "go.mod"), path.Join(rel, "go.sum"))
 		fmt.Fprintf(out, "side module %s pins %s at %s\n", rel, strings.Join(m.pkgs, ", "), m.ver)
@@ -312,13 +428,13 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) ([]string, error
 			continue
 		}
 		if err := os.WriteFile(f, next, 0o644); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		rel, _ := filepath.Rel(dir, f)
 		changed = append(changed, filepath.ToSlash(rel))
 		fmt.Fprintf(out, "rewrote %d step(s) in %s\n", n, rel)
 	}
-	return changed, nil
+	return changed, pinned, nil
 }
 
 // commitFiles stages the paths and commits them with msg on the current branch.
@@ -350,24 +466,47 @@ func usageError(errw io.Writer, msg string) int {
 }
 
 // runFix is the --fix mode: exactly one repository.
-func runFix(out, errw io.Writer, commit bool, dirs []string) int {
-	return runFixWith(out, errw, commit, dirs, execGo)
+func runFix(out, errw io.Writer, opt fixOpts, dirs []string) int {
+	return runFixWith(out, errw, opt, dirs, execGo)
 }
 
-func runFixWith(out, errw io.Writer, commit bool, dirs []string, goRun goRunner) int {
+// fixOpts are the flags of --fix.
+type fixOpts struct {
+	commit   bool
+	trailers []string // "Key: value", appended to the commit message
+}
+
+// trailerRE is the shape git interpret-trailers reads: a token, a colon, a value.
+var trailerRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*:[ \t]*\S`)
+
+func runFixWith(out, errw io.Writer, opt fixOpts, dirs []string, goRun goRunner) int {
 	if len(dirs) != 1 {
 		return usageError(errw, "--fix takes exactly one repository directory")
 	}
+	if len(opt.trailers) > 0 && !opt.commit {
+		return usageError(errw, "--trailer needs --commit")
+	}
+	for _, t := range opt.trailers {
+		if !trailerRE.MatchString(t) {
+			return usageError(errw, fmt.Sprintf("--trailer %q is not \"Key: value\"", t))
+		}
+	}
 	dir := dirs[0]
-	changed, err := fixRepo(out, dir, sideModulePath(dir), goRun)
+	changed, pinned, err := fixRepo(out, dir, sideModulePath(dir), goRun)
 	if err != nil {
 		return usageError(errw, err.Error())
 	}
-	if commit && len(changed) > 0 {
+	if opt.commit && len(changed) > 0 {
 		msg := "ci: read pinned tools from a tools/ side module, not go run/install pkg@version\n\n" +
 			"`go run`/`go install pkg@version` also looks up the deprecation of the module's NEWEST\n" +
 			"release against sum.golang.org, so a fresh tag turns CI red for ~30 minutes.\n" +
 			"Written by wfaudit --fix (go-fleettools/fleettools).\n"
+		if len(pinned) > 0 {
+			msg += "\n" + strings.Join(pinned, "\n") + "\n"
+		}
+		if len(opt.trailers) > 0 {
+			msg += "\n" + strings.Join(opt.trailers, "\n") + "\n"
+		}
 		if err := commitFiles(dir, changed, msg); err != nil {
 			return usageError(errw, err.Error())
 		}

@@ -67,6 +67,19 @@ With --api it also asks GitHub each repository's default token permission, which
 costs one call per repository from the hourly budget the fleet's Renovate
 runners share.
 
+Flags may come before or after the directories: wfaudit --fix DIR --commit and
+wfaudit --commit --fix DIR are the same command. --trailer "Key: value" (repeat
+it) is appended to the --commit message, for example a Co-Authored-By line; no
+identity is added by default. A tool pinned at a floating version (pkg@latest)
+is frozen at what it resolves to today: "pinned pkg@latest -> vX.Y.Z" is printed
+and written into the commit body.
+
+--fix leaves a step alone, naming file:line and why, when the repository tree
+is not provably at ${{ github.workspace }} there: no actions/checkout in the
+job, a checkout with path:, repository: or a ref: other than the triggering
+commit, or an earlier git checkout/git switch. After merging, read the first
+run on the default branch: pull requests skip deploy jobs.
+
 Exit status: 0 nothing above INFO, or --fail was not given; 1 a MEDIUM or HIGH
 finding with --fail; 2 a workflow could not be read, or no .github/workflows was
 found at all — a scan that read nothing must not look like a clean bill.`
@@ -84,19 +97,22 @@ func RootCmd() *cobra.Command { return command(defaultTokenPermission) }
 // a signature of its own.
 func command(tokenPerm func(dir string) (string, error)) *cobra.Command {
 	var api, failOn, fix, commit bool
+	var trailers []string
 	c := cli.New("wfaudit [flags] DIR...", "What a workflow job can reach", longHelp)
+	c.Flags().SetInterspersed(true) // every operand is a directory: flags may follow it
 	c.RunE = func(cmd *cobra.Command, args []string) error {
 		if fix {
-			return cli.FromStatus(runFix(cli.Out(cmd), cli.Err(cmd), commit, args))
+			return cli.FromStatus(runFix(cli.Out(cmd), cli.Err(cmd), fixOpts{commit, trailers}, args))
 		}
-		if commit {
-			return cli.FromStatus(usageError(cli.Err(cmd), "--commit needs --fix"))
+		if commit || len(trailers) > 0 {
+			return cli.FromStatus(usageError(cli.Err(cmd), "--commit and --trailer need --fix"))
 		}
 		return cli.FromStatus(audit(cli.Out(cmd), cli.Err(cmd), tokenPerm, api, failOn, args))
 	}
 	c.Flags().BoolVar(&fix, "fix", false,
 		"rewrite ONE repository: move every go run/go install pkg@version of a run: step into a tools/<name> side module (tool directive) and read it with -modfile")
 	c.Flags().BoolVar(&commit, "commit", false, "with --fix: commit the side modules and the rewritten workflows on the current branch")
+	c.Flags().StringArrayVar(&trailers, "trailer", nil, "with --fix --commit: append \"Key: value\" to the commit message (repeatable), e.g. a Co-Authored-By line")
 	f := c.Flags()
 	f.BoolVar(&api, "api", false,
 		"ask GitHub each repository's default token permission (one call per repository)")
