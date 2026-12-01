@@ -1,0 +1,2 @@
+go test fuzz v1
+string("example.com/Mod@v1.0.0")
