@@ -110,6 +110,12 @@ func TestProvisionScriptWaitsForSysprep(t *testing.T) {
 			t.Errorf("winprovision.ps1 lacks %q", want)
 		}
 	}
+	// Run 46662461965: sysprep said "Unable to parse command-line arguments"
+	// for /unattend:"<path with spaces>"; the whole argument must be quoted,
+	// as PowerShell does for a native command (the form run 46305394801 ran).
+	if !strings.Contains(provisionScript, "\"`\"/unattend:$cb\\conf\\Unattend.xml`\"\"") {
+		t.Error("the whole /unattend:<path> argument must be quoted, not only the path")
+	}
 	if strings.Contains(provisionScript, "/unattend:\"$cb\\conf\\Unattend.xml\"\n    Start-Sleep 600") {
 		t.Error("sysprep must be waited for, not followed by a fixed sleep")
 	}

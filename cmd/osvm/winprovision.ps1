@@ -141,7 +141,7 @@ try {
     # Generalize removes every provisioned Appx package one by one (run 46305394801:
     # 22:15 to past 22:25 and still removing), so wait for it, with a heartbeat,
     # up to 90 minutes: the machine powers off by itself when it is done.
-    $sp = Start-Process -FilePath "$env:windir\System32\Sysprep\sysprep.exe" -ArgumentList '/generalize', '/oobe', '/shutdown', "/unattend:`"$cb\conf\Unattend.xml`"" -PassThru
+    $sp = Start-Process -FilePath "$env:windir\System32\Sysprep\sysprep.exe" -ArgumentList '/generalize', '/oobe', '/shutdown', "`"/unattend:$cb\conf\Unattend.xml`"" -PassThru
     $n = 0
     while (-not $sp.WaitForExit(60000)) {
         $n++
