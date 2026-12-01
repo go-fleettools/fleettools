@@ -17,10 +17,12 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
-	"sync"
+	"syscall"
 	"time"
 )
 
@@ -91,6 +93,9 @@ type Options struct {
 	Extra []string
 	// EL2 boots the guest at EL2: virtualization=on is added to Machine.
 	EL2 bool
+	// Stderr receives QEMU's own standard error, never the guest output
+	// (nil: os.Stderr).
+	Stderr io.Writer
 	// Require lists lines (whole, trailing CR ignored) the guest must have
 	// printed before its PASS: a missing one turns the PASS into ExitFail.
 	Require []string
@@ -105,38 +110,69 @@ func (o Options) machine() string {
 	return o.Machine
 }
 
+// maxLine bounds the guest line the runner holds to judge it: a longer line
+// is passed through to the output but never judged (no verdict, no sentinel
+// is that long), so a guest printing no newline cannot grow the runner.
+const maxLine = 64 << 10
+
 // recorder remembers which of the wanted lines the guest printed.
 type recorder struct {
 	want map[string]bool
 	part []byte
+	max  int
+	over bool
 }
 
 func newRecorder(lines []string) *recorder {
-	r := &recorder{want: map[string]bool{}}
+	r := &recorder{want: map[string]bool{}, max: maxLine}
 
 	for _, l := range lines {
 		r.want[l] = false
+		r.max = max(r.max, len(l)+1)
 	}
 
 	return r
 }
 
-func (r *recorder) Write(b []byte) (int, error) {
-	r.part = append(r.part, b...)
-
-	for {
-		i := bytes.IndexByte(r.part, '\n')
-		if i < 0 {
-			return len(b), nil
-		}
-
-		l := strings.TrimRight(string(r.part[:i]), "\r")
-		if _, ok := r.want[l]; ok {
-			r.want[l] = true
-		}
-
-		r.part = r.part[i+1:]
+func (r *recorder) add(b []byte) {
+	if r.over {
+		return
 	}
+
+	if len(r.part)+len(b) > r.max {
+		r.over, r.part = true, r.part[:0]
+
+		return
+	}
+
+	r.part = append(r.part, b...)
+}
+
+func (r *recorder) Write(b []byte) (int, error) {
+	n := len(b)
+
+	for len(b) > 0 {
+		i := bytes.IndexByte(b, '\n')
+		if i < 0 {
+			r.add(b)
+
+			break
+		}
+
+		r.add(b[:i])
+
+		if !r.over {
+			l := strings.TrimRight(string(r.part), "\r")
+			if _, ok := r.want[l]; ok {
+				r.want[l] = true
+			}
+		}
+
+		r.part, r.over = r.part[:0], false
+		b = b[i+1:]
+	}
+
+	return n, nil
 }
 
 // missing returns the wanted lines not seen, in the order asked.
@@ -165,24 +201,25 @@ func verdict(line string) (code int, ok bool) {
 	return 0, false
 }
 
-// syncWriter serializes writes: QEMU's stderr and the guest console are
-// copied by different goroutines into the same destination.
-type syncWriter struct {
-	mu sync.Mutex
-	w  io.Writer
-}
-
-func (s *syncWriter) Write(b []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	return s.w.Write(b)
-}
-
 // Run boots kernel and returns the exit status the guest output maps to, the
-// guest output is copied to out.
-func Run(ctx context.Context, opts Options, kernel string, w io.Writer) (int, error) {
-	out := &syncWriter{w: w}
+// guest output is copied to out and QEMU's own standard error to opts.Stderr
+// (the runner's standard error by default).
+//
+// SIGINT, SIGTERM and SIGQUIT (go test's timeout sends SIGQUIT, then SIGKILL)
+// stop the run: QEMU, alone in its process group, is killed with its group
+// before Run returns.
+func Run(ctx context.Context, opts Options, kernel string, out io.Writer) (int, error) {
+	sctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT)
+	defer stop()
+
+	// Linux's Pdeathsig fires when the THREAD that started QEMU exits
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	errw := opts.Stderr
+	if errw == nil {
+		errw = os.Stderr
+	}
 
 	// the guest console input: a file, so that exec starts no goroutine
 	// that Wait would have to outwait
@@ -211,7 +248,7 @@ func Run(ctx context.Context, opts Options, kernel string, w io.Writer) (int, er
 
 	defer lis.Close()
 
-	ctx, cancel := context.WithTimeout(ctx, opts.Timeout)
+	ctx, cancel := context.WithTimeout(sctx, opts.Timeout)
 	defer cancel()
 
 	args := []string{
@@ -227,18 +264,23 @@ func Run(ctx context.Context, opts Options, kernel string, w io.Writer) (int, er
 	args = append(args, opts.Extra...)
 
 	cmd := exec.CommandContext(ctx, opts.QEMU, args...)
-	cmd.Cancel = func() error { return cmd.Process.Kill() }
+	cmd.Cancel = func() error { return killProc(cmd) }
+	confine(cmd)
 
 	stdout, stdoutW := io.Pipe()
 
 	cmd.Stdin = stdinR
 	cmd.Stdout = stdoutW
-	cmd.Stderr = out
+	cmd.Stderr = errw
 	cmd.WaitDelay = time.Second
 
 	if err = cmd.Start(); err != nil {
 		return ExitStopped, err
 	}
+
+	// only QEMU holds the read end now: once it dies a write to the console
+	// fails instead of waiting for a reader that is gone
+	stdinR.Close()
 
 	// the end of the process is the end of the guest output
 	waited := make(chan struct{})
@@ -281,6 +323,10 @@ func Run(ctx context.Context, opts Options, kernel string, w io.Writer) (int, er
 	rec := newRecorder(opts.Require)
 	code, err := pump(ctx, stdout, io.MultiWriter(out, rec), opts.Actions, stdin, sendBreak)
 
+	if sctx.Err() != nil {
+		code, err = ExitStopped, errors.New("interrupted")
+	}
+
 	if code == ExitPass && err == nil {
 		if m := rec.missing(opts.Require); len(m) > 0 {
 			code, err = ExitFail, fmt.Errorf("guest passed without printing the required line(s) %q", m)
@@ -292,7 +338,7 @@ func Run(ctx context.Context, opts Options, kernel string, w io.Writer) (int, er
 	}
 
 	// the guest never exits by itself, there is no process to wait for
-	_ = cmd.Process.Kill()
+	_ = killProc(cmd)
 	stdin.Close()
 	stdout.Close()
 	<-waited
@@ -325,29 +371,37 @@ func pump(ctx context.Context, r io.Reader, out io.Writer, actions []Action, ser
 		}
 	}()
 
-	var buf, line []byte
-	var grace <-chan time.Time
+	var buf []byte
 
-	code, decided := 0, false
+	var grace, settle <-chan time.Time
+
+	j := &judge{}
 
 	for {
 		select {
 		case <-ctx.Done():
-			if decided {
-				return code, nil
+			if j.decided {
+				return j.code, nil
 			}
 
 			return ExitTimeout, errors.New("timeout")
 		case <-grace:
-			return code, nil
+			return j.code, nil
+		case <-settle:
+			return j.code, nil
 		case c := <-ch:
 			if len(c.b) > 0 {
 				if _, err := out.Write(c.b); err != nil {
 					return ExitStopped, err
 				}
 
-				buf = append(buf, c.b...)
-				line = append(line, c.b...)
+				if cut := j.feed(c.b); cut > 0 {
+					fmt.Fprintf(out, "\ntamagoexec: %d guest line(s) longer than %d bytes were passed through without being judged\n", cut, maxLine)
+				}
+
+				if len(actions) > 0 {
+					buf = append(buf, c.b...)
+				}
 			}
 
 			for len(actions) > 0 {
@@ -360,45 +414,159 @@ func pump(ctx context.Context, r io.Reader, out io.Writer, actions []Action, ser
 				actions = actions[1:]
 				buf = buf[i+len(a.Marker):]
 
-				var err error
+				if err := act(ctx, a, serial, brk); err != nil {
+					if ctx.Err() != nil {
+						return ExitTimeout, errors.New("timeout")
+					}
 
-				if a.Break {
-					err = brk()
-				} else {
-					_, err = io.WriteString(serial, a.Send)
-				}
-
-				if err != nil {
 					return ExitStopped, err
 				}
 			}
 
-			for {
-				i := bytes.IndexByte(line, '\n')
-				if i < 0 {
-					break
-				}
+			buf = keepTail(buf, actions)
 
-				if v, ok := verdict(strings.TrimRight(string(line[:i]), "\r")); ok && !decided {
-					code, decided = v, true
-
-					if v == ExitPanic {
-						grace = time.After(panicGrace)
-					} else {
-						return code, nil
-					}
-				}
-
-				line = line[i+1:]
+			switch {
+			case !j.decided:
+				settle = nil
+			case j.code == ExitFail:
+				return ExitFail, nil
+			case j.code == ExitPanic && grace == nil:
+				grace = time.After(panicGrace)
+			case j.code == ExitPass && len(c.b) > 0:
+				// a PASS is final only once the guest has been quiet for a
+				// while: a test's own "PASS" line, or one inside a failing
+				// Example's got/want, comes before the real verdict
+				settle = time.After(passSettle)
 			}
 
 			if c.err != nil {
-				if decided {
-					return code, nil
+				switch {
+				case j.decided:
+					return j.code, nil
+				case j.failSeen:
+					return ExitFail, errors.New("guest output ended after a failure with no verdict")
 				}
 
 				return ExitStopped, errors.New("guest output ended without a verdict")
 			}
 		}
+	}
+}
+
+// passSettle is how long the guest must stay quiet after a PASS line before
+// the PASS is the verdict.
+var passSettle = time.Second
+
+// act performs one action. A write to the guest console cannot wait for ever:
+// it is abandoned when ctx ends (the writer is then closed by the caller).
+func act(ctx context.Context, a Action, serial io.Writer, brk func() error) error {
+	if a.Break {
+		return brk()
+	}
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := io.WriteString(serial, a.Send)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// keepTail keeps of buf only what a marker that began in it can still need:
+// the last len(longest marker)-1 bytes.
+func keepTail(buf []byte, actions []Action) []byte {
+	if len(actions) == 0 {
+		return nil
+	}
+
+	k := 0
+	for _, a := range actions {
+		k = max(k, len(a.Marker)-1)
+	}
+
+	if len(buf) <= k {
+		return buf
+	}
+
+	return append([]byte(nil), buf[len(buf)-k:]...)
+}
+
+// judge reads the guest output line by line and keeps the verdict. The last
+// verdict wins and a failure is never undone: a failing Example prints its
+// got/want unindented, so a "PASS" line can come before the final FAIL.
+type judge struct {
+	line      []byte
+	truncated bool
+	failSeen  bool
+	decided   bool
+	code      int
+}
+
+// feed consumes guest output and returns how many lines were too long to judge.
+func (j *judge) feed(b []byte) (cut int) {
+	for len(b) > 0 {
+		i := bytes.IndexByte(b, '\n')
+		if i < 0 {
+			j.add(b)
+
+			return
+		}
+
+		j.add(b[:i])
+
+		if j.truncated {
+			cut++
+		} else {
+			j.judge(strings.TrimRight(string(j.line), "\r"))
+		}
+
+		j.line, j.truncated = j.line[:0], false
+		b = b[i+1:]
+	}
+
+	return
+}
+
+func (j *judge) add(b []byte) {
+	if j.truncated {
+		return
+	}
+
+	if len(j.line)+len(b) > maxLine {
+		j.truncated, j.line = true, j.line[:0]
+
+		return
+	}
+
+	j.line = append(j.line, b...)
+}
+
+func (j *judge) judge(l string) {
+	if strings.HasPrefix(strings.TrimLeft(l, " \t"), "--- FAIL:") {
+		// whatever PASS came before, the run failed
+		j.failSeen = true
+
+		if j.code == ExitPass {
+			j.decided = false
+		}
+
+		return
+	}
+
+	v, ok := verdict(l)
+
+	switch {
+	case !ok:
+	case v == ExitPass && (j.failSeen || j.decided):
+	case v != ExitPass && j.decided && j.code != ExitPass:
+	default:
+		j.code, j.decided = v, true
 	}
 }

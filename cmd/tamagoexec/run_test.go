@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +22,19 @@ import (
 func TestMain(m *testing.M) {
 	if s := os.Getenv("FAKE_QEMU_SCRIPT"); s != "" {
 		fmt.Print(strings.ReplaceAll(s, `\n`, "\n"))
+		fmt.Fprint(os.Stderr, os.Getenv("FAKE_QEMU_STDERR"))
+
+		if os.Getenv("FAKE_QEMU_MON") != "" {
+			// the monitor: echo the first line the runner sends on it
+			for _, a := range os.Args {
+				if sock, ok := strings.CutPrefix(a, "unix:"); ok {
+					if c, err := net.Dial("unix", sock); err == nil {
+						l, _ := bufio.NewReader(c).ReadString('\n')
+						fmt.Printf("mon:%sPASS\n", l)
+					}
+				}
+			}
+		}
 
 		if os.Getenv("FAKE_QEMU_ECHO") != "" {
 			b := make([]byte, 64)
@@ -337,7 +352,6 @@ func (failWriter) Write([]byte) (int, error) { return 0, errors.New("write faile
 
 func TestPumpWriteFailures(t *testing.T) {
 	ctx := context.Background()
-	noBreak := func() error { return nil }
 
 	t.Run("output", func(t *testing.T) {
 		code, err := pump(ctx, strings.NewReader("PASS\n"), failWriter{}, nil, io.Discard, noBreak)
