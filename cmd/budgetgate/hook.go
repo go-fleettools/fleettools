@@ -183,9 +183,8 @@ func baseFindings(top, base, rev, d string, ren map[string]string) ([]Finding, e
 	}
 	dirMap := map[string]string{} // old dir -> d, for a package that moved wholly
 	for od := range dirs {
-		if od == d {
-			continue
-		}
+		// od == d (a rename inside d) is never wholly moved: its renamed
+		// file is still in d, so movedWholly is false without a guard.
 		whole, err := movedWholly(top, base, rev, od, d, pathMap)
 		if err != nil {
 			return nil, err
@@ -258,9 +257,8 @@ func splitSources(top, base, rev, d string, ren map[string]string) (map[string]s
 			return nil, err
 		}
 		for _, f := range fs {
-			if f.Rule != RuleNoAmplTest {
-				continue // only a package-level rule travels with a file unseen
-			}
+			// only no-ampl-test findings say "declares ...": budgetNames is
+			// empty for any other rule, so no rule check is needed here.
 			if rel, err := filepath.Rel(top, findingDir(f)); err == nil && filepath.ToSlash(rel) == od {
 				for _, n := range budgetNames(f) {
 					moved, err := budgetMoved(top, base, rev, od, d, n, ren)
@@ -362,10 +360,9 @@ func sourceKeepsBudget(top, base, rev, dir string) (bool, error) {
 		if ob, err := gitIn(top, "rev-parse", base+":"+f); err == nil && ob == nb {
 			changed = false
 		}
-		s, err := gitIn(top, "show", rev+":"+f)
-		if err != nil {
-			return false, err
-		}
+		// a failed show leaves s empty, which loadFrom refuses: the read
+		// error is returned there, so it is not checked twice.
+		s, _ := gitIn(top, "show", rev+":"+f)
 		p, err := loadFrom(dir, oneFile{filepath.Base(f), []byte(s)})
 		if err != nil {
 			return false, err
@@ -677,9 +674,7 @@ func judgeRef(dir, ref string, skip bool) (string, string) {
 			for _, base := range bases {
 				ren, ok := renCache[base]
 				if !ok {
-					if ren, err = renamesAt(top, base, rev); err != nil {
-						err = fmt.Errorf("renames: %w", err)
-					}
+					ren, err = renamesAt(top, base, rev)
 					if err == nil {
 						renCache[base] = ren
 					}

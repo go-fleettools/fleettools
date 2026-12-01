@@ -133,3 +133,35 @@ func TestR14DropSplitNeedsEveryBase(t *testing.T) {
 		}
 	}
 }
+
+// A package that moved WHOLLY is no split source (its findings follow the
+// directory); one that kept a file is.
+func TestR14SplitSourcesSkipsAWhollyMovedPackage(t *testing.T) {
+	ren := map[string]string{"c/a.go": "a/a.go"}
+	repo := r14repo(t, nil)
+	got, err := splitSources(repo, "HEAD~1", "HEAD", "c", ren)
+	if err != nil || got["Budget"] != "a" {
+		t.Errorf("partial move: got %v err %v, want Budget from a", got, err)
+	}
+	r7git(t, repo, "mv", "a/keep.go", "c/keep.go")
+	r6commit(t, repo, "a is gone")
+	ren["c/keep.go"] = "a/keep.go"
+	got, err = splitSources(repo, "HEAD~2", "HEAD", "c", ren)
+	if err != nil || len(got) != 0 {
+		t.Errorf("whole move: got %v err %v, want none", got, err)
+	}
+}
+
+// An unreadable split denies nothing it should not judge, but a finding of
+// another rule is never part of a split: it stays judged.
+func TestR14DropSplitKeepsOtherRulesWhenSplitUnreadable(t *testing.T) {
+	repo := r14repo(t, nil)
+	cache := map[string]map[string]string{"nope": {"c/a.go": "a/a.go"}}
+	other := Finding{Rule: RulePerItem, File: filepath.Join(repo, "c", "a.go"), Msg: "per item"}
+	ampl := Finding{Rule: RuleNoAmplTest, File: filepath.Join(repo, "c"), Msg: "declares Budget and no test"}
+	var notes []string
+	got := dropSplit(repo, "HEAD", "c", []string{"nope"}, cache, []Finding{other, ampl}, &notes)
+	if len(got) != 1 || got[0].Rule != RulePerItem {
+		t.Errorf("kept %v, want only the per-item finding (%s)", got, strings.Join(notes, "|"))
+	}
+}
