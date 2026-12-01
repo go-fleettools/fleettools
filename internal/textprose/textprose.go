@@ -84,6 +84,11 @@ func SentencesStrict(text string) []string {
 func Readings(text string) [][]string {
 	rs := []rune(text)
 	wrapped := softWrap(rs)
+	// without a ** or __ nothing is ever bold, and the merge changes nothing:
+	// the flat readings would repeat the first two.
+	if !strings.Contains(text, "**") && !strings.Contains(text, "__") {
+		return [][]string{split(wrapped, true), split(rs, true)}
+	}
 	return [][]string{split(wrapped, true), split(rs, true), split(wrapped, false), split(rs, false)}
 }
 
@@ -130,9 +135,7 @@ func split(rs []rune, merge bool) []string {
 				emit()
 			}
 		default:
-			// a run of two or more marker characters ("**", "***") is ONE toggle
-			if (r == '*' || r == '_') && len(cur) > 0 && cur[len(cur)-1] == r &&
-				(len(cur) < 2 || cur[len(cur)-2] != r) {
+			if delimiterAt(rs, i) {
 				bold = !bold
 			}
 			cur = append(cur, r)
@@ -141,6 +144,26 @@ func split(rs []rune, merge bool) []string {
 	emit()
 	return out
 }
+
+// delimiterAt: rs[i] is the second marker of a run of two or more * or _
+// ("**", "***": ONE toggle, taken at the second character) that can open or
+// close a span. A run with an alphanumeric character on both sides ("2**20",
+// "snake__case") is neither left- nor right-flanking in the CommonMark sense
+// (https://spec.commonmark.org/0.31.2/#left-flanking-delimiter-run) and
+// toggles nothing, so a stray one cannot invert the pairing of the later spans.
+func delimiterAt(rs []rune, i int) bool {
+	r := rs[i]
+	if (r != '*' && r != '_') || i == 0 || rs[i-1] != r || i >= 2 && rs[i-2] == r {
+		return false
+	}
+	e := i + 1
+	for e < len(rs) && rs[e] == r {
+		e++
+	}
+	return !(i >= 2 && alnum(rs[i-2]) && e < len(rs) && alnum(rs[e]))
+}
+
+func alnum(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
 
 // closesSpan: the dot at rs[i] is directly followed by a run of two or more
 // ** or __ markers.
