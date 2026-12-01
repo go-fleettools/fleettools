@@ -127,7 +127,7 @@ func latestGo(calls *[]call) goRunner {
 	}
 }
 
-const latestWorkflow = "on: push\njobs:\n  j:\n    runs-on: x\n    steps:\n      - run: go install example.com/m/cmd/t@latest\n"
+const latestWorkflow = "on: push\njobs:\n  j:\n    runs-on: x\n    steps:\n      - uses: actions/checkout@v7\n      - run: go install example.com/m/cmd/t@latest\n"
 
 func TestLatestIsReportedAndRecorded(t *testing.T) {
 	for k, v := range map[string]string{"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",

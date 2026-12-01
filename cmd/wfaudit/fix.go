@@ -60,6 +60,60 @@ type pin struct {
 	verb       string
 	pkg, ver   string // pkg@ver split at the first @
 	start, end int    // 0-based file lines of the command
+	refuse     string // why the step cannot be rewritten; empty when it can
+}
+
+var gitMoveRE = regexp.MustCompile(`\bgit\s+(checkout|switch)\b`)
+
+// treeRefusal says why ${{ github.workspace }}/tools/<name> may not exist when
+// step si runs, or "" when it provably does. The side module is committed on the
+// triggering commit, so the step may use it only if every checkout before it
+// puts that commit at the workspace root and nothing moves the tree off it.
+// Refusing is the default: a rewritten path that does not exist breaks only the
+// jobs a pull request does not run (go-vcs/docs, a deploy job whose checkout had
+// `path:` and then switched to gh-pages).
+func treeRefusal(steps []*yaml.Node, si int, run string, line int) string {
+	checkouts := 0
+	for i := 0; i <= si; i++ {
+		_, uses := get(steps[i], "uses")
+		if uses != nil && strings.HasPrefix(uses.Value, "actions/checkout@") {
+			checkouts++
+			_, with := get(steps[i], "with")
+			if with != nil {
+				if _, v := get(with, "path"); v != nil {
+					return "its job's checkout uses path: " + v.Value + ", so the repository is not at the workspace root"
+				}
+				if _, v := get(with, "repository"); v != nil {
+					return "its job's checkout reads another repository"
+				}
+				if _, v := get(with, "ref"); v != nil {
+					r := strings.Join(strings.Fields(v.Value), "")
+					if r != "${{github.sha}}" && r != "${{github.ref}}" {
+						return "its job's checkout ref is " + v.Value + ", not the triggering commit"
+					}
+				}
+			}
+			continue
+		}
+		if checkouts == 0 {
+			continue
+		}
+		_, r := get(steps[i], "run")
+		if r == nil || r.Kind != yaml.ScalarNode {
+			continue
+		}
+		text := r.Value
+		if i == si {
+			text = strings.Join(strings.Split(run, "\n")[:line], "\n")
+		}
+		if gitMoveRE.MatchString(text) {
+			return "a step before it runs git checkout or git switch"
+		}
+	}
+	if checkouts == 0 {
+		return "its job has no actions/checkout, so tools/ is not in the workspace"
+	}
+	return ""
 }
 
 // sideModule is the module that will hold one version's tools.
@@ -107,19 +161,20 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 			if steps == nil || steps.Kind != yaml.SequenceNode {
 				continue
 			}
-			for _, st := range steps.Content {
+			for si, st := range steps.Content {
 				_, run := get(st, "run")
 				if run == nil || run.Kind != yaml.ScalarNode {
 					continue
 				}
 				base := runBase(run) - 1 // 0-based
 				for _, p := range goPinnedSteps(run.Value) {
+					why := treeRefusal(steps.Content, si, run.Value, p.Start)
 					for _, a := range p.Args {
 						pkg, ver, ok := splitPin(a)
 						if !ok {
 							continue
 						}
-						out = append(out, pin{f, p.Verb, pkg, ver, base + p.Start, base + p.End})
+						out = append(out, pin{f, p.Verb, pkg, ver, base + p.Start, base + p.End, why})
 					}
 				}
 			}
@@ -290,6 +345,24 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 		fmt.Fprintln(out, "nothing to fix: no go run/go install pkg@version in a run: step")
 		return nil, nil, nil
 	}
+	var ok []pin
+	said := map[[2]int]bool{}
+	for _, p := range pins {
+		if p.refuse == "" {
+			ok = append(ok, p)
+			continue
+		}
+		k := [2]int{p.start, p.end}
+		if !said[k] {
+			said[k] = true
+			fmt.Fprintf(out, "left alone: %s:%d %s (%s@%s)\n", filepath.Base(p.file), p.start+1, p.refuse, p.pkg, p.ver)
+		}
+	}
+	if len(ok) == 0 {
+		fmt.Fprintln(out, "nothing fixed: every step was left alone")
+		return nil, nil, nil
+	}
+	pins = ok
 	mods, use, skipped := planModules(pins)
 	skip := map[pin]bool{}
 	for _, p := range skipped {

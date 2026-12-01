@@ -74,6 +74,12 @@ identity is added by default. A tool pinned at a floating version (pkg@latest)
 is frozen at what it resolves to today: "pinned pkg@latest -> vX.Y.Z" is printed
 and written into the commit body.
 
+--fix leaves a step alone, naming file:line and why, when the repository tree
+is not provably at ${{ github.workspace }} there: no actions/checkout in the
+job, a checkout with path:, repository: or a ref: other than the triggering
+commit, or an earlier git checkout/git switch. After merging, read the first
+run on the default branch: pull requests skip deploy jobs.
+
 Exit status: 0 nothing above INFO, or --fail was not given; 1 a MEDIUM or HIGH
 finding with --fail; 2 a workflow could not be read, or no .github/workflows was
 found at all — a scan that read nothing must not look like a clean bill.`

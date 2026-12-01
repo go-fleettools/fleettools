@@ -28,6 +28,7 @@ jobs:
   links:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
       - run: go run github.com/go-fleettools/fleettools/cmd/linkcheck@v0.88.0 --token-file x README.md
         working-directory: docs
       - run: |
@@ -161,6 +162,7 @@ func contains(l []string, s string) bool {
 
 func TestFixTwoVersionsOfOneToolKeepBoth(t *testing.T) {
 	dir := fixtureRepo(t, "on: push\njobs:\n  j:\n    runs-on: x\n    steps:\n"+
+		"      - uses: actions/checkout@v7\n"+
 		"      - run: go install example.com/m/cmd/t@v1.0.0\n"+
 		"      - run: go install example.com/m/cmd/t@v2.0.0\n")
 	var calls []call
@@ -175,7 +177,7 @@ func TestFixTwoVersionsOfOneToolKeepBoth(t *testing.T) {
 }
 
 func TestFixLeavesAMixedVersionCommandAlone(t *testing.T) {
-	src := "on: push\njobs:\n  j:\n    runs-on: x\n    steps:\n      - run: go install a.com/x@v1.0.0 b.com/y@v2.0.0\n"
+	src := "on: push\njobs:\n  j:\n    runs-on: x\n    steps:\n      - uses: actions/checkout@v7\n      - run: go install a.com/x@v1.0.0 b.com/y@v2.0.0\n"
 	dir := fixtureRepo(t, src)
 	var out bytes.Buffer
 	var calls []call
@@ -264,7 +266,7 @@ func TestRunFixCommits(t *testing.T) {
 			t.Fatalf("git %v: %v\n%s", args, err, b)
 		}
 	}
-	dir := fixtureRepo(t, "on: push\njobs:\n  j:\n    runs-on: x\n    steps:\n      - run: go install example.com/m/cmd/t@v1.0.0\n")
+	dir := fixtureRepo(t, onePinWorkflow)
 	git(dir, "init", "-q")
 	var calls []call
 	var out, errw bytes.Buffer
@@ -330,7 +332,7 @@ func TestFixWithRealGoThenRunOffline(t *testing.T) {
 	t.Setenv("GOSUMDB", "off")
 	t.Setenv("GOTOOLCHAIN", "local")
 
-	dir := fixtureRepo(t, "on: push\njobs:\n  j:\n    runs-on: x\n    steps:\n      - run: go run example.com/tool/cmd/hi@v1.0.0\n")
+	dir := fixtureRepo(t, "on: push\njobs:\n  j:\n    runs-on: x\n    steps:\n      - uses: actions/checkout@v7\n      - run: go run example.com/tool/cmd/hi@v1.0.0\n")
 	if _, _, err := fixRepo(&bytes.Buffer{}, dir, "github.com/o/r", execGo); err != nil {
 		t.Fatal(err)
 	}
@@ -398,7 +400,7 @@ func TestExecGoReportsTheFailure(t *testing.T) {
 	}
 }
 
-const onePinWorkflow = "on: push\njobs:\n  j:\n    runs-on: x\n    steps:\n      - run: go install example.com/m/cmd/t@v1.0.0\n"
+const onePinWorkflow = "on: push\njobs:\n  j:\n    runs-on: x\n    steps:\n      - uses: actions/checkout@v7\n      - run: go install example.com/m/cmd/t@v1.0.0\n"
 
 // Every go call of the fixer must stop it when it fails: five calls on a fresh
 // side module (init, edit, get, tidy).
