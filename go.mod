@@ -16,6 +16,12 @@ go 1.27.4
 // provides for exactly this: say so, in the module, where `go get` will read it.
 retract v0.1.0 // tracked 8.4 MB of compiled executables; use v0.1.1 or later
 
+// v0.207.0 tracked cmd/sumwait/testdata/fuzz/FuzzParseArg/nul. "nul" is a
+// Windows reserved name, which module.CheckFilePath refuses on every OS, so the
+// module zip cannot be built and `go install …@v0.207.0` fails everywhere.
+// TestModuleZipIsValid (internal/modzip) is the gate that keeps it from recurring.
+retract v0.207.0 // module zip invalid: reserved file name "nul"; use v0.207.1 or later
+
 require (
 	github.com/diskfs/go-diskfs v1.9.4
 	github.com/go-compressions/xz v0.3.1
