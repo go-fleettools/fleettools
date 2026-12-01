@@ -63,8 +63,6 @@ type pin struct {
 	refuse     string // why the step cannot be rewritten; empty when it can
 }
 
-var gitMoveRE = regexp.MustCompile(`\bgit\s+(checkout|switch)\b`)
-
 // treeRefusal says why ${{ github.workspace }}/tools/<name> may not exist when
 // step si runs, or "" when it provably does. The side module is committed on the
 // triggering commit, so the step may use it only if every checkout before it
@@ -78,20 +76,8 @@ func treeRefusal(steps []*yaml.Node, si int, run string, line int) string {
 		_, uses := get(steps[i], "uses")
 		if uses != nil && strings.HasPrefix(uses.Value, "actions/checkout@") {
 			checkouts++
-			_, with := get(steps[i], "with")
-			if with != nil {
-				if _, v := get(with, "path"); v != nil {
-					return "its job's checkout uses path: " + v.Value + ", so the repository is not at the workspace root"
-				}
-				if _, v := get(with, "repository"); v != nil {
-					return "its job's checkout reads another repository"
-				}
-				if _, v := get(with, "ref"); v != nil {
-					r := strings.Join(strings.Fields(v.Value), "")
-					if r != "${{github.sha}}" && r != "${{github.ref}}" {
-						return "its job's checkout ref is " + v.Value + ", not the triggering commit"
-					}
-				}
+			if why := checkoutRefusal(steps[i]); why != "" {
+				return why
 			}
 			continue
 		}
@@ -106,8 +92,11 @@ func treeRefusal(steps []*yaml.Node, si int, run string, line int) string {
 		if i == si {
 			text = strings.Join(strings.Split(run, "\n")[:line], "\n")
 		}
-		if gitMoveRE.MatchString(text) {
-			return "a step before it runs git checkout or git switch"
+		if gitMoves(text) {
+			return "a step before it runs git checkout or git switch (or worktree, or reset --hard)"
+		}
+		if _, sh := get(steps[i], "shell"); sh != nil && !bashShell(sh.Value) {
+			return "a step before it, or the step itself, sets shell: " + sh.Value + ", and the rewritten command is bash-only"
 		}
 	}
 	if checkouts == 0 {
@@ -157,6 +146,7 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 			continue
 		}
 		for i := 1; i < len(jobs.Content); i += 2 {
+			jobWhy := jobRefusal(doc.Content[0], jobs.Content[i])
 			_, steps := get(jobs.Content[i], "steps")
 			if steps == nil || steps.Kind != yaml.SequenceNode {
 				continue
@@ -168,7 +158,10 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 				}
 				base := runBase(run) - 1 // 0-based
 				for _, p := range goPinnedSteps(run.Value) {
-					why := treeRefusal(steps.Content, si, run.Value, p.Start)
+					why := jobWhy
+					if why == "" {
+						why = treeRefusal(steps.Content, si, run.Value, p.Start)
+					}
 					for _, a := range p.Args {
 						pkg, ver, ok := splitPin(a)
 						if !ok {
@@ -427,6 +420,11 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 		if n == 0 {
 			continue
 		}
+		var chk yaml.Node
+		if err := yaml.Unmarshal(next, &chk); err != nil {
+			fmt.Fprintf(out, "left alone: %s the rewrite does not parse as YAML (%v)\n", filepath.Base(f), err)
+			continue
+		}
 		if err := os.WriteFile(f, next, 0o644); err != nil {
 			return nil, nil, err
 		}
@@ -477,7 +475,7 @@ type fixOpts struct {
 }
 
 // trailerRE is the shape git interpret-trailers reads: a token, a colon, a value.
-var trailerRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*:[ \t]*\S`)
+var trailerRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*:[ \t]*[^\s][^\r\n]*$`)
 
 func runFixWith(out, errw io.Writer, opt fixOpts, dirs []string, goRun goRunner) int {
 	if len(dirs) != 1 {
