@@ -101,6 +101,72 @@ func TestPassOnlyOnWholeLine(t *testing.T) {
 	}
 }
 
+func TestMachineEL2(t *testing.T) {
+	o := opts("q")
+	if got := o.machine(); got != "virt" {
+		t.Fatalf("EL1: %q", got)
+	}
+
+	o.EL2 = true
+	if got := o.machine(); got != "virt,virtualization=on" {
+		t.Fatalf("EL2: %q", got)
+	}
+}
+
+func TestRequireLine(t *testing.T) {
+	run := func(script string, req ...string) (int, error) {
+		t.Setenv("FAKE_QEMU_SCRIPT", script)
+
+		exe, _ := os.Executable()
+		o := opts(exe)
+		o.Require = req
+
+		return Run(context.Background(), o, "kernel", &bytes.Buffer{})
+	}
+
+	if code, err := run("SENTINEL\r"+`\nPASS\n`, "SENTINEL"); code != ExitPass || err != nil {
+		t.Fatalf("present: exit %d, err %v", code, err)
+	}
+
+	if code, err := run(`a SENTINEL b\nPASS\n`, "SENTINEL"); code != ExitFail || err == nil || !strings.Contains(err.Error(), "SENTINEL") {
+		t.Fatalf("substring only: exit %d, err %v", code, err)
+	}
+
+	if code, err := run(`SENTINEL\nPASS\n`, "SENTINEL", "OTHER"); code != ExitFail || err == nil || !strings.Contains(err.Error(), "OTHER") {
+		t.Fatalf("one missing: exit %d, err %v", code, err)
+	}
+
+	// a failing run keeps its own verdict
+	if code, _ := run(`FAIL\n`, "SENTINEL"); code != ExitFail {
+		t.Fatalf("fail: exit %d", code)
+	}
+
+	if code, err := run(`PASS\n`); code != ExitPass || err != nil {
+		t.Fatalf("none required: exit %d, err %v", code, err)
+	}
+}
+
+func TestFlagsEL2RequireLine(t *testing.T) {
+	exe, _ := os.Executable()
+
+	var code int
+
+	osExit = func(c int) { code = c }
+	defer func() { osExit = os.Exit }()
+
+	t.Setenv("FAKE_QEMU_SCRIPT", `PASS\n`)
+
+	cmd := RootCmd()
+	cmd.SetOut(&bytes.Buffer{})
+	var errb bytes.Buffer
+	cmd.SetErr(&errb)
+	cmd.SetArgs([]string{"--qemu", exe, "--el2", "--require-line", "NOPE", "--timeout", "3s", "kernel"})
+
+	if err := cmd.Execute(); err != nil || code != ExitFail || !strings.Contains(errb.String(), "NOPE") {
+		t.Fatalf("err %v, exit %d, stderr %q", err, code, errb.String())
+	}
+}
+
 func TestSendAction(t *testing.T) {
 	code, out, err := runFake(t, `ready\n`, map[string]string{"FAKE_QEMU_ECHO": "1"},
 		[]Action{{Marker: "ready", Send: "A"}}, 3*time.Second)

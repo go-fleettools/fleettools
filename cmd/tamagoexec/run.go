@@ -89,6 +89,65 @@ type Options struct {
 	Actions []Action
 	// Extra are further QEMU arguments.
 	Extra []string
+	// EL2 boots the guest at EL2: virtualization=on is added to Machine.
+	EL2 bool
+	// Require lists lines (whole, trailing CR ignored) the guest must have
+	// printed before its PASS: a missing one turns the PASS into ExitFail.
+	Require []string
+}
+
+// machine returns the -machine argument.
+func (o Options) machine() string {
+	if o.EL2 {
+		return o.Machine + ",virtualization=on"
+	}
+
+	return o.Machine
+}
+
+// recorder remembers which of the wanted lines the guest printed.
+type recorder struct {
+	want map[string]bool
+	part []byte
+}
+
+func newRecorder(lines []string) *recorder {
+	r := &recorder{want: map[string]bool{}}
+
+	for _, l := range lines {
+		r.want[l] = false
+	}
+
+	return r
+}
+
+func (r *recorder) Write(b []byte) (int, error) {
+	r.part = append(r.part, b...)
+
+	for {
+		i := bytes.IndexByte(r.part, '\n')
+		if i < 0 {
+			return len(b), nil
+		}
+
+		l := strings.TrimRight(string(r.part[:i]), "\r")
+		if _, ok := r.want[l]; ok {
+			r.want[l] = true
+		}
+
+		r.part = r.part[i+1:]
+	}
+}
+
+// missing returns the wanted lines not seen, in the order asked.
+func (r *recorder) missing(lines []string) (m []string) {
+	for _, l := range lines {
+		if !r.want[l] {
+			m = append(m, l)
+		}
+	}
+
+	return
 }
 
 // verdict classifies the output received so far, it returns false while there
@@ -156,7 +215,7 @@ func Run(ctx context.Context, opts Options, kernel string, w io.Writer) (int, er
 	defer cancel()
 
 	args := []string{
-		"-machine", opts.Machine,
+		"-machine", opts.machine(),
 		"-cpu", opts.CPU,
 		"-m", opts.Memory,
 		"-display", "none",
@@ -219,7 +278,14 @@ func Run(ctx context.Context, opts Options, kernel string, w io.Writer) (int, er
 		return
 	}
 
-	code, err := pump(ctx, stdout, out, opts.Actions, stdin, sendBreak)
+	rec := newRecorder(opts.Require)
+	code, err := pump(ctx, stdout, io.MultiWriter(out, rec), opts.Actions, stdin, sendBreak)
+
+	if code == ExitPass && err == nil {
+		if m := rec.missing(opts.Require); len(m) > 0 {
+			code, err = ExitFail, fmt.Errorf("guest passed without printing the required line(s) %q", m)
+		}
+	}
 
 	if mon != nil {
 		mon.Close()

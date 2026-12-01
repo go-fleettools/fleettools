@@ -35,6 +35,11 @@ cache. -test.gocoverdir is refused too (no coverage profile can leave the guest)
 is accepted and not forwarded: go test always passes its 10m default, the bound
 is --timeout of this runner.
 
+--el2 boots the guest at EL2 (QEMU virtualization=on); the default is EL1.
+--require-line 'LINE' (repeatable) demands that the guest print LINE, as a whole
+line, before its PASS: without it the run exits 1. The suite cannot be narrowed
+with -test.run, so a test prints a sentinel and the runner proves it ran.
+
 The guest console is the serial port of the machine, its output is copied to
 standard output. --on performs an action when the guest prints a marker:
 
@@ -86,6 +91,8 @@ standard output. --on performs an action when the guest prints a marker:
 	f.StringVar(&opts.QEMU, "qemu", opts.QEMU, "QEMU system emulator")
 	f.StringVar(&opts.Machine, "machine", "virt,gic-version=3", "QEMU -machine")
 	f.StringVar(&opts.CPU, "cpu", "cortex-a72", "QEMU -cpu, a comma separated list runs the binary once per model")
+	f.BoolVar(&opts.EL2, "el2", false, "boot the guest at EL2 (adds virtualization=on to -machine)")
+	f.StringArrayVar(&opts.Require, "require-line", nil, "whole line the guest must print before PASS, else exit 1 (repeatable): proves a test ran")
 	f.StringVar(&opts.Memory, "mem", "512M", "QEMU -m")
 	f.DurationVar(&opts.Timeout, "timeout", 60*time.Second, "bound on the whole run")
 	f.StringArrayVar(&on, "on", nil, "marker=send:text or marker=break, performed when the guest prints marker")
