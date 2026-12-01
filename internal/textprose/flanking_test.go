@@ -43,8 +43,9 @@ func TestDelimiterAt(t *testing.T) {
 		{"a ***b", 3, true, false, true},
 		{"a ***b", 4, false, false, false},
 		{"a*b", 1, false, false, false}, // a single marker is no run of two
-		{"**", 0, false, false, false},
-		{"**", 1, false, false, true}, // whitespace on both sides: neither
+		{"**", 1, false, false, true},   // whitespace on both sides: neither
+		{"ab", 1, false, false, false},
+		{"a_b", 1, false, false, false},
 		// whitespace on both sides, Unicode included: neither
 		{"a ** b", 3, false, false, true},
 		{"n ** 2", 3, false, false, true},
@@ -69,6 +70,45 @@ func TestDelimiterAt(t *testing.T) {
 		open, closes, run := delimiterAt([]rune(c.s), c.i)
 		if open != c.open || closes != c.close || run != c.run {
 			t.Errorf("delimiterAt(%q, %d) = %v %v %v, want %v %v %v", c.s, c.i, open, closes, run, c.open, c.close, c.run)
+		}
+	}
+}
+
+// The first character of the text is never the second marker of a run. A
+// panic is reported as a failure, not left to crash the binary.
+func TestDelimiterAtFirstCharacter(t *testing.T) {
+	for _, s := range []string{"**", "__x", "*"} {
+		func() {
+			defer func() {
+				if p := recover(); p != nil {
+					t.Errorf("delimiterAt(%q, 0) panicked: %v", s, p)
+				}
+			}()
+			if _, _, ok := delimiterAt([]rune(s), 0); ok {
+				t.Errorf("delimiterAt(%q, 0) is a run", s)
+			}
+		}()
+	}
+}
+
+// A span that was closed is closed: a later "**" before a quote is not read
+// as the close of an open span, so the dot ends the sentence. The same for
+// "__", and for a run before a quote that follows a spaced, inert "**".
+func TestClosedSpanStaysClosed(t *testing.T) {
+	for _, c := range []struct {
+		s    string
+		want int
+	}{
+		{"**Sonnet** is fine.**\" Next one.", 2},
+		{"__Sonnet__ is fine.__\" Next one.", 2},
+		{"A ** b.**\" Next one.", 2},
+		{"A ** b.** Next one.", 1},
+		{"**Sonnet** is fine.** Next one.", 1},
+		{"__Sonnet__ is fine.__ Next one.", 1},
+		{"Done.** Next one.", 2},
+	} {
+		if got := SentencesStrict(c.s); len(got) != c.want {
+			t.Errorf("%q: %d sentences %q, want %d", c.s, len(got), got, c.want)
 		}
 	}
 }
