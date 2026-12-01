@@ -107,6 +107,13 @@ func RootCmd() *cobra.Command {
 		"Refuse a resource bound made per item instead of once per untrusted document", longHelp)
 	c.RunE = func(cmd *cobra.Command, args []string) error {
 		if hook {
+			// A usage error is exit 1, never 2 (a PreToolUse exit 2 BLOCKS every
+			// tool call) and never a silent 0: the hook takes no operand and no
+			// --rules, and a settings typo must be seen, not ignored.
+			if len(args) > 0 || rules != "" {
+				fmt.Fprintln(cli.Err(cmd), "⛔ budgetgate: --hook takes no directory and no --rules: nothing was judged")
+				return cli.FromStatus(1)
+			}
 			return cli.FromStatus(hookMode(cli.Out(cmd), cli.Err(cmd), cmd.InOrStdin()))
 		}
 		sel, err := parseRules(rules)
