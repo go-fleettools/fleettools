@@ -303,15 +303,55 @@ func budgetMoved(top, base, rev, od, d, n string, ren map[string]string) (bool, 
 		if err != nil {
 			return false, err
 		}
-		if was {
+		if !was {
+			continue
+		}
+		// a fresh Budget written back into od after the rename is no move.
+		left, err := freshDeclared(top, base, rev, od, n)
+		if err != nil {
+			return false, err
+		}
+		if !left {
 			return true, nil
 		}
 	}
 	return false, nil
 }
 
-// declaresType: the Go file path at rev declares a package-level type n.
+// freshDeclared: a non-test Go file directly in dir declares type n at rev and
+// is new or changed since base. A file that declared n before and is untouched
+// (a build-tagged twin) is not a fresh declaration.
+func freshDeclared(top, base, rev, dir, n string) (bool, error) {
+	fs, err := goFilesAt(top, rev, dir)
+	if err != nil {
+		return false, err
+	}
+	for _, f := range fs {
+		nb, err := gitIn(top, "rev-parse", rev+":"+f)
+		if err != nil {
+			return false, err
+		}
+		if ob, err := gitIn(top, "rev-parse", base+":"+f); err == nil && ob == nb {
+			continue
+		}
+		in, err := declaresType(top, rev, f, n)
+		if err != nil {
+			return false, err
+		}
+		if in {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// declaresType: the non-test Go file path at rev declares a package-level type
+// n. A _test.go file never counts, as in the scanner, which sees only non-test
+// files.
 func declaresType(top, rev, path, n string) (bool, error) {
+	if strings.HasSuffix(path, "_test.go") {
+		return false, nil
+	}
 	s, err := gitIn(top, "show", rev+":"+path)
 	if err != nil {
 		return false, err
