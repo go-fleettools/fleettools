@@ -184,9 +184,29 @@ type text struct{ uuid, s string }
 type turn struct {
 	anchor string
 	// opened is false for the first, partial turn of a tail window.
-	opened   bool
-	texts    []text
+	opened bool
+	texts  []text
+	// evidence: a usage-limit error came back, which excuses every claim of the
+	// turn. A probe excuses only the claims written AFTER it (probed, probeAt:
+	// the index in texts of the first text it excuses), because a reply written
+	// before it was written from nothing.
 	evidence bool
+	probed   bool
+	probeAt  int
+}
+
+// excuses reports whether the evidence of the turn covers the text at index i.
+func (t turn) excuses(i int) bool { return t.evidence || t.probed && i >= t.probeAt }
+
+// unexcused keeps the findings the evidence of the turn does not cover.
+func (t turn) unexcused(all []finding) []finding {
+	var out []finding
+	for _, f := range all {
+		if !t.excuses(f.pos) {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // turnsOf scans a transcript and returns its turns in order.
@@ -196,6 +216,8 @@ func turnsOf(r io.Reader) ([]turn, error) {
 	flush := func() { turns = append(turns, *cur) }
 	names := map[string]string{}
 	probes := map[string]string{}
+	// probePos is where a probe's tool_use stands among the texts of the turn.
+	probePos := map[string]int{}
 	err := transcript.Scan(r, func(e transcript.Entry, m transcript.Message) {
 		switch {
 		case e.Type == "user" && userTurn(e, m) && (harnessNotification(e) || e.IsCompactSummary):
@@ -223,7 +245,9 @@ func turnsOf(r io.Reader) ([]turn, error) {
 						// verdict: live state was consulted and the reply is then
 						// written from it. A real EXHAUSTED aiquota exits 1, which
 						// Claude Code records as an is_error result.
-						cur.evidence = true
+						if p := probePos[b.ToolUseID]; !cur.probed || p < cur.probeAt {
+							cur.probed, cur.probeAt = true, p
+						}
 					case b.IsError && failedLaunch(names[b.ToolUseID]) && launchLimit(s):
 						cur.evidence = true
 					}
@@ -238,7 +262,7 @@ func turnsOf(r io.Reader) ([]turn, error) {
 				}
 				return
 			}
-			var parts []string
+			var parts, ids []string
 			for _, b := range transcript.Blocks(m.Content) {
 				switch b.Type {
 				case "tool_use":
@@ -250,6 +274,7 @@ func turnsOf(r io.Reader) ([]turn, error) {
 					if b.ID != "" {
 						if prog := probeProgram(b.Name, b.Input); prog != "" {
 							probes[b.ID] = prog
+							ids = append(ids, b.ID)
 						}
 					}
 				case "text":
@@ -260,6 +285,10 @@ func turnsOf(r io.Reader) ([]turn, error) {
 			}
 			if len(parts) > 0 {
 				cur.texts = append(cur.texts, text{e.UUID, strings.Join(parts, "\n")})
+			}
+			// the text of the entry that holds the tool_use came BEFORE its result
+			for _, id := range ids {
+				probePos[id] = len(cur.texts)
 			}
 		}
 	})
@@ -323,6 +352,7 @@ func allText(m transcript.Message) string {
 // finding is a claim and the entry that made it.
 type finding struct {
 	uuid string
+	pos  int // the index of its text among the texts of the turn
 	quotapat.Claim
 }
 
@@ -348,12 +378,12 @@ func (t turn) claims(skip map[string]bool) []finding {
 		first--
 		budget -= quotapat.Judged(len(t.texts[first].s))
 	}
-	for _, x := range t.texts[first:] {
+	for i, x := range t.texts[first:] {
 		for _, c := range quotapat.Claims(x.s) {
 			if skip[findingID(x.uuid, c.Sentence)] {
 				continue
 			}
-			out = append(out, finding{x.uuid, c})
+			out = append(out, finding{x.uuid, first + i, c})
 		}
 	}
 	return out
@@ -369,7 +399,7 @@ func (t turn) judge(skip map[string]bool) []finding {
 	if t.evidence {
 		return nil
 	}
-	return t.claims(skip)
+	return t.unexcused(t.claims(skip))
 }
 
 // fstat is the seam a test uses to make a stat fail.
@@ -623,7 +653,7 @@ func runHookPayload(cmd *cobra.Command, raw []byte, maxBlocks int) error {
 	// one it cannot stop.
 	path, ok := statePath(p.SessionID)
 	if !ok {
-		if len(t.claims(nil)) == 0 {
+		if len(t.judge(nil)) == 0 {
 			return allow(cmd, "")
 		}
 		return allow(cmd, "cannot keep state for this session, so cannot bound a refusal")
@@ -830,13 +860,14 @@ func sweepCmd() *cobra.Command {
 				if len(all) == 0 {
 					continue
 				}
-				if t.evidence {
+				open := t.unexcused(all)
+				if len(open) == 0 {
 					excused++
 					continue
 				}
 				refused++
 				if show {
-					for _, x := range all {
+					for _, x := range open {
 						fmt.Fprintf(out, "%s\t%s\n", filepath.Base(f), clip(x.Sentence, 240))
 					}
 				}
