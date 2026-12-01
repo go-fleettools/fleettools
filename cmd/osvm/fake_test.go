@@ -41,6 +41,10 @@ type fakeCloud struct {
 	imgVisibility          string // GET of img1 reports it (default "private")
 	// srvStatus replaces the status GET of server s1 answers (default ACTIVE).
 	srvStatus string
+	// rebooting is how many more GETs of s1 answer REBOOT; rebootStuck never
+	// stops answering it (a reboot that does not come back).
+	rebooting   int
+	rebootStuck bool
 	// groupsByName answers a security-group listing filtered by ?name=.
 	groupsByName map[string]string
 	// track makes a deleted server, volume, floating IP or group disappear
@@ -229,6 +233,14 @@ func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 			reply(404, `{}`)
 			return
 		}
+		f.mu.Lock()
+		reb := f.rebooting > 0 || f.rebootStuck
+		f.rebooting--
+		f.mu.Unlock()
+		if reb {
+			reply(200, strings.Replace(serverBody, `"ACTIVE"`, `"REBOOT"`, 1))
+			return
+		}
 		if f.srvStatus != "" {
 			reply(200, strings.Replace(serverBody, `"ACTIVE"`, strconv.Quote(f.srvStatus), 1))
 			return
@@ -249,6 +261,14 @@ func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 			f.mu.Unlock()
 			w.Header().Set("X-OpenStack-Nova-API-Version", "2.1")
 			w.Header().Set("Location", f.srv.URL+"/compute/v2.1/images/img1")
+			reply(202, ``)
+			return
+		}
+		if strings.Contains(b.String(), `"reboot"`) {
+			f.mu.Lock()
+			f.created = append(f.created, "POST "+r.URL.Path+" "+b.String())
+			f.rebooting = 2
+			f.mu.Unlock()
 			reply(202, ``)
 			return
 		}
