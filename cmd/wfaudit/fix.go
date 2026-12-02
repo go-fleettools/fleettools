@@ -61,6 +61,7 @@ type pin struct {
 	pkg, ver   string // pkg@ver split at the first @
 	start, end int    // 0-based file lines of the command
 	refuse     string // why the step cannot be rewritten; empty when it can
+	dropped    string // output-only go run flags the rewrite drops
 }
 
 // treeRefusal says why ${{ github.workspace }}/tools/<name> may not exist when
@@ -157,17 +158,32 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 					continue
 				}
 				base := runBase(run) - 1 // 0-based
+				flines := strings.Split(string(src), "\n")
 				for _, p := range goPinnedSteps(run.Value) {
 					why := jobWhy
 					if why == "" {
 						why = treeRefusal(steps.Content, si, run.Value, p.Start)
+					}
+					dropped := ""
+					if why == "" && p.Verb == "run" {
+						var d []string
+						d, why = droppableFlags(p.Flags)
+						dropped = strings.Join(d, " ")
+					}
+					if why == "" {
+						if base+p.End >= len(flines) || base+p.Start < 0 {
+							why = "the command lies outside the file"
+						} else {
+							block := strings.Join(flines[base+p.Start:base+p.End+1], "\n")
+							why = spanRefusal(block, p.Verb, p.Args, strings.Fields(dropped))
+						}
 					}
 					for _, a := range p.Args {
 						pkg, ver, ok := splitPin(a)
 						if !ok {
 							continue
 						}
-						out = append(out, pin{f, p.Verb, pkg, ver, base + p.Start, base + p.End, why})
+						out = append(out, pin{f, p.Verb, pkg, ver, base + p.Start, base + p.End, why, dropped})
 					}
 				}
 			}
@@ -280,8 +296,13 @@ func rewriteLines(src []byte, pins []pin, use map[string]string, skip map[pin]bo
 				continue
 			}
 			end += len(p.pkg)
-			tail = " tool -n" + tail[:end] + ")\"" + tail[end:]
-			verb = `"$(go -C ` + dir
+			if p.dropped == "" {
+				tail = " tool -n" + tail[:end] + ")\"" + tail[end:]
+			} else {
+				tail = " tool -n " + p.pkg + ")\"" + tail[end:]
+			}
+			verb = `"$(`
+			verb += `go -C ` + dir
 			if strings.HasSuffix(strings.TrimRight(head, " \t"), ":") {
 				// `run: "$(...)"` would open a YAML double-quoted scalar.
 				verb = "env " + verb
@@ -343,6 +364,9 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 	for _, p := range pins {
 		if p.refuse == "" {
 			ok = append(ok, p)
+			if p.dropped != "" {
+				fmt.Fprintf(out, "dropping %s: %s:%d (output-only; go tool takes only -n) (%s@%s)\n", p.dropped, filepath.Base(p.file), p.start+1, p.pkg, p.ver)
+			}
 			continue
 		}
 		k := [2]int{p.start, p.end}

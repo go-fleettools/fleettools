@@ -59,6 +59,7 @@ func goPinnedArgs(cmd string) (verb string, args []string) {
 type goPinned struct {
 	Verb       string
 	Args       []string
+	Flags      []string // run only: the words between `go run` and the package
 	Start, End int
 }
 
@@ -71,7 +72,7 @@ func goPinnedSteps(script string) []goPinned {
 	flush := func(end int) {
 		for _, seg := range goRunSplitRE.Split(acc.String(), -1) {
 			if v, a := goPinnedArgs(seg); len(a) > 0 {
-				out = append(out, goPinned{v, a, start, end})
+				out = append(out, goPinned{v, a, goRunFlagWords(seg), start, end})
 			}
 		}
 		acc.Reset()
@@ -156,4 +157,29 @@ func stripShellComment(l string) string {
 		}
 	}
 	return l
+}
+
+// goRunFlagWords returns the words between `go run` and the package of one
+// simple command: the build flags (and the values of the value-taking ones).
+func goRunFlagWords(cmd string) []string {
+	w := strings.Fields(cmd)
+	for i := 0; i+1 < len(w); i++ {
+		if w[i] != "go" || w[i+1] != "run" {
+			continue
+		}
+		var flags []string
+		for j := i + 2; j < len(w); j++ {
+			a := strings.Trim(w[j], `"'`)
+			if !strings.HasPrefix(a, "-") {
+				return flags
+			}
+			flags = append(flags, w[j])
+			if goRunValueFlags[a] && j+1 < len(w) {
+				j++
+				flags = append(flags, w[j])
+			}
+		}
+		return flags
+	}
+	return nil
 }
