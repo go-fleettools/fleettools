@@ -158,6 +158,7 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 					continue
 				}
 				base := runBase(run) - 1 // 0-based
+				flines := strings.Split(string(src), "\n")
 				for _, p := range goPinnedSteps(run.Value) {
 					why := jobWhy
 					if why == "" {
@@ -168,6 +169,14 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 						var d []string
 						d, why = droppableFlags(p.Flags)
 						dropped = strings.Join(d, " ")
+					}
+					if why == "" {
+						if base+p.End >= len(flines) || base+p.Start < 0 {
+							why = "the command lies outside the file"
+						} else {
+							block := strings.Join(flines[base+p.Start:base+p.End+1], "\n")
+							why = spanRefusal(block, p.Verb, p.Args, strings.Fields(dropped))
+						}
 					}
 					for _, a := range p.Args {
 						pkg, ver, ok := splitPin(a)

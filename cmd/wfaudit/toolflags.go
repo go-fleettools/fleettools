@@ -1,6 +1,40 @@
 package main
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
+
+// spanRefusal says why the text of one command (the physical lines it spans)
+// cannot be rewritten by position, or "" when it can. The rewrite finds the
+// span by searching the text, while the pins were validated on a parsed
+// segment; the two agree only when the line holds ONE go run/go install, each
+// pinned argument appears ONCE, and, for go run, the text between `go run` and
+// the package is exactly the validated flag words. Anything else is left alone,
+// so the bytes the rewrite deletes are the dropped flags and the @version.
+func spanRefusal(block, verb string, args, dropped []string) string {
+	loc := verbRE.FindAllStringIndex(block, -1)
+	if len(loc) != 1 {
+		return "the line holds more than one go run/go install"
+	}
+	for _, a := range args {
+		if strings.Count(block, a) != 1 {
+			return "the pinned package " + a + " does not appear exactly once on the line"
+		}
+	}
+	if verb != "run" || len(args) != 1 {
+		return ""
+	}
+	at := strings.Index(block, args[0])
+	if at < loc[0][1] {
+		return "the pinned package comes before go run"
+	}
+	between := strings.Fields(strings.ReplaceAll(block[loc[0][1]:at], "\\\n", " "))
+	if strings.Join(between, " ") != strings.Join(dropped, " ") {
+		return "the text between go run and the package is not exactly the validated flags"
+	}
+	return ""
+}
 
 // `go tool` accepts only -n, -C, -modcacherw, -modfile and -overlay
 // (cmd/go/internal/tool/tool.go), and GOFLAGS entries the command does not
