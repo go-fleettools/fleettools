@@ -184,9 +184,35 @@ func TestTheHookAndTheCommandLineShareOneDirectoryFilter(t *testing.T) {
 
 // Pushing THIS branch (the one that holds testdata with deliberate findings)
 // is not denied.
+//
+// The fixture is built here, with its own base ref: the test must not depend on
+// the remote layout of the clone it runs in (CI checks out depth 1, no origin/main).
 func TestPushingThisBranchIsNotDenied(t *testing.T) {
-	if r, _ := judge("../..", ""); r != "" {
-		t.Fatalf("this module's own commit is refused: %s", r)
+	repo := repoWith(t, map[string]string{
+		"cmd/tool/main.go":           "package main\n\nfunc main() {}\n",
+		"cmd/tool/testdata/bad/b.go": "package bad\n\n" + r11budget,
+	})
+	if r, n := judge(repo, ""); r != "" {
+		t.Fatalf("a normal branch is refused: %s %s", r, n)
+	}
+}
+
+// No base ref is a refusal (fail closed), and the message names the remedy, in
+// both the PreToolUse hook and the git pre-push hook.
+func TestNoBaseIsRefusedWithTheRemedy(t *testing.T) {
+	repo := repoWith(t, map[string]string{"a/a.go": "package a\n"})
+	if _, err := gitIn(repo, "update-ref", "-d", "refs/remotes/origin/main"); err != nil {
+		t.Fatal(err)
+	}
+	const remedy = "git fetch origin main"
+	r, _ := judgeRef(repo, "HEAD", "")
+	if !strings.Contains(r, "NOT JUDGED, so refused") || !strings.Contains(r, remedy) {
+		t.Errorf("hook: %q", r)
+	}
+	head := ppRev(t, repo, "HEAD")
+	code, out := ppRun(repo, ppLine("refs/heads/x", head, "refs/heads/x", ppZero), false, "")
+	if code != 1 || !strings.Contains(out, remedy) {
+		t.Errorf("pre-push: %d %q", code, out)
 	}
 }
 

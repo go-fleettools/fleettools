@@ -815,7 +815,7 @@ func judgeRev(top, rev, ref string, skip string, extra ...string) (string, strin
 		return early(top, "the merge-base could not be found: "+err.Error())
 	}
 	if len(bases) == 0 {
-		return early(top, "no origin/HEAD, origin/main or origin/master to measure against")
+		return early(top, "no origin/HEAD, origin/main or origin/master to measure against; fetch one (e.g. `git fetch origin main`, or `git fetch --deepen=50` after a shallow clone) and push again")
 	}
 	seen := map[string]bool{}
 	for _, base := range bases {
