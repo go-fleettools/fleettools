@@ -70,6 +70,18 @@ const longHelp = `Reads one GitHub REST path with the fleet token (GET only).
 wrapping an array, such as {"total_count":..,"runner_groups":[..]}, the arrays
 are concatenated and the other fields come from the first page).
 --field a.b.c prints that member (a string without quotes) instead of the body.
+When the path reaches an array and the next segment is not a number, the rest
+of the path is mapped over every element, one result per line (so --field name
+on an array of repos lists the names); a number indexes (--field 0.html_url).
+An index past the end, or an element lacking the member, is an error naming it
+(exit 2); an empty array under a mapped path prints nothing, says so on
+stderr, and exits 0. An index is a plain decimal (+1, 01, -1 are refused).
+Every result is ONE line: a plain string is printed as it is; a string with a
+control character (newline, ESC, ...), an empty string, one starting with a
+double quote, or one that reads as a JSON value (null, true, 12, [1]) is
+printed as a JSON string literal, so it cannot be taken for another result or
+for a number. Other values are compact JSON (null prints null, a string "null"
+prints "null" with its quotes). A key containing a dot cannot be addressed.
 
 Exit status: 0 answer read; 3 404 absent; 4 401/403 UNREAD (the missing scope
 is printed); 5 rate limited (the reset is printed); 2 usage or other failure.
@@ -245,11 +257,16 @@ func run(cmd *cobra.Command, path string, o opts) error {
 		return cli.Unanswerable("%s", rd.s(err.Error()))
 	}
 	if o.field != "" {
-		s, err := pick(res, o.field)
+		lines, empty, err := pick(res, o.field)
 		if err != nil {
 			return cli.Unanswerable("%v", err)
 		}
-		fmt.Fprintln(out, rd.s(s))
+		if empty && len(lines) == 0 {
+			fmt.Fprintln(errw, "ghget: 0 results (the path was not checked against any element)")
+		}
+		for _, s := range lines {
+			fmt.Fprintln(out, rd.s(s))
+		}
 		return nil
 	}
 	fmt.Fprintln(out, rd.s(string(res)))
@@ -385,34 +402,4 @@ func merge(pages []json.RawMessage) ([]byte, error) {
 		return json.Marshal(f)
 	}
 	return nil, fmt.Errorf("cannot concatenate pages of a scalar")
-}
-
-func pick(res []byte, field string) (string, error) {
-	var v any
-	if err := json.Unmarshal(res, &v); err != nil {
-		return "", fmt.Errorf("--field: answer is not JSON: %w", err)
-	}
-	for _, k := range strings.Split(field, ".") {
-		switch t := v.(type) {
-		case map[string]any:
-			x, ok := t[k]
-			if !ok {
-				return "", fmt.Errorf("--field %s: no member %q", field, k)
-			}
-			v = x
-		case []any:
-			i, err := strconv.Atoi(k)
-			if err != nil || i < 0 || i >= len(t) {
-				return "", fmt.Errorf("--field %s: bad index %q", field, k)
-			}
-			v = t[i]
-		default:
-			return "", fmt.Errorf("--field %s: %q is not inside an object or array", field, k)
-		}
-	}
-	if s, ok := v.(string); ok {
-		return s, nil
-	}
-	b, err := json.Marshal(v)
-	return string(b), err
 }
