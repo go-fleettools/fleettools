@@ -74,7 +74,14 @@ When the path reaches an array and the next segment is not a number, the rest
 of the path is mapped over every element, one result per line (so --field name
 on an array of repos lists the names); a number indexes (--field 0.html_url).
 An index past the end, or an element lacking the member, is an error naming it
-(exit 2); an empty array under a mapped path prints nothing and exits 0.
+(exit 2); an empty array under a mapped path prints nothing, says so on
+stderr, and exits 0. An index is a plain decimal (+1, 01, -1 are refused).
+Every result is ONE line: a plain string is printed as it is; a string with a
+control character (newline, ESC, ...), an empty string, one starting with a
+double quote, or one that reads as a JSON value (null, true, 12, [1]) is
+printed as a JSON string literal, so it cannot be taken for another result or
+for a number. Other values are compact JSON (null prints null, a string "null"
+prints "null" with its quotes). A key containing a dot cannot be addressed.
 
 Exit status: 0 answer read; 3 404 absent; 4 401/403 UNREAD (the missing scope
 is printed); 5 rate limited (the reset is printed); 2 usage or other failure.
@@ -250,9 +257,12 @@ func run(cmd *cobra.Command, path string, o opts) error {
 		return cli.Unanswerable("%s", rd.s(err.Error()))
 	}
 	if o.field != "" {
-		lines, err := pick(res, o.field)
+		lines, empty, err := pick(res, o.field)
 		if err != nil {
 			return cli.Unanswerable("%v", err)
+		}
+		if empty && len(lines) == 0 {
+			fmt.Fprintln(errw, "ghget: 0 results (the path was not checked against any element)")
 		}
 		for _, s := range lines {
 			fmt.Fprintln(out, rd.s(s))
