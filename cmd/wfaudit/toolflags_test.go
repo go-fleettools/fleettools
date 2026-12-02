@@ -9,39 +9,34 @@ import (
 	"testing"
 )
 
-func TestGoflagsFor(t *testing.T) {
+func TestDroppableFlags(t *testing.T) {
 	cases := []struct {
 		name   string
 		words  []string
-		want   string // GOFLAGS value; "" with refuse set when none exists
+		want   string
 		refuse bool
 	}{
 		{"none", nil, "", false},
-		{"verbose", []string{"-v"}, "-v", false},
-		{"trimpath", []string{"-trimpath"}, "-trimpath", false},
-		{"race", []string{"-race"}, "-race", false},
-		{"tags equals", []string{"-tags=a,b"}, "-tags=a,b", false},
-		{"tags word", []string{"-tags", "a"}, "-tags=a", false},
-		{"mod readonly", []string{"-mod=readonly"}, "-mod=readonly", false},
-		{"mod mod word", []string{"-mod", "mod"}, "-mod=mod", false},
-		{"several", []string{"-v", "-trimpath", "-tags=x"}, "-v -trimpath -tags=x", false},
-		{"mod vendor is the side module's", []string{"-mod=vendor"}, "", true},
-		{"tags with a space", []string{`-tags="a b"`}, "", true},
-		{"tags with a dollar", []string{"-tags=$X"}, "", true},
-		{"ldflags has spaces", []string{"-ldflags", "-s -w"}, "", true},
-		{"-n is not a build flag here", []string{"-n"}, "", true},
+		{"verbose is output only", []string{"-v"}, "-v", false},
+		{"tags changes the build", []string{"-tags=foo"}, "", true},
+		{"tags word", []string{"-tags", "foo"}, "", true},
+		{"race", []string{"-race"}, "", true},
+		{"trimpath", []string{"-trimpath"}, "", true},
+		{"mod", []string{"-mod=readonly"}, "", true},
+		{"bare buildvcs is boolean", []string{"-buildvcs"}, "", true},
+		{"buildvcs=false", []string{"-buildvcs=false"}, "", true},
+		{"ldflags", []string{"-ldflags", "-s -w"}, "", true},
+		{"gcflags", []string{"-gcflags=all=-N"}, "", true},
+		{"-n", []string{"-n"}, "", true},
 		{"-x", []string{"-x"}, "", true},
 		{"-C", []string{"-C", "dir"}, "", true},
 		{"-exec", []string{"-exec", "sudo"}, "", true},
-		{"-modfile", []string{"-modfile=x.mod"}, "", true},
-		{"-v=false", []string{"-v=false"}, "", true},
-		{"missing value", []string{"-tags"}, "", true},
-		{"one bad among good", []string{"-v", "-exec", "x"}, "", true},
+		{"one build flag among -v", []string{"-v", "-race"}, "", true},
 	}
 	for _, c := range cases {
-		got, why := goflagsFor(c.words)
-		if (why != "") != c.refuse || got != c.want {
-			t.Errorf("%s: goflagsFor(%q) = %q, %q; want %q refuse=%v", c.name, c.words, got, why, c.want, c.refuse)
+		got, why := droppableFlags(c.words)
+		if (why != "") != c.refuse || strings.Join(got, " ") != c.want {
+			t.Errorf("%s: droppableFlags(%q) = %q, %q; want %q refuse=%v", c.name, c.words, got, why, c.want, c.refuse)
 		}
 	}
 }
@@ -59,8 +54,8 @@ func TestGoRunFlagWords(t *testing.T) {
 	}
 }
 
-// fixOne runs --fix on a one-step workflow and returns the step text, the
-// report and the rewritten workflow.
+// fixOne runs --fix on a one-step workflow and returns the rewritten workflow
+// and the report.
 func fixOne(t *testing.T, step string) (wf, report string) {
 	t.Helper()
 	dir := fixtureRepo(t, "name: ci\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v7\n      - run: "+step+"\n")
@@ -78,57 +73,85 @@ func fixOne(t *testing.T, step string) (wf, report string) {
 
 const toolPin = "github.com/go-fleettools/fuzzrun@v0.1.0"
 
-func TestFixMovesBuildFlagsToGOFLAGS(t *testing.T) {
-	wf, _ := fixOne(t, "go run -v -tags x "+toolPin+" run --x")
-	want := `"$(GOFLAGS="${GOFLAGS:+$GOFLAGS }-v -tags=x" go -C "${{ github.workspace }}/tools/fuzzrun" tool -n github.com/go-fleettools/fuzzrun)" run --x`
+func TestFixDropsAnOutputOnlyFlagAndSaysSo(t *testing.T) {
+	wf, report := fixOne(t, "go run -v "+toolPin+" run --x")
+	want := `"$(go -C "${{ github.workspace }}/tools/fuzzrun" tool -n github.com/go-fleettools/fuzzrun)" run --x`
 	if !strings.Contains(wf, want) {
 		t.Fatalf("missing %s in\n%s", want, wf)
 	}
+	if !strings.Contains(report, "dropping -v: ci.yml:8 ") {
+		t.Errorf("report does not say -v was dropped: %q", report)
+	}
 }
 
-func TestFixLeavesAnUnmovableFlagAlone(t *testing.T) {
-	for _, fl := range []string{"-exec sudo", "-ldflags=-s", "-n", "-mod=vendor", "-C dir"} {
+func TestFixLeavesABuildFlagAlone(t *testing.T) {
+	for _, fl := range []string{"-tags=foo", "-tags foo", "-race", "-trimpath", "-mod=mod", "-buildvcs", "-ldflags=-s", "-exec sudo", "-n", "-C dir", "-v -race"} {
 		step := "go run " + fl + " " + toolPin + " run"
 		wf, report := fixOne(t, step)
 		if !strings.Contains(wf, step) || strings.Contains(wf, "tool -n") {
 			t.Errorf("%s: step was rewritten:\n%s", fl, wf)
 		}
-		if !strings.Contains(report, "left alone: ci.yml:8 ") || !strings.Contains(report, "cannot move to go tool") {
-			t.Errorf("%s: report lacks file:line refusal: %q", fl, report)
+		if !strings.Contains(report, "left alone: ci.yml:8 ") || !strings.Contains(report, "changes the build") {
+			t.Errorf("%s: report lacks the file:line refusal: %q", fl, report)
 		}
 	}
 }
 
-// TestEmittedGoToolLineIsAcceptedByGo runs what --fix emits against the real
-// go tool usage parser: only -n may follow `tool`, and the GOFLAGS value must
-// be accepted by the go command. A rejected flag can never be emitted again.
-func TestEmittedGoToolLineIsAcceptedByGo(t *testing.T) {
+// runIn runs a command in dir and returns its stdout.
+func runIn(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command(args[0], args[1:]...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local", "GOFLAGS=")
+	var so, se bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &so, &se
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("%v: %v\n%s", args, err, se.String())
+	}
+	return strings.TrimSpace(so.String())
+}
+
+// TestRewriteShapeIsEquivalentToGoRun proves, with a tool whose output shows
+// the build tags it was built with (testdata/tagtool), that what --fix emits
+// is the binary `go run` would have run: a -v-only step builds the same tool,
+// and the steps it leaves alone are exactly those where go tool would build a
+// different one (go tool takes no -tags, and GOFLAGS does not reach it).
+func TestRewriteShapeIsEquivalentToGoRun(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("no go command")
 	}
-	// The usage parser rejects the old shape.
+	dir, err := filepath.Abs(filepath.Join("testdata", "tagtool"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolOut := func(env ...string) string {
+		cmd := exec.Command("go", "tool", "-n", "example.com/tagtool")
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), append(env, "GOTOOLCHAIN=local")...)
+		var so, se bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &so, &se
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("go tool -n: %v\n%s", err, se.String())
+		}
+		return runIn(t, dir, strings.TrimSpace(so.String()))
+	}
+	// The old shape is rejected by go tool's own usage parser.
 	if err := exec.Command("go", "tool", "-n", "-v", "vet").Run(); err == nil {
 		t.Fatal("go tool -n -v vet unexpectedly succeeded: the premise changed")
 	}
-	for _, flags := range []string{"-v", "-trimpath", "-race", "-tags x", "-mod=readonly", "-v -trimpath -tags=a,b"} {
-		wf, _ := fixOne(t, "go run "+flags+" "+toolPin+" run")
-		i := strings.Index(wf, " tool ")
-		if i < 0 {
-			t.Fatalf("%s: no go tool emitted:\n%s", flags, wf)
-		}
-		rest := strings.Fields(wf[i+len(" tool "):])
-		if rest[0] != "-n" || !strings.HasPrefix(rest[1], "github.com/") {
-			t.Fatalf("%s: go tool is followed by %q, want -n pkg only", flags, rest[:2])
-		}
-		val, why := goflagsFor(goRunFlagWords("go run " + flags + " " + toolPin))
-		if why != "" {
-			t.Fatal(why)
-		}
-		cmd := exec.Command("go", "tool", "-n", "vet")
-		cmd.Dir = t.TempDir()
-		cmd.Env = append(os.Environ(), "GOFLAGS="+val, "GOTOOLCHAIN=local")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Errorf("GOFLAGS=%q go tool -n vet: %v\n%s", val, err, out)
+	// -v only: the rewritten step runs the binary go run -v runs.
+	if got, want := toolOut(), runIn(t, dir, "go", "run", "-v", "."); got != want {
+		t.Errorf("-v-only rewrite builds %q, go run -v builds %q", got, want)
+	}
+	// A build flag: go tool (with the flag moved to GOFLAGS) builds another
+	// binary, so the step must be left alone.
+	if runIn(t, dir, "go", "run", "-tags=foo", ".") == toolOut("GOFLAGS=-tags=foo") {
+		t.Fatal("GOFLAGS reached go tool: the premise of leaving -tags steps alone changed")
+	}
+	for _, fl := range []string{"-tags=foo"} {
+		step := "go run " + fl + " " + toolPin + " run"
+		if wf, _ := fixOne(t, step); !strings.Contains(wf, step) {
+			t.Errorf("%s: the step was not left alone", fl)
 		}
 	}
 }
