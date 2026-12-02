@@ -386,10 +386,13 @@ func buildConstrained(fset *token.FileSet, f *ast.File) bool {
 // skipping one is not. Go's constraint syntax: pkg.go.dev/go/build/constraint.
 func neverBuilt(src []byte) bool {
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "x.go", src, parser.PackageClauseOnly|parser.ParseComments)
-	if err != nil {
-		return false
-	}
+	// The error is deliberately not tested: with PackageClauseOnly any error
+	// returns early (go/parser/parser.go:2870-2874 and :2887-2891, Go 1.27.4) and
+	// ParseFile then hands back an empty *ast.File with no comments
+	// (go/parser/interface.go:110-114), for which constraintLine is nil, so a file
+	// whose package clause does not parse is never "ignore". Pinned by
+	// TestR18NeverBuiltNeedsAParsablePackageClause.
+	f, _ := parser.ParseFile(fset, "x.go", src, parser.PackageClauseOnly|parser.ParseComments)
 	t, ok := constraintLine(fset, f).(*constraint.TagExpr)
 	return ok && t.Tag == "ignore"
 }
