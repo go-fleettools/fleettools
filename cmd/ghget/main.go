@@ -98,7 +98,17 @@ capped by --max-bytes (default 256 MiB), written to a temp file beside the
 output and renamed; an existing file is refused unless --force. Any error
 removes the partial file. The default mode refuses every redirect.
 More exit codes: 6 redirect refused / without Location / leaving https;
-7 too many hops; 8 size cap hit; 9 output exists.`
+7 too many hops; 8 size cap hit; 9 output exists.
+
+Commit guard: a path that names a commit (repos/O/R/...?head_sha=X, a
+repos/O/R/commits/X/... or repos/O/R/git/commits/X/... segment) is first
+resolved with ONE extra GET of repos/O/R/commits/X (remembered per repository
+and name for the process), because GitHub answers an unknown sha with a
+well-formed EMPTY list ({"total_count":0}), which reads as "no runs". If GitHub
+answers 404 or 422, or a 40-hex X resolves to another sha, ghget prints
+"unknown commit X in O/R" and exits 10, never the empty answer. A sha rebuilt
+from a printed 7-character prefix is exactly this case. The path
+repos/O/R/commits/X itself is not resolved twice.`
 
 var newClient = func(d time.Duration) *http.Client {
 	return &http.Client{
@@ -220,6 +230,9 @@ func run(cmd *cobra.Command, path string, o opts) error {
 		return cli.Unanswerable("%v", err)
 	}
 	rd := redactor{tok}
+	if err := guardCommits(newClient(timeout), o.base, path, tok, rd, errw); err != nil {
+		return err
+	}
 	if o.output != "" {
 		if o.paginate || o.field != "" {
 			return cli.Unanswerable("--output cannot be combined with --paginate or --field")
