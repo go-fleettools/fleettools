@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const skipEnv = "BUDGETGATE_SKIP"
@@ -23,16 +24,58 @@ const skipEnv = "BUDGETGATE_SKIP"
 // isSkipWord: a command word that sets the override, whatever its value.
 func isSkipWord(w string) bool { return strings.HasPrefix(w, skipEnv+"=") }
 
+// minReason is the fewest non-blank characters a reason has.
+const minReason = 3
+
 // skipReason: the override is BUDGETGATE_SKIP="<reason>", a reason that says
-// why. An empty value, blanks, or the old "1" waive nothing: a flag that needs no
-// thought gets set once and stays.
+// why. Fewer than minReason non-blank characters (so empty, blanks, "1", "x")
+// waive nothing: a flag that needs no thought gets set once and stays.
 func skipReason(v string) (string, bool) {
 	r := strings.TrimSpace(v)
-	return r, r != "" && r != "1"
+	n := 0
+	for _, c := range r {
+		if !unicode.IsSpace(c) {
+			n++
+		}
+	}
+	return r, n >= minReason
 }
 
 // skipRefusal is what is said of a BUDGETGATE_SKIP that carries no reason.
-const skipRefusal = "budgetgate: " + skipEnv + " needs a reason (" + skipEnv + "=\"<why>\"; empty, blanks and 1 are not one): nothing is waived"
+const skipRefusal = "budgetgate: " + skipEnv + " needs a reason (" + skipEnv + "=\"<why>\", at least 3 characters; empty, blanks, 1 and x are not one): nothing is waived"
+
+// maxMentionReason bounds the reason echoed by skipMention.
+const maxMentionReason = 80
+
+// skipMention reads the reason that the command TEXT sets with BUDGETGATE_SKIP=,
+// wherever it stands (after cd X &&, quoted, in a command that is not judged),
+// bounded and made printable, so the user sees a waiver whatever else the hook
+// could or could not read. found is false when the text has none.
+func skipMention(cmd string) (reason string, found bool) {
+	_, rest, found := strings.Cut(cmd, skipEnv+"=")
+	if !found {
+		return "", false
+	}
+	if rest != "" && (rest[0] == '"' || rest[0] == '\'') {
+		q := rest[0]
+		rest = rest[1:]
+		if i := strings.IndexByte(rest, q); i >= 0 {
+			rest = rest[:i]
+		}
+	} else if i := strings.IndexFunc(rest, unicode.IsSpace); i >= 0 {
+		rest = rest[:i]
+	}
+	r := []rune(strings.Map(func(c rune) rune {
+		if unicode.IsPrint(c) {
+			return c
+		}
+		return '?'
+	}, rest))
+	if len(r) > maxMentionReason {
+		return string(r[:maxMentionReason]) + "...", true
+	}
+	return string(r), true
+}
 
 type payload struct {
 	ToolName  string `json:"tool_name"`
@@ -907,6 +950,10 @@ func hookMode(out, errOut io.Writer, stdin io.Reader) (code int) {
 		pu.why = pushConfigWhy(pu.dir)
 	}
 	var deny, notes []string
+	if why, ok := skipMention(p.ToolInput.Command); ok {
+		// shown to the user whatever the rest of the hook says or cuts
+		notes = append(notes, fmt.Sprintf("budgetgate: this command sets %s=%q", skipEnv, why))
+	}
 	if pu.skipBad {
 		notes = append(notes, skipRefusal)
 	}

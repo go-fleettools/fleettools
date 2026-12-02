@@ -116,8 +116,11 @@ func TestTheHookDeniesOnlyWhenItIsCertain(t *testing.T) {
 	if code, out, errOut := hookRun(t, repo, "BUDGETGATE_SKIP=ship-it gitpush origin review-td"); code != 0 || out != "" || !strings.Contains(errOut, "WAIVED") {
 		t.Errorf("waiver: exit %d stdout %q stderr %q", code, out, errOut)
 	}
-	if code, out, _ := hookRun(t, repo, "BUDGETGATE_SKIP=0 gitpush origin review-td"); code != 0 || out != "" {
-		t.Errorf("a waiver of 0 is not one, and is not a plain push either: exit %d stdout %q", code, out)
+	// a reason under three characters waives nothing: the push is judged and refused
+	for _, r := range []string{"0", "x", "ok", "1"} {
+		if code, out, _ := hookRun(t, repo, "BUDGETGATE_SKIP="+r+" gitpush origin review-td"); code != 0 || !strings.Contains(out, "deny") {
+			t.Errorf("a waiver of %q is not one: exit %d stdout %q", r, code, out)
+		}
 	}
 }
 

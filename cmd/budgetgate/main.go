@@ -44,7 +44,7 @@ that is deliberate carries a comment  //budgetgate:ok <reason>  on it or above i
 
 --hook is the early advisory in front of it: as a PreToolUse hook on Bash it refuses a gitpush whose
 commits touch a package with a finding, unless BUDGETGATE_SKIP="<reason>" gitpush
-... waives it. The reason must say why: empty, blanks and 1 waive nothing. The
+... waives it. The reason must say why: under 3 non-blank characters waives nothing; any command text with BUDGETGATE_SKIP= is announced with its reason. The
 waiver is stamped, with its reason, in a systemMessage (stdout JSON; stderr of an
 exit-0 hook is not shown). In --hook the reason is ONE word (BUDGETGATE_SKIP=reason);
 a quoted reason makes the command not simple, so the hook does not judge it. FAIL
