@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/go-fleettools/fleettools/internal/cli"
+	cli "github.com/go-fleettools/fleettools/internal/hcli"
 )
 
 func write(t *testing.T, path, body string) {

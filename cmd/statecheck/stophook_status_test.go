@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/go-fleettools/fleettools/internal/cli"
+	cli "github.com/go-fleettools/fleettools/internal/hcli"
 )
 
 // A Stop hook that exits 2 BLOCKS the reply: an invocation error must exit 1.

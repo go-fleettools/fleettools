@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/go-fleettools/fleettools/internal/cli"
+	cli "github.com/go-fleettools/fleettools/internal/hcli"
 )
 
 // A walk up from a directory with no .claude/agents anywhere stops at the root

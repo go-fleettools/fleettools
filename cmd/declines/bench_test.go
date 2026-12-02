@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/go-fleettools/fleettools/internal/cli"
+	cli "github.com/go-fleettools/fleettools/internal/hcli"
 )
 
 // ⛔ This hook runs after EVERY Bash call, in about twenty-five sessions on one

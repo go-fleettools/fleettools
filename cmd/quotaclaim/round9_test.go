@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-fleettools/fleettools/internal/cli"
+	cli "github.com/go-fleettools/fleettools/internal/hcli"
 )
 
 // TestMain points HOME at an empty directory: the default sweep finds nothing.

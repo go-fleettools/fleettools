@@ -54,10 +54,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/go-fleettools/fleettools/internal/cli"
 	"github.com/go-fleettools/fleettools/internal/fleet"
+	cli "github.com/go-fleettools/fleettools/internal/hcli"
 	"github.com/go-fleettools/fleettools/internal/transcript"
-	"github.com/spf13/cobra"
+	"github.com/go-hamadryad/hamadryad/cobra"
 )
 
 const longHelp = `Refuses a reply that says a pull request is merged without a read of it.

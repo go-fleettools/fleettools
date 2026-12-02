@@ -13,7 +13,7 @@ import (
 
 	"github.com/go-fleettools/fleettools/internal/quotapat"
 	"github.com/go-fleettools/fleettools/internal/transcript"
-	"github.com/spf13/cobra"
+	"github.com/go-hamadryad/hamadryad/cobra"
 )
 
 // transcriptEntry decodes one transcript line.
