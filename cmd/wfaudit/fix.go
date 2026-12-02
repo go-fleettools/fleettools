@@ -61,6 +61,7 @@ type pin struct {
 	pkg, ver   string // pkg@ver split at the first @
 	start, end int    // 0-based file lines of the command
 	refuse     string // why the step cannot be rewritten; empty when it can
+	goflags    string // go run flags carried to the rewrite as a GOFLAGS value
 }
 
 // treeRefusal says why ${{ github.workspace }}/tools/<name> may not exist when
@@ -162,12 +163,16 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 					if why == "" {
 						why = treeRefusal(steps.Content, si, run.Value, p.Start)
 					}
+					goflags := ""
+					if why == "" && p.Verb == "run" {
+						goflags, why = goflagsFor(p.Flags)
+					}
 					for _, a := range p.Args {
 						pkg, ver, ok := splitPin(a)
 						if !ok {
 							continue
 						}
-						out = append(out, pin{f, p.Verb, pkg, ver, base + p.Start, base + p.End, why})
+						out = append(out, pin{f, p.Verb, pkg, ver, base + p.Start, base + p.End, why, goflags})
 					}
 				}
 			}
@@ -280,8 +285,16 @@ func rewriteLines(src []byte, pins []pin, use map[string]string, skip map[pin]bo
 				continue
 			}
 			end += len(p.pkg)
-			tail = " tool -n" + tail[:end] + ")\"" + tail[end:]
-			verb = `"$(go -C ` + dir
+			if p.goflags == "" {
+				tail = " tool -n" + tail[:end] + ")\"" + tail[end:]
+			} else {
+				tail = " tool -n " + p.pkg + ")\"" + tail[end:]
+			}
+			verb = `"$(`
+			if p.goflags != "" {
+				verb += `GOFLAGS="${GOFLAGS:+$GOFLAGS }` + p.goflags + `" `
+			}
+			verb += `go -C ` + dir
 			if strings.HasSuffix(strings.TrimRight(head, " \t"), ":") {
 				// `run: "$(...)"` would open a YAML double-quoted scalar.
 				verb = "env " + verb
