@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-fleettools/fleettools/internal/cli"
-	"github.com/spf13/cobra"
+	cli "github.com/go-fleettools/fleettools/internal/hcli"
+	"github.com/go-hamadryad/hamadryad/cobra"
 )
 
 // bucketEdges are the lower bounds, in tokens, of the context-size buckets.

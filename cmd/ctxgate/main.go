@@ -30,9 +30,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/go-fleettools/fleettools/internal/cli"
 	"github.com/go-fleettools/fleettools/internal/fleet"
-	"github.com/spf13/cobra"
+	cli "github.com/go-fleettools/fleettools/internal/hcli"
+	"github.com/go-hamadryad/hamadryad/cobra"
 )
 
 // precompactCap is Claude Code's cap on the stdout of a PreCompact hook.

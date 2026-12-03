@@ -57,9 +57,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-fleettools/fleettools/internal/cli"
 	"github.com/go-fleettools/fleettools/internal/fleet"
-	"github.com/spf13/cobra"
+	cli "github.com/go-fleettools/fleettools/internal/hcli"
+	"github.com/go-hamadryad/hamadryad/cobra"
 )
 
 const longHelp = `Refuses a reply that states, or asks the user to change, the current state of

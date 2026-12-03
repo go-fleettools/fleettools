@@ -63,10 +63,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-fleettools/fleettools/internal/cli"
 	"github.com/go-fleettools/fleettools/internal/fleet"
+	cli "github.com/go-fleettools/fleettools/internal/hcli"
 	"github.com/go-gitsafe/gitsafe/shellcmd"
-	"github.com/spf13/cobra"
+	"github.com/go-hamadryad/hamadryad/cobra"
 )
 
 const longHelp = `Says which lessons recorded a RECURRENCE and have no gate.

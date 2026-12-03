@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/go-fleettools/fleettools/internal/cli"
+	cli "github.com/go-fleettools/fleettools/internal/hcli"
 	"golang.org/x/tools/go/packages"
 )
 

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-fleettools/fleettools/internal/cli"
+	cli "github.com/go-fleettools/fleettools/internal/hcli"
 )
 
 // clock is the instant every test judges against, so that "stale" is a

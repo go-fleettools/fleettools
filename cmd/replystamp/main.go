@@ -78,10 +78,10 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/go-fleettools/fleettools/internal/cli"
 	"github.com/go-fleettools/fleettools/internal/fleet"
+	cli "github.com/go-fleettools/fleettools/internal/hcli"
 	tsx "github.com/go-fleettools/fleettools/internal/transcript"
-	"github.com/spf13/cobra"
+	"github.com/go-hamadryad/hamadryad/cobra"
 )
 
 const longHelp = `Refuses a reply that does not open with the local date and time.

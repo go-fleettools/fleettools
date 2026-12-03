@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-fleettools/fleettools/internal/cli"
+	cli "github.com/go-fleettools/fleettools/internal/hcli"
 )
 
 // inState runs fn with the state directory redirected to a fresh one.

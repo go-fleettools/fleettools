@@ -113,9 +113,9 @@ import (
 	"strings"
 
 	"github.com/go-fleettools/fleettools/internal/checkout"
-	"github.com/go-fleettools/fleettools/internal/cli"
 	"github.com/go-fleettools/fleettools/internal/fleet"
-	"github.com/spf13/cobra"
+	cli "github.com/go-fleettools/fleettools/internal/hcli"
+	"github.com/go-hamadryad/hamadryad/cobra"
 )
 
 func main() {

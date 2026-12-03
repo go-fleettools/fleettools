@@ -8,8 +8,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/go-fleettools/fleettools/internal/cli"
-	"github.com/spf13/cobra"
+	cli "github.com/go-fleettools/fleettools/internal/hcli"
+	"github.com/go-hamadryad/hamadryad/cobra"
 )
 
 // sweep judges every turn of the newest `last` transcripts directly under dir
