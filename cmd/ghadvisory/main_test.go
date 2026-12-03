@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -8,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"unicode"
@@ -42,6 +45,10 @@ type server struct {
 	ignoreSev  bool    // a PATCH leaves the severity alone
 	ignoreCVSS bool    // a PATCH leaves the vector alone
 	added      []mvuln // vulnerabilities a PATCH appended
+
+	compare   map[string]string // tag -> status the compare endpoint answers (default ahead; "404", "json", "big")
+	annotated map[string]bool   // tags that are annotated: the ref answers a tag object to peel
+	badRef    string            // "ref", "sha", "type": what the ref answer gets wrong
 
 	nRng, nPatched string // the second vulnerability once a PATCH changed it
 
@@ -189,6 +196,47 @@ func newServer(t *testing.T) *server {
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = io.WriteString(w, `{"full_name":"o/r-ghsa-c2f3-h4j5-m6pq","clone_url":"https://github.com/o/r-ghsa-c2f3-h4j5-m6pq.git"}`)
 	})
+	mux.HandleFunc("/repos/o/r/compare/", func(w http.ResponseWriter, r *http.Request) {
+		s.record(r)
+		head := r.URL.Path[strings.LastIndex(r.URL.Path, "...")+3:]
+		tag := head // a name: no tag has it, the default answer applies
+		for t := range s.tags {
+			if tagSHA(t) == head {
+				tag = t
+			}
+		}
+		st, ok := s.compare[tag]
+		if !ok {
+			st = "ahead"
+		}
+		switch st {
+		case "404":
+			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+		case "422":
+			http.Error(w, `{"message":"No common ancestor"}`, http.StatusUnprocessableEntity)
+		case "500":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"status":"ahead"}`)
+		case "json":
+			_, _ = io.WriteString(w, `<html>`)
+		case "big": // a complete JSON value, then more than the response cap
+			_, _ = io.WriteString(w, `{"status":"ahead"}`)
+			_, _ = io.WriteString(w, strings.Repeat(" ", maxResponse))
+		default:
+			_, _ = io.WriteString(w, `{"status":"`+st+`"}`)
+		}
+	})
+	mux.HandleFunc("/repos/o/r/git/tags/", func(w http.ResponseWriter, r *http.Request) {
+		s.record(r)
+		obj := strings.TrimPrefix(r.URL.Path, "/repos/o/r/git/tags/")
+		for t := range s.annotated {
+			if tagSHA("object-of-"+t) == obj {
+				_, _ = io.WriteString(w, `{"object":{"sha":"`+tagSHA(t)+`","type":"commit"}}`)
+				return
+			}
+		}
+		http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+	})
 	mux.HandleFunc("/repos/o/r/git/ref/tags/", func(w http.ResponseWriter, r *http.Request) {
 		s.record(r)
 		tag := strings.TrimPrefix(r.URL.Path, "/repos/o/r/git/ref/tags/")
@@ -196,7 +244,19 @@ func newServer(t *testing.T) *server {
 			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
 			return
 		}
-		_, _ = io.WriteString(w, `{"ref":"refs/tags/`+tag+`"}`)
+		ref, sha, typ := "refs/tags/"+tag, tagSHA(tag), "commit"
+		if s.annotated[tag] {
+			sha, typ = tagSHA("object-of-"+tag), "tag" // the tag object; /git/tags/{it} answers the commit
+		}
+		switch s.badRef {
+		case "ref":
+			ref = "refs/heads/" + tag
+		case "sha":
+			sha = sha[:39]
+		case "type":
+			typ = "tree"
+		}
+		_, _ = io.WriteString(w, `{"ref":"`+ref+`","object":{"sha":"`+sha+`","type":"`+typ+`"}}`)
 	})
 	s.Server = httptest.NewServer(mux)
 	t.Cleanup(s.Close)
@@ -335,9 +395,98 @@ func TestDryRunSendsNothing(t *testing.T) {
 	}
 }
 
+const fixSHA = "0123456789abcdef0123456789abcdef01234567"
+
 func pubArgs(t *testing.T, s *server, extra ...string) []string {
-	return append([]string{"o/r", "publish", ghsa, "--base", s.URL,
+	return append([]string{"o/r", "publish", ghsa, "--base", s.URL, "--fix-commit", fixSHA,
 		"--token-file", file(t, "tok", "SEKRIT", 0o600)}, extra...)
+}
+
+func TestPublishRefusesWithoutAFullFixCommit(t *testing.T) {
+	s := newServer(t)
+	tok := file(t, "tok", "x", 0o600)
+	for _, fix := range []string{"", "0123456", fixSHA[:39], fixSHA + "0", strings.Repeat("g", 40), fixSHA + "\n"} {
+		args := []string{"o/r", "publish", ghsa, "--base", s.URL, "--token-file", tok}
+		if fix != "" {
+			args = append(args, "--fix-commit", fix)
+		}
+		if _, err := exec(t, args...); err == nil {
+			t.Errorf("accepted %q", fix)
+		}
+	}
+	if len(s.reqs) != 0 {
+		t.Fatalf("requests sent: %v", s.reqs)
+	}
+}
+
+func TestPublishComparesEveryPatchedTagWithTheFix(t *testing.T) {
+	for _, ok := range []string{"ahead", "identical"} {
+		s := newServer(t)
+		s.patched = "0.3.4,0.4.1"
+		s.tags["v0.4.1"] = true
+		s.compare = map[string]string{"v0.3.4": "identical", "v0.4.1": ok}
+		out, err := exec(t, pubArgs(t, s)...)
+		if err != nil || !strings.Contains(out, "state: published") {
+			t.Fatalf("%s: %v\n%s", ok, err, out)
+		}
+		want := []string{"GET /repos/o/r/compare/" + fixSHA + "..." + tagSHA("v0.3.4"), "GET /repos/o/r/compare/" + fixSHA + "..." + tagSHA("v0.4.1")}
+		for _, w := range want {
+			if !slices.Contains(s.reqs, w) {
+				t.Errorf("%s: no %q in %v", ok, w, s.reqs)
+			}
+		}
+	}
+}
+
+func TestPublishRefusesATagThatDoesNotContainTheFix(t *testing.T) {
+	for _, status := range []string{"behind", "diverged", "404", "weird", ""} {
+		s := newServer(t)
+		s.patched = "0.3.4,0.4.1"
+		s.tags["v0.4.1"] = true
+		s.compare = map[string]string{"v0.3.4": "ahead", "v0.4.1": status}
+		out, err := exec(t, pubArgs(t, s)...)
+		if err == nil || !strings.Contains(err.Error(), "v0.4.1") || strings.Contains(err.Error(), "v0.3.4") {
+			t.Errorf("%q: %v", status, err)
+		}
+		if s.wrote() || strings.Contains(out, "state: published") {
+			t.Errorf("%q: wrote anyway: %v", status, s.reqs)
+		}
+	}
+}
+
+func TestPublishRefusesWhileTheFixIsOnlyInAPrivateFork(t *testing.T) {
+	s := newServer(t)
+	for _, st := range []string{"404", "422"} {
+		s.compare = map[string]string{"v0.3.4": st}
+		_, err := exec(t, pubArgs(t, s)...)
+		if err == nil || !strings.Contains(err.Error(), "private fork") || s.wrote() {
+			t.Fatalf("%s: %v %v", st, err, s.reqs)
+		}
+	}
+}
+
+func TestPublishAcceptsAnUpperCaseFixAndSendsItLowerCase(t *testing.T) {
+	s := newServer(t)
+	args := pubArgs(t, s)
+	args[6] = strings.ToUpper(fixSHA)
+	if out, err := exec(t, args...); err != nil {
+		t.Fatal(err, out)
+	}
+	if !slices.Contains(s.reqs, "GET /repos/o/r/compare/"+fixSHA+"..."+tagSHA("v0.3.4")) {
+		t.Errorf("%v", s.reqs)
+	}
+}
+
+func TestPublishRefusesAnUnreadableCompareAnswer(t *testing.T) {
+	s := newServer(t)
+	s.compare = map[string]string{"v0.3.4": "json"}
+	if _, err := exec(t, pubArgs(t, s)...); err == nil || !strings.Contains(err.Error(), "compare v0.3.4:") || s.wrote() {
+		t.Fatalf("%v %v", err, s.reqs)
+	}
+	s.compare = map[string]string{"v0.3.4": "500"}
+	if _, err := exec(t, pubArgs(t, s)...); err == nil || !strings.Contains(err.Error(), "500") || strings.Contains(err.Error(), "compare v0.3.4:") || s.wrote() {
+		t.Fatalf("a server error with a plausible body was accepted: %v %v", err, s.reqs)
+	}
 }
 
 func TestPublishChecksTheTagThenPublishes(t *testing.T) {
@@ -346,7 +495,7 @@ func TestPublishChecksTheTagThenPublishes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, out)
 	}
-	for _, want := range []string{ghsa + " [draft]", "released tag v0.3.4", "state: published"} {
+	for _, want := range []string{ghsa + " [draft]", `released tag "v0.3.4"`, "state: published"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
@@ -1093,4 +1242,163 @@ func FuzzValidCVSS(f *testing.F) {
 			t.Fatalf("accepted %q", s)
 		}
 	})
+}
+
+// tagSHA is the fake repository's commit SHA for a name: 40 hex characters.
+func tagSHA(name string) string {
+	h := sha1.Sum([]byte(name))
+	return hex.EncodeToString(h[:])
+}
+
+func TestPublishComparesTheCommitOfAnAnnotatedTag(t *testing.T) {
+	s := newServer(t)
+	s.annotated = map[string]bool{"v0.3.4": true}
+	out, err := exec(t, pubArgs(t, s)...)
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	if !slices.Contains(s.reqs, "GET /repos/o/r/compare/"+fixSHA+"..."+tagSHA("v0.3.4")) || !slices.Contains(s.reqs, "GET /repos/o/r/git/tags/"+tagSHA("object-of-v0.3.4")) {
+		t.Errorf("%v", s.reqs)
+	}
+}
+
+func TestPublishRefusesARefAnswerThatIsNotTheTagCommit(t *testing.T) {
+	for _, bad := range []string{"ref", "sha", "type"} {
+		s := newServer(t)
+		s.badRef = bad
+		if _, err := exec(t, pubArgs(t, s)...); err == nil || s.wrote() {
+			t.Errorf("%s accepted: %v %v", bad, err, s.reqs)
+		}
+		for _, q := range s.reqs {
+			if strings.Contains(q, "/compare/") {
+				t.Errorf("%s: compared anyway: %v", bad, s.reqs)
+			}
+		}
+	}
+}
+
+func TestPublishRefusesANameThatCannotBeATag(t *testing.T) {
+	for _, v := range []string{".", "..", "v", "1..2", "v.."} {
+		s := newServer(t)
+		s.patched = v
+		if _, err := exec(t, pubArgs(t, s)...); err == nil || s.wrote() {
+			t.Errorf("%q accepted: %v", v, err)
+		}
+		for _, q := range s.reqs {
+			if strings.Contains(q, "/git/ref/") {
+				t.Errorf("%q: asked the API: %v", v, s.reqs)
+			}
+		}
+	}
+}
+
+func TestPublishRefusesACompareAnswerLongerThanTheCap(t *testing.T) {
+	s := newServer(t)
+	s.compare = map[string]string{"v0.3.4": "big"}
+	_, err := exec(t, pubArgs(t, s)...)
+	if err == nil || !strings.Contains(err.Error(), "longer than") || s.wrote() {
+		t.Fatalf("%v %v", err, s.reqs)
+	}
+}
+
+func FuzzFixCommit(f *testing.F) {
+	for _, s := range []string{fixSHA, strings.ToUpper(fixSHA), fixSHA + "\n", fixSHA[:39], "", "..", strings.Repeat("g", 40), "0123456789abcdef0123456789abcdef0123456é"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		if !fixRe.MatchString(s) {
+			return
+		}
+		if len(s) != 40 || strings.Trim(strings.ToLower(s), "0123456789abcdef") != "" {
+			t.Fatalf("accepted %q", s)
+		}
+	})
+}
+
+func FuzzCompareAnswer(f *testing.F) {
+	for _, s := range []string{`{"status":"ahead"}`, `{"status":"identical"}`, `{"status":"behind"}`, `{"status":"diverged"}`, `{"status":"AHEAD"}`, `{"status":" ahead"}`, `[]`, `null`, ``, `{"status":"ahead"}x`, `{"status":["ahead"]}`} {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, body []byte) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(body) }))
+		defer srv.Close()
+		err := containsFix(srv.Client(), srv.URL, "x", "o", "r", fixSHA, "v1", tagSHA("v1"))
+		if err != nil {
+			return
+		}
+		var r struct {
+			Status string `json:"status"`
+		}
+		if json.Unmarshal(body, &r) != nil || (r.Status != "ahead" && r.Status != "identical") {
+			t.Fatalf("accepted %q", body)
+		}
+	})
+}
+
+func TestPeelRefusesWhatIsNotAFullCommitSHAAndEndlessTags(t *testing.T) {
+	sha := tagSHA("x")
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		typ := "tag" // a tag of a tag, until the 20th call: a missing depth guard then ends in a commit, not a hang
+		if calls > 20 {
+			typ = "commit"
+		}
+		_, _ = io.WriteString(w, `{"object":{"sha":"`+sha+`","type":"`+typ+`"}}`)
+	}))
+	defer srv.Close()
+	ref := func(sha, typ string) []byte {
+		return []byte(`{"ref":"refs/tags/v1","object":{"sha":"` + sha + `","type":"` + typ + `"}}`)
+	}
+	if _, err := peel(srv.Client(), srv.URL, "x", "o", "r", "v1", ref(sha[:39], "commit")); err == nil || !strings.Contains(err.Error(), "full commit SHA") {
+		t.Errorf("short SHA: %v", err)
+	}
+	if _, err := peel(srv.Client(), srv.URL, "x", "o", "r", "v1", ref(sha, "tag")); err == nil || !strings.Contains(err.Error(), "deeper than") || calls != 5 {
+		t.Errorf("endless tags: %v after %d calls", err, calls)
+	}
+	if got, err := peel(srv.Client(), srv.URL, "x", "o", "r", "v1", ref(strings.ToUpper(sha), "commit")); err != nil || got != sha {
+		t.Errorf("upper case commit: %q %v", got, err)
+	}
+}
+
+func TestContainsFixRefusesWithoutACommitSHA(t *testing.T) {
+	srv, got := spy(t)
+	for _, sha := range []string{"", "v1", tagSHA("x")[:39]} {
+		if err := containsFix(srv.Client(), srv.URL, "x", "o", "r", fixSHA, "v1", sha); err == nil || !strings.Contains(err.Error(), "no commit SHA") {
+			t.Errorf("%q: %v", sha, err)
+		}
+	}
+	if len(*got) != 0 {
+		t.Errorf("requests sent: %v", *got)
+	}
+}
+
+func TestPeelAndReleasedTagReportTheirOwnReadErrors(t *testing.T) {
+	sha := tagSHA("x")
+	status, body := 200, `<html>`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/git/ref/tags/") {
+			_, _ = io.WriteString(w, `{"ref":"refs/tags/v1","object":{"sha":"`+sha[:39]+`","type":"commit"}}`)
+			return
+		}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	defer srv.Close()
+	c := srv.Client()
+	if _, err := peel(c, srv.URL, "x", "o", "r", "v1", []byte(`<html>`)); err == nil || !strings.HasPrefix(err.Error(), `tag "v1":`) {
+		t.Errorf("ref not JSON: %v", err)
+	}
+	annotated := []byte(`{"ref":"refs/tags/v1","object":{"sha":"` + sha + `","type":"tag"}}`)
+	if _, err := peel(c, srv.URL, "x", "o", "r", "v1", annotated); err == nil || !strings.HasPrefix(err.Error(), `tag "v1":`) {
+		t.Errorf("tag object not JSON: %v", err)
+	}
+	status = 404
+	if _, err := peel(c, srv.URL, "x", "o", "r", "v1", annotated); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Errorf("tag object absent: %v", err)
+	}
+	// releasedTag passes on what peel refused (the ref answer above holds a short SHA)
+	if _, _, err := releasedTag(c, srv.URL, "x", "o", "r", "1"); err == nil || !strings.Contains(err.Error(), "full commit SHA") {
+		t.Errorf("releasedTag: %v", err)
+	}
 }
