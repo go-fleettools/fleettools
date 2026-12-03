@@ -457,6 +457,10 @@ type decision struct {
 	reason string // the refusal, or the notice of an allowance; "" = silent allow
 }
 
+// gorootHitsFn is a seam: the second listing of a range fails only when the
+// repository changes between two git calls, which a test cannot time.
+var gorootHitsFn = gorootHits
+
 // judgePush returns (refusal, notice) for one push.
 func judgePush(ps push) (refusal, notice string) {
 	top, err := gitIn(ps.dir, "rev-parse", "--show-toplevel")
@@ -487,7 +491,7 @@ func judgePush(ps push) (refusal, notice string) {
 	}
 	if isGoroot(top) && len(hits) == 0 {
 		var herr error
-		if hits, herr = gorootHits(top, base); herr != nil {
+		if hits, herr = gorootHitsFn(top, base); herr != nil {
 			return "", "buildscan gate: NOT JUDGED in " + top + " (could not list the pushed range of a GOROOT checkout: " + oneLine(herr) + "); allowed, not counted as vetted"
 		}
 	}

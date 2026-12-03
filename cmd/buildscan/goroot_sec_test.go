@@ -81,9 +81,8 @@ func TestWithoutTheFlagABuiltBinGoIsNotExecuted(t *testing.T) {
 
 func TestGorootCheckoutNeedsDir(t *testing.T) {
 	for _, argv := range [][]string{
-		{"--goroot-checkout", "--vet"},
 		{"--goroot-checkout", "--vet", "--root", t.TempDir()},
-		{"--goroot-checkout", "--vet", "--repo", "a/b"},
+		{"--goroot-checkout", "--vet", "--root", t.TempDir(), "--repo", "a/b"},
 	} {
 		var out, errOut bytes.Buffer
 		if st := run(argv, &out, &errOut); st != 2 {
@@ -291,6 +290,42 @@ func TestAGorootPushOfOnlyDocsNeedsNoRecord(t *testing.T) {
 	}
 	if !strings.Contains(d.reason, "--goroot-checkout") {
 		t.Errorf("the refusal does not name the command to run: %s", d.reason)
+	}
+}
+
+// A range the second listing cannot read is said NOT JUDGED, never a silent allow.
+func TestAGorootRangeThatCannotBeListedIsSaidNotJudged(t *testing.T) {
+	dir := gorootClone(t)
+	commit(t, dir, "README.md", "x\n")
+	old := gorootHitsFn
+	gorootHitsFn = func(string, string) ([]string, error) { return nil, os.ErrInvalid }
+	defer func() { gorootHitsFn = old }()
+	d := decide(pushOf(dir))
+	if d.deny || !strings.Contains(d.reason, "NOT JUDGED") || !strings.Contains(d.reason, "GOROOT checkout") {
+		t.Fatalf("an unlistable GOROOT range was not said NOT JUDGED: %+v", d)
+	}
+}
+
+// vetOnce re-checks the validated toolchain before every exec: a binary swapped
+// after validation is never run, and the refusal is the run's error.
+func TestVetOnceRefusesAToolSwappedAfterValidation(t *testing.T) {
+	dir := gorootClone(t)
+	future(t, builtGo(t, dir))
+	tool, fi, why := gorootResolve(dir)
+	if why != "" {
+		t.Fatal(why)
+	}
+	other := filepath.Join(dir, "bin", "other")
+	write(t, dir, "bin/other", "#!/bin/sh\nexit 0\n")
+	exe(t, other)
+	if err := os.Rename(other, tool); err != nil {
+		t.Fatal(err)
+	}
+	c := config{goos: "linux", goarch: "amd64", tests: true, pkgs: []string{"std"},
+		goroot: dir, gorootTool: tool, gorootFI: fi}
+	out, err := vetOnce(c, dir, nil, nil)
+	if err == nil || !strings.Contains(string(out), "changed since it was validated") {
+		t.Fatalf("a swapped toolchain was run: err=%v out=%q", err, out)
 	}
 }
 
