@@ -4,13 +4,15 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"strconv"
+	"regexp"
+	"runtime"
 	"strings"
-	"time"
 )
 
 // ⛔ A fork of the Go toolchain is a GOROOT. It may add a GOOS/GOARCH pair, and
@@ -21,9 +23,19 @@ import (
 // A GOROOT checkout is recognised by src/make.bash plus src/cmd/dist (the layout
 // https://go.dev/doc/install/source builds from: make.bash writes bin/go, and
 // the go command finds its GOROOT from where its binary sits, or from $GOROOT).
-// It is vetted with <checkout>/bin/go and GOROOT=<checkout>, and the run says
-// so; without that binary, or with one that cannot be trusted, it is refused
-// with one loud line, never passed.
+//
+// ⛔ But executing a file a repository holds is executing what its author chose
+// (#551, security review). So it is never done by default: only
+// `--dir <checkout> --vet --goroot-checkout` runs the checkout's bin/go, and only
+// when that file was BUILT here, which git can say: bin/go and pkg/tool must be
+// untracked AND ignored (make.bash's outputs are, a clone's files are not), and
+// nothing under them may lead out of the checkout. The toolchain then runs
+// under an environment neither the host nor the checkout can steer (gorootEnv),
+// from the path that was validated, re-checked before every exec.
+//
+// What is vetted is what the toolchain's own CI vets (`go vet std` run from src/),
+// for the host and for each GOOS/GOARCH its workflows name, not every module
+// under the root: misc, the _asm/_gen generators and src/cmd are not std.
 
 // gorootNoToolchain is the refusal for a checkout with no built toolchain.
 const gorootNoToolchain = "GOROOT checkout without a built toolchain: run src/make.bash, then push"
@@ -38,42 +50,180 @@ func isGoroot(dir string) bool {
 	return err == nil && d.IsDir()
 }
 
-// gorootToolchain returns the checkout's own go command, or why it cannot be
-// used (a one-line refusal). bin/go must be a regular executable that stays
-// inside the checkout once symlinks are resolved: a link to another toolchain
-// would vet with the wrong compiler and call it this one. It must also be at
-// least as new as the HEAD commit, or it was built from older source.
+// inside reports whether p, already resolved, is root or below it.
+func inside(root, p string) bool {
+	rel, err := filepath.Rel(root, p)
+	// A root that did not resolve is "" and makes Rel fail: not inside.
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// gorootToolchain returns the checkout's own go command (its resolved path), or
+// why it cannot be used (a one-line refusal).
 func gorootToolchain(dir string) (tool, why string) {
+	tool, _, why = gorootResolve(dir)
+	return tool, why
+}
+
+// gorootResolve is gorootToolchain plus the file's identity, which gorootRecheck
+// compares just before each exec. bin/go must be a regular executable that stays
+// inside the checkout once symlinks are resolved (a link to another toolchain
+// would vet with the wrong compiler and call it this one), and that git neither
+// tracks nor shows as unignored (gorootProvenance).
+//
+// ⛔ There is NO freshness test. Comparing bin/go's mtime with the HEAD commit
+// time was wrong both ways (a README commit forced a rebuild; checking out older
+// commits made a stale bin/go pass), and `bin/go version` against VERSION would
+// only see a version bump, not source edits. With --goroot-checkout the user
+// states that bin/go was built from this tree; the run says which binary it used.
+func gorootResolve(dir string) (tool string, fi os.FileInfo, why string) {
 	p := filepath.Join(dir, "bin", "go")
 	// Stat follows links: absent and dangling are the same answer. Once it has
 	// succeeded, resolving the same path cannot fail, so those errors are not read.
-	fi, err := os.Stat(p)
-	if err != nil {
-		return "", gorootNoToolchain
+	if _, err := os.Stat(p); err != nil {
+		return "", nil, gorootNoToolchain
 	}
 	real, _ := filepath.EvalSymlinks(p)
 	root, _ := filepath.EvalSymlinks(dir)
-	// A root that did not resolve is "" and makes Rel fail: refused here too.
-	if rel, err := filepath.Rel(root, real); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", "GOROOT checkout: bin/go resolves outside the checkout (" + real + "); run src/make.bash, then push"
+	if !inside(root, real) {
+		return "", nil, "GOROOT checkout: bin/go resolves outside the checkout (" + real + "); run src/make.bash, then push"
 	}
-	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
-		return "", gorootNoToolchain + " (bin/go is not an executable file)"
+	fi, err := os.Stat(real)
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
+		return "", nil, gorootNoToolchain + " (bin/go is not an executable file)"
 	}
-	// Staleness is judged only where the commit time can be read: a checkout that
-	// is not a repository has no HEAD to be older than.
-	if out, err := gitIn(dir, "log", "-1", "--format=%ct", "HEAD"); err == nil {
-		if sec, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64); err == nil && fi.ModTime().Before(time.Unix(sec, 0)) {
-			return "", "GOROOT checkout: bin/go is older than HEAD; run src/make.bash, then push"
-		}
+	if why := gorootProvenance(dir, root); why != "" {
+		return "", nil, why
 	}
-	return p, ""
+	return real, fi, ""
 }
 
-// announceGoroot says on stderr which toolchain a GOROOT checkout is vetted
-// with, or the refusal. Nothing for a repository that is not a GOROOT.
-func announceGoroot(stderr io.Writer, dir string) {
+// gorootProvenance refuses a toolchain git does not show as built here: bin/go
+// (and pkg/tool, where go finds vet, compile, asm and cgo) must be untracked and
+// ignored, and nothing under pkg/tool may resolve outside the checkout. Where git
+// cannot read the directory (not a repository) there is no provenance to read.
+func gorootProvenance(dir, root string) string {
+	if _, err := gitIn(dir, "rev-parse", "--show-toplevel"); err != nil {
+		return ""
+	}
+	const fix = "; run src/make.bash, then push"
+	if why := gorootLinks(dir, root); why != "" {
+		return why + fix
+	}
+	for _, rel := range []string{"bin/go", "pkg/tool"} {
+		if rel == "pkg/tool" {
+			if _, err := os.Lstat(filepath.Join(dir, "pkg", "tool")); err != nil {
+				continue
+			}
+		}
+		out, err := gitIn(dir, "ls-files", "--", rel)
+		if err != nil {
+			return "GOROOT checkout: git cannot say whether " + rel + " is tracked (" + oneLine(err) + ")"
+		}
+		if strings.TrimSpace(out) != "" {
+			return "GOROOT checkout: " + rel + " is tracked by git, so it arrived with the repository and was not built here"
+		}
+		switch ignored(dir, rel) {
+		case 0:
+		case 1:
+			return "GOROOT checkout: " + rel + " is not ignored by git, so it is not what src/make.bash writes"
+		default:
+			return "GOROOT checkout: git cannot say whether " + rel + " is ignored"
+		}
+	}
+	return ""
+}
+
+// ignored runs `git check-ignore -q`: 0 ignored, 1 not ignored, 2 unreadable.
+func ignored(dir, rel string) int {
+	err := exec.Command("git", "-C", dir, "check-ignore", "-q", "--", rel).Run()
+	var ee *exec.ExitError
+	switch {
+	case err == nil:
+		return 0
+	case errors.As(err, &ee) && ee.ExitCode() == 1:
+		return 1
+	}
+	return 2
+}
+
+// gorootLinks refuses a pkg/tool, pkg/tool/<os_arch> or pkg/tool/<os_arch>/<tool>
+// that resolves outside the checkout: go runs those, and a link to another
+// toolchain's is the same defect as a bin/go that leaves it.
+func gorootLinks(dir, root string) string {
+	check := func(p string) string {
+		real, err := filepath.EvalSymlinks(p)
+		if err != nil || !inside(root, real) {
+			rel, _ := filepath.Rel(dir, p)
+			return "GOROOT checkout: " + filepath.ToSlash(rel) + " resolves outside the checkout (" + real + ")"
+		}
+		return ""
+	}
+	top := filepath.Join(dir, "pkg", "tool")
+	if _, err := os.Lstat(top); err != nil {
+		return ""
+	}
+	if why := check(top); why != "" {
+		return why
+	}
+	plats, _ := os.ReadDir(top)
+	for _, pl := range plats {
+		pp := filepath.Join(top, pl.Name())
+		if why := check(pp); why != "" {
+			return why
+		}
+		tools, _ := os.ReadDir(pp)
+		for _, tl := range tools {
+			if why := check(filepath.Join(pp, tl.Name())); why != "" {
+				return why
+			}
+		}
+	}
+	return ""
+}
+
+// gorootRecheck is called just before each exec of the validated tool: the
+// check and the use are otherwise two lookups of one path.
+func gorootRecheck(tool string, fi os.FileInfo) error {
+	now, err := os.Lstat(tool)
+	if err != nil {
+		return fmt.Errorf("GOROOT checkout: %s is gone since it was validated: %v", tool, err)
+	}
+	if !os.SameFile(fi, now) || now.Size() != fi.Size() || !now.ModTime().Equal(fi.ModTime()) {
+		return fmt.Errorf("GOROOT checkout: %s changed since it was validated", tool)
+	}
+	return nil
+}
+
+// gorootEnv is the environment the checkout's toolchain runs under. What steers
+// which toolchain answers, or what it runs, is replaced: GOTOOLCHAIN=local (the
+// environment outranks the user's go/env file and the checkout's go.env, and a
+// switch would hand the work to another toolchain), GOENV=off, GOROOT=<dir>, no
+// GOROOT_FINAL, and GOFLAGS set to the build's default (-toolexec, -vettool and
+// -overlay cannot come from the host or from go.env; an EMPTY GOFLAGS would fall
+// through to go.env, which is why it carries a harmless value).
+func gorootEnv(env []string, dir string) []string {
+	out := make([]string, 0, len(env)+4)
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		switch k {
+		case "GOTOOLCHAIN", "GOFLAGS", "GOENV", "GOROOT", "GOROOT_FINAL":
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "GOTOOLCHAIN=local", "GOENV=off", "GOROOT="+dir, "GOFLAGS=-buildvcs=auto")
+}
+
+// announceGoroot says on stderr what a GOROOT checkout is vetted with: the
+// host go (the flag was not given, bin/go is NOT executed), the checkout's
+// toolchain, or the refusal. Nothing for a repository that is not a GOROOT.
+func announceGoroot(stderr io.Writer, dir string, optedIn bool) {
 	if !isGoroot(dir) {
+		return
+	}
+	if !optedIn {
+		fmt.Fprintf(stderr, "buildscan: GOROOT checkout %s: its bin/go is NOT executed (a repository does not choose what runs here), "+
+			"so the vet is judged by the host go; to vet with the checkout's own toolchain once you built it: buildscan --dir %s --vet --goroot-checkout\n", dir, dir)
 		return
 	}
 	if tool, why := gorootToolchain(dir); why != "" {
@@ -83,16 +233,84 @@ func announceGoroot(stderr io.Writer, dir string) {
 	}
 }
 
-// gorootHits is the gate's view of a GOROOT checkout: the toolchain judges its
-// own source, so EVERY change in the pushed range needs a vet pass, not only the
-// files this tool can classify as platform-specific. The refusal then does not
-// depend on the file mix (a push of one assembly file and a workflow was refused
-// while a push touching other files passed).
-func gorootHits(top, base string) []string {
-	list, err := gitIn(top, "diff", "--name-only", "--diff-filter=AMCRD", base, "HEAD")
-	if err != nil || strings.TrimSpace(list) == "" {
-		return nil
+// gorootBuild says a changed path is something a toolchain compiles or is built
+// from: Go, assembly, C sources and headers, go.mod/go.sum/go.env/VERSION, the
+// build scripts, and the workflows. Anything else (documentation, data) is not.
+func gorootBuild(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".go", ".s", ".c", ".h", ".bash", ".bat", ".rc", ".mod", ".sum", ".env", ".yml", ".yaml":
+		return true
 	}
-	n := len(strings.Fields(list))
-	return []string{fmt.Sprintf("%d changed file(s) (GOROOT checkout: judged by its own toolchain, whatever the files are)", n)}
+	switch filepath.Base(path) {
+	case "VERSION", "go.env", "Makefile":
+		return true
+	}
+	return strings.HasPrefix(path, ".github/")
+}
+
+// gorootHits is the gate's view of a GOROOT checkout: the toolchain judges its
+// own source, so a change to anything it compiles or is built from (gorootBuild)
+// in the pushed range needs a vet pass, not only the files this tool can classify
+// as platform-specific. The refusal then does not depend on the file mix (a push
+// of one assembly file and a workflow was refused while a push touching other
+// files passed). A push that changes no such file needs none. An unreadable range
+// is an error, for the gate to say NOT JUDGED.
+func gorootHits(top, base string) ([]string, error) {
+	list, err := gitIn(top, "diff", "--name-only", "--diff-filter=AMCRD", base, "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	n := 0
+	for _, p := range strings.Split(list, "\n") {
+		if p = strings.TrimSpace(p); p != "" && gorootBuild(p) {
+			n++
+		}
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	return []string{fmt.Sprintf("%d changed file(s) (GOROOT checkout: judged by its own toolchain, whatever the files are)", n)}, nil
+}
+
+// gooSPKGRE is the fork's refusal of a custom GOOS its host cannot build without
+// an external GOOSPKG (src/cmd/go/internal/goos/goos.go).
+var gooSPKGRE = regexp.MustCompile(`unsupported without external GOOSPKG`)
+
+// vetGoroot vets a GOROOT checkout the way its own CI does: `bin/go vet std` run
+// from src/, with the checkout's toolchain, for the host and for each GOOS/GOARCH
+// pair the workflows name. A pair the toolchain itself refuses on this host for
+// want of a GOOSPKG the workflow does not set (and this tool cannot read) is said
+// NOT JUDGED in one loud line: it is neither a failure nor counted as vetted.
+func vetGoroot(f finding, dir string, stderr io.Writer) []vetFailure {
+	tool, fi, why := gorootResolve(dir)
+	if why != "" {
+		return []vetFailure{{module: ".", err: why}}
+	}
+	cfgs := []config{{goos: runtime.GOOS, goarch: runtime.GOARCH, native: true}}
+	for _, c := range f.configs {
+		if c.goos != "" && c.goarch != "" {
+			cfgs = append(cfgs, config{goos: c.goos, goarch: c.goarch, where: c.where})
+		}
+	}
+	var out []vetFailure
+	done := map[string]bool{}
+	for _, c := range cfgs {
+		pair := c.goos + "/" + c.goarch
+		if done[pair] {
+			continue
+		}
+		done[pair] = true
+		c.tests, c.pkgs = true, []string{"std"}
+		c.goroot, c.gorootTool, c.gorootFI = dir, tool, fi
+		b, err := vetOnce(c, filepath.Join(dir, "src"), nil, nil)
+		switch {
+		case err == nil:
+		case gooSPKGRE.Match(b):
+			fmt.Fprintf(stderr, "buildscan: NOT JUDGED: %s (the toolchain refuses this GOOS on %s/%s without an external GOOSPKG the workflow does not set)\n",
+				pair, runtime.GOOS, runtime.GOARCH)
+		default:
+			out = append(out, vetFailure{cfg: c, module: "src (std)", err: firstError(string(b), err)})
+		}
+	}
+	return out
 }

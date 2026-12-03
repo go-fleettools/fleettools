@@ -486,7 +486,10 @@ func judgePush(ps push) (refusal, notice string) {
 		return "", "buildscan gate: NOT JUDGED in " + top + " (could not list the pushed range: " + oneLine(err) + "); allowed, not counted as vetted"
 	}
 	if isGoroot(top) && len(hits) == 0 {
-		hits = gorootHits(top, base)
+		var herr error
+		if hits, herr = gorootHits(top, base); herr != nil {
+			return "", "buildscan gate: NOT JUDGED in " + top + " (could not list the pushed range of a GOROOT checkout: " + oneLine(herr) + "); allowed, not counted as vetted"
+		}
 	}
 	var said []string
 	if len(unread) > 0 {
@@ -522,8 +525,13 @@ func judgePush(ps push) (refusal, notice string) {
 		said = append(said, "buildscan gate: NOT JUDGED in "+top+" (the CI declares no configuration to vet); allowed, not counted as vetted")
 		return "", strings.Join(said, "\n")
 	}
+	vet := "buildscan --dir " + top + " --vet"
+	if isGoroot(top) {
+		// Executing a checkout's own toolchain is an explicit act (goroot.go).
+		vet += " --goroot-checkout"
+	}
 	return "in " + top + ": this push adds or changes platform-specific Go code, and no `buildscan --vet` pass is recorded for tree " +
-		tree[:12] + ":\n" + list + "\n\nVet every configuration the CI compiles (from a clean, committed tree):\n  buildscan --dir " + top + " --vet\n\n" +
+		tree[:12] + ":\n" + list + "\n\nVet every configuration the CI compiles (from a clean, committed tree):\n  " + vet + "\n\n" +
 		"A deliberate exception is `" + skipEnv + "=1 gitpush ...`, and it is shown to the user.", ""
 }
 

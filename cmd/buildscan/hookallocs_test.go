@@ -42,9 +42,12 @@ func TestHookStartAllocs(t *testing.T) {
 		code = cli.Drive(root, args, &out, &errOut)
 	})
 	t.Logf("allocations per hook start: %.0f (exit %d)", n, code)
-	ceil := 47
+	// 47 -> 53 and 49 -> 55 with --goroot-checkout (fleettools#547): one more flag
+	// of the command costs 6 allocations (44 -> 50 measured, plain; race: the
+	// maximum of 30 runs of "gotest -race -count=30" is 52), the same +3 margins.
+	ceil := 53
 	if raceon.Enabled {
-		ceil = 49
+		ceil = 55
 	}
 	if n > float64(ceil) {
 		t.Errorf("a hook start made %.0f allocations, above the ceiling of %d", n, ceil)

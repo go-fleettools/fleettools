@@ -76,7 +76,7 @@ func TestVetOfAGorootUsesItsOwnBinGo(t *testing.T) {
 	builtGo(t, dir)
 	hostGoFails(t)
 	var out, errOut bytes.Buffer
-	run([]string{"--dir", dir, "--vet"}, &out, &errOut)
+	run([]string{"--dir", dir, "--vet", "--goroot-checkout"}, &out, &errOut)
 	called, err := os.ReadFile(filepath.Join(dir, "called"))
 	if err != nil {
 		t.Fatalf("the checkout's bin/go was never called: %v\n%s", err, errOut.String())
@@ -96,7 +96,7 @@ func TestVetOfAGorootWithoutBinGoIsRefusedLoudly(t *testing.T) {
 	dir := gorootClone(t)
 	hostGoFails(t)
 	var out, errOut bytes.Buffer
-	run([]string{"--dir", dir, "--vet", "--fail"}, &out, &errOut)
+	run([]string{"--dir", dir, "--vet", "--goroot-checkout", "--fail"}, &out, &errOut)
 	const line = "GOROOT checkout without a built toolchain: run src/make.bash, then push"
 	all := out.String() + errOut.String()
 	if !strings.Contains(all, line) {
@@ -137,7 +137,7 @@ func TestABinGoThatCannotRunHereIsRefusedNamingItAndNeverFallsBack(t *testing.T)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	var out, errOut bytes.Buffer
-	run([]string{"--dir", dir, "--vet", "--fail"}, &out, &errOut)
+	run([]string{"--dir", dir, "--vet", "--goroot-checkout", "--fail"}, &out, &errOut)
 	if !strings.Contains(out.String(), p) || !strings.Contains(out.String(), "exec format error") {
 		t.Fatalf("the refusal does not name the binary and the error:\n%s", out.String())
 	}
@@ -217,57 +217,154 @@ func TestIsGorootNeedsARegularMakeBashAndADistDirectory(t *testing.T) {
 func TestAnnounceGorootSpeaksOnlyForAGoroot(t *testing.T) {
 	plain := newClone(t, true)
 	var b bytes.Buffer
-	announceGoroot(&b, plain)
+	announceGoroot(&b, plain, true)
+	announceGoroot(&b, plain, false)
 	if b.Len() != 0 {
 		t.Errorf("a plain repository was announced: %q", b.String())
 	}
 	dir := gorootClone(t)
-	announceGoroot(&b, dir)
+	announceGoroot(&b, dir, true)
 	if !strings.Contains(b.String(), gorootNoToolchain) {
 		t.Errorf("a GOROOT without bin/go was not announced loudly: %q", b.String())
+	}
+	b.Reset()
+	announceGoroot(&b, dir, false)
+	if !strings.Contains(b.String(), "NOT executed") || !strings.Contains(b.String(), "--goroot-checkout") {
+		t.Errorf("a GOROOT without the flag was not announced as left alone: %q", b.String())
+	}
+	b.Reset()
+	future(t, builtGo(t, dir))
+	announceGoroot(&b, dir, true)
+	if !strings.Contains(b.String(), "vetting with "+filepath.Join(dir, "bin", "go")) {
+		t.Errorf("the toolchain in use was not named: %q", b.String())
 	}
 }
 
 func TestGorootHitsCountsTheRangeAndReadsNothingFromAnEmptyOne(t *testing.T) {
 	dir := gorootClone(t)
-	if h := gorootHits(dir, "HEAD"); h != nil {
-		t.Errorf("an empty range gave hits: %v", h)
+	if h, err := gorootHits(dir, "HEAD"); h != nil || err != nil {
+		t.Errorf("an empty range gave hits: %v %v", h, err)
 	}
-	if h := gorootHits(dir, "no-such-revision"); h != nil {
-		t.Errorf("an unreadable range gave hits: %v", h)
+	if h, err := gorootHits(dir, "no-such-revision"); h != nil || err == nil {
+		t.Errorf("an unreadable range must be an error, not a silence: %v %v", h, err)
 	}
 	commit(t, dir, "src/a.s", "x\n")
-	h := gorootHits(dir, "HEAD~1")
-	if len(h) != 1 || !strings.HasPrefix(h[0], "1 changed file(s)") {
-		t.Errorf("hits = %v", h)
+	h, err := gorootHits(dir, "HEAD~1")
+	if err != nil || len(h) != 1 || !strings.HasPrefix(h[0], "1 changed file(s)") {
+		t.Errorf("hits = %v %v", h, err)
 	}
 }
 
-func TestAStaleBinGoIsRefused(t *testing.T) {
+// Freshness is not judged: a bin/go older than the last commit (a README
+// commit, or older commits checked out) is the user's statement that it was built.
+func TestAnOlderBinGoIsNotRefusedForItsAge(t *testing.T) {
 	dir := gorootClone(t)
 	p := builtGo(t, dir)
 	old := time.Now().Add(-time.Hour)
 	if err := os.Chtimes(p, old, old); err != nil {
 		t.Fatal(err)
 	}
-	if _, why := gorootToolchain(dir); !strings.Contains(why, "older than HEAD") {
-		t.Fatalf("a toolchain older than the commit was accepted: %q", why)
-	}
-	now := time.Now().Add(time.Minute)
-	if err := os.Chtimes(p, now, now); err != nil {
-		t.Fatal(err)
-	}
 	if tool, why := gorootToolchain(dir); why != "" || tool != p {
-		t.Fatalf("a fresh bin/go was refused: %q %q", tool, why)
+		t.Fatalf("an older bin/go was refused: %q %q", tool, why)
+	}
+}
+
+// A relative --dir ("." and "fork") must reach the toolchain.
+func TestARelativeDirReachesTheCheckoutsToolchain(t *testing.T) {
+	for _, rel := range []string{".", "fork"} {
+		dir := gorootClone(t)
+		builtGo(t, dir)
+		parent := filepath.Dir(dir)
+		name := filepath.Base(dir)
+		arg := rel
+		wd := dir
+		if rel == "fork" {
+			wd = parent
+			arg = name
+		}
+		t.Chdir(wd)
+		var out, errOut bytes.Buffer
+		run([]string{"--dir", arg, "--vet", "--goroot-checkout", "--fail"}, &out, &errOut)
+		called, err := os.ReadFile(filepath.Join(dir, "called"))
+		if err != nil {
+			t.Fatalf("--dir %s: bin/go never ran: %v\n%s%s", arg, err, out.String(), errOut.String())
+		}
+		if !strings.Contains(string(called), "GOROOT="+dir+" ") {
+			t.Errorf("--dir %s: GOROOT is not absolute: %q", arg, called)
+		}
+		if strings.Contains(out.String(), "no such file") {
+			t.Errorf("--dir %s: %s", arg, out.String())
+		}
+	}
+}
+
+// What is vetted is what the toolchain's CI vets: `vet std` run from src/, never
+// every module under the root (misc, generators, src/cmd).
+func TestAGorootIsVetWithVetStdFromSrcNotModuleByModule(t *testing.T) {
+	dir := gorootClone(t)
+	write(t, dir, "misc/go.mod", "module misc\n\ngo 1.27\n")
+	write(t, dir, "misc/x.go", "package misc\n")
+	git(t, dir, "add", "-A")
+	git(t, dir, "commit", "-q", "-m", "misc")
+	write(t, dir, "bin/go", "#!/bin/sh\necho \"$PWD $*\" >> '"+filepath.Join(dir, "called")+"'\nexit 0\n")
+	exe(t, filepath.Join(dir, "bin", "go"))
+	var out, errOut bytes.Buffer
+	run([]string{"--dir", dir, "--vet", "--goroot-checkout", "--fail"}, &out, &errOut)
+	b, err := os.ReadFile(filepath.Join(dir, "called"))
+	if err != nil {
+		t.Fatalf("never ran: %v\n%s", err, errOut.String())
+	}
+	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if l != filepath.Join(dir, "src")+" vet std" {
+			t.Errorf("unexpected invocation %q", l)
+		}
+	}
+}
+
+// A GOOS the fork refuses on this host for want of GOOSPKG is NOT JUDGED, said
+// once, loudly; it is not a failure and not a faked pass, and the rest is judged.
+func TestAGoosNeedingGoospkgIsSaidNotJudgedAndTheRestIsRecorded(t *testing.T) {
+	dir := gorootClone(t)
+	write(t, dir, ".github/workflows/ci.yml", "name: ci\non: [push]\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n    - run: GOOS=tamago GOARCH=s390x ./bin/go vet std\n")
+	git(t, dir, "add", "-A")
+	git(t, dir, "commit", "-q", "-m", "ci")
+	write(t, dir, "bin/go", "#!/bin/sh\nif [ \"$GOOS\" = tamago ]; then echo 'go: GOOS tamago unsupported without external GOOSPKG on darwin/s390x' >&2; exit 1; fi\nexit 0\n")
+	exe(t, filepath.Join(dir, "bin", "go"))
+	var out, errOut bytes.Buffer
+	run([]string{"--dir", dir, "--vet", "--goroot-checkout", "--fail"}, &out, &errOut)
+	if !strings.Contains(errOut.String(), "NOT JUDGED: tamago/s390x") {
+		t.Fatalf("no loud NOT JUDGED line:\n%s", errOut.String())
+	}
+	if strings.Contains(out.String(), "does not compile") {
+		t.Fatalf("a GOOSPKG refusal was reported as a failure:\n%s", out.String())
+	}
+	if !strings.Contains(errOut.String(), "recorded a vet pass") {
+		t.Fatalf("the judged part was not recorded:\n%s", errOut.String())
+	}
+}
+
+// A real failure of std under the checkout's toolchain is a failure.
+func TestAStdVetFailureOfTheCheckoutsToolchainIsAFailure(t *testing.T) {
+	dir := gorootClone(t)
+	write(t, dir, "bin/go", "#!/bin/sh\necho 'vet: src/x.go:1: bad' >&2\nexit 1\n")
+	exe(t, filepath.Join(dir, "bin", "go"))
+	var out, errOut bytes.Buffer
+	st := run([]string{"--dir", dir, "--vet", "--goroot-checkout", "--fail"}, &out, &errOut)
+	if st != 1 || !strings.Contains(out.String(), "bad") || strings.Contains(errOut.String(), "recorded a vet pass") {
+		t.Fatalf("status %d\n%s%s", st, out.String(), errOut.String())
 	}
 }
 
 // The refusal must not depend on the file mix: a push that changes only an
 // assembly file (the real case) is as unjudged as one that changes Go.
 func TestAGorootPushIsRefusedWhateverTheFilesAre(t *testing.T) {
-	for _, rel := range []string{"src/runtime/sys_tamago_s390x.s", ".github/workflows/build.yml", "src/runtime/notes.txt"} {
+	for _, rel := range []string{"src/runtime/sys_tamago_s390x.s", ".github/workflows/build.yml", "src/runtime/notes.go"} {
 		dir := gorootClone(t)
-		commit(t, dir, rel, "x\n")
+		body := "x\n"
+		if strings.HasSuffix(rel, ".go") {
+			body = "package runtime\n" // neutral Go: only the GOROOT rule can refuse it
+		}
+		commit(t, dir, rel, body)
 		d := decide(pushOf(dir))
 		if !d.deny || !strings.Contains(d.reason, "GOROOT checkout") {
 			t.Errorf("%s: a GOROOT push was not refused for want of a vet: %+v", rel, d)
@@ -278,7 +375,11 @@ func TestAGorootPushIsRefusedWhateverTheFilesAre(t *testing.T) {
 	commit(t, dir, "src/runtime/sys_tamago_s390x.s", "x\n")
 	now := time.Now().Add(time.Minute)
 	_ = os.Chtimes(filepath.Join(dir, "bin", "go"), now, now)
-	vetRun(t, dir)
+	var o, e bytes.Buffer
+	run([]string{"--dir", dir, "--vet", "--goroot-checkout"}, &o, &e)
+	if !strings.Contains(e.String(), "recorded a vet pass") {
+		t.Fatalf("no record: %s", e.String())
+	}
 	if d := decide(pushOf(dir)); d.deny {
 		t.Errorf("refused after a vet with the checkout's toolchain: %+v", d)
 	}
