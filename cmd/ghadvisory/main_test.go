@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"unicode"
@@ -42,6 +43,8 @@ type server struct {
 	ignoreSev  bool    // a PATCH leaves the severity alone
 	ignoreCVSS bool    // a PATCH leaves the vector alone
 	added      []mvuln // vulnerabilities a PATCH appended
+
+	compare map[string]string // tag -> status the compare endpoint answers (default ahead; "404", "json")
 
 	nRng, nPatched string // the second vulnerability once a PATCH changed it
 
@@ -189,6 +192,22 @@ func newServer(t *testing.T) *server {
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = io.WriteString(w, `{"full_name":"o/r-ghsa-c2f3-h4j5-m6pq","clone_url":"https://github.com/o/r-ghsa-c2f3-h4j5-m6pq.git"}`)
 	})
+	mux.HandleFunc("/repos/o/r/compare/", func(w http.ResponseWriter, r *http.Request) {
+		s.record(r)
+		tag := r.URL.Path[strings.LastIndex(r.URL.Path, "...")+3:]
+		st, ok := s.compare[tag]
+		if !ok {
+			st = "ahead"
+		}
+		switch st {
+		case "404":
+			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+		case "json":
+			_, _ = io.WriteString(w, `<html>`)
+		default:
+			_, _ = io.WriteString(w, `{"status":"`+st+`"}`)
+		}
+	})
 	mux.HandleFunc("/repos/o/r/git/ref/tags/", func(w http.ResponseWriter, r *http.Request) {
 		s.record(r)
 		tag := strings.TrimPrefix(r.URL.Path, "/repos/o/r/git/ref/tags/")
@@ -335,9 +354,92 @@ func TestDryRunSendsNothing(t *testing.T) {
 	}
 }
 
+const fixSHA = "0123456789abcdef0123456789abcdef01234567"
+
 func pubArgs(t *testing.T, s *server, extra ...string) []string {
-	return append([]string{"o/r", "publish", ghsa, "--base", s.URL,
+	return append([]string{"o/r", "publish", ghsa, "--base", s.URL, "--fix-commit", fixSHA,
 		"--token-file", file(t, "tok", "SEKRIT", 0o600)}, extra...)
+}
+
+func TestPublishRefusesWithoutAFullFixCommit(t *testing.T) {
+	s := newServer(t)
+	tok := file(t, "tok", "x", 0o600)
+	for _, fix := range []string{"", "0123456", fixSHA[:39], fixSHA + "0", strings.Repeat("g", 40), fixSHA + "\n"} {
+		args := []string{"o/r", "publish", ghsa, "--base", s.URL, "--token-file", tok}
+		if fix != "" {
+			args = append(args, "--fix-commit", fix)
+		}
+		if _, err := exec(t, args...); err == nil {
+			t.Errorf("accepted %q", fix)
+		}
+	}
+	if len(s.reqs) != 0 {
+		t.Fatalf("requests sent: %v", s.reqs)
+	}
+}
+
+func TestPublishComparesEveryPatchedTagWithTheFix(t *testing.T) {
+	for _, ok := range []string{"ahead", "identical"} {
+		s := newServer(t)
+		s.patched = "0.3.4,0.4.1"
+		s.tags["v0.4.1"] = true
+		s.compare = map[string]string{"v0.3.4": "identical", "v0.4.1": ok}
+		out, err := exec(t, pubArgs(t, s)...)
+		if err != nil || !strings.Contains(out, "state: published") {
+			t.Fatalf("%s: %v\n%s", ok, err, out)
+		}
+		want := []string{"GET /repos/o/r/compare/" + fixSHA + "...v0.3.4", "GET /repos/o/r/compare/" + fixSHA + "...v0.4.1"}
+		for _, w := range want {
+			if !slices.Contains(s.reqs, w) {
+				t.Errorf("%s: no %q in %v", ok, w, s.reqs)
+			}
+		}
+	}
+}
+
+func TestPublishRefusesATagThatDoesNotContainTheFix(t *testing.T) {
+	for _, status := range []string{"behind", "diverged", "404", "weird", ""} {
+		s := newServer(t)
+		s.patched = "0.3.4,0.4.1"
+		s.tags["v0.4.1"] = true
+		s.compare = map[string]string{"v0.3.4": "ahead", "v0.4.1": status}
+		out, err := exec(t, pubArgs(t, s)...)
+		if err == nil || !strings.Contains(err.Error(), "v0.4.1") || strings.Contains(err.Error(), "v0.3.4") {
+			t.Errorf("%q: %v", status, err)
+		}
+		if s.wrote() || strings.Contains(out, "state: published") {
+			t.Errorf("%q: wrote anyway: %v", status, s.reqs)
+		}
+	}
+}
+
+func TestPublishRefusesWhileTheFixIsOnlyInAPrivateFork(t *testing.T) {
+	s := newServer(t)
+	s.compare = map[string]string{"v0.3.4": "404"}
+	_, err := exec(t, pubArgs(t, s)...)
+	if err == nil || !strings.Contains(err.Error(), "private fork") || s.wrote() {
+		t.Fatalf("%v %v", err, s.reqs)
+	}
+}
+
+func TestPublishAcceptsAnUpperCaseFixAndSendsItLowerCase(t *testing.T) {
+	s := newServer(t)
+	args := pubArgs(t, s)
+	args[6] = strings.ToUpper(fixSHA)
+	if out, err := exec(t, args...); err != nil {
+		t.Fatal(err, out)
+	}
+	if !slices.Contains(s.reqs, "GET /repos/o/r/compare/"+fixSHA+"...v0.3.4") {
+		t.Errorf("%v", s.reqs)
+	}
+}
+
+func TestPublishRefusesAnUnreadableCompareAnswer(t *testing.T) {
+	s := newServer(t)
+	s.compare = map[string]string{"v0.3.4": "json"}
+	if _, err := exec(t, pubArgs(t, s)...); err == nil || s.wrote() {
+		t.Fatalf("%v %v", err, s.reqs)
+	}
 }
 
 func TestPublishChecksTheTagThenPublishes(t *testing.T) {

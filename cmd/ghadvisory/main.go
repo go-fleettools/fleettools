@@ -66,7 +66,7 @@ const longHelp = `Creates, lists and publishes a repository's security advisorie
   ghadvisory <owner/repo> --new --summary S --body-file F --severity low|medium|high|critical
              --cwe CWE-NNN --package go:MODULE --affected "< v0.3.4" --patched v0.3.4
              [--cve-id CVE-...] [--credit login[:type]]...
-  ghadvisory <owner/repo> publish GHSA-xxxx-xxxx-xxxx
+  ghadvisory <owner/repo> publish GHSA-xxxx-xxxx-xxxx --fix-commit <40 hex>
   ghadvisory <owner/repo> edit GHSA-xxxx-xxxx-xxxx [--body-file F]
              [--severity S | --cvss-vector CVSS:3.1/...] [--patched MODULE=VERSIONS]...
              [--vulnerable-range MODULE=RANGE]... [--add-package] [--dry-run]
@@ -101,6 +101,11 @@ publish prints the advisory first, refuses unless it is a draft, and refuses
 unless every patched version it names is a released TAG of that repository
 (read from the API, not from memory): an advisory that says "fixed in v0.3.4"
 before v0.3.4 exists sends every reader to a version they cannot install.
+It also needs --fix-commit, the full 40-hex SHA of the fix, and refuses unless
+every patched tag CONTAINS it (GET repos/O/R/compare/FIX...TAG answers ahead or
+identical). behind, diverged or a 404 is refused, naming the tag. While the fix
+lives only in the advisory's temporary private fork no public tag contains it,
+so publishing refuses by itself until the fix is merged and the release tagged.
 
 Versions are sent to GitHub without a leading "v" (its Go advisories read
 "< 0.3.4"); the tag check puts it back. --package is ecosystem:name.
@@ -139,6 +144,7 @@ type opts struct {
 	cvss                                       string
 	patches, ranges                            []string
 	privWaiver, parityWaiver                   string
+	fixCommit                                  string
 }
 
 // RootCmd builds the command; tests drive it with SetArgs/SetOut/SetErr.
@@ -219,6 +225,7 @@ func RootCmd() *cobra.Command {
 	f.BoolVar(&o.addPkg, "add-package", false, "edit: let --patched/--vulnerable-range add a package the advisory does not name yet (same ecosystem as its first vulnerability)")
 	f.StringVar(&o.cveID, "cve-id", "", "an existing CVE id (--new)")
 	f.StringArrayVar(&o.credits, "credit", nil, "login or login:type (--new; repeatable)")
+	f.StringVar(&o.fixCommit, "fix-commit", "", "publish: the full 40-hex SHA of the fix; every patched tag must contain it")
 	f.StringVar(&o.state, "state", "", "list: only this state")
 	f.StringVar(&o.privWaiver, "allow-private-path", "", "why this text must name a private file system; STAMPED into the text")
 	f.StringVar(&o.parityWaiver, "parity-waiver", "", "why this text may defer a performance change because it breaks bit identity (STAMPED)")
@@ -913,6 +920,10 @@ func runPublish(cmd *cobra.Command, owner, repo, id string, o opts) error {
 	if !ghsaRe.MatchString(id) {
 		return fmt.Errorf("%q: want GHSA-xxxx-xxxx-xxxx", id)
 	}
+	if !fixRe.MatchString(o.fixCommit) {
+		return fmt.Errorf("publish needs --fix-commit, the full 40-hex SHA of the fix (a short one cannot be told from another commit); got %q", o.fixCommit)
+	}
+	fix := strings.ToLower(o.fixCommit)
 	tok, err := readToken(o.tokFile)
 	if err != nil {
 		return err
@@ -946,7 +957,10 @@ func runPublish(cmd *cobra.Command, owner, repo, id string, o opts) error {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(out, "  patched %s is the released tag %s of %s/%s\n", p, tag, owner, repo)
+			if err := containsFix(c, o.base, tok, owner, repo, fix, tag); err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "  patched %s is the released tag %s of %s/%s, and it contains %s\n", p, tag, owner, repo, fix[:12])
 		}
 	}
 	if o.dryRun {
@@ -993,6 +1007,39 @@ func releasedTag(c *http.Client, base, tok, owner, repo, ver string) (string, er
 		}
 	}
 	return "", fmt.Errorf("refused: patched version %q is not a released tag of %s/%s (tried %s); publish after the release", ver, owner, repo, strings.Join(cands, ", "))
+}
+
+var fixRe = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+
+// containsFix asks GitHub to compare the fix with the tag (base = fix, head =
+// tag): "ahead" means the tag has commits the fix lacks and the fix is its
+// ancestor, "identical" means the tag is the fix. "behind" (the tag predates the
+// fix), "diverged" (the fix is on another line of history), a 404 (the commit is
+// not in the repository: it exists only in a temporary private fork) and any
+// other answer are refused, naming the tag.
+// https://docs.github.com/en/rest/commits/commits#compare-two-commits
+func containsFix(c *http.Client, base, tok, owner, repo, fix, tag string) error {
+	u := fmt.Sprintf("%s/repos/%s/%s/compare/%s...%s", strings.TrimRight(base, "/"), owner, repo, fix, url.PathEscape(tag))
+	b, code, err := do(c, http.MethodGet, u, tok, nil, 200, 404)
+	if err != nil {
+		return err
+	}
+	if code == 404 {
+		return fmt.Errorf("refused: tag %s cannot be compared with the fix %s: the commit is not in %s/%s (still only in a temporary private fork?); publish after the fix is merged and released", tag, fix, owner, repo)
+	}
+	var r struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(b, &r); err != nil {
+		return fmt.Errorf("compare %s: %w", tag, err)
+	}
+	switch r.Status {
+	case "ahead", "identical":
+		return nil
+	case "behind", "diverged":
+		return fmt.Errorf("refused: tag %s does not contain the fix %s (compare says %s)", tag, fix, r.Status)
+	}
+	return fmt.Errorf("refused: tag %s: compare with the fix %s answered %q, not ahead or identical", tag, fix, r.Status)
 }
 
 func advURL(base, owner, repo, id string) string {
