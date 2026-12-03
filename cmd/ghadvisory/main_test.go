@@ -1340,7 +1340,11 @@ func TestPeelRefusesWhatIsNotAFullCommitSHAAndEndlessTags(t *testing.T) {
 	var calls int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		_, _ = io.WriteString(w, `{"object":{"sha":"`+sha+`","type":"tag"}}`) // a tag of a tag, forever
+		typ := "tag" // a tag of a tag, until the 20th call: a missing depth guard then ends in a commit, not a hang
+		if calls > 20 {
+			typ = "commit"
+		}
+		_, _ = io.WriteString(w, `{"object":{"sha":"`+sha+`","type":"`+typ+`"}}`)
 	}))
 	defer srv.Close()
 	ref := func(sha, typ string) []byte {
