@@ -1368,3 +1368,33 @@ func TestContainsFixRefusesWithoutACommitSHA(t *testing.T) {
 		t.Errorf("requests sent: %v", *got)
 	}
 }
+
+func TestPeelAndReleasedTagReportTheirOwnReadErrors(t *testing.T) {
+	sha := tagSHA("x")
+	status, body := 200, `<html>`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/git/ref/tags/") {
+			_, _ = io.WriteString(w, `{"ref":"refs/tags/v1","object":{"sha":"`+sha[:39]+`","type":"commit"}}`)
+			return
+		}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	defer srv.Close()
+	c := srv.Client()
+	if _, err := peel(c, srv.URL, "x", "o", "r", "v1", []byte(`<html>`)); err == nil || !strings.HasPrefix(err.Error(), `tag "v1":`) {
+		t.Errorf("ref not JSON: %v", err)
+	}
+	annotated := []byte(`{"ref":"refs/tags/v1","object":{"sha":"` + sha + `","type":"tag"}}`)
+	if _, err := peel(c, srv.URL, "x", "o", "r", "v1", annotated); err == nil || !strings.HasPrefix(err.Error(), `tag "v1":`) {
+		t.Errorf("tag object not JSON: %v", err)
+	}
+	status = 404
+	if _, err := peel(c, srv.URL, "x", "o", "r", "v1", annotated); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Errorf("tag object absent: %v", err)
+	}
+	// releasedTag passes on what peel refused (the ref answer above holds a short SHA)
+	if _, _, err := releasedTag(c, srv.URL, "x", "o", "r", "1"); err == nil || !strings.Contains(err.Error(), "full commit SHA") {
+		t.Errorf("releasedTag: %v", err)
+	}
+}
