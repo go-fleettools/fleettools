@@ -202,6 +202,8 @@ func newServer(t *testing.T) *server {
 		switch st {
 		case "404":
 			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+		case "422":
+			http.Error(w, `{"message":"No common ancestor"}`, http.StatusUnprocessableEntity)
 		case "500":
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = io.WriteString(w, `{"status":"ahead"}`)
@@ -418,10 +420,12 @@ func TestPublishRefusesATagThatDoesNotContainTheFix(t *testing.T) {
 
 func TestPublishRefusesWhileTheFixIsOnlyInAPrivateFork(t *testing.T) {
 	s := newServer(t)
-	s.compare = map[string]string{"v0.3.4": "404"}
-	_, err := exec(t, pubArgs(t, s)...)
-	if err == nil || !strings.Contains(err.Error(), "private fork") || s.wrote() {
-		t.Fatalf("%v %v", err, s.reqs)
+	for _, st := range []string{"404", "422"} {
+		s.compare = map[string]string{"v0.3.4": st}
+		_, err := exec(t, pubArgs(t, s)...)
+		if err == nil || !strings.Contains(err.Error(), "private fork") || s.wrote() {
+			t.Fatalf("%s: %v %v", st, err, s.reqs)
+		}
 	}
 }
 

@@ -1020,11 +1020,11 @@ var fixRe = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 // https://docs.github.com/en/rest/commits/commits#compare-two-commits
 func containsFix(c *http.Client, base, tok, owner, repo, fix, tag string) error {
 	u := fmt.Sprintf("%s/repos/%s/%s/compare/%s...%s", strings.TrimRight(base, "/"), owner, repo, fix, url.PathEscape(tag))
-	b, code, err := do(c, http.MethodGet, u, tok, nil, 200, 404)
+	b, code, err := do(c, http.MethodGet, u, tok, nil, 200, 404, 422)
 	if err != nil {
 		return err
 	}
-	if code == 404 {
+	if code == 404 || code == 422 { // the docs list both and do not say which one a missing commit gets
 		return fmt.Errorf("refused: tag %s cannot be compared with the fix %s: the commit is not in %s/%s (still only in a temporary private fork?); publish after the fix is merged and released", tag, fix, owner, repo)
 	}
 	var r struct {
