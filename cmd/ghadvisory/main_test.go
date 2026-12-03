@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/go-fleettools/fleettools/internal/cli"
 )
@@ -43,6 +44,9 @@ type server struct {
 	added      []mvuln // vulnerabilities a PATCH appended
 
 	nRng, nPatched string // the second vulnerability once a PATCH changed it
+
+	wrongID, renameFirst, swapEco, dropFns bool   // what the reply to a PATCH gets wrong
+	summary                                string // the advisory's summary, "sum" when empty
 }
 
 // mvuln is one extra vulnerability of the fake advisory.
@@ -85,8 +89,27 @@ func newServer(t *testing.T) *server {
 		} else if s.cvss != "" {
 			cv = `{"cvss_v3":{"vector_string":"` + s.cvss + `"},"cvss_v4":{"vector_string":null}}`
 		}
-		return `{"description":` + string(d) + `,"ghsa_id":"` + ghsa + `","html_url":"https://github.com/o/r/security/advisories/` + ghsa +
-			`","state":"` + s.state + `","summary":"sum","severity":"` + s.sev + `","cvss_severities":` + cv + `,"vulnerabilities":[{"package":{"ecosystem":"go","name":"m"},"vulnerable_version_range":"` + s.rng + `","patched_versions":` + pv + `,"vulnerable_functions":["F"]}` + second + `]}`
+		id, name, eco, fns := ghsa, "m", "go", `["F"]`
+		if s.patchedYet {
+			if s.wrongID {
+				id = "GHSA-2222-3333-4444"
+			}
+			if s.renameFirst {
+				name = "q"
+			}
+			if s.swapEco {
+				eco = "npm"
+			}
+			if s.dropFns {
+				fns = `[]`
+			}
+		}
+		sum := "sum"
+		if s.summary != "" {
+			sum = s.summary
+		}
+		return `{"description":` + string(d) + `,"ghsa_id":"` + id + `","html_url":"https://github.com/o/r/security/advisories/` + ghsa +
+			`","state":"` + s.state + `","summary":"` + sum + `","severity":"` + s.sev + `","cvss_severities":` + cv + `,"vulnerabilities":[{"package":{"ecosystem":"` + eco + `","name":"` + name + `"},"vulnerable_version_range":"` + s.rng + `","patched_versions":` + pv + `,"vulnerable_functions":` + fns + `}` + second + `]}`
 	}
 	mux.HandleFunc("/repos/o/r/security-advisories", func(w http.ResponseWriter, r *http.Request) {
 		s.record(r)
@@ -736,7 +759,7 @@ func TestParseEditsReportsTheFlagThatFailed(t *testing.T) {
 
 func TestEditAddPackage(t *testing.T) {
 	s := newServer(t)
-	if _, err := ed(t, s, "--patched", "z=2"); err == nil || !strings.Contains(err.Error(), "--add-package") || s.wrote() {
+	if _, err := ed(t, s, "--patched", "z=2"); err == nil || !strings.Contains(err.Error(), "is not in the advisory") || s.wrote() {
 		t.Fatalf("unknown package accepted without the flag: %v", err)
 	}
 	if out, err := ed(t, s, "--add-package", "--vulnerable-range", "z=< 2", "--patched", "z=v2"); err != nil {
@@ -924,4 +947,150 @@ func TestRefusalsSayWhichGuardFired(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "fork:") || strings.Contains(err.Error(), "no full_name") {
 		t.Errorf("%v", err)
 	}
+}
+
+func TestForkDryRunSendsNothing(t *testing.T) {
+	s := newServer(t)
+	// the token file does not exist: a dry run must not even read it
+	out, err := exec(t, "o/r", "fork", ghsa, "--dry-run", "--base", s.URL, "--token-file", filepath.Join(t.TempDir(), "absent"))
+	if err != nil || len(s.reqs) != 0 || !strings.Contains(out, "NOT sent") || !strings.Contains(out, "/forks") {
+		t.Fatalf("err %v reqs %v out %q", err, s.reqs, out)
+	}
+}
+
+func TestEditRefusesASpecWithoutAModule(t *testing.T) {
+	for _, spec := range []string{"<= 0.3.4", ">= 1", "< 2", "=1", "!=1", "a<b=1", "a,b=1", "a\x01b=1", "a b=1", "=", ""} {
+		s := newServer(t)
+		for _, flags := range [][]string{
+			{"--add-package", "--vulnerable-range", spec},
+			{"--add-package", "--patched", spec},
+		} {
+			if _, err := ed(t, s, flags...); err == nil || s.wrote() || len(s.reqs) != 0 {
+				t.Errorf("%q accepted with %v: %v %v", spec, flags, err, s.reqs)
+			}
+		}
+	}
+}
+
+func TestEditAddPackageNeedsARange(t *testing.T) {
+	s := newServer(t)
+	_, err := ed(t, s, "--add-package", "--patched", "z=2")
+	if err == nil || !strings.Contains(err.Error(), "needs --vulnerable-range") || s.wrote() {
+		t.Fatalf("%v wrote %v", err, s.wrote())
+	}
+	if out, err := ed(t, s, "--add-package", "--vulnerable-range", "z=< 2"); err != nil {
+		t.Fatal(err, out)
+	}
+}
+
+func TestEditReadBackChecksTheEntryItSent(t *testing.T) {
+	for name, set := range map[string]func(*server){
+		"ghsa id":   func(s *server) { s.wrongID = true },
+		"name":      func(s *server) { s.renameFirst = true },
+		"ecosystem": func(s *server) { s.swapEco = true },
+		"functions": func(s *server) { s.dropFns = true },
+	} {
+		s := newServer(t)
+		set(s)
+		out, err := ed(t, s, "--patched", "m=0.3.5")
+		if err == nil || strings.Contains(out, "edited:") {
+			t.Errorf("%s: accepted: %v %q", name, err, out)
+		}
+	}
+}
+
+func TestEditReadBackSeesAnUntouchedEntryLoseItsFunctions(t *testing.T) {
+	s := newServer(t)
+	s.two, s.dropFns = true, true
+	_, err := ed(t, s, "--patched", "n=2")
+	if err == nil || !strings.Contains(err.Error(), "not edited") {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestServerTextLosesItsControlCharacters(t *testing.T) {
+	s := newServer(t)
+	s.summary = `a\u001b[2K\u001b[1Aforged\nline x`
+	out, err := exec(t, "o/r", "list", "--base", s.URL, "--token-file", file(t, "tok", "x", 0o600))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.ContainsAny(out, "\x1b ") || strings.Count(out, "\n") != 3 || !strings.Contains(out, "a[2K[1Aforgedlinex") {
+		t.Errorf("%q", out)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `{"full_name":"o/r\nfake","clone_url":"https://h/x\u001b[2J.git"}`)
+	}))
+	defer srv.Close()
+	out, err = exec(t, "o/r", "fork", ghsa, "--base", srv.URL, "--token-file", file(t, "tok", "x", 0o600))
+	if err != nil || !strings.HasSuffix(out, "\no/rfake\nhttps://h/x[2J.git\n") {
+		t.Errorf("%v %q", err, out)
+	}
+}
+
+func TestCleanDropsControlsAndKeepsText(t *testing.T) {
+	if got := clean("a\x00b\x7fc\u0085d é 日"); got != "abcdé 日" {
+		t.Errorf("%q", got)
+	}
+}
+
+func FuzzParseEdits(f *testing.F) {
+	for _, s := range []string{"m=< 1", "<= 0.3.4", "m=", "=", "a b=1", ">= 1, < 2", "m=<= 1", "", "a\x00=1", "é=1"} {
+		f.Add(s, s, true)
+	}
+	f.Fuzz(func(t *testing.T, r, p string, add bool) {
+		e, err := parseEdits([]string{r}, []string{p}, add)
+		if err != nil {
+			return
+		}
+		for _, n := range e.order {
+			if n == "" || strings.ContainsAny(n, "<>=!,~^ \t\r\n") || strings.IndexFunc(n, unicode.IsControl) >= 0 {
+				t.Fatalf("module %q accepted from %q %q", n, r, p)
+			}
+		}
+	})
+}
+
+func FuzzVersionsPayload(f *testing.F) {
+	for _, s := range []string{`[{"package":{"ecosystem":"go","name":"m"},"patched_versions":"1","vulnerable_functions":["F"]}]`, `[]`, `null`, `{}`, `[null]`, `[{"package":1}]`, `[{"package":{"name":"m"}},{"package":{"name":"m"}}]`} {
+		f.Add([]byte(s), true)
+		f.Add([]byte(s), false)
+	}
+	f.Fuzz(func(t *testing.T, raw []byte, add bool) {
+		e, _ := parseEdits([]string{"z=< 2"}, []string{"m=3"}, add)
+		vs, touched, err := versionsPayload(raw, e)
+		if err != nil {
+			return
+		}
+		if len(touched) != len(e.order) {
+			t.Fatalf("touched %v for %v", touched, e.order)
+		}
+		for _, i := range touched {
+			if i < 0 || i >= len(vs) {
+				t.Fatalf("index %d of %d", i, len(vs))
+			}
+		}
+		for _, v := range vs {
+			for k := range v {
+				if k != "package" && k != "vulnerable_version_range" && k != "patched_versions" && k != "vulnerable_functions" {
+					t.Fatalf("key %q went back", k)
+				}
+			}
+		}
+	})
+}
+
+func FuzzValidCVSS(f *testing.F) {
+	for _, s := range []string{"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N", "", "CVSS:3.1/", "CVSS:3.1/AV:N/AV:N", "CVSS:9/x"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		if validCVSS(s) != nil {
+			return
+		}
+		if !strings.HasPrefix(s, "CVSS:3.1/") && !strings.HasPrefix(s, "CVSS:4.0/") || strings.ContainsAny(s, " \t\r\n\x00") {
+			t.Fatalf("accepted %q", s)
+		}
+	})
 }

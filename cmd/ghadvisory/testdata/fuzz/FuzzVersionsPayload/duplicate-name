@@ -1,0 +1,3 @@
+go test fuzz v1
+[]byte("[{\"package\":{\"name\":\"m\"},\"extra\":1},{\"package\":{\"name\":\"m\"}}]")
+bool(true)

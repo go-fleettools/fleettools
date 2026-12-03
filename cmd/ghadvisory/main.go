@@ -39,9 +39,11 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/go-fleettools/fleettools/internal/cli"
 	"github.com/go-fleettools/fleettools/internal/fleet"
@@ -391,20 +393,41 @@ type advisory struct {
 			VectorString string `json:"vector_string"`
 		} `json:"cvss_v4"`
 	} `json:"cvss_severities"`
-	Vulnerabilities []struct {
-		Package struct {
-			Ecosystem string `json:"ecosystem"`
-			Name      string `json:"name"`
-		} `json:"package"`
-		VulnerableVersionRange string `json:"vulnerable_version_range"`
-		PatchedVersions        string `json:"patched_versions"`
-	} `json:"vulnerabilities"`
+	Vulnerabilities []advVuln `json:"vulnerabilities"`
+}
+
+// advVuln is one vulnerabilities[] entry with the four documented fields.
+type advVuln struct {
+	Package struct {
+		Ecosystem string `json:"ecosystem"`
+		Name      string `json:"name"`
+	} `json:"package"`
+	VulnerableVersionRange string   `json:"vulnerable_version_range"`
+	PatchedVersions        string   `json:"patched_versions"`
+	VulnerableFunctions    []string `json:"vulnerable_functions"`
+}
+
+func sameVuln(a, b advVuln) bool {
+	return a.Package == b.Package && a.VulnerableVersionRange == b.VulnerableVersionRange &&
+		a.PatchedVersions == b.PatchedVersions && slices.Equal(a.VulnerableFunctions, b.VulnerableFunctions)
+}
+
+// clean drops the control characters (C0, DEL, C1, and the Unicode line and
+// paragraph separators) from text a server wrote, so that a summary cannot
+// erase a line or draw a forged one on the operator's terminal.
+func clean(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == ' ' || r == ' ' {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 func (a advisory) show(w io.Writer) {
-	fmt.Fprintf(w, "%s [%s] %s severity=%s %s\n  %s\n", a.GHSAID, a.State, a.Summary, a.Severity, a.CVEID, a.HTMLURL)
+	fmt.Fprintf(w, "%s [%s] %s severity=%s %s\n  %s\n", clean(a.GHSAID), clean(a.State), clean(a.Summary), clean(a.Severity), clean(a.CVEID), clean(a.HTMLURL))
 	for _, v := range a.Vulnerabilities {
-		fmt.Fprintf(w, "  %s:%s affected %q patched %q\n", v.Package.Ecosystem, v.Package.Name, v.VulnerableVersionRange, v.PatchedVersions)
+		fmt.Fprintf(w, "  %s:%s affected %q patched %q\n", clean(v.Package.Ecosystem), clean(v.Package.Name), v.VulnerableVersionRange, v.PatchedVersions)
 	}
 }
 
@@ -549,6 +572,9 @@ func runEdit(cmd *cobra.Command, owner, repo, id string, o opts) error {
 	if err := json.Unmarshal(b, &got); err != nil {
 		return fmt.Errorf("edit: %w", err)
 	}
+	if got.GHSAID != id {
+		return fmt.Errorf("edit: asked to edit %s, the reply is for %q", id, got.GHSAID)
+	}
 	if o.bodyFile != "" && strings.TrimSpace(got.Description) != strings.TrimSpace(body) {
 		return errors.New("edit: accepted, but the description the API reports is not the one sent")
 	}
@@ -561,13 +587,18 @@ func runEdit(cmd *cobra.Command, owner, repo, id string, o opts) error {
 		for _, i := range touched {
 			isTouched[i] = true
 			sent, g := sentAll[i], got.Vulnerabilities[i]
-			if g.Package.Name != sent.pkg().Name || g.PatchedVersions != sent.str("patched_versions") || g.VulnerableVersionRange != sent.str("vulnerable_version_range") {
+			if g.Package.Name != sent.pkg().Name || g.Package.Ecosystem != sent.pkg().Ecosystem || g.PatchedVersions != sent.str("patched_versions") || g.VulnerableVersionRange != sent.str("vulnerable_version_range") {
 				return fmt.Errorf("edit: accepted, but for %s the API reports patched %q affected %q, not the %q and %q sent",
 					sent.pkg().Name, g.PatchedVersions, g.VulnerableVersionRange, sent.str("patched_versions"), sent.str("vulnerable_version_range"))
 			}
+			var fns []string
+			_ = json.Unmarshal(sent["vulnerable_functions"], &fns)
+			if !slices.Equal(g.VulnerableFunctions, fns) {
+				return fmt.Errorf("edit: accepted, but for %s the API reports other vulnerable_functions than were sent", sent.pkg().Name)
+			}
 		}
 		for i, v := range got.Vulnerabilities {
-			if !isTouched[i] && v != a.Vulnerabilities[i] {
+			if !isTouched[i] && !sameVuln(v, a.Vulnerabilities[i]) {
 				return fmt.Errorf("edit: accepted, but vulnerability %d, which was not edited, changed", i)
 			}
 		}
@@ -654,11 +685,15 @@ func runFork(cmd *cobra.Command, owner, repo, id string, o opts) error {
 	if !validGHSA(id) {
 		return fmt.Errorf("%q: want GHSA-xxxx-xxxx-xxxx", id)
 	}
+	u := advURL(o.base, owner, repo, id) + "/forks"
+	if o.dryRun {
+		fmt.Fprintf(cmd.OutOrStdout(), "POST %s\nNOT sent (--dry-run)\n", u)
+		return nil
+	}
 	tok, err := readToken(o.tokFile)
 	if err != nil {
 		return err
 	}
-	u := advURL(o.base, owner, repo, id) + "/forks"
 	b, code, err := do(newClient(), http.MethodPost, u, tok, nil, 200, 202)
 	if err != nil {
 		return forkError(owner, repo, id, code, err)
@@ -670,6 +705,7 @@ func runFork(cmd *cobra.Command, owner, repo, id string, o opts) error {
 	if err := json.Unmarshal(b, &f); err != nil {
 		return fmt.Errorf("fork: %w", err)
 	}
+	f.FullName, f.CloneURL = clean(f.FullName), clean(f.CloneURL)
 	if f.FullName == "" || f.CloneURL == "" {
 		return errors.New("fork: accepted with no full_name or clone_url, so nothing proves the fork exists")
 	}
@@ -728,8 +764,11 @@ func parseEdits(ranges, patched []string, add bool) (vulnEdits, error) {
 		for _, s := range specs {
 			name, val, ok := strings.Cut(s, "=")
 			name, val = strings.TrimSpace(name), strings.TrimSpace(val)
-			if !ok || name == "" || strings.ContainsAny(name, " \t\r\n") {
-				return fmt.Errorf("%s %q: want MODULE=VALUE", flag, s)
+			// A module path holds none of the characters of a range: a spec
+			// typed without MODULE= ("<= 1.2") would otherwise read as the
+			// module "<" and the value "1.2".
+			if !ok || name == "" || strings.ContainsAny(name, "<>=!,~^ \t\r\n") || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+				return fmt.Errorf("%s %q: want MODULE=VALUE, MODULE being a module path", flag, s)
 			}
 			if isRange && val == "" {
 				return fmt.Errorf("%s %q: a range cannot be empty", flag, s)
@@ -813,6 +852,9 @@ func versionsPayload(raw json.RawMessage, e vulnEdits) ([]patchVuln, []int, erro
 		if idx < 0 {
 			if !e.add {
 				return nil, nil, fmt.Errorf("refused: package %q is not in the advisory; --add-package adds it", name)
+			}
+			if e.by[name].rng == nil {
+				return nil, nil, fmt.Errorf("refused: --add-package %q needs --vulnerable-range %s=RANGE: a package with a patched version and no affected range was never decided", name, name)
 			}
 			pk, _ := json.Marshal(vulnPackage{Ecosystem: eco, Name: name})
 			vs = append(vs, patchVuln{"package": pk, "vulnerable_version_range": json.RawMessage("null"), "patched_versions": json.RawMessage("null")})
@@ -1034,5 +1076,5 @@ func firstLine(s string) string {
 	if len(s) > 300 {
 		s = s[:300] + "…"
 	}
-	return strings.TrimSpace(s)
+	return strings.TrimSpace(clean(s))
 }
