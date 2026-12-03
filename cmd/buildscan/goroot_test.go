@@ -380,7 +380,10 @@ func TestADuplicatePairRunsOnce(t *testing.T) {
 	run([]string{"--dir", dir, "--vet", "--goroot-checkout", "--fail"}, &out, &errOut)
 	b, _ := os.ReadFile(filepath.Join(dir, "called"))
 	// host, the base workflow's linux/amd64, and `other`: three distinct pairs.
-	want := map[string]bool{runtime.GOOS + "/" + runtime.GOARCH: true, "linux/amd64": true, strings.NewReplacer("GOOS=", "", " GOARCH=", "/").Replace(other): true}
+	want := map[string]bool{}
+	for _, p := range []string{runtime.GOOS + "/" + runtime.GOARCH, "linux/amd64", strings.NewReplacer("GOOS=", "", " GOARCH=", "/").Replace(other)} {
+		want[p] = true
+	}
 	if n := strings.Count(string(b), "\n"); n != len(want) {
 		t.Fatalf("the toolchain ran %d time(s), want %d (%v):\n%s%s", n, len(want), want, out.String(), errOut.String())
 	}
