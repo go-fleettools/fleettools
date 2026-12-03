@@ -65,12 +65,7 @@ func skipMention(cmd string) (reason string, found bool) {
 	} else if i := strings.IndexFunc(rest, unicode.IsSpace); i >= 0 {
 		rest = rest[:i]
 	}
-	r := []rune(strings.Map(func(c rune) rune {
-		if unicode.IsPrint(c) {
-			return c
-		}
-		return '?'
-	}, rest))
+	r := []rune(printable(rest))
 	if len(r) > maxMentionReason {
 		return string(r[:maxMentionReason]) + "...", true
 	}
@@ -757,7 +752,7 @@ func safeScan(top, rev, rel string, o Options) (fs []Finding, err error) {
 func unjudgedVerdict(where string, reasons []string, skip string) (string, string) {
 	body := "  NOT JUDGED, so refused: " + strings.Join(reasons, "\n  NOT JUDGED, so refused: ")
 	if skip != "" {
-		return "", "budgetgate WAIVED by " + skipEnv + "=\"" + skip + "\" in " + where + " -- pushed unjudged:\n" + body
+		return "", "budgetgate WAIVED by " + skipEnv + "=\"" + printable(skip) + "\" in " + where + " -- pushed unjudged:\n" + body
 	}
 	return "in " + where + ":\n" + body + "\n\nA push budgetgate cannot judge is refused, never allowed. Fix the cause. " + skipHelp, ""
 }
@@ -819,12 +814,23 @@ func judgeRev(top, rev, ref string, skip string, extra ...string) (string, strin
 	}
 	seen := map[string]bool{}
 	for _, base := range bases {
-		list, err := gitIn(top, "diff", "-z", "--name-only", "--diff-filter=AMCR", base, rev, "--", "*.go")
+		list, err := gitIn(top, "diff", "-z", "--name-only", "--diff-filter=AMCRD", base, rev, "--", "*.go")
 		if err != nil {
 			return early(top, "could not list the range: "+err.Error())
 		}
+		// A deletion (D) creates findings too (no-ampl-test appears when the test
+		// file goes): the directory of a deleted .go file is judged when it still
+		// exists at rev (a removed package has nothing left to scan).
 		for _, f := range strings.Split(list, "\x00") {
-			if d := filepath.Dir(f); f != "" && !skippedPath(d) {
+			d := filepath.Dir(f)
+			if f == "" || skippedPath(d) || seen[d] {
+				continue
+			}
+			obj := rev + ":" + d
+			if d == "." {
+				obj = rev + "^{tree}"
+			}
+			if _, err := gitIn(top, "cat-file", "-e", obj); err == nil {
 				seen[d] = true
 			}
 		}
@@ -909,7 +915,7 @@ func judgeRev(top, rev, ref string, skip string, extra ...string) (string, strin
 	case len(all) == 0:
 		return "", notice
 	case skip != "":
-		return "", join(notice, "budgetgate WAIVED by "+skipEnv+"=\""+skip+"\" -- pushed with:\n  "+strings.Join(all, "\n  "))
+		return "", join(notice, "budgetgate WAIVED by "+skipEnv+"=\""+printable(skip)+"\" -- pushed with:\n  "+strings.Join(all, "\n  "))
 	case len(refused) == 0:
 		return "", join(notice, "budgetgate: warnings (not refused), in "+top+":\n  "+strings.Join(warned, "\n  "))
 	}
@@ -1004,8 +1010,19 @@ func safeJudge(dir, ref string, skip string) (r, n string) {
 	return judgeFn(dir, ref, skip)
 }
 
-// short bounds a command echoed in a notice.
+// printable maps every control or format rune (ESC, bidi marks...) to '?'.
+func printable(s string) string {
+	return strings.Map(func(c rune) rune {
+		if unicode.IsPrint(c) {
+			return c
+		}
+		return '?'
+	}, s)
+}
+
+// short bounds a command echoed in a notice, made printable.
 func short(s string) string {
+	s = printable(s)
 	if r := []rune(s); len(r) > 120 {
 		return string(r[:120]) + "..."
 	}

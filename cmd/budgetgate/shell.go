@@ -95,7 +95,10 @@ func parsePush(args []string) (refs []string, why string, bare bool) {
 			pos = append(pos, a)
 		}
 	}
-	if deleting || noop || localRepo {
+	// git-push(1): --repo is used only when no repository argument is given
+	// (verified: `--repo other origin HEAD` pushes to origin), so a positional
+	// decides and localRepo holds only without one.
+	if deleting || noop || (localRepo && len(pos) == 0) {
 		return nil, "", false
 	}
 	if len(pos) > 0 && (pos[0] == "." || pos[0] == "./") { // a push to this very repository moves a local ref
@@ -231,14 +234,18 @@ func simpleWords(command string) ([]string, bool) {
 	for len(words) > 0 && quietRedirects[words[len(words)-1]] {
 		words = words[:len(words)-1]
 	}
+	prog := 0 // the first word that is not a skip word: the program
+	for prog < len(words) && isSkipWord(words[prog]) {
+		prog++
+	}
 	for i, w := range words {
-		if i == 0 && isSkipWord(w) {
-			if !plainWord(w) {
+		if i < prog {
+			if !plainWord(w) { // every leading skip word is checked
 				return nil, false
 			}
 			continue
 		}
-		if i == 0 || (i == 1 && isSkipWord(words[0])) {
+		if i == prog {
 			// the program word is judged whole by knownProgram: git or gitpush,
 			// bare or by the ~/.local/bin path, and nothing else
 			continue
