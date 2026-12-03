@@ -202,6 +202,9 @@ func newServer(t *testing.T) *server {
 		switch st {
 		case "404":
 			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+		case "500":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"status":"ahead"}`)
 		case "json":
 			_, _ = io.WriteString(w, `<html>`)
 		default:
@@ -437,8 +440,12 @@ func TestPublishAcceptsAnUpperCaseFixAndSendsItLowerCase(t *testing.T) {
 func TestPublishRefusesAnUnreadableCompareAnswer(t *testing.T) {
 	s := newServer(t)
 	s.compare = map[string]string{"v0.3.4": "json"}
-	if _, err := exec(t, pubArgs(t, s)...); err == nil || s.wrote() {
+	if _, err := exec(t, pubArgs(t, s)...); err == nil || !strings.Contains(err.Error(), "compare v0.3.4:") || s.wrote() {
 		t.Fatalf("%v %v", err, s.reqs)
+	}
+	s.compare = map[string]string{"v0.3.4": "500"}
+	if _, err := exec(t, pubArgs(t, s)...); err == nil || !strings.Contains(err.Error(), "500") || strings.Contains(err.Error(), "compare v0.3.4:") || s.wrote() {
+		t.Fatalf("a server error with a plausible body was accepted: %v %v", err, s.reqs)
 	}
 }
 
