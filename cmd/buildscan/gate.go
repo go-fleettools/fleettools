@@ -537,13 +537,13 @@ func judgePush(ps push) (refusal, notice string) {
 		return "in " + top + ": the record for tree " + tree[:12] + " cannot be read (" + oneLine(err) +
 			"); a record that cannot be read is one a new vet replaces: run `buildscan --dir " + top + " --vet`", ""
 	}
+	// A record vouches only for what it judged: a pair it lists as unjudged is
+	// the existing NOT JUDGED path, allowed and said, never a silent pass.
+	if ok && len(rec.Unjudged) > 0 {
+		said = append(said, "buildscan gate: NOT JUDGED in "+top+" ("+strings.Join(rec.Unjudged, ", ")+
+			": the vet recorded for tree "+tree[:12]+" could not judge them on its host); allowed, not counted as vetted for them")
+	}
 	if ok {
-		// A record vouches only for what it judged: a pair it lists as unjudged is
-		// the existing NOT JUDGED path, allowed and said, never a silent pass.
-		if len(rec.Unjudged) > 0 {
-			said = append(said, "buildscan gate: NOT JUDGED in "+top+" ("+strings.Join(rec.Unjudged, ", ")+
-				": the vet recorded for tree "+tree[:12]+" could not judge them on its host); allowed, not counted as vetted for them")
-		}
 		return "", strings.Join(said, "\n")
 	}
 	list := "  " + strings.Join(hits, "\n  ")
