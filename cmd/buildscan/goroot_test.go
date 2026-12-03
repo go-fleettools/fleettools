@@ -481,3 +481,25 @@ func TestAGorootPushIsRefusedWhateverTheFilesAre(t *testing.T) {
 		t.Errorf("refused after a vet with the checkout's toolchain: %+v", d)
 	}
 }
+
+// Only a toolchain whose goos.go carries the refusal needs a GOOSPKG: one without
+// that sentence, or without the file, refuses nothing and is judged.
+func TestGooSPKGIsNeededOnlyWhereTheToolchainSaysSo(t *testing.T) {
+	t.Setenv("GOOSPKG", "")
+	dir := t.TempDir()
+	if gooSPKGNeeded(dir, "tamago", "386") {
+		t.Fatal("no goos.go, yet a GOOSPKG was demanded")
+	}
+	write(t, dir, "src/cmd/go/internal/goos/goos.go", "package goos\n")
+	if gooSPKGNeeded(dir, "tamago", "386") {
+		t.Fatal("a goos.go without the refusal, yet a GOOSPKG was demanded")
+	}
+	write(t, dir, "src/cmd/go/internal/goos/goos.go", "package goos\n// unsupported without external GOOSPKG\n")
+	if !gooSPKGNeeded(dir, "tamago", "386") {
+		t.Fatal("a goos.go with the refusal was judged runnable")
+	}
+	t.Setenv("GOOSPKG", "/x")
+	if gooSPKGNeeded(dir, "tamago", "386") {
+		t.Fatal("a GOOSPKG was set, yet it was demanded")
+	}
+}
