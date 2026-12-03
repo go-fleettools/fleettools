@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -111,8 +112,11 @@ var gorootGoEnvKeys = map[string]bool{"GOPROXY": true, "GOSUMDB": true, "GOTOOLC
 // go.env would choose the C compiler cgo runs.
 func gorootGoEnv(dir string) string {
 	b, err := os.ReadFile(filepath.Join(dir, "go.env"))
-	if err != nil {
+	if errors.Is(err, fs.ErrNotExist) {
 		return "" // no go.env, nothing to steer
+	}
+	if err != nil {
+		return "GOROOT checkout: go.env cannot be read (" + oneLine(err) + "), so nothing says it steers nothing"
 	}
 	for _, ln := range strings.Split(string(b), "\n") {
 		ln = strings.TrimSpace(ln)
@@ -349,8 +353,10 @@ func gooSPKGNeeded(dir, goos, goarch string) bool {
 	if goos != "tamago" || os.Getenv("GOOSPKG") != "" {
 		return false
 	}
-	src, err := os.ReadFile(filepath.Join(dir, "src", "cmd", "go", "internal", "goos", "goos.go"))
-	if err != nil || !strings.Contains(string(src), "unsupported without external GOOSPKG") {
+	// A file that cannot be read holds no such sentence: the read error and the
+	// absent sentence are the same answer.
+	src, _ := os.ReadFile(filepath.Join(dir, "src", "cmd", "go", "internal", "goos", "goos.go"))
+	if !strings.Contains(string(src), "unsupported without external GOOSPKG") {
 		return false
 	}
 	if runtime.GOOS == "linux" {

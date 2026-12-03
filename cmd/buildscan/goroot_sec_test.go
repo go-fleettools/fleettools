@@ -312,6 +312,21 @@ func TestAGoEnvThatSetsAnythingElseIsRefused(t *testing.T) {
 	}
 }
 
+// A go.env the run cannot read says nothing: refused, not passed. (A directory
+// named go.env makes the read fail on every platform.)
+func TestAGoEnvThatCannotBeReadIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	if why := gorootGoEnv(dir); why != "" {
+		t.Fatalf("no go.env at all was refused: %q", why)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "go.env"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if why := gorootGoEnv(dir); !strings.Contains(why, "cannot be read") {
+		t.Fatalf("an unreadable go.env was accepted: %q", why)
+	}
+}
+
 // A path git would quote reaches the build test unquoted.
 func TestAQuotedBuildPathStillCountsAsBuildInput(t *testing.T) {
 	dir := gorootClone(t)
