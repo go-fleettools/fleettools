@@ -1,0 +1,2 @@
+go test fuzz v1
+string("CVSS:3.1/AV:N/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")

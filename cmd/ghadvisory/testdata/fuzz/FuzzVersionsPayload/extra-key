@@ -1,0 +1,3 @@
+go test fuzz v1
+[]byte("[{\"package\":{\"ecosystem\":\"go\",\"name\":\"m\"},\"junk\":1}]")
+bool(true)
