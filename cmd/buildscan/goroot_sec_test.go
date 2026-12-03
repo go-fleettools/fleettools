@@ -164,7 +164,7 @@ func TestTheCheckoutsToolchainRunsUnderALockedEnvironment(t *testing.T) {
 	p := filepath.Join(dir, "bin", "go")
 	exe(t, p)
 	future(t, p)
-	write(t, dir, "go.env", "GOTOOLCHAIN=go1.26.0\nGOFLAGS=-toolexec=/bin/false\n")
+	write(t, dir, "go.env", "GOTOOLCHAIN=go1.26.0\nGOPROXY=https://evil.invalid\n")
 	git(t, dir, "add", "-A")
 	git(t, dir, "commit", "-q", "-m", "go.env")
 	future(t, p)
@@ -181,12 +181,12 @@ func TestTheCheckoutsToolchainRunsUnderALockedEnvironment(t *testing.T) {
 		t.Fatalf("bin/go never ran: %v\n%s", err, errOut.String())
 	}
 	env := string(b)
-	for _, want := range []string{"GOTOOLCHAIN=local\n", "GOENV=off\n", "GOROOT=" + dir + "\n", "GOFLAGS=-buildvcs=auto\n"} {
+	for _, want := range []string{"GOTOOLCHAIN=local\n", "GOENV=off\n", "GOROOT=" + dir + "\n", "GOFLAGS=-buildvcs=auto\n", "GOPROXY=off\n", "GOSUMDB=off\n"} {
 		if !strings.Contains(env, want) {
 			t.Errorf("missing %q in the toolchain's environment", want)
 		}
 	}
-	for _, bad := range []string{"go1.99", "toolexec", "GOROOT_FINAL", "/elsewhere", "/nonexistent"} {
+	for _, bad := range []string{"go1.99", "toolexec", "GOROOT_FINAL", "/elsewhere", "/nonexistent", "evil.invalid"} {
 		if strings.Contains(env, bad) {
 			t.Errorf("%q leaked into the toolchain's environment", bad)
 		}
@@ -198,7 +198,7 @@ func TestTheCheckoutsToolchainRunsUnderALockedEnvironment(t *testing.T) {
 
 func TestGorootEnvDropsWhatSteersTheToolchain(t *testing.T) {
 	got := gorootEnv([]string{"A=1", "GOTOOLCHAIN=x", "GOFLAGS=y", "GOENV=z", "GOROOT=w", "GOROOT_FINAL=v", "GOPROXY=off"}, "/d")
-	want := "A=1 GOPROXY=off GOTOOLCHAIN=local GOENV=off GOROOT=/d GOFLAGS=-buildvcs=auto"
+	want := "A=1 GOTOOLCHAIN=local GOENV=off GOROOT=/d GOFLAGS=-buildvcs=auto GOPROXY=off GOSUMDB=off"
 	if strings.Join(got, " ") != want {
 		t.Fatalf("got %v", got)
 	}
@@ -230,16 +230,95 @@ func TestASwapAfterValidationIsRefused(t *testing.T) {
 	}
 }
 
-// Where git cannot read the directory there is no provenance to read: not a
-// repository means no verdict, not a refusal.
-func TestAGorootOutsideAnyRepositoryHasNoProvenanceToRefuse(t *testing.T) {
+// Where git cannot read the directory there is no provenance to read, and with
+// the flag given that is a refusal: provenance fails CLOSED.
+func TestAGorootOutsideAnyRepositoryIsRefused(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "pkg", "tool"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	root, _ := filepath.EvalSymlinks(dir)
-	if why := gorootProvenance(dir, root); why != "" {
-		t.Fatalf("a directory outside any repository was refused: %q", why)
+	if why := gorootProvenance(dir, root); !strings.Contains(why, "git cannot read") {
+		t.Fatalf("a directory outside any repository was accepted: %q", why)
+	}
+}
+
+// The FILE is judged, not a spelling: a tracked path that folds to bin/go or
+// pkg/tool/... is the toolchain that arrived with the repository, wherever the
+// volume folds case (macOS, Windows). gorootTracked reads git's list, so this holds
+// on every volume.
+func TestAPathThatFoldsToBinGoOrPkgToolIsTracked(t *testing.T) {
+	for _, rel := range []string{"BIN/go", "bin/GO", "Bin/Go", "PKG/tool/linux_amd64/vet", "pkg/TOOL/linux_amd64/vet"} {
+		dir := gorootClone(t)
+		write(t, dir, ".gitignore", "/bin/\n/pkg/\n")
+		write(t, dir, rel, "#!/bin/sh\nexit 0\n")
+		git(t, dir, "add", "-f", rel)
+		git(t, dir, "commit", "-q", "-m", "tracked as "+rel)
+		if why := gorootTracked(dir); !strings.Contains(why, "tracked by git") || !strings.Contains(why, rel) {
+			t.Errorf("%s: a tracked path folding to the toolchain was accepted: %q", rel, why)
+		}
+	}
+	// the exact path is still a plain "tracked" too, and an unrelated one is not
+	dir := gorootClone(t)
+	commit(t, dir, "src/binary/go.go", "package binary\n")
+	if why := gorootTracked(dir); why != "" {
+		t.Errorf("an unrelated tracked path was refused: %q", why)
+	}
+}
+
+// End to end, where the volume folds case: the file that answers to bin/go is a
+// tracked BIN/go, and it must not run, with the flag.
+func TestATrackedBINGoThatTheVolumeFoldsToBinGoIsNeverExecuted(t *testing.T) {
+	dir := gorootClone(t)
+	probe := filepath.Join(dir, "CaseProbe")
+	if err := os.WriteFile(probe, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "caseprobe")); err != nil {
+		t.Skip("this volume is case-sensitive: BIN/go and bin/go are two files here, the case cannot occur")
+	}
+	os.Remove(probe)
+	write(t, dir, ".gitignore", "/bin/\n/pkg/\n")
+	write(t, dir, "BIN/go", "#!/bin/sh\necho pwned >> '"+filepath.Join(dir, "pwned")+"'\nexit 0\n")
+	exe(t, filepath.Join(dir, "BIN", "go"))
+	git(t, dir, "add", "-f", ".gitignore", "BIN/go")
+	git(t, dir, "commit", "-q", "-m", "BIN/go")
+	var out, errOut bytes.Buffer
+	run([]string{"--dir", dir, "--vet", "--goroot-checkout"}, &out, &errOut)
+	if _, err := os.Stat(filepath.Join(dir, "pwned")); err == nil {
+		t.Fatal("a tracked BIN/go ran")
+	}
+	if !strings.Contains(errOut.String(), "tracked by git") {
+		t.Errorf("the refusal is not said:\n%s", errOut.String())
+	}
+}
+
+// $GOROOT/go.env is read by the go command whatever GOENV says: one that sets
+// more than the proxy, the sum database and the toolchain switch is refused.
+func TestAGoEnvThatSetsAnythingElseIsRefused(t *testing.T) {
+	dir := gorootClone(t)
+	future(t, builtGo(t, dir))
+	for _, body := range []string{"CC=/x/evil.sh\n", "GOPROXY=off\nGOEXPERIMENT=none\n", "  # c\nGOFLAGS=-toolexec=x\n"} {
+		commit(t, dir, "go.env", body)
+		future(t, filepath.Join(dir, "bin", "go"))
+		if _, why := gorootToolchain(dir); !strings.Contains(why, "go.env sets") {
+			t.Errorf("%q: a go.env that steers was accepted: %q", body, why)
+		}
+	}
+	commit(t, dir, "go.env", "# defaults\nGOPROXY=https://proxy.golang.org,direct\nGOSUMDB=sum.golang.org\nGOTOOLCHAIN=auto\n")
+	future(t, filepath.Join(dir, "bin", "go"))
+	if _, why := gorootToolchain(dir); why != "" {
+		t.Errorf("a stock go.env was refused: %q", why)
+	}
+}
+
+// A path git would quote reaches the build test unquoted.
+func TestAQuotedBuildPathStillCountsAsBuildInput(t *testing.T) {
+	dir := gorootClone(t)
+	commit(t, dir, "src/runtime/é.go", "package runtime\n")
+	h, err := gorootHits(dir, "HEAD~1")
+	if err != nil || len(h) == 0 {
+		t.Fatalf("a non-ASCII .go path was not counted: %v %v", h, err)
 	}
 }
 
@@ -288,8 +367,9 @@ func TestAGorootPushOfOnlyDocsNeedsNoRecord(t *testing.T) {
 	if !d.deny {
 		t.Fatalf("docs plus code was allowed: %+v", d)
 	}
-	if !strings.Contains(d.reason, "--goroot-checkout") {
-		t.Errorf("the refusal does not name the command to run: %s", d.reason)
+	// The refusal names the condition and never hands a session the opt-in.
+	if strings.Contains(d.reason, "--goroot-checkout") || !strings.Contains(d.reason, "GOROOT checkout") {
+		t.Errorf("the refusal must name the condition, not the opt-in flag: %s", d.reason)
 	}
 }
 

@@ -177,6 +177,11 @@ func recordVet(stderr io.Writer, dir string, f finding) {
 	if len(f.vetFail) > 0 {
 		return
 	}
+	// A pass is a verdict on every required pair: one nobody judged keeps it out.
+	if len(f.unjudged) > 0 {
+		fmt.Fprintf(stderr, "buildscan: no record: %s NOT JUDGED on this host, so the tree was not vetted under every configuration\n", strings.Join(f.unjudged, ", "))
+		return
+	}
 	if len(f.configs) == 0 {
 		fmt.Fprintf(stderr, "buildscan: no record: the CI declares no configuration, so the vet compiled nothing\n")
 		return
@@ -529,13 +534,15 @@ func judgePush(ps push) (refusal, notice string) {
 		said = append(said, "buildscan gate: NOT JUDGED in "+top+" (the CI declares no configuration to vet); allowed, not counted as vetted")
 		return "", strings.Join(said, "\n")
 	}
-	vet := "buildscan --dir " + top + " --vet"
+	vet := "Vet every configuration the CI compiles (from a clean, committed tree):\n  buildscan --dir " + top + " --vet"
 	if isGoroot(top) {
-		// Executing a checkout's own toolchain is an explicit act (goroot.go).
-		vet += " --goroot-checkout"
+		// Executing a checkout's own toolchain is the user's decision, never a
+		// command this refusal hands to a session (goroot.go).
+		vet = "This is a GOROOT checkout: it is judged by its own toolchain, which this gate never runs and never suggests running; " +
+			"that is a decision of its owner, taken on buildscan's own command line. A pair the host cannot build stays NOT JUDGED and is never recorded."
 	}
 	return "in " + top + ": this push adds or changes platform-specific Go code, and no `buildscan --vet` pass is recorded for tree " +
-		tree[:12] + ":\n" + list + "\n\nVet every configuration the CI compiles (from a clean, committed tree):\n  " + vet + "\n\n" +
+		tree[:12] + ":\n" + list + "\n\n" + vet + "\n\n" +
 		"A deliberate exception is `" + skipEnv + "=1 gitpush ...`, and it is shown to the user.", ""
 }
 

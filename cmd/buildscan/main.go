@@ -100,6 +100,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"go/build"
 	"io"
@@ -111,6 +112,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/go-fleettools/fleettools/internal/checkout"
 	"github.com/go-fleettools/fleettools/internal/fleet"
@@ -136,7 +138,10 @@ type finding struct {
 	unbuilt map[string]int
 	open    []unresolved
 	vetFail []vetFailure
-	noCI    bool
+	// unjudged are the GOOS/GOARCH pairs of a GOROOT checkout this host could not
+	// judge: neither failed nor passed, so no pass is recorded.
+	unjudged []string
+	noCI     bool
 	// noRemote: no origin at all, so this tree exists only on this disk.
 	//
 	// ⛔ It is the difference between a repository with no CI and a directory
@@ -227,7 +232,8 @@ GOROOT=<checkout> and no GOFLAGS/GOROOT_FINAL from the host, as the file that wa
 validated (re-checked before each exec). It vets what the toolchain's CI vets,
 "go vet std" from src/, for the host and each GOOS/GOARCH the workflows name; a
 GOOS the toolchain refuses on this host for want of a GOOSPKG is said NOT JUDGED,
-never passed. bin/go is trusted as built from this tree: its age is not judged.
+never passed, and no vet pass is recorded. go.env may set only GOPROXY, GOSUMDB
+and GOTOOLCHAIN; at most 32 pairs run, each under a deadline. bin/go is trusted as built from this tree: its age is not judged.
 Without a built bin/go it refuses, with "GOROOT checkout without a built
 toolchain: run src/make.bash, then push". The gate asks for a vet pass for a push
 that changes Go, assembly, C, build scripts, go.*, VERSION or workflows in such a
@@ -347,7 +353,7 @@ func scanAll(stdout, stderr io.Writer, root, only, one string, vet, all, fail, g
 		if vet {
 			announceGoroot(stderr, path, gorootOK)
 			if gorootOK && isGoroot(path) {
-				f.vetFail = vetGoroot(f, path, stderr)
+				f.vetFail, f.unjudged = vetGoroot(f, path, stderr)
 			} else {
 				f.vetFail = vetAll(f, path)
 			}
@@ -753,6 +759,15 @@ func vetOnce(c config, modDir string, exempt map[string][]string, exclude []*reg
 				return []byte(err.Error()), err
 			}
 		}
+		if c.goroot != "" {
+			// A deadline on the checkout's toolchain: a vet of std that never ends is
+			// killed, and WaitDelay frees the output pipe a child may still hold.
+			ctx, cancel := context.WithTimeout(context.Background(), gorootExecTimeout)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, prog, args...)
+			cmd.Dir, cmd.Env, cmd.WaitDelay = modDir, env, 2*time.Second
+			return cmd.CombinedOutput()
+		}
 		cmd := exec.Command(prog, args...)
 		cmd.Dir = modDir
 		cmd.Env = env
@@ -1003,6 +1018,8 @@ func report(found []finding, verbose, all, fail, vetted bool, w io.Writer) int {
 			for _, v := range f.vetFail {
 				fmt.Fprintf(w, "    %s in %s\n      %s\n", v.cfg.String(), v.module, v.err)
 			}
+		} else if len(f.unjudged) > 0 {
+			fmt.Fprintf(w, "  go vet: NOT JUDGED for %s; nothing was recorded as vetted\n", strings.Join(f.unjudged, ", "))
 		} else if vetted && len(f.configs) > 0 {
 			fmt.Fprintf(w, "  go vet passed under all %d\n", len(f.configs))
 		}

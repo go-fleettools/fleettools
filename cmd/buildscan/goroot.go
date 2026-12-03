@@ -10,9 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // ⛔ A fork of the Go toolchain is a GOROOT. It may add a GOOS/GOARCH pair, and
@@ -94,33 +94,62 @@ func gorootResolve(dir string) (tool string, fi os.FileInfo, why string) {
 	if why := gorootProvenance(dir, root); why != "" {
 		return "", nil, why
 	}
+	if why := gorootGoEnv(dir); why != "" {
+		return "", nil, why
+	}
 	return real, fi, ""
+}
+
+// gorootGoEnvKeys are what a GOROOT's go.env legitimately holds (its defaults for
+// the module proxy, the checksum database and the toolchain switch); gorootEnv
+// replaces all three, so their values are never read.
+var gorootGoEnvKeys = map[string]bool{"GOPROXY": true, "GOSUMDB": true, "GOTOOLCHAIN": true}
+
+// gorootGoEnv refuses a $GOROOT/go.env that sets anything else. GOENV=off turns
+// off the user's go/env file, not this one, and the go command takes any setting
+// of the go command from it (CC, CXX, GOEXPERIMENT, GONOSUMDB ...): a tracked
+// go.env would choose the C compiler cgo runs.
+func gorootGoEnv(dir string) string {
+	b, err := os.ReadFile(filepath.Join(dir, "go.env"))
+	if err != nil {
+		return "" // no go.env, nothing to steer
+	}
+	for _, ln := range strings.Split(string(b), "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" || strings.HasPrefix(ln, "#") {
+			continue
+		}
+		k, _, _ := strings.Cut(ln, "=")
+		if k = strings.TrimSpace(k); !gorootGoEnvKeys[k] {
+			return "GOROOT checkout: go.env sets " + k + ", which would steer the toolchain this run executes (only GOPROXY, GOSUMDB and GOTOOLCHAIN are accepted there)"
+		}
+	}
+	return ""
 }
 
 // gorootProvenance refuses a toolchain git does not show as built here: bin/go
 // (and pkg/tool, where go finds vet, compile, asm and cgo) must be untracked and
 // ignored, and nothing under pkg/tool may resolve outside the checkout. Where git
-// cannot read the directory (not a repository) there is no provenance to read.
+// cannot read the directory there is no provenance to read, which is a refusal.
 func gorootProvenance(dir, root string) string {
+	// Fails CLOSED: with the flag given, a repository git cannot read ("not a
+	// repository", dubious ownership, a damaged .git) says nothing about where
+	// bin/go came from.
 	if _, err := gitIn(dir, "rev-parse", "--show-toplevel"); err != nil {
-		return ""
+		return "GOROOT checkout: git cannot read " + dir + " (" + oneLine(err) + "), so nothing says bin/go was built here"
 	}
 	const fix = "; run src/make.bash, then push"
 	if why := gorootLinks(dir, root); why != "" {
 		return why + fix
+	}
+	if why := gorootTracked(dir); why != "" {
+		return why
 	}
 	for _, rel := range []string{"bin/go", "pkg/tool"} {
 		if rel == "pkg/tool" {
 			if _, err := os.Lstat(filepath.Join(dir, "pkg", "tool")); err != nil {
 				continue
 			}
-		}
-		out, err := gitIn(dir, "ls-files", "--", rel)
-		if err != nil {
-			return "GOROOT checkout: git cannot say whether " + rel + " is tracked (" + oneLine(err) + ")"
-		}
-		if strings.TrimSpace(out) != "" {
-			return "GOROOT checkout: " + rel + " is tracked by git, so it arrived with the repository and was not built here"
 		}
 		switch ignored(dir, rel) {
 		case 0:
@@ -129,6 +158,34 @@ func gorootProvenance(dir, root string) string {
 		default:
 			return "GOROOT checkout: git cannot say whether " + rel + " is ignored"
 		}
+	}
+	return ""
+}
+
+// gorootTracked judges the FILE, not a spelling: on a case-insensitive volume
+// (the macOS default, Windows) a tracked BIN/go or bin/GO is the file bin/go
+// opens, while git's pathspecs and ignore rules are case-sensitive. So every
+// tracked path is folded: one that folds to bin (a link or a submodule), bin/go,
+// pkg, pkg/tool or anything under them is a toolchain that arrived with the
+// repository. Case-sensitive volumes are refused too, which costs nothing.
+func gorootTracked(dir string) string {
+	out, err := gitIn(dir, "ls-files", "-z")
+	if err != nil {
+		return "GOROOT checkout: git cannot say whether bin/go is tracked (" + oneLine(err) + ")"
+	}
+	for _, p := range strings.Split(out, "\x00") {
+		l := strings.ToLower(strings.TrimSpace(p))
+		rel := ""
+		switch {
+		case l == "bin", l == "bin/go", strings.HasPrefix(l, "bin/go/"):
+			rel = "bin/go"
+		case l == "pkg", l == "pkg/tool", strings.HasPrefix(l, "pkg/tool/"):
+			rel = "pkg/tool"
+		default:
+			continue
+		}
+		return "GOROOT checkout: " + rel + " is tracked by git (as " + strings.TrimSpace(p) +
+			"), so it arrived with the repository and was not built here"
 	}
 	return ""
 }
@@ -206,12 +263,14 @@ func gorootEnv(env []string, dir string) []string {
 	for _, kv := range env {
 		k, _, _ := strings.Cut(kv, "=")
 		switch k {
-		case "GOTOOLCHAIN", "GOFLAGS", "GOENV", "GOROOT", "GOROOT_FINAL":
+		case "GOTOOLCHAIN", "GOFLAGS", "GOENV", "GOROOT", "GOROOT_FINAL", "GOPROXY", "GOSUMDB":
 			continue
 		}
 		out = append(out, kv)
 	}
-	return append(out, "GOTOOLCHAIN=local", "GOENV=off", "GOROOT="+dir, "GOFLAGS=-buildvcs=auto")
+	// GOPROXY and GOSUMDB off: a std vet fetches nothing, and the checkout's go.env
+	// (gorootGoEnv accepts only these keys there) cannot point them elsewhere.
+	return append(out, "GOTOOLCHAIN=local", "GOENV=off", "GOROOT="+dir, "GOFLAGS=-buildvcs=auto", "GOPROXY=off", "GOSUMDB=off")
 }
 
 // announceGoroot says on stderr what a GOROOT checkout is vetted with: the
@@ -256,12 +315,13 @@ func gorootBuild(path string) bool {
 // files passed). A push that changes no such file needs none. An unreadable range
 // is an error, for the gate to say NOT JUDGED.
 func gorootHits(top, base string) ([]string, error) {
-	list, err := gitIn(top, "diff", "--name-only", "--diff-filter=AMCRD", base, "HEAD")
+	// -z: a path git would quote (a non-ASCII name) must reach gorootBuild unquoted.
+	list, err := gitIn(top, "diff", "-z", "--name-only", "--diff-filter=AMCRD", base, "HEAD")
 	if err != nil {
 		return nil, err
 	}
 	n := 0
-	for _, p := range strings.Split(list, "\n") {
+	for _, p := range strings.Split(list, "\x00") {
 		if p = strings.TrimSpace(p); p != "" && gorootBuild(p) {
 			n++
 		}
@@ -272,19 +332,46 @@ func gorootHits(top, base string) ([]string, error) {
 	return []string{fmt.Sprintf("%d changed file(s) (GOROOT checkout: judged by its own toolchain, whatever the files are)", n)}, nil
 }
 
-// gooSPKGRE is the fork's refusal of a custom GOOS its host cannot build without
-// an external GOOSPKG (src/cmd/go/internal/goos/goos.go).
-var gooSPKGRE = regexp.MustCompile(`unsupported without external GOOSPKG`)
+// maxGorootPairs bounds the GOOS/GOARCH pairs a pushed workflow can make this
+// run execute: each is a full `vet std` of a real toolchain.
+const maxGorootPairs = 32
+
+// gorootExecTimeout is the deadline of one execution of the checkout's toolchain.
+// A variable so a test can shorten it.
+var gorootExecTimeout = 30 * time.Minute
+
+// gooSPKGNeeded says, from the checkout's source and this host and not from what
+// the toolchain prints, that the toolchain would refuse the pair: the fork's
+// src/cmd/go/internal/goos/goos.go fatals for GOOS=tamago without a GOOSPKG unless
+// the host is linux on one of the architectures it carries a runtime/goos for.
+// A toolchain without that file has no such refusal.
+func gooSPKGNeeded(dir, goos, goarch string) bool {
+	if goos != "tamago" || os.Getenv("GOOSPKG") != "" {
+		return false
+	}
+	src, err := os.ReadFile(filepath.Join(dir, "src", "cmd", "go", "internal", "goos", "goos.go"))
+	if err != nil || !strings.Contains(string(src), "unsupported without external GOOSPKG") {
+		return false
+	}
+	if runtime.GOOS == "linux" {
+		switch goarch {
+		case "amd64", "arm", "arm64", "loong64", "riscv64", "s390x":
+			return false
+		}
+	}
+	return true
+}
 
 // vetGoroot vets a GOROOT checkout the way its own CI does: `bin/go vet std` run
 // from src/, with the checkout's toolchain, for the host and for each GOOS/GOARCH
-// pair the workflows name. A pair the toolchain itself refuses on this host for
-// want of a GOOSPKG the workflow does not set (and this tool cannot read) is said
-// NOT JUDGED in one loud line: it is neither a failure nor counted as vetted.
-func vetGoroot(f finding, dir string, stderr io.Writer) []vetFailure {
+// pair the workflows name (at most maxGorootPairs). A pair the toolchain would
+// refuse on this host for want of a GOOSPKG the workflow does not set (and this
+// tool cannot read) is not run: it is returned as unjudged and said NOT JUDGED in
+// one loud line. It is neither a failure nor a pass, so no record may be written.
+func vetGoroot(f finding, dir string, stderr io.Writer) (fails []vetFailure, unjudged []string) {
 	tool, fi, why := gorootResolve(dir)
 	if why != "" {
-		return []vetFailure{{module: ".", err: why}}
+		return []vetFailure{{module: ".", err: why}}, nil
 	}
 	cfgs := []config{{goos: runtime.GOOS, goarch: runtime.GOARCH, native: true}}
 	for _, c := range f.configs {
@@ -292,25 +379,31 @@ func vetGoroot(f finding, dir string, stderr io.Writer) []vetFailure {
 			cfgs = append(cfgs, config{goos: c.goos, goarch: c.goarch, where: c.where})
 		}
 	}
-	var out []vetFailure
+	var todo []config
 	done := map[string]bool{}
 	for _, c := range cfgs {
-		pair := c.goos + "/" + c.goarch
-		if done[pair] {
-			continue
-		}
-		done[pair] = true
-		c.tests, c.pkgs = true, []string{"std"}
-		c.goroot, c.gorootTool, c.gorootFI = dir, tool, fi
-		b, err := vetOnce(c, filepath.Join(dir, "src"), nil, nil)
-		switch {
-		case err == nil:
-		case gooSPKGRE.Match(b):
-			fmt.Fprintf(stderr, "buildscan: NOT JUDGED: %s (the toolchain refuses this GOOS on %s/%s without an external GOOSPKG the workflow does not set)\n",
-				pair, runtime.GOOS, runtime.GOARCH)
-		default:
-			out = append(out, vetFailure{cfg: c, module: "src (std)", err: firstError(string(b), err)})
+		if pair := c.goos + "/" + c.goarch; !done[pair] {
+			done[pair] = true
+			todo = append(todo, c)
 		}
 	}
-	return out
+	if len(todo) > maxGorootPairs {
+		return []vetFailure{{module: ".", err: fmt.Sprintf("GOROOT checkout: the workflows name %d distinct GOOS/GOARCH pairs, above the %d this run executes the checkout's toolchain for; nothing was run",
+			len(todo), maxGorootPairs)}}, nil
+	}
+	for _, c := range todo {
+		pair := c.goos + "/" + c.goarch
+		if gooSPKGNeeded(dir, c.goos, c.goarch) {
+			fmt.Fprintf(stderr, "buildscan: NOT JUDGED: %s (the toolchain refuses this GOOS on %s/%s without an external GOOSPKG the workflow does not set); no vet pass will be recorded\n",
+				pair, runtime.GOOS, runtime.GOARCH)
+			unjudged = append(unjudged, pair)
+			continue
+		}
+		c.tests, c.pkgs = true, []string{"std"}
+		c.goroot, c.gorootTool, c.gorootFI = dir, tool, fi
+		if b, err := vetOnce(c, filepath.Join(dir, "src"), nil, nil); err != nil {
+			fails = append(fails, vetFailure{cfg: c, module: "src (std)", err: firstError(string(b), err)})
+		}
+	}
+	return fails, unjudged
 }

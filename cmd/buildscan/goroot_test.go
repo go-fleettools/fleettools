@@ -322,24 +322,86 @@ func TestAGorootIsVetWithVetStdFromSrcNotModuleByModule(t *testing.T) {
 }
 
 // A GOOS the fork refuses on this host for want of GOOSPKG is NOT JUDGED, said
-// once, loudly; it is not a failure and not a faked pass, and the rest is judged.
-func TestAGoosNeedingGoospkgIsSaidNotJudgedAndTheRestIsRecorded(t *testing.T) {
+// once, loudly, from the checkout's source and the host (never from what go
+// prints); it is not a failure, not a faked pass, and NO pass is recorded: a
+// record is a verdict on every required pair. (386 is a pair the fork carries no
+// runtime/goos for on any host, so the test reads the same on linux and darwin.)
+func TestAGoosNeedingGoospkgIsSaidNotJudgedAndNothingIsRecorded(t *testing.T) {
 	dir := gorootClone(t)
-	write(t, dir, ".github/workflows/ci.yml", "name: ci\non: [push]\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n    - run: GOOS=tamago GOARCH=s390x ./bin/go vet std\n")
+	write(t, dir, ".github/workflows/ci.yml", "name: ci\non: [push]\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n    - run: GOOS=tamago GOARCH=386 ./bin/go vet std\n")
+	write(t, dir, "src/cmd/go/internal/goos/goos.go", "package goos\n\n// go: GOOS %s unsupported without external GOOSPKG on %s/%s\n")
 	git(t, dir, "add", "-A")
 	git(t, dir, "commit", "-q", "-m", "ci")
-	write(t, dir, "bin/go", "#!/bin/sh\nif [ \"$GOOS\" = tamago ]; then echo 'go: GOOS tamago unsupported without external GOOSPKG on darwin/s390x' >&2; exit 1; fi\nexit 0\n")
+	t.Setenv("GOOSPKG", "")
+	write(t, dir, "bin/go", "#!/bin/sh\nif [ \"$GOOS\" = tamago ]; then echo 'the shim must never be asked for tamago' >&2; exit 1; fi\nexit 0\n")
 	exe(t, filepath.Join(dir, "bin", "go"))
 	var out, errOut bytes.Buffer
-	run([]string{"--dir", dir, "--vet", "--goroot-checkout", "--fail"}, &out, &errOut)
-	if !strings.Contains(errOut.String(), "NOT JUDGED: tamago/s390x") {
+	st := run([]string{"--dir", dir, "--vet", "--goroot-checkout", "--fail"}, &out, &errOut)
+	if !strings.Contains(errOut.String(), "NOT JUDGED: tamago/386") {
 		t.Fatalf("no loud NOT JUDGED line:\n%s", errOut.String())
 	}
-	if strings.Contains(out.String(), "does not compile") {
-		t.Fatalf("a GOOSPKG refusal was reported as a failure:\n%s", out.String())
+	if strings.Contains(out.String(), "does not compile") || st != 0 {
+		t.Fatalf("a GOOSPKG refusal was reported as a failure (status %d):\n%s", st, out.String())
 	}
-	if !strings.Contains(errOut.String(), "recorded a vet pass") {
-		t.Fatalf("the judged part was not recorded:\n%s", errOut.String())
+	if strings.Contains(errOut.String(), "recorded a vet pass") || !strings.Contains(errOut.String(), "no record") {
+		t.Fatalf("a run with an unjudged pair recorded a pass:\n%s", errOut.String())
+	}
+	if strings.Contains(out.String(), "passed under all") || !strings.Contains(out.String(), "NOT JUDGED") {
+		t.Fatalf("the report says passed:\n%s", out.String())
+	}
+}
+
+// The refusal is never read from go's output: a toolchain that prints the GOOSPKG
+// sentence, or a compile error in a file whose NAME holds it, is a failure.
+func TestTheGoospkgSentenceInGosOutputNeverSilencesAFailure(t *testing.T) {
+	for _, body := range []string{
+		"echo 'go: GOOS=tamago is unsupported without external GOOSPKG' >&2",
+		"echo './unsupported without external GOOSPKG.go:3:1: undefined: x' >&2",
+	} {
+		dir := gorootClone(t)
+		write(t, dir, "bin/go", "#!/bin/sh\n"+body+"\nexit 1\n")
+		exe(t, filepath.Join(dir, "bin", "go"))
+		var out, errOut bytes.Buffer
+		st := run([]string{"--dir", dir, "--vet", "--goroot-checkout", "--fail"}, &out, &errOut)
+		if st != 1 || !strings.Contains(out.String(), "does not compile") || strings.Contains(errOut.String(), "recorded a vet pass") {
+			t.Fatalf("%s: status %d\n%s%s", body, st, out.String(), errOut.String())
+		}
+	}
+}
+
+// Beyond maxGorootPairs the checkout's toolchain is not run at all.
+func TestMoreThanTheCapOfPairsRunsNothing(t *testing.T) {
+	dir := gorootClone(t)
+	var b strings.Builder
+	b.WriteString("jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n")
+	for i := 0; i < maxGorootPairs+5; i++ {
+		b.WriteString("      - run: GOOS=os" + string(rune('a'+i%26)) + string(rune('a'+i/26)) + " GOARCH=amd64 go vet ./...\n")
+	}
+	commit(t, dir, ".github/workflows/many.yml", b.String())
+	builtGo(t, dir)
+	var out, errOut bytes.Buffer
+	st := run([]string{"--dir", dir, "--vet", "--goroot-checkout", "--fail"}, &out, &errOut)
+	if called, _ := os.ReadFile(filepath.Join(dir, "called")); len(called) != 0 {
+		t.Fatalf("the toolchain ran %d time(s) beyond the cap", strings.Count(string(called), "\n"))
+	}
+	if st != 1 || !strings.Contains(out.String(), "distinct GOOS/GOARCH pairs") {
+		t.Fatalf("status %d\n%s%s", st, out.String(), errOut.String())
+	}
+}
+
+// One execution of the checkout's toolchain has a deadline.
+func TestAToolchainThatNeverEndsIsKilledAtItsDeadline(t *testing.T) {
+	old := gorootExecTimeout
+	gorootExecTimeout = 300 * time.Millisecond
+	defer func() { gorootExecTimeout = old }()
+	dir := gorootClone(t)
+	write(t, dir, "bin/go", "#!/bin/sh\nsleep 30\n")
+	exe(t, filepath.Join(dir, "bin", "go"))
+	start := time.Now()
+	var out, errOut bytes.Buffer
+	st := run([]string{"--dir", dir, "--vet", "--goroot-checkout", "--fail"}, &out, &errOut)
+	if time.Since(start) > 15*time.Second || st != 1 {
+		t.Fatalf("not killed at its deadline: status %d after %v\n%s", st, time.Since(start), out.String())
 	}
 }
 
