@@ -19,9 +19,12 @@ import (
 // the host: stdin is an empty reader and HOME, the XDG directories and the
 // Windows profile variables point at an empty temp directory, so no file of
 // the host's changes the count. CI runs "go test -race", and the race
-// detector's instrumentation adds 0 to 5 allocations to the same run (measured
-// on darwin and linux alike), so there are two ceilings, each the measurement
-// of its own build plus 3; a return to the old figure fails both.
+// detector's instrumentation adds 0 to 7 allocations to the same run, so there
+// are two ceilings. The plain one is the measurement plus 3. Under -race
+// sync.Pool drops items at random (src/sync/pool.go), so the count moves from
+// run to run: the race ceiling is the MAXIMUM of 30 runs ("gotest -race
+// -count=30", darwin/arm64, hamadryad v0.5.1) plus 3. A return to the old
+// figure fails both.
 func TestHookStartAllocs(t *testing.T) {
 	home := t.TempDir()
 	for _, k := range []string{"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
@@ -41,7 +44,7 @@ func TestHookStartAllocs(t *testing.T) {
 	t.Logf("allocations per hook start: %.0f (exit %d)", n, code)
 	ceil := 61
 	if raceon.Enabled {
-		ceil = 64
+		ceil = 65
 	}
 	if n > float64(ceil) {
 		t.Errorf("a hook start made %.0f allocations, above the ceiling of %d", n, ceil)
