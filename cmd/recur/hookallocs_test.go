@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	cli "github.com/go-fleettools/fleettools/internal/hcli"
+	"github.com/go-fleettools/fleettools/internal/raceon"
 )
 
 // ⛔ This hook starts once per tool call of every session on the machine, so
@@ -19,8 +20,10 @@ import (
 // v0.4.3 measures 60 (darwin/arm64, Go 1.27.4). The run is closed over
 // the host: stdin is an empty reader and HOME, the XDG directories and the
 // Windows profile variables point at an empty temp directory, so no file of
-// the host's changes the count. The ceiling is the measurement plus 3, the
-// room for a platform's path handling; a return to the old figure fails it.
+// the host's changes the count. CI runs "go test -race", and the race
+// detector's instrumentation adds 0 to 5 allocations to the same run (measured
+// on darwin and linux alike), so there are two ceilings, each the measurement
+// of its own build plus 3; a return to the old figure fails both.
 func TestHookStartAllocs(t *testing.T) {
 	home := t.TempDir()
 	for _, k := range []string{"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
@@ -45,7 +48,11 @@ func TestHookStartAllocs(t *testing.T) {
 		code = cli.Drive(root, args, &out, &errOut)
 	})
 	t.Logf("allocations per hook start: %.0f (exit %d)", n, code)
-	if n > 63 {
-		t.Errorf("a hook start made %.0f allocations, above the ceiling of 63", n)
+	ceil := 63
+	if raceon.Enabled {
+		ceil = 66
+	}
+	if n > float64(ceil) {
+		t.Errorf("a hook start made %.0f allocations, above the ceiling of %d", n, ceil)
 	}
 }
