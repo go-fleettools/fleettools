@@ -485,6 +485,9 @@ func judgePush(ps push) (refusal, notice string) {
 	if err != nil {
 		return "", "buildscan gate: NOT JUDGED in " + top + " (could not list the pushed range: " + oneLine(err) + "); allowed, not counted as vetted"
 	}
+	if isGoroot(top) && len(hits) == 0 {
+		hits = gorootHits(top, base)
+	}
 	var said []string
 	if len(unread) > 0 {
 		said = append(said, "buildscan gate: NOT JUDGED "+strings.Join(unread, "; "))

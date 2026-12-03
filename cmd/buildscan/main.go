@@ -215,6 +215,15 @@ GOOS/GOARCH file name, or syscall / unsafe / golang.org/x/sys) unless a vet pass
 is recorded for the tree being pushed. BUILDSCAN_SKIP=1 gitpush ... waives it,
 and the waiver is shown. What it cannot read, it allows and says so.
 
+⛔ A GOROOT checkout (src/make.bash and src/cmd/dist: a fork of the Go toolchain)
+is vetted with its OWN <checkout>/bin/go and GOROOT=<checkout>, and the run says
+so: a GOOS/GOARCH pair the fork adds is known only to the toolchain it builds.
+Platform files that only that toolchain knows are judged by it, and the gate
+asks for a vet pass for EVERY push to such a checkout, whatever files changed.
+Without a built bin/go (or with one older than HEAD, or that links outside the
+checkout) it refuses, with "GOROOT checkout without a built toolchain: run
+src/make.bash, then push" — never a quiet pass.
+
 ⛔ A tree with no REMOTE is not a repository missing a lane: nothing can run CI
 for something nobody can fetch. It is still printed, because "it exists only on
 this disk" is worth seeing — just not counted as a decision.
@@ -309,6 +318,7 @@ func scanAll(stdout, stderr io.Writer, root, only, one string, vet, all, fail bo
 			continue
 		}
 		if vet {
+			announceGoroot(stderr, path)
 			f.vetFail = vetAll(f, path)
 			recordVet(stderr, path, f)
 		}
@@ -555,6 +565,14 @@ func goFiles(dir string) ([]string, error) {
 // reported go-crdt/collab's gitstore and migrate as broken under js/wasm --
 // two findings out of three, both invented, on this tool's first real run.
 func vetAll(f finding, dir string) []vetFailure {
+	// ⛔ A GOROOT checkout is vetted by its OWN toolchain (goroot.go), or refused.
+	goroot := ""
+	if isGoroot(dir) {
+		if _, why := gorootToolchain(dir); why != "" {
+			return []vetFailure{{module: ".", err: why}}
+		}
+		goroot = dir
+	}
 	mods, err := modules(dir)
 	if err != nil || len(mods) == 0 {
 		return nil
@@ -562,6 +580,7 @@ func vetAll(f finding, dir string) []vetFailure {
 	var out []vetFailure
 	done := map[string]bool{}
 	for _, c := range mergeVet(f.configs) {
+		c.goroot = goroot
 		if done[c.key()] {
 			continue
 		}
@@ -685,6 +704,9 @@ func vetOnce(c config, modDir string, exempt map[string][]string, exclude []*reg
 	if len(exps) > 0 {
 		env = append(env, "GOEXPERIMENT="+strings.Join(exps, ","))
 	}
+	if c.goroot != "" {
+		env = append(env, "GOROOT="+c.goroot)
+	}
 	tags := make([]string, 0, len(realTags))
 	for _, tg := range realTags {
 		if tg == "race" {
@@ -700,7 +722,11 @@ func vetOnce(c config, modDir string, exempt map[string][]string, exclude []*reg
 		base = append(base, testVetFlags()...)
 	}
 	run := func(args ...string) ([]byte, error) {
-		cmd := exec.Command("go", args...)
+		prog := "go"
+		if c.goroot != "" {
+			prog = filepath.Join(c.goroot, "bin", "go")
+		}
+		cmd := exec.Command(prog, args...)
 		cmd.Dir = modDir
 		cmd.Env = env
 		return cmd.CombinedOutput()
