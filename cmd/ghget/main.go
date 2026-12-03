@@ -98,7 +98,22 @@ capped by --max-bytes (default 256 MiB), written to a temp file beside the
 output and renamed; an existing file is refused unless --force. Any error
 removes the partial file. The default mode refuses every redirect.
 More exit codes: 6 redirect refused / without Location / leaving https;
-7 too many hops; 8 size cap hit; 9 output exists.`
+7 too many hops; 8 size cap hit; 9 output exists; 10 unknown commit.
+
+Commit guard: a path under repos/O/R/ that names a commit is first resolved
+with ONE extra GET of repos/O/R/commits/X per name (at most 8 names), because
+GitHub answers an unknown sha with a well-formed EMPTY list
+({"total_count":0}), which reads as "no runs". Guarded: the filters head_sha=,
+commit_sha= and sha= (except commits?sha=, which takes a branch or tag), which
+must be the FULL 40-hex sha, and the segments commits/X/..., git/commits/X/...
+and statuses/X when X looks like a hex sha (any other ref is GitHub's to
+resolve). A short prefix in a filter matches nothing on GitHub even when it
+resolves: ghget refuses it and prints the full sha to use. Exit 10 means a 422,
+a sha that resolves to another, or a filter that is not a full sha; a 404 on
+the lookup is exit 3 (repository or commit absent); a query that does not parse
+(a ";" or a bad %-escape) or more than 8 names is exit 2, before any request.
+Not guarded: repositories/<id>/... paths. The path repos/O/R/commits/X itself
+is not resolved twice.`
 
 var newClient = func(d time.Duration) *http.Client {
 	return &http.Client{
@@ -220,6 +235,9 @@ func run(cmd *cobra.Command, path string, o opts) error {
 		return cli.Unanswerable("%v", err)
 	}
 	rd := redactor{tok}
+	if err := guardCommits(newClient(timeout), o.base, path, tok, rd, errw); err != nil {
+		return err
+	}
 	if o.output != "" {
 		if o.paginate || o.field != "" {
 			return cli.Unanswerable("--output cannot be combined with --paginate or --field")
