@@ -759,7 +759,7 @@ func unjudgedVerdict(where string, reasons []string, skip string) (string, strin
 
 // skipHelp closes every refusal: the override comes LAST, and says what it needs.
 const skipHelp = "Only as a last resort, waive THIS one push with " + skipEnv + "=\"<reason>\" gitpush ... " +
-	"(a non-empty reason that says why; empty, blanks and 1 waive nothing; the reason is stamped in the notice)."
+	"(a reason that says why, at least 3 non-blank characters: empty, blanks, 1 and x waive nothing; the reason is stamped in the notice)."
 
 // judgeRef returns (refusal, notice) for pushing the commit ref names from dir.
 //
@@ -792,7 +792,7 @@ func judgeRef(dir, ref string, skip string) (string, string) {
 	}
 	if rev == "" {
 		// no commit to judge (a deletion, a typo): git refuses or sends nothing.
-		return "", "budgetgate: NOT JUDGED in " + top + " (`" + ref + "` is not a commit here); allowed"
+		return "", "budgetgate: NOT JUDGED in " + top + " (`" + printable(ref) + "` is not a commit here); allowed"
 	}
 	return judgeRev(top, rev, ref, skip)
 }
@@ -813,24 +813,34 @@ func judgeRev(top, rev, ref string, skip string, extra ...string) (string, strin
 		return early(top, "no origin/HEAD, origin/main or origin/master to measure against; fetch one (e.g. `git fetch origin main`, or `git fetch --deepen=50` after a shallow clone) and push again")
 	}
 	seen := map[string]bool{}
+	var unjudged []string
+	checked := map[string]bool{}
 	for _, base := range bases {
-		list, err := gitIn(top, "diff", "-z", "--name-only", "--diff-filter=AMCRD", base, rev, "--", "*.go")
+		// --no-renames: a moved file is a deletion at its source too (moving the
+		// amplification test away creates no-ampl-test there).
+		list, err := gitIn(top, "diff", "-z", "--name-only", "--no-renames", "--diff-filter=AMCRD", base, rev, "--", "*.go")
 		if err != nil {
 			return early(top, "could not list the range: "+err.Error())
 		}
 		// A deletion (D) creates findings too (no-ampl-test appears when the test
 		// file goes): the directory of a deleted .go file is judged when it still
-		// exists at rev (a removed package has nothing left to scan).
+		// exists at rev. Only a definite answer "no file there" drops it; a check
+		// that fails leaves the package unjudged, and it is said.
 		for _, f := range strings.Split(list, "\x00") {
 			d := filepath.Dir(f)
-			if f == "" || skippedPath(d) || seen[d] {
+			if f == "" || skippedPath(d) || checked[d] {
 				continue
 			}
-			obj := rev + ":" + d
-			if d == "." {
-				obj = rev + "^{tree}"
+			checked[d] = true
+			if d == "." { // the root tree always exists
+				seen[d] = true
+				continue
 			}
-			if _, err := gitIn(top, "cat-file", "-e", obj); err == nil {
+			s, err := gitIn(top, "ls-tree", "-z", "--name-only", rev, d+"/")
+			switch {
+			case err != nil:
+				unjudged = append(unjudged, "package "+d+": could not tell whether it still exists: "+err.Error())
+			case s != "":
 				seen[d] = true
 			}
 		}
@@ -840,7 +850,7 @@ func judgeRev(top, rev, ref string, skip string, extra ...string) (string, strin
 		dirs = append(dirs, d)
 	}
 	sort.Strings(dirs)
-	var refused, warned, notes, unjudged []string
+	var refused, warned, notes []string
 	renCache := map[string]map[string]string{} // the rename list of each base, read once
 	for i, d := range dirs {
 		if !judgeUntil.IsZero() && time.Now().After(judgeUntil) {

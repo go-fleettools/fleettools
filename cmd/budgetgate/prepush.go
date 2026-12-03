@@ -40,8 +40,8 @@ and whatever cannot be judged is refused with its reason.
 Exit status: 0 allowed, 1 refused or not judged or a usage error. Never 2.
 Everything is said on stderr, which git shows.
 
-BUDGETGATE_SKIP="<reason>" waives THIS push (stamped on stderr). The reason may
-be any text; empty, blanks and 1 waive nothing. git push --no-verify skips every
+BUDGETGATE_SKIP="<reason>" waives THIS push (stamped on stderr). The reason needs
+at least 3 non-blank characters; empty, blanks, 1 and x waive nothing. git push --no-verify skips every
 pre-push hook: only a server-side check can stop that.`
 
 // prePushCmd is the pre-push subcommand.

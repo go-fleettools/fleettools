@@ -1,6 +1,9 @@
 package main
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -67,6 +70,63 @@ func TestR23RepoOptionYieldsToThePositionalRepository(t *testing.T) {
 	}
 	if refs, why, _ := parsePush([]string{"--repo", "."}); refs != nil || why != "" {
 		t.Fatalf("--repo . alone is a local push: refs=%v why=%q", refs, why)
+	}
+}
+
+// Round 24.
+
+func r24Repo(t *testing.T, move string) (repo, head string) {
+	t.Helper()
+	repo = repoWith(t, map[string]string{
+		"p/withtest.go":      readTestdata(t, "withtest/withtest.go"),
+		"p/withtest_test.go": readTestdata(t, "withtest/withtest_test.go"),
+	})
+	g := func(args ...string) {
+		t.Helper()
+		if _, err := gitIn(repo, append([]string{"-c", "user.name=t", "-c", "user.email=t@t"}, args...)...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g("update-ref", "refs/remotes/origin/main", "HEAD")
+	if dir := filepath.Dir(move); dir != "." {
+		if err := os.MkdirAll(filepath.Join(repo, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g("mv", "p/withtest_test.go", move)
+	g("commit", "-q", "-m", "move the test")
+	return repo, ppRev(t, repo, "HEAD")
+}
+
+func TestR24MovingTheAmplificationTestAwayIsJudged(t *testing.T) {
+	for _, dst := range []string{"testdata/withtest_test.go", "q/withtest_test.go"} {
+		repo, head := r24Repo(t, dst)
+		deny, msg := judgeRev(repo, head, "", "")
+		if deny == "" || !strings.Contains(msg+deny, "no-ampl-test") {
+			t.Errorf("moving the test to %s passed: deny=%q msg=%q", dst, deny, msg)
+		}
+	}
+}
+
+func TestR24ACheckThatFailsLeavesThePackageUnjudgedAndSaid(t *testing.T) {
+	repo, head := r24Repo(t, "testdata/withtest_test.go")
+	real := gitIn
+	gitIn = func(dir string, args ...string) (string, error) {
+		if len(args) > 0 && args[0] == "ls-tree" {
+			return "", errors.New("fatal: boom")
+		}
+		return real(dir, args...)
+	}
+	t.Cleanup(func() { gitIn = real })
+	deny, msg := judgeRev(repo, head, "", "")
+	if !strings.Contains(msg+deny, "could not tell whether it still exists") {
+		t.Fatalf("a failed existence check was silent: deny=%q msg=%q", deny, msg)
+	}
+}
+
+func TestR24WaiverHelpSaysThreeCharacters(t *testing.T) {
+	if !strings.Contains(skipHelp, "at least 3") {
+		t.Fatal(skipHelp)
 	}
 }
 

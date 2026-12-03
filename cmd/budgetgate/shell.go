@@ -77,7 +77,7 @@ func parsePush(args []string) (refs []string, why string, bare bool) {
 		case strings.HasPrefix(a, "--"):
 			// an option this reader does not know (any --no-* may negate one it
 			// does know): what the push does is not certain
-			return nil, "the option `" + a + "` is not one the reader understands", false
+			return nil, "the option `" + printable(a) + "` is not one the reader understands", false
 		case strings.HasPrefix(a, "-") && len(a) > 1:
 			// a bundle of short flags is decoded letter by letter, or not at all
 			for _, c := range a[1:] {
@@ -88,7 +88,7 @@ func parsePush(args []string) (refs []string, why string, bare bool) {
 					deleting = true
 				case 'f', 'u', 'q', 'v':
 				default:
-					return nil, "the option `" + a + "` is not one the reader understands", false
+					return nil, "the option `" + printable(a) + "` is not one the reader understands", false
 				}
 			}
 		default:
@@ -105,7 +105,7 @@ func parsePush(args []string) (refs []string, why string, bare bool) {
 		return nil, "", false
 	}
 	if len(pos) > 0 && strings.HasPrefix(pos[0], "..") {
-		return nil, "the remote `" + pos[0] + "` is a path", false
+		return nil, "the remote `" + printable(pos[0]) + "` is a path", false
 	}
 	if tags { // the tags go too, beside whatever else is named, and their commits are not read
 		return nil, "`--tags` and `--follow-tags` push tags besides the refspecs", false
@@ -116,7 +116,7 @@ func parsePush(args []string) (refs []string, why string, bare bool) {
 	seen := map[string]bool{}
 	for _, spec := range pos[1:] {
 		if dynamic(spec) {
-			return nil, "a variable or a pattern in the refspec `" + spec + "`", false
+			return nil, "a variable or a pattern in the refspec `" + printable(spec) + "`", false
 		}
 		spec = strings.TrimPrefix(spec, "+")
 		if i := strings.Index(spec, ":"); i >= 0 {
