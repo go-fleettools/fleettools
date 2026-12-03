@@ -36,11 +36,28 @@ type server struct {
 	dropSecond bool // after a PATCH the reply names only the first
 	ignoreDesc bool // a PATCH leaves the description alone
 	patchedYet bool
+
+	sev, cvss  string  // what the fake reports for the severity and the CVSS vector
+	ignoreSev  bool    // a PATCH leaves the severity alone
+	ignoreCVSS bool    // a PATCH leaves the vector alone
+	added      []mvuln // vulnerabilities a PATCH appended
+
+	nRng, nPatched string // the second vulnerability once a PATCH changed it
+}
+
+// mvuln is one extra vulnerability of the fake advisory.
+type mvuln struct{ name, rng, patched string }
+
+func jsonOrNull(s string) string {
+	if s == "" {
+		return "null"
+	}
+	return `"` + s + `"`
 }
 
 func newServer(t *testing.T) *server {
 	t.Helper()
-	s := &server{tags: map[string]bool{"v0.3.4": true}, state: "draft", patched: "0.3.4", desc: "line one\nold workaround\nline three", rng: "< 0.3.4"}
+	s := &server{tags: map[string]bool{"v0.3.4": true}, state: "draft", patched: "0.3.4", desc: "line one\nold workaround\nline three", rng: "< 0.3.4", sev: "high"}
 	mux := http.NewServeMux()
 	adv := func() string {
 		d, _ := json.Marshal(s.desc)
@@ -50,14 +67,26 @@ func newServer(t *testing.T) *server {
 		}
 		second := ""
 		if s.two && !(s.dropSecond && s.patchedYet) {
-			p := "1"
+			p, r := s.nPatched, s.nRng
+			if p == "" {
+				p, r = "1", "< 1"
+			}
 			if s.clobber && s.patchedYet {
 				p = "9"
 			}
-			second = `,{"package":{"ecosystem":"go","name":"n"},"vulnerable_version_range":"< 1","patched_versions":"` + p + `"}`
+			second = `,{"package":{"ecosystem":"go","name":"n"},"vulnerable_version_range":"` + r + `","patched_versions":"` + p + `"}`
+		}
+		for _, x := range s.added {
+			second += `,{"package":{"ecosystem":"go","name":"` + x.name + `"},"vulnerable_version_range":"` + x.rng + `","patched_versions":` + jsonOrNull(x.patched) + `}`
+		}
+		cv := `{"cvss_v3":{"vector_string":null},"cvss_v4":{"vector_string":null}}`
+		if strings.HasPrefix(s.cvss, "CVSS:4.0/") {
+			cv = `{"cvss_v3":{"vector_string":null},"cvss_v4":{"vector_string":"` + s.cvss + `"}}`
+		} else if s.cvss != "" {
+			cv = `{"cvss_v3":{"vector_string":"` + s.cvss + `"},"cvss_v4":{"vector_string":null}}`
 		}
 		return `{"description":` + string(d) + `,"ghsa_id":"` + ghsa + `","html_url":"https://github.com/o/r/security/advisories/` + ghsa +
-			`","state":"` + s.state + `","summary":"sum","severity":"high","vulnerabilities":[{"package":{"ecosystem":"go","name":"m"},"vulnerable_version_range":"` + s.rng + `","patched_versions":` + pv + `,"vulnerable_functions":["F"]}` + second + `]}`
+			`","state":"` + s.state + `","summary":"sum","severity":"` + s.sev + `","cvss_severities":` + cv + `,"vulnerabilities":[{"package":{"ecosystem":"go","name":"m"},"vulnerable_version_range":"` + s.rng + `","patched_versions":` + pv + `,"vulnerable_functions":["F"]}` + second + `]}`
 	}
 	mux.HandleFunc("/repos/o/r/security-advisories", func(w http.ResponseWriter, r *http.Request) {
 		s.record(r)
@@ -76,7 +105,12 @@ func newServer(t *testing.T) *server {
 			var in struct {
 				Description     *string `json:"description"`
 				State           string  `json:"state"`
+				Severity        string  `json:"severity"`
+				CVSS            string  `json:"cvss_vector_string"`
 				Vulnerabilities []struct {
+					Package struct {
+						Name string `json:"name"`
+					} `json:"package"`
 					Range   string  `json:"vulnerable_version_range"`
 					Patched *string `json:"patched_versions"`
 				} `json:"vulnerabilities"`
@@ -88,6 +122,30 @@ func newServer(t *testing.T) *server {
 			}
 			if in.State == "published" {
 				s.state = "published"
+			}
+			if in.Severity != "" && !s.ignoreSev {
+				s.sev = in.Severity
+			}
+			if in.CVSS != "" && !s.ignoreCVSS {
+				s.cvss = in.CVSS
+			}
+			known := 1
+			if s.two {
+				known = 2
+				if len(in.Vulnerabilities) >= 2 && !s.ignoreVersions {
+					s.nRng = in.Vulnerabilities[1].Range
+					if in.Vulnerabilities[1].Patched != nil {
+						s.nPatched = *in.Vulnerabilities[1].Patched
+					}
+				}
+			}
+			for i := known; i < len(in.Vulnerabilities) && !s.ignoreVersions; i++ {
+				x := in.Vulnerabilities[i]
+				m := mvuln{name: x.Package.Name, rng: x.Range}
+				if x.Patched != nil {
+					m.patched = *x.Patched
+				}
+				s.added = append(s.added, m)
 			}
 			if len(in.Vulnerabilities) >= 1 && !s.ignoreVersions {
 				s.rng = in.Vulnerabilities[0].Range
@@ -508,6 +566,12 @@ func TestForkAcceptsAnExistingForkAnswering200(t *testing.T) {
 	}
 }
 
+// ed runs an edit of the fake advisory with the given flags and a good token.
+func ed(t *testing.T, s *server, flags ...string) (string, error) {
+	t.Helper()
+	return exec(t, append([]string{"o/r", "edit", ghsa, "--base", s.URL, "--token-file", file(t, "tok", "x", 0o600)}, flags...)...)
+}
+
 func lastPatch(t *testing.T, s *server) string {
 	t.Helper()
 	last := len(s.reqs) - 1
@@ -521,7 +585,7 @@ func lastPatch(t *testing.T, s *server) string {
 func TestEditPatchedChangesOnlyPatchedVersions(t *testing.T) {
 	s := newServer(t)
 	s.patched = "0.42.0"
-	out, err := exec(t, "o/r", "edit", ghsa, "--patched", "v0.3.5", "--base", s.URL, "--token-file", file(t, "tok", "SEKRIT", 0o600))
+	out, err := ed(t, s, "--patched", "m=v0.3.5")
 	if err != nil {
 		t.Fatal(err, out)
 	}
@@ -534,9 +598,9 @@ func TestEditPatchedChangesOnlyPatchedVersions(t *testing.T) {
 	}
 }
 
-func TestEditClearPatchedSendsNull(t *testing.T) {
+func TestEditEmptyPatchedValueSendsNull(t *testing.T) {
 	s := newServer(t)
-	if out, err := exec(t, "o/r", "edit", ghsa, "--clear-patched", "--base", s.URL, "--token-file", file(t, "tok", "x", 0o600)); err != nil {
+	if out, err := ed(t, s, "--patched", "m="); err != nil {
 		t.Fatal(err, out)
 	}
 	if got := lastPatch(t, s); !strings.Contains(got, `"patched_versions":null`) {
@@ -544,9 +608,9 @@ func TestEditClearPatchedSendsNull(t *testing.T) {
 	}
 }
 
-func TestEditAffectedAndPatchedTogetherAndWithDescription(t *testing.T) {
+func TestEditRangeAndPatchedTogetherAndWithDescription(t *testing.T) {
 	s := newServer(t)
-	out, err := exec(t, editArgs(t, s, "line one\nnew workaround\nline three\n", "--patched", "0.3.5", "--affected", "< v0.3.5")...)
+	out, err := exec(t, editArgs(t, s, "line one\nnew workaround\nline three\n", "--patched", "m=0.3.5", "--vulnerable-range", "m=< v0.3.5")...)
 	if err != nil {
 		t.Fatal(err, out)
 	}
@@ -561,42 +625,128 @@ func TestEditAffectedAndPatchedTogetherAndWithDescription(t *testing.T) {
 func TestEditRefusesWhenTheAPIReportsAnotherVersion(t *testing.T) {
 	s := newServer(t)
 	s.ignoreVersions = true
-	_, err := exec(t, "o/r", "edit", ghsa, "--patched", "0.3.5", "--base", s.URL, "--token-file", file(t, "tok", "x", 0o600))
+	_, err := ed(t, s, "--patched", "m=0.3.5")
 	if err == nil || !strings.Contains(err.Error(), "not the") {
 		t.Fatalf("a mismatch was accepted: %v", err)
 	}
 }
 
-func TestEditVersionsDryRunAndPublishedAndExclusiveFlags(t *testing.T) {
+func TestEditVersionsDryRunAndPublished(t *testing.T) {
 	s := newServer(t)
-	tok := file(t, "tok", "x", 0o600)
-	if _, err := exec(t, "o/r", "edit", ghsa, "--patched", "0.3.5", "--dry-run", "--base", s.URL, "--token-file", tok); err != nil || s.wrote() {
+	if _, err := ed(t, s, "--patched", "m=0.3.5", "--dry-run"); err != nil || s.wrote() {
 		t.Fatalf("dry-run: %v wrote %v", err, s.reqs)
 	}
 	s.state = "published"
-	if _, err := exec(t, "o/r", "edit", ghsa, "--patched", "0.3.5", "--base", s.URL, "--token-file", tok); err == nil || s.wrote() {
+	if _, err := ed(t, s, "--patched", "m=0.3.5"); err == nil || s.wrote() {
 		t.Fatalf("published: %v", err)
-	}
-	n := len(s.reqs)
-	if _, err := exec(t, "o/r", "edit", ghsa, "--patched", "1", "--clear-patched", "--base", s.URL, "--token-file", tok); err == nil || len(s.reqs) != n {
-		t.Fatalf("exclusive flags: %v", err)
 	}
 }
 
-func TestEditSeveralVulnerabilitiesNeedsPackage(t *testing.T) {
-	raw := json.RawMessage(`[{"package":{"ecosystem":"go","name":"a"},"patched_versions":"1","extra":1},{"package":{"ecosystem":"go","name":"b"},"patched_versions":"2"}]`)
-	if _, _, err := versionsPayload(raw, opts{patched: "v3"}); err == nil {
-		t.Error("ambiguous selection accepted")
+func TestEditRefusesBeforeAnyRequest(t *testing.T) {
+	const v31 = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+	s := newServer(t)
+	for name, flags := range map[string][]string{
+		"severity and vector": {"--severity", "high", "--cvss-vector", v31},
+		"bad severity":        {"--severity", "urgent"},
+		"bad vector":          {"--cvss-vector", "CVSS:3.1/AV:N"},
+		"nothing to change":   {},
+		"affected":            {"--affected", "< 1"},
+		"package":             {"--package", "go:m", "--patched", "m=1"},
+		"no equals":           {"--patched", "m"},
+		"empty range":         {"--vulnerable-range", "m="},
+		"twice":               {"--patched", "m=1", "--patched", "m=2"},
+		"add alone":           {"--add-package", "--severity", "low"},
+	} {
+		if out, err := ed(t, s, flags...); err == nil {
+			t.Errorf("%s: accepted: %s", name, out)
+		}
 	}
-	vs, i, err := versionsPayload(raw, opts{patched: "v3", pkg: "go:b"})
-	if err != nil || i != 1 || vs[1].str("patched_versions") != "3" || vs[0].str("patched_versions") != "1" {
-		t.Fatalf("%v %d %v", err, i, vs)
+	if len(s.reqs) != 0 {
+		t.Fatalf("requests sent: %v", s.reqs)
+	}
+}
+
+func TestEditSeverityAndVector(t *testing.T) {
+	const v31 = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+	const v40 = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+	s := newServer(t)
+	if out, err := ed(t, s, "--severity", "low"); err != nil || lastPatch(t, s) != `{"severity":"low"}` {
+		t.Fatalf("%v %s %s", err, out, s.bodies)
+	}
+	for _, v := range []string{v31, v40} {
+		if out, err := ed(t, s, "--cvss-vector", v); err != nil || lastPatch(t, s) != `{"cvss_vector_string":"`+v+`"}` {
+			t.Fatalf("%v %s %s", err, out, s.bodies)
+		}
+	}
+	s.ignoreSev = true
+	if _, err := ed(t, s, "--severity", "critical"); err == nil || !strings.Contains(err.Error(), "severity") {
+		t.Errorf("severity mismatch accepted: %v", err)
+	}
+	s.ignoreCVSS = true
+	if _, err := ed(t, s, "--cvss-vector", v31); err == nil || !strings.Contains(err.Error(), "vector") {
+		t.Errorf("vector mismatch accepted: %v", err)
+	}
+}
+
+func TestValidCVSS(t *testing.T) {
+	const v31 = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+	const v40 = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+	for _, ok := range []string{v31, "CVSS:3.1/A:H/I:H/C:H/S:U/UI:N/PR:N/AC:L/AV:N", v40} {
+		if err := validCVSS(ok); err != nil {
+			t.Errorf("%s: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", "x", "CVSS:3.0/AV:N", "CVSS:3.1", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H", v31 + "/A:L",
+		"CVSS:3.1/AV:X/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H/E:P", "CVSS:3.1/AV:NN/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+		"CVSS:4.0/AC:L/AV:N/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N", v40 + "/E:A", "CVSS:4.0/AV:N", "CVSS:3.1/AV:N/AV:N/PR:N/UI:N/S:U/C:H/I:H/A:H"} {
+		if err := validCVSS(bad); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+}
+
+func TestEditAddPackage(t *testing.T) {
+	s := newServer(t)
+	if _, err := ed(t, s, "--patched", "z=2"); err == nil || !strings.Contains(err.Error(), "--add-package") || s.wrote() {
+		t.Fatalf("unknown package accepted without the flag: %v", err)
+	}
+	if out, err := ed(t, s, "--add-package", "--vulnerable-range", "z=< 2", "--patched", "z=v2"); err != nil {
+		t.Fatal(err, out)
+	}
+	got := lastPatch(t, s)
+	if !strings.Contains(got, `"package":{"ecosystem":"go","name":"z"}`) || !strings.Contains(got, `"patched_versions":"2"`) {
+		t.Errorf("body %s", got)
+	}
+}
+
+func TestEditSeveralPackagesInOneCall(t *testing.T) {
+	s := newServer(t)
+	s.two = true
+	if out, err := ed(t, s, "--patched", "m=0.3.5", "--patched", "n=2", "--vulnerable-range", "n=< 2"); err != nil {
+		t.Fatal(err, out)
+	}
+}
+
+func TestEditSeveralVulnerabilitiesAreMatchedByName(t *testing.T) {
+	raw := json.RawMessage(`[{"package":{"ecosystem":"go","name":"a"},"patched_versions":"1","extra":1},{"package":{"ecosystem":"go","name":"b"},"patched_versions":"2"}]`)
+	e, err := parseEdits([]string{"b=< 3"}, []string{"b=v3"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vs, idx, err := versionsPayload(raw, e)
+	if err != nil || len(idx) != 1 || idx[0] != 1 || vs[1].str("patched_versions") != "3" || vs[1].str("vulnerable_version_range") != "< 3" || vs[0].str("patched_versions") != "1" {
+		t.Fatalf("%v %v %v", err, idx, vs)
 	}
 	if _, ok := vs[0]["extra"]; ok {
 		t.Error("an undocumented field went back")
 	}
-	if _, _, err := versionsPayload(raw, opts{patched: "3", pkg: "go:zz"}); err == nil {
+	e, _ = parseEdits(nil, []string{"zz=3"}, false)
+	if _, _, err := versionsPayload(raw, e); err == nil {
 		t.Error("unknown package accepted")
+	}
+	e, _ = parseEdits(nil, []string{"a=3"}, false)
+	if _, _, err := versionsPayload(json.RawMessage(`[{"package":{"name":"a"}},{"package":{"name":"a"}}]`), e); err == nil {
+		t.Error("a name twice in the advisory accepted")
 	}
 }
 
@@ -641,7 +791,7 @@ func TestMalformedIdsAndMissingTokenSendNothing(t *testing.T) {
 	tok := file(t, "tok", "x", 0o600)
 	for _, args := range [][]string{
 		{"o/r", "fork", "GHSA-bad", "--base", srv.URL, "--token-file", tok},
-		{"o/r", "edit", "GHSA-bad", "--patched", "1", "--base", srv.URL, "--token-file", tok},
+		{"o/r", "edit", "GHSA-bad", "--patched", "m=1", "--base", srv.URL, "--token-file", tok},
 		{"o/r", "fork", ghsa, "--base", srv.URL, "--token-file", filepath.Join(t.TempDir(), "absent")},
 	} {
 		if _, err := exec(t, args...); err == nil {
@@ -664,14 +814,10 @@ func TestForkRefusesAnAnswerThatIsNotJSON(t *testing.T) {
 	}
 }
 
-func TestEditRefusesAnAmbiguousAdvisoryBeforeWriting(t *testing.T) {
+func TestEditSendsTheOtherVulnerabilityBackAsRead(t *testing.T) {
 	s := newServer(t)
 	s.two = true
-	tok := file(t, "tok", "x", 0o600)
-	if _, err := exec(t, "o/r", "edit", ghsa, "--patched", "0.3.5", "--base", s.URL, "--token-file", tok); err == nil || s.wrote() {
-		t.Fatalf("err %v reqs %v", err, s.reqs)
-	}
-	if out, err := exec(t, "o/r", "edit", ghsa, "--patched", "0.3.5", "--package", "go:m", "--base", s.URL, "--token-file", tok); err != nil {
+	if out, err := ed(t, s, "--patched", "m=0.3.5"); err != nil {
 		t.Fatal(err, out)
 	}
 	if got := lastPatch(t, s); !strings.Contains(got, `"patched_versions":"1"`) || !strings.Contains(got, `"patched_versions":"0.3.5"`) {
@@ -682,7 +828,7 @@ func TestEditRefusesAnAmbiguousAdvisoryBeforeWriting(t *testing.T) {
 func TestEditRefusesWhenAnotherVulnerabilityChanged(t *testing.T) {
 	s := newServer(t)
 	s.two, s.clobber = true, true
-	_, err := exec(t, "o/r", "edit", ghsa, "--patched", "0.3.5", "--package", "go:m", "--base", s.URL, "--token-file", file(t, "tok", "x", 0o600))
+	_, err := ed(t, s, "--patched", "m=0.3.5")
 	if err == nil || !strings.Contains(err.Error(), "not edited") {
 		t.Fatalf("%v", err)
 	}
@@ -691,7 +837,7 @@ func TestEditRefusesWhenAnotherVulnerabilityChanged(t *testing.T) {
 func TestEditRefusesWhenTheReplyLosesAVulnerability(t *testing.T) {
 	s := newServer(t)
 	s.two, s.dropSecond = true, true
-	_, err := exec(t, "o/r", "edit", ghsa, "--patched", "0.3.5", "--package", "go:m", "--base", s.URL, "--token-file", file(t, "tok", "x", 0o600))
+	_, err := ed(t, s, "--patched", "m=0.3.5")
 	if err == nil || !strings.Contains(err.Error(), "number of vulnerabilities") {
 		t.Fatalf("%v", err)
 	}
@@ -700,15 +846,20 @@ func TestEditRefusesWhenTheReplyLosesAVulnerability(t *testing.T) {
 func TestEditRefusesWhenTheReplyKeepsTheOldDescription(t *testing.T) {
 	s := newServer(t)
 	s.ignoreDesc = true
-	_, err := exec(t, editArgs(t, s, "a new text\n", "--patched", "0.3.5")...)
+	_, err := exec(t, editArgs(t, s, "a new text\n", "--patched", "m=0.3.5")...)
 	if err == nil || !strings.Contains(err.Error(), "description") {
 		t.Fatalf("%v", err)
 	}
 }
 
+func oneEdit() vulnEdits {
+	e, _ := parseEdits(nil, []string{"m=1"}, false)
+	return e
+}
+
 func TestVersionsPayloadRefusesWhatIsNotAVulnerabilityList(t *testing.T) {
 	for _, raw := range []string{`{}`, `[]`, `null`, `"x"`} {
-		if _, _, err := versionsPayload(json.RawMessage(raw), opts{patched: "1"}); err == nil {
+		if _, _, err := versionsPayload(json.RawMessage(raw), oneEdit()); err == nil {
 			t.Errorf("%s accepted", raw)
 		}
 	}
@@ -730,7 +881,7 @@ func TestPatchVulnStrReadsNullAndAbsentAsEmpty(t *testing.T) {
 
 func TestRefusalsSayWhichGuardFired(t *testing.T) {
 	for raw, want := range map[string]string{`{}`: "vulnerabilities:", `[]`: "names no vulnerability", `null`: "names no vulnerability"} {
-		_, _, err := versionsPayload(json.RawMessage(raw), opts{patched: "1"})
+		_, _, err := versionsPayload(json.RawMessage(raw), oneEdit())
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want %q", raw, err, want)
 		}
