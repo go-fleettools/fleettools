@@ -61,7 +61,7 @@ type fakeCloud struct {
 	rebootReads int
 	// statusSeq scripts the status of successive GETs of s1; the last entry
 	// repeats. It takes precedence over every other status field.
-	statusSeq []string
+	statusSeq   []string
 	noRequestID bool // the reboot answer carries no request id header
 	// groupsByName answers a security-group listing filtered by ?name=.
 	groupsByName map[string]string
