@@ -367,7 +367,8 @@ func gooSPKGNeeded(dir, goos, goarch string) bool {
 // pair the workflows name (at most maxGorootPairs). A pair the toolchain would
 // refuse on this host for want of a GOOSPKG the workflow does not set (and this
 // tool cannot read) is not run: it is returned as unjudged and said NOT JUDGED in
-// one loud line. It is neither a failure nor a pass, so no record may be written.
+// one loud line. It is neither a failure nor a pass: a record lists it as unjudged
+// and never among the passed ones.
 func vetGoroot(f finding, dir string, stderr io.Writer) (fails []vetFailure, unjudged []string) {
 	tool, fi, why := gorootResolve(dir)
 	if why != "" {
@@ -394,7 +395,7 @@ func vetGoroot(f finding, dir string, stderr io.Writer) (fails []vetFailure, unj
 	for _, c := range todo {
 		pair := c.goos + "/" + c.goarch
 		if gooSPKGNeeded(dir, c.goos, c.goarch) {
-			fmt.Fprintf(stderr, "buildscan: NOT JUDGED: %s (the toolchain refuses this GOOS on %s/%s without an external GOOSPKG the workflow does not set); no vet pass will be recorded\n",
+			fmt.Fprintf(stderr, "buildscan: NOT JUDGED: %s (the toolchain refuses this GOOS on %s/%s without an external GOOSPKG the workflow does not set); it is recorded as NOT JUDGED, never as passed\n",
 				pair, runtime.GOOS, runtime.GOARCH)
 			unjudged = append(unjudged, pair)
 			continue

@@ -343,11 +343,46 @@ func TestAGoosNeedingGoospkgIsSaidNotJudgedAndNothingIsRecorded(t *testing.T) {
 	if strings.Contains(out.String(), "does not compile") || st != 0 {
 		t.Fatalf("a GOOSPKG refusal was reported as a failure (status %d):\n%s", st, out.String())
 	}
-	if strings.Contains(errOut.String(), "recorded a vet pass") || !strings.Contains(errOut.String(), "no record") {
-		t.Fatalf("a run with an unjudged pair recorded a pass:\n%s", errOut.String())
+	if !strings.Contains(errOut.String(), "recorded a vet pass") || !strings.Contains(errOut.String(), "; NOT JUDGED: tamago/386 (GOOSPKG)") {
+		t.Fatalf("the record line does not carry the unjudged pair:\n%s", errOut.String())
 	}
-	if strings.Contains(out.String(), "passed under all") || !strings.Contains(out.String(), "NOT JUDGED") {
-		t.Fatalf("the report says passed:\n%s", out.String())
+	if strings.Contains(out.String(), "passed under all") || !strings.Contains(out.String(), "go vet passed under ") ||
+		!strings.Contains(out.String(), "; NOT JUDGED: tamago/386 (GOOSPKG)") {
+		t.Fatalf("the report does not say K of N with the unjudged pair:\n%s", out.String())
+	}
+	rec, ok, err := lookupRecord(git(t, dir, "rev-parse", "HEAD^{tree}"))
+	if err != nil || !ok {
+		t.Fatalf("no record: %v", err)
+	}
+	if len(rec.Unjudged) != 1 || rec.Unjudged[0] != "tamago/386" {
+		t.Fatalf("Unjudged = %v, want [tamago/386]", rec.Unjudged)
+	}
+	for _, c := range rec.Configs {
+		if strings.HasPrefix(c, "tamago/386 ") {
+			t.Fatalf("the unjudged pair is listed among the passed: %q", c)
+		}
+	}
+}
+
+// A pair the workflows name twice, or that is the host's own, runs once.
+func TestADuplicatePairRunsOnce(t *testing.T) {
+	dir := gorootClone(t)
+	host := "GOOS=" + runtime.GOOS + " GOARCH=" + runtime.GOARCH
+	other := "GOOS=linux GOARCH=riscv64"
+	if runtime.GOOS == "linux" && runtime.GOARCH == "riscv64" {
+		other = "GOOS=linux GOARCH=s390x"
+	}
+	commit(t, dir, ".github/workflows/dup.yml", "jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n"+
+		"      - run: "+host+" go vet ./...\n      - run: "+other+" go vet ./...\n      - run: "+other+" go test ./...\n")
+	write(t, dir, "bin/go", "#!/bin/sh\necho run >> '"+filepath.Join(dir, "called")+"'\nexit 0\n")
+	exe(t, filepath.Join(dir, "bin", "go"))
+	var out, errOut bytes.Buffer
+	run([]string{"--dir", dir, "--vet", "--goroot-checkout", "--fail"}, &out, &errOut)
+	b, _ := os.ReadFile(filepath.Join(dir, "called"))
+	// host, the base workflow's linux/amd64, and `other`: three distinct pairs.
+	want := map[string]bool{runtime.GOOS + "/" + runtime.GOARCH: true, "linux/amd64": true, strings.NewReplacer("GOOS=", "", " GOARCH=", "/").Replace(other): true}
+	if n := strings.Count(string(b), "\n"); n != len(want) {
+		t.Fatalf("the toolchain ran %d time(s), want %d (%v):\n%s%s", n, len(want), want, out.String(), errOut.String())
 	}
 }
 

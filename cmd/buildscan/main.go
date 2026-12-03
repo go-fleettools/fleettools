@@ -232,7 +232,7 @@ GOROOT=<checkout> and no GOFLAGS/GOROOT_FINAL from the host, as the file that wa
 validated (re-checked before each exec). It vets what the toolchain's CI vets,
 "go vet std" from src/, for the host and each GOOS/GOARCH the workflows name; a
 GOOS the toolchain refuses on this host for want of a GOOSPKG is said NOT JUDGED,
-never passed, and no vet pass is recorded. go.env may set only GOPROXY, GOSUMDB
+never passed, and a record lists it as unjudged. go.env may set only GOPROXY, GOSUMDB
 and GOTOOLCHAIN; at most 32 pairs run, each under a deadline. bin/go is trusted as built from this tree: its age is not judged.
 Without a built bin/go it refuses, with "GOROOT checkout without a built
 toolchain: run src/make.bash, then push". The gate asks for a vet pass for a push
@@ -1019,7 +1019,13 @@ func report(found []finding, verbose, all, fail, vetted bool, w io.Writer) int {
 				fmt.Fprintf(w, "    %s in %s\n      %s\n", v.cfg.String(), v.module, v.err)
 			}
 		} else if len(f.unjudged) > 0 {
-			fmt.Fprintf(w, "  go vet: NOT JUDGED for %s; nothing was recorded as vetted\n", strings.Join(f.unjudged, ", "))
+			k := 0
+			for _, c := range f.configs {
+				if !slices.Contains(f.unjudged, c.goos+"/"+c.goarch) {
+					k++
+				}
+			}
+			fmt.Fprintf(w, "  go vet passed under %d of %d; NOT JUDGED: %s (GOOSPKG)\n", k, len(f.configs), strings.Join(f.unjudged, ", "))
 		} else if vetted && len(f.configs) > 0 {
 			fmt.Fprintf(w, "  go vet passed under all %d\n", len(f.configs))
 		}
