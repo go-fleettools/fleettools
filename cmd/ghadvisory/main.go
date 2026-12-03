@@ -466,9 +466,7 @@ func runEdit(cmd *cobra.Command, owner, repo, id string, o opts) error {
 		var raw struct {
 			Vulnerabilities json.RawMessage `json:"vulnerabilities"`
 		}
-		if err := json.Unmarshal(b, &raw); err != nil {
-			return fmt.Errorf("advisory: %w", err)
-		}
+		_ = json.Unmarshal(b, &raw) // the same bytes parsed as an advisory above; a RawMessage cannot fail on them
 		vs, i, err := versionsPayload(raw.Vulnerabilities, o)
 		if err != nil {
 			return err

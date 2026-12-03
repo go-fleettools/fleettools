@@ -29,6 +29,13 @@ type server struct {
 	rng            string
 	forkStatus     int
 	ignoreVersions bool
+
+	// misbehaviours of the fake API, each switched on by one test
+	two        bool // the advisory names a second vulnerability
+	clobber    bool // a PATCH also changes the second one
+	dropSecond bool // after a PATCH the reply names only the first
+	ignoreDesc bool // a PATCH leaves the description alone
+	patchedYet bool
 }
 
 func newServer(t *testing.T) *server {
@@ -41,8 +48,16 @@ func newServer(t *testing.T) *server {
 		if s.patched != "" {
 			pv = `"` + s.patched + `"`
 		}
+		second := ""
+		if s.two && !(s.dropSecond && s.patchedYet) {
+			p := "1"
+			if s.clobber && s.patchedYet {
+				p = "9"
+			}
+			second = `,{"package":{"ecosystem":"go","name":"n"},"vulnerable_version_range":"< 1","patched_versions":"` + p + `"}`
+		}
 		return `{"description":` + string(d) + `,"ghsa_id":"` + ghsa + `","html_url":"https://github.com/o/r/security/advisories/` + ghsa +
-			`","state":"` + s.state + `","summary":"sum","severity":"high","vulnerabilities":[{"package":{"ecosystem":"go","name":"m"},"vulnerable_version_range":"` + s.rng + `","patched_versions":` + pv + `,"vulnerable_functions":["F"]}]}`
+			`","state":"` + s.state + `","summary":"sum","severity":"high","vulnerabilities":[{"package":{"ecosystem":"go","name":"m"},"vulnerable_version_range":"` + s.rng + `","patched_versions":` + pv + `,"vulnerable_functions":["F"]}` + second + `]}`
 	}
 	mux.HandleFunc("/repos/o/r/security-advisories", func(w http.ResponseWriter, r *http.Request) {
 		s.record(r)
@@ -67,13 +82,14 @@ func newServer(t *testing.T) *server {
 				} `json:"vulnerabilities"`
 			}
 			_ = json.Unmarshal([]byte(s.bodies[len(s.bodies)-1]), &in)
-			if in.Description != nil {
+			s.patchedYet = true
+			if in.Description != nil && !s.ignoreDesc {
 				s.desc = *in.Description
 			}
 			if in.State == "published" {
 				s.state = "published"
 			}
-			if len(in.Vulnerabilities) == 1 && !s.ignoreVersions {
+			if len(in.Vulnerabilities) >= 1 && !s.ignoreVersions {
 				s.rng = in.Vulnerabilities[0].Range
 				s.patched = ""
 				if in.Vulnerabilities[0].Patched != nil {
@@ -605,4 +621,109 @@ func FuzzGHSAID(f *testing.F) {
 			}
 		}
 	})
+}
+
+// spy answers every path 404 and records it, so a test can prove that nothing
+// was sent at all (the fake above only records the paths it knows).
+func spy(t *testing.T) (*httptest.Server, *[]string) {
+	t.Helper()
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Method+" "+r.URL.Path)
+		http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &got
+}
+
+func TestMalformedIdsAndMissingTokenSendNothing(t *testing.T) {
+	srv, got := spy(t)
+	tok := file(t, "tok", "x", 0o600)
+	for _, args := range [][]string{
+		{"o/r", "fork", "GHSA-bad", "--base", srv.URL, "--token-file", tok},
+		{"o/r", "edit", "GHSA-bad", "--patched", "1", "--base", srv.URL, "--token-file", tok},
+		{"o/r", "fork", ghsa, "--base", srv.URL, "--token-file", filepath.Join(t.TempDir(), "absent")},
+	} {
+		if _, err := exec(t, args...); err == nil {
+			t.Errorf("%v accepted", args)
+		}
+	}
+	if len(*got) != 0 {
+		t.Fatalf("requests sent: %v", *got)
+	}
+}
+
+func TestForkRefusesAnAnswerThatIsNotJSON(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `<html>`)
+	}))
+	defer srv.Close()
+	if out, err := exec(t, "o/r", "fork", ghsa, "--base", srv.URL, "--token-file", file(t, "tok", "x", 0o600)); err == nil {
+		t.Fatalf("accepted: %q", out)
+	}
+}
+
+func TestEditRefusesAnAmbiguousAdvisoryBeforeWriting(t *testing.T) {
+	s := newServer(t)
+	s.two = true
+	tok := file(t, "tok", "x", 0o600)
+	if _, err := exec(t, "o/r", "edit", ghsa, "--patched", "0.3.5", "--base", s.URL, "--token-file", tok); err == nil || s.wrote() {
+		t.Fatalf("err %v reqs %v", err, s.reqs)
+	}
+	if out, err := exec(t, "o/r", "edit", ghsa, "--patched", "0.3.5", "--package", "go:m", "--base", s.URL, "--token-file", tok); err != nil {
+		t.Fatal(err, out)
+	}
+	if got := lastPatch(t, s); !strings.Contains(got, `"patched_versions":"1"`) || !strings.Contains(got, `"patched_versions":"0.3.5"`) {
+		t.Errorf("the other vulnerability was not sent back as read: %s", got)
+	}
+}
+
+func TestEditRefusesWhenAnotherVulnerabilityChanged(t *testing.T) {
+	s := newServer(t)
+	s.two, s.clobber = true, true
+	_, err := exec(t, "o/r", "edit", ghsa, "--patched", "0.3.5", "--package", "go:m", "--base", s.URL, "--token-file", file(t, "tok", "x", 0o600))
+	if err == nil || !strings.Contains(err.Error(), "not edited") {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestEditRefusesWhenTheReplyLosesAVulnerability(t *testing.T) {
+	s := newServer(t)
+	s.two, s.dropSecond = true, true
+	_, err := exec(t, "o/r", "edit", ghsa, "--patched", "0.3.5", "--package", "go:m", "--base", s.URL, "--token-file", file(t, "tok", "x", 0o600))
+	if err == nil || !strings.Contains(err.Error(), "number of vulnerabilities") {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestEditRefusesWhenTheReplyKeepsTheOldDescription(t *testing.T) {
+	s := newServer(t)
+	s.ignoreDesc = true
+	_, err := exec(t, editArgs(t, s, "a new text\n", "--patched", "0.3.5")...)
+	if err == nil || !strings.Contains(err.Error(), "description") {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestVersionsPayloadRefusesWhatIsNotAVulnerabilityList(t *testing.T) {
+	for _, raw := range []string{`{}`, `[]`, `null`, `"x"`} {
+		if _, _, err := versionsPayload(json.RawMessage(raw), opts{patched: "1"}); err == nil {
+			t.Errorf("%s accepted", raw)
+		}
+	}
+}
+
+func TestForkWithAnExtraArgumentSendsNothing(t *testing.T) {
+	s := newServer(t)
+	if _, err := exec(t, append(forkArgs(t, s, ghsa), "extra")...); err == nil || len(s.reqs) != 0 {
+		t.Fatalf("err %v reqs %v", err, s.reqs)
+	}
+}
+
+func TestPatchVulnStrReadsNullAndAbsentAsEmpty(t *testing.T) {
+	v := patchVuln{"a": json.RawMessage("null"), "b": json.RawMessage(`"x"`)}
+	if v.str("a") != "" || v.str("b") != "x" || v.str("zz") != "" {
+		t.Errorf("%q %q %q", v.str("a"), v.str("b"), v.str("zz"))
+	}
 }
