@@ -727,3 +727,21 @@ func TestPatchVulnStrReadsNullAndAbsentAsEmpty(t *testing.T) {
 		t.Errorf("%q %q %q", v.str("a"), v.str("b"), v.str("zz"))
 	}
 }
+
+func TestRefusalsSayWhichGuardFired(t *testing.T) {
+	for raw, want := range map[string]string{`{}`: "vulnerabilities:", `[]`: "names no vulnerability", `null`: "names no vulnerability"} {
+		_, _, err := versionsPayload(json.RawMessage(raw), opts{patched: "1"})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %q", raw, err, want)
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `<html>`)
+	}))
+	defer srv.Close()
+	_, err := exec(t, "o/r", "fork", ghsa, "--base", srv.URL, "--token-file", file(t, "tok", "x", 0o600))
+	if err == nil || !strings.Contains(err.Error(), "fork:") || strings.Contains(err.Error(), "no full_name") {
+		t.Errorf("%v", err)
+	}
+}
