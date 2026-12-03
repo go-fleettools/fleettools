@@ -59,6 +59,9 @@ type fakeCloud struct {
 	actionEarly bool
 	// rebootReads is how many status reads show the reboot (default 2).
 	rebootReads int
+	// statusSeq scripts the status of successive GETs of s1; the last entry
+	// repeats. It takes precedence over every other status field.
+	statusSeq   []string
 	noRequestID bool // the reboot answer carries no request id header
 	// groupsByName answers a security-group listing filtered by ?name=.
 	groupsByName map[string]string
@@ -251,7 +254,18 @@ func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		reb := f.rebooting > 0 || f.rebootStuck
 		f.rebooting--
+		scripted := ""
+		if len(f.statusSeq) > 0 {
+			scripted = f.statusSeq[0]
+			if len(f.statusSeq) > 1 {
+				f.statusSeq = f.statusSeq[1:]
+			}
+		}
 		f.mu.Unlock()
+		if scripted != "" {
+			reply(200, strings.Replace(serverBody, `"ACTIVE"`, strconv.Quote(scripted), 1))
+			return
+		}
 		if reb {
 			shown := "REBOOT"
 			if f.rebootStatus != "" {

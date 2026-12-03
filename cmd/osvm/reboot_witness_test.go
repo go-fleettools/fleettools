@@ -114,6 +114,22 @@ func TestRebootErrorReadRacingTheActionIsReread(t *testing.T) {
 	}
 }
 
+// The re-read allowance is for an ERROR read ADJACENT to a successful action: a
+// read that is not ERROR in between (REBOOT) gives the next ERROR read its own
+// allowance. ERROR, REBOOT, ERROR, ACTIVE must end in success, not in a failure
+// on the second ERROR.
+func TestRebootErrorRereadIsResetByANonErrorRead(t *testing.T) {
+	f := newFake(t)
+	f.serversBody = srvWith("ERROR", "f1")
+	f.rebootHidden = true
+	f.actionResult = "Success"
+	f.statusSeq = []string{"ERROR", "REBOOT", "ERROR", "ACTIVE"}
+	out, err := run(waitArgs("--hard", "--allow-status=ERROR")...)
+	if err != nil || !strings.Contains(out, "rebooted: vm is ACTIVE") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
 // Without --wait the status of the server is never read, whatever its status.
 func TestRebootWithoutWaitReadsNoStatus(t *testing.T) {
 	f := newFake(t)

@@ -213,6 +213,8 @@ func waitRebooted(ctx context.Context, c *clients, srv servers.Server, reqID str
 		default:
 			lastErr = nil
 			lastStatus = cur.Status
+			// Only an ERROR read ADJACENT to an ok action may be re-read once.
+			errAfterOK = false
 			if cur.Status != "ACTIVE" {
 				away = true
 			} else {
