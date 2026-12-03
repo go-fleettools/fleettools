@@ -953,14 +953,14 @@ func runPublish(cmd *cobra.Command, owner, repo, id string, o opts) error {
 			return fmt.Errorf("refused: %s has no patched version", v.Package.Name)
 		}
 		for _, p := range strings.Split(pv, ",") {
-			tag, err := releasedTag(c, o.base, tok, owner, repo, strings.TrimSpace(p))
+			tag, tagSHA, err := releasedTag(c, o.base, tok, owner, repo, strings.TrimSpace(p))
 			if err != nil {
 				return err
 			}
-			if err := containsFix(c, o.base, tok, owner, repo, fix, tag); err != nil {
+			if err := containsFix(c, o.base, tok, owner, repo, fix, tag, tagSHA); err != nil {
 				return err
 			}
-			fmt.Fprintf(out, "  patched %s is the released tag %s of %s/%s, and it contains %s\n", p, tag, owner, repo, fix[:12])
+			fmt.Fprintf(out, "  patched %q is the released tag %q of %s/%s (commit %s), and it contains %s\n", clean(p), tag, owner, repo, tagSHA[:12], fix[:12])
 		}
 	}
 	if o.dryRun {
@@ -985,10 +985,13 @@ func runPublish(cmd *cobra.Command, owner, repo, id string, o opts) error {
 
 // releasedTag looks for the tag a patched version names, with and without the
 // "v" Go tags carry, and refuses when neither exists.
-func releasedTag(c *http.Client, base, tok, owner, repo, ver string) (string, error) {
+// It returns the tag name and the SHA of the COMMIT the tag points at (an
+// annotated tag is peeled), taken from the answers read here, so the compare
+// that follows is made on what was checked and not on a name a branch can share.
+func releasedTag(c *http.Client, base, tok, owner, repo, ver string) (string, string, error) {
 	ver = strings.TrimLeft(strings.TrimSpace(ver), "=> ")
-	if ver == "" {
-		return "", errors.New("refused: an empty patched version")
+	if ver == "" || ver == "v" || ver == "." || ver == ".." || strings.Contains(ver, "..") {
+		return "", "", fmt.Errorf("refused: %q is not a patched version that can name a tag", clean(ver))
 	}
 	cands := []string{ver}
 	if strings.HasPrefix(ver, "v") {
@@ -998,18 +1001,73 @@ func releasedTag(c *http.Client, base, tok, owner, repo, ver string) (string, er
 	}
 	for _, t := range cands {
 		u := fmt.Sprintf("%s/repos/%s/%s/git/ref/tags/%s", strings.TrimRight(base, "/"), owner, repo, url.PathEscape(t))
-		_, code, err := do(c, http.MethodGet, u, tok, nil, 200, 404)
+		b, code, err := do(c, http.MethodGet, u, tok, nil, 200, 404)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		if code == 200 {
-			return t, nil
+			sha, err := peel(c, base, tok, owner, repo, t, b)
+			if err != nil {
+				return "", "", err
+			}
+			return t, sha, nil
 		}
 	}
-	return "", fmt.Errorf("refused: patched version %q is not a released tag of %s/%s (tried %s); publish after the release", ver, owner, repo, strings.Join(cands, ", "))
+	return "", "", fmt.Errorf("refused: patched version %q is not a released tag of %s/%s (tried %s); publish after the release", ver, owner, repo, strings.Join(cands, ", "))
 }
 
 var fixRe = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+
+type gitObject struct {
+	SHA  string `json:"sha"`
+	Type string `json:"type"`
+}
+
+// peel reads the answer of GET git/ref/tags/{t} and follows an annotated tag
+// (GET git/tags/{sha}) until it reaches a commit, whose SHA it returns. The ref
+// must be refs/tags/{t} and every SHA a full 40-hex one; anything else is
+// refused, because the compare is made on that SHA and nothing else.
+// https://docs.github.com/en/rest/git/refs, https://docs.github.com/en/rest/git/tags
+func peel(c *http.Client, base, tok, owner, repo, t string, b []byte) (string, error) {
+	var r struct {
+		Ref    string    `json:"ref"`
+		Object gitObject `json:"object"`
+	}
+	if err := json.Unmarshal(b, &r); err != nil {
+		return "", fmt.Errorf("tag %q: %w", t, err)
+	}
+	if r.Ref != "refs/tags/"+t {
+		return "", fmt.Errorf("refused: asked for the tag %q, the answer is for the ref %q", t, clean(r.Ref))
+	}
+	obj := r.Object
+	for depth := 0; ; depth++ {
+		if !fixRe.MatchString(obj.SHA) {
+			return "", fmt.Errorf("refused: tag %q leads to %q, not a full commit SHA", t, clean(obj.SHA))
+		}
+		switch obj.Type {
+		case "commit":
+			return strings.ToLower(obj.SHA), nil
+		case "tag":
+			if depth >= 5 {
+				return "", fmt.Errorf("refused: tag %q is an annotated tag of annotated tags, deeper than 5", t)
+			}
+			u := fmt.Sprintf("%s/repos/%s/%s/git/tags/%s", strings.TrimRight(base, "/"), owner, repo, obj.SHA)
+			tb, _, err := do(c, http.MethodGet, u, tok, nil, 200)
+			if err != nil {
+				return "", err
+			}
+			var tg struct {
+				Object gitObject `json:"object"`
+			}
+			if err := json.Unmarshal(tb, &tg); err != nil {
+				return "", fmt.Errorf("tag %q: %w", t, err)
+			}
+			obj = tg.Object
+		default:
+			return "", fmt.Errorf("refused: tag %q points at a %q, not a commit", t, clean(obj.Type))
+		}
+	}
+}
 
 // containsFix asks GitHub to compare the fix with the tag (base = fix, head =
 // tag): "ahead" means the tag has commits the fix lacks and the fix is its
@@ -1018,8 +1076,14 @@ var fixRe = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 // not in the repository: it exists only in a temporary private fork) and any
 // other answer are refused, naming the tag.
 // https://docs.github.com/en/rest/commits/commits#compare-two-commits
-func containsFix(c *http.Client, base, tok, owner, repo, fix, tag string) error {
-	u := fmt.Sprintf("%s/repos/%s/%s/compare/%s...%s", strings.TrimRight(base, "/"), owner, repo, fix, url.PathEscape(tag))
+//
+// The compare is made on the commit SHA the tag resolved to (tagSHA, from
+// releasedTag), SHA against SHA, so nothing is left to resolve by name.
+func containsFix(c *http.Client, base, tok, owner, repo, fix, tag, tagSHA string) error {
+	if !fixRe.MatchString(tagSHA) {
+		return fmt.Errorf("refused: tag %q has no commit SHA to compare", tag)
+	}
+	u := fmt.Sprintf("%s/repos/%s/%s/compare/%s...%s", strings.TrimRight(base, "/"), owner, repo, fix, tagSHA)
 	b, code, err := do(c, http.MethodGet, u, tok, nil, 200, 404, 422)
 	if err != nil {
 		return err
@@ -1104,9 +1168,12 @@ func do(c *http.Client, method, u, tok string, payload []byte, want ...int) ([]b
 		return nil, 0, err
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil {
 		return nil, 0, err
+	}
+	if len(b) > maxResponse { // a cut body can be a complete JSON value: refuse it by name
+		return nil, resp.StatusCode, fmt.Errorf("%s %s: the answer is longer than %d bytes, refused unread", method, u, maxResponse)
 	}
 	for _, w := range want {
 		if resp.StatusCode == w {
