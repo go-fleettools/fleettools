@@ -705,6 +705,35 @@ func TestValidCVSS(t *testing.T) {
 	}
 }
 
+func TestNewRefusesTheEditOnlyFlagsAndSeveralPatched(t *testing.T) {
+	s := newServer(t)
+	for name, extra := range map[string][]string{
+		"vector":   {"--cvss-vector", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"},
+		"range":    {"--vulnerable-range", "m=< 1"},
+		"add":      {"--add-package"},
+		"patched2": {"--patched", "v0.3.5"},
+	} {
+		out, err := exec(t, newArgs(t, s, extra...)...)
+		if err == nil {
+			t.Errorf("%s: accepted: %s", name, out)
+		} else if name == "patched2" && !strings.Contains(err.Error(), "one --patched") {
+			t.Errorf("patched2 refused for another reason: %v", err)
+		}
+	}
+	if len(s.reqs) != 0 {
+		t.Fatalf("requests sent: %v", s.reqs)
+	}
+}
+
+func TestParseEditsReportsTheFlagThatFailed(t *testing.T) {
+	if _, err := parseEdits([]string{"m"}, nil, false); err == nil || !strings.Contains(err.Error(), "--vulnerable-range") {
+		t.Errorf("range: %v", err)
+	}
+	if _, err := parseEdits(nil, []string{"m"}, false); err == nil || !strings.Contains(err.Error(), "--patched") {
+		t.Errorf("patched: %v", err)
+	}
+}
+
 func TestEditAddPackage(t *testing.T) {
 	s := newServer(t)
 	if _, err := ed(t, s, "--patched", "z=2"); err == nil || !strings.Contains(err.Error(), "--add-package") || s.wrote() {
