@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/go-fleettools/fleettools/internal/cli"
 )
 
 const ghsa = "GHSA-c2f3-h4j5-m6pq"
@@ -22,16 +25,24 @@ type server struct {
 	reqs    []string
 	bodies  []string
 	auth    []string
+
+	rng            string
+	forkStatus     int
+	ignoreVersions bool
 }
 
 func newServer(t *testing.T) *server {
 	t.Helper()
-	s := &server{tags: map[string]bool{"v0.3.4": true}, state: "draft", patched: "0.3.4", desc: "line one\nold workaround\nline three"}
+	s := &server{tags: map[string]bool{"v0.3.4": true}, state: "draft", patched: "0.3.4", desc: "line one\nold workaround\nline three", rng: "< 0.3.4"}
 	mux := http.NewServeMux()
 	adv := func() string {
 		d, _ := json.Marshal(s.desc)
+		pv := "null"
+		if s.patched != "" {
+			pv = `"` + s.patched + `"`
+		}
 		return `{"description":` + string(d) + `,"ghsa_id":"` + ghsa + `","html_url":"https://github.com/o/r/security/advisories/` + ghsa +
-			`","state":"` + s.state + `","summary":"sum","severity":"high","vulnerabilities":[{"package":{"ecosystem":"go","name":"m"},"vulnerable_version_range":"< 0.3.4","patched_versions":"` + s.patched + `"}]}`
+			`","state":"` + s.state + `","summary":"sum","severity":"high","vulnerabilities":[{"package":{"ecosystem":"go","name":"m"},"vulnerable_version_range":"` + s.rng + `","patched_versions":` + pv + `,"vulnerable_functions":["F"]}]}`
 	}
 	mux.HandleFunc("/repos/o/r/security-advisories", func(w http.ResponseWriter, r *http.Request) {
 		s.record(r)
@@ -47,16 +58,39 @@ func newServer(t *testing.T) *server {
 	mux.HandleFunc("/repos/o/r/security-advisories/"+ghsa, func(w http.ResponseWriter, r *http.Request) {
 		s.record(r)
 		if r.Method == http.MethodPatch {
-			var in map[string]string
-			_ = json.Unmarshal([]byte(s.bodies[len(s.bodies)-1]), &in)
-			if d, ok := in["description"]; ok {
-				s.desc = d
+			var in struct {
+				Description     *string `json:"description"`
+				State           string  `json:"state"`
+				Vulnerabilities []struct {
+					Range   string  `json:"vulnerable_version_range"`
+					Patched *string `json:"patched_versions"`
+				} `json:"vulnerabilities"`
 			}
-			if in["state"] == "published" {
+			_ = json.Unmarshal([]byte(s.bodies[len(s.bodies)-1]), &in)
+			if in.Description != nil {
+				s.desc = *in.Description
+			}
+			if in.State == "published" {
 				s.state = "published"
+			}
+			if len(in.Vulnerabilities) == 1 && !s.ignoreVersions {
+				s.rng = in.Vulnerabilities[0].Range
+				s.patched = ""
+				if in.Vulnerabilities[0].Patched != nil {
+					s.patched = *in.Vulnerabilities[0].Patched
+				}
 			}
 		}
 		_, _ = io.WriteString(w, adv())
+	})
+	mux.HandleFunc("/repos/o/r/security-advisories/"+ghsa+"/forks", func(w http.ResponseWriter, r *http.Request) {
+		s.record(r)
+		if s.forkStatus != 0 {
+			http.Error(w, `{"message":"nope"}`, s.forkStatus)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `{"full_name":"o/r-ghsa-c2f3-h4j5-m6pq","clone_url":"https://github.com/o/r-ghsa-c2f3-h4j5-m6pq.git"}`)
 	})
 	mux.HandleFunc("/repos/o/r/git/ref/tags/", func(w http.ResponseWriter, r *http.Request) {
 		s.record(r)
@@ -355,4 +389,220 @@ func TestNoV(t *testing.T) {
 			t.Errorf("noV(%q) = %q, want %q", in, got, want)
 		}
 	}
+}
+
+func forkArgs(t *testing.T, s *server, id string) []string {
+	return []string{"o/r", "fork", id, "--base", s.URL, "--token-file", file(t, "tok", "SEKRIT", 0o600)}
+}
+
+func exitCode(err error) int {
+	var e *cli.Exit
+	if errors.As(err, &e) {
+		return e.Code
+	}
+	return -1
+}
+
+func TestForkPrintsNameAndCloneURLOnly(t *testing.T) {
+	s := newServer(t)
+	cmd := RootCmd()
+	var out, errw strings.Builder
+	cmd.SetOut(&out)
+	cmd.SetErr(&errw)
+	cmd.SetArgs(forkArgs(t, s, ghsa))
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	want := "o/r-ghsa-c2f3-h4j5-m6pq\nhttps://github.com/o/r-ghsa-c2f3-h4j5-m6pq.git\n"
+	if out.String() != want {
+		t.Errorf("stdout %q, want %q", out.String(), want)
+	}
+	if !strings.Contains(errw.String(), "5 minutes") {
+		t.Errorf("no async note on stderr: %q", errw.String())
+	}
+	if len(s.reqs) != 1 || s.reqs[0] != "POST /repos/o/r/security-advisories/"+ghsa+"/forks" || s.auth[0] != "Bearer SEKRIT" {
+		t.Errorf("requests %v auth %v", s.reqs, s.auth)
+	}
+}
+
+func TestForkRefusesAMalformedIdBeforeAnyRequest(t *testing.T) {
+	s := newServer(t)
+	for _, id := range []string{"GHSA-xxxx-xxxx-xxxx", "ghsa-c2f3-h4j5-m6pq", ghsa + "\n", ghsa + "-x", "../" + ghsa, ""} {
+		if _, err := exec(t, forkArgs(t, s, id)...); err == nil {
+			t.Errorf("%q accepted", id)
+		}
+	}
+	if len(s.reqs) != 0 {
+		t.Fatalf("requests sent: %v", s.reqs)
+	}
+	if _, err := exec(t, "o/r", "fork", "--base", s.URL); err == nil {
+		t.Error("fork without an id accepted")
+	}
+}
+
+func TestForkStatusesMapToExitCodes(t *testing.T) {
+	for _, c := range []struct {
+		status, code int
+		want         string
+	}{
+		{404, 3, "absent"},
+		{401, 4, "repository_advisories:write"},
+		{403, 4, "repository_advisories:write"},
+		{422, 2, "422"},
+		{400, 2, "400"},
+	} {
+		s := newServer(t)
+		s.forkStatus = c.status
+		cmd := RootCmd()
+		var outw strings.Builder
+		cmd.SetOut(&outw)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(forkArgs(t, s, ghsa))
+		err := cmd.Execute()
+		out := outw.String()
+		if err == nil || exitCode(err) != c.code && !(c.code == 2 && exitCode(err) == -1) || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("status %d: err %v code %d", c.status, err, exitCode(err))
+		}
+		if out != "" {
+			t.Errorf("status %d wrote %q to the answer stream", c.status, out)
+		}
+	}
+}
+
+func TestForkRefusesAnAnswerWithoutACloneURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `{"full_name":"o/x"}`)
+	}))
+	defer srv.Close()
+	_, err := exec(t, "o/r", "fork", ghsa, "--base", srv.URL, "--token-file", file(t, "tok", "x", 0o600))
+	if err == nil {
+		t.Fatal("accepted")
+	}
+}
+
+func TestForkAcceptsAnExistingForkAnswering200(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"full_name":"o/f","clone_url":"https://github.com/o/f.git"}`)
+	}))
+	defer srv.Close()
+	out, err := exec(t, "o/r", "fork", ghsa, "--base", srv.URL, "--token-file", file(t, "tok", "x", 0o600))
+	if err != nil || out != "o/f\nhttps://github.com/o/f.git\n" {
+		t.Fatalf("%q %v", out, err)
+	}
+}
+
+func lastPatch(t *testing.T, s *server) string {
+	t.Helper()
+	last := len(s.reqs) - 1
+	if !strings.HasPrefix(s.reqs[last], "PATCH ") {
+		t.Fatalf("last request %s", s.reqs[last])
+	}
+	// encoding/json writes "<" as a six-character escape; both are the same JSON.
+	return strings.ReplaceAll(s.bodies[last], "\\u003c", "<")
+}
+
+func TestEditPatchedChangesOnlyPatchedVersions(t *testing.T) {
+	s := newServer(t)
+	s.patched = "0.42.0"
+	out, err := exec(t, "o/r", "edit", ghsa, "--patched", "v0.3.5", "--base", s.URL, "--token-file", file(t, "tok", "SEKRIT", 0o600))
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	want := `{"vulnerabilities":[{"package":{"ecosystem":"go","name":"m"},"patched_versions":"0.3.5","vulnerable_functions":["F"],"vulnerable_version_range":"< 0.3.4"}]}`
+	if got := lastPatch(t, s); got != want {
+		t.Errorf("PATCH body\n got %s\nwant %s", got, want)
+	}
+	if !strings.Contains(out, `patched "0.42.0" -> "0.3.5"`) || !strings.Contains(out, "edited: "+ghsa) {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+func TestEditClearPatchedSendsNull(t *testing.T) {
+	s := newServer(t)
+	if out, err := exec(t, "o/r", "edit", ghsa, "--clear-patched", "--base", s.URL, "--token-file", file(t, "tok", "x", 0o600)); err != nil {
+		t.Fatal(err, out)
+	}
+	if got := lastPatch(t, s); !strings.Contains(got, `"patched_versions":null`) {
+		t.Errorf("body %s", got)
+	}
+}
+
+func TestEditAffectedAndPatchedTogetherAndWithDescription(t *testing.T) {
+	s := newServer(t)
+	out, err := exec(t, editArgs(t, s, "line one\nnew workaround\nline three\n", "--patched", "0.3.5", "--affected", "< v0.3.5")...)
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	got := lastPatch(t, s)
+	for _, w := range []string{`"description":`, `"patched_versions":"0.3.5"`, `"vulnerable_version_range":"< 0.3.5"`} {
+		if !strings.Contains(got, w) {
+			t.Errorf("missing %s in %s", w, got)
+		}
+	}
+}
+
+func TestEditRefusesWhenTheAPIReportsAnotherVersion(t *testing.T) {
+	s := newServer(t)
+	s.ignoreVersions = true
+	_, err := exec(t, "o/r", "edit", ghsa, "--patched", "0.3.5", "--base", s.URL, "--token-file", file(t, "tok", "x", 0o600))
+	if err == nil || !strings.Contains(err.Error(), "not the") {
+		t.Fatalf("a mismatch was accepted: %v", err)
+	}
+}
+
+func TestEditVersionsDryRunAndPublishedAndExclusiveFlags(t *testing.T) {
+	s := newServer(t)
+	tok := file(t, "tok", "x", 0o600)
+	if _, err := exec(t, "o/r", "edit", ghsa, "--patched", "0.3.5", "--dry-run", "--base", s.URL, "--token-file", tok); err != nil || s.wrote() {
+		t.Fatalf("dry-run: %v wrote %v", err, s.reqs)
+	}
+	s.state = "published"
+	if _, err := exec(t, "o/r", "edit", ghsa, "--patched", "0.3.5", "--base", s.URL, "--token-file", tok); err == nil || s.wrote() {
+		t.Fatalf("published: %v", err)
+	}
+	n := len(s.reqs)
+	if _, err := exec(t, "o/r", "edit", ghsa, "--patched", "1", "--clear-patched", "--base", s.URL, "--token-file", tok); err == nil || len(s.reqs) != n {
+		t.Fatalf("exclusive flags: %v", err)
+	}
+}
+
+func TestEditSeveralVulnerabilitiesNeedsPackage(t *testing.T) {
+	raw := json.RawMessage(`[{"package":{"ecosystem":"go","name":"a"},"patched_versions":"1","extra":1},{"package":{"ecosystem":"go","name":"b"},"patched_versions":"2"}]`)
+	if _, _, err := versionsPayload(raw, opts{patched: "v3"}); err == nil {
+		t.Error("ambiguous selection accepted")
+	}
+	vs, i, err := versionsPayload(raw, opts{patched: "v3", pkg: "go:b"})
+	if err != nil || i != 1 || vs[1].str("patched_versions") != "3" || vs[0].str("patched_versions") != "1" {
+		t.Fatalf("%v %d %v", err, i, vs)
+	}
+	if _, ok := vs[0]["extra"]; ok {
+		t.Error("an undocumented field went back")
+	}
+	if _, _, err := versionsPayload(raw, opts{patched: "3", pkg: "go:zz"}); err == nil {
+		t.Error("unknown package accepted")
+	}
+}
+
+func FuzzGHSAID(f *testing.F) {
+	for _, s := range []string{ghsa, "GHSA-xxxx-xxxx-xxxx", "", "GHSA-c2f3-h4j5-m6pq\n", "ghsa-c2f3-h4j5-m6pq", "GHSA-c2f3-h4j5-m6pq-", "GHSA-ÀÀÀÀ-h4j5-m6pq", "GHSA-c2f3-h4j5-m6p\x00"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		if !validGHSA(s) {
+			return
+		}
+		if len(s) != 19 || !strings.HasPrefix(s, "GHSA-") {
+			t.Fatalf("accepted %q", s)
+		}
+		for i, r := range s {
+			if i == 4 || i == 9 || i == 14 {
+				if r != '-' {
+					t.Fatalf("accepted %q", s)
+				}
+			} else if i > 4 && !strings.ContainsRune("23456789cfghjmpqrvwx", r) {
+				t.Fatalf("accepted %q", s)
+			}
+		}
+	})
 }

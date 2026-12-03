@@ -19,6 +19,13 @@
 //	  PATCH /repos/{owner}/{repo}/security-advisories/{ghsa_id}  "state" is
 //	        published|closed|draft; 200
 //	  GET   /repos/{owner}/{repo}/security-advisories  200, an array
+//	  POST  /repos/{owner}/{repo}/security-advisories/{ghsa_id}/forks  temporary
+//	        private fork; 202 (async, up to 5 minutes), a repository object with
+//	        full_name and clone_url; 400, 403, 404, 422 (read 2026-12-03)
+//	  PATCH vulnerabilities[] {package, vulnerable_version_range, patched_versions,
+//	        vulnerable_functions}: the docs say nothing on array replacement, only
+//	        "send the whole array" for credits, so the whole array is sent back
+//	https://docs.github.com/en/code-security/security-advisories/working-with-repository-security-advisories/collaborating-in-a-temporary-private-fork-to-resolve-a-repository-security-vulnerability
 //	https://docs.github.com/en/rest/git/refs  GET /repos/{owner}/{repo}/git/ref/tags/{tag}: 200, or 404 when absent
 package main
 
@@ -57,12 +64,27 @@ const longHelp = `Creates, lists and publishes a repository's security advisorie
              --cwe CWE-NNN --package go:MODULE --affected "< v0.3.4" --patched v0.3.4
              [--cve-id CVE-...] [--credit login[:type]]...
   ghadvisory <owner/repo> publish GHSA-xxxx-xxxx-xxxx
-  ghadvisory <owner/repo> edit GHSA-xxxx-xxxx-xxxx --body-file F [--dry-run]
+  ghadvisory <owner/repo> edit GHSA-xxxx-xxxx-xxxx [--body-file F] [--patched V | --clear-patched]
+             [--affected RANGE] [--package ecosystem:name] [--dry-run]
+  ghadvisory <owner/repo> fork GHSA-xxxx-xxxx-xxxx
   ghadvisory <owner/repo> list [--state draft|published|closed|triage]
 
 edit REPLACES the description of a DRAFT with the file's text (private-path and
 bit-parity gates as --new), after printing the advisory and a line diff of old
-against new. A published advisory is refused.
+against new. A published advisory is refused. --patched / --affected /
+--clear-patched change the patched version, the affected range, or set the
+patched version to null (no fix yet) on a draft: the advisory is READ, only
+those fields of the selected vulnerability change, the whole vulnerabilities
+array goes back (package, range, functions untouched), and the reply is checked
+to report exactly what was sent. With several vulnerabilities, --package
+ecosystem:name selects one.
+
+fork creates the advisory's TEMPORARY PRIVATE FORK (POST .../security-advisories/
+GHSA/forks; repository admin, org owner, security manager or advisory
+collaborator; token scope repo or repository_advisories:write) and prints two
+lines on stdout: full_name, then clone_url. GitHub forks asynchronously (202,
+up to 5 minutes before it is accessible). Exit 3: advisory or repository absent;
+4: not allowed; 2: refused (422) or failed.
 
 --new creates a DRAFT (REST POST /repos/{owner}/{repo}/security-advisories):
 nothing is public until publish, which is a separate act, because publishing
@@ -106,7 +128,7 @@ type opts struct {
 	base, tokFile, bodyFile, summary, severity string
 	pkg, affected, patched, cveID, state       string
 	cwes, credits                              []string
-	doNew, dryRun                              bool
+	doNew, dryRun, clearPatched                bool
 	privWaiver, parityWaiver                   string
 }
 
@@ -147,6 +169,11 @@ func RootCmd() *cobra.Command {
 					return errors.New("edit wants a GHSA id: ghadvisory <owner/repo> edit GHSA-... --body-file F")
 				}
 				return runEdit(cmd, owner, repo, args[2], o)
+			case "fork":
+				if len(args) != 3 {
+					return errors.New("fork wants a GHSA id: ghadvisory <owner/repo> fork GHSA-xxxx-xxxx-xxxx")
+				}
+				return runFork(cmd, owner, repo, args[2], o)
 			case "list":
 				if len(args) != 2 {
 					return errors.New("list takes no argument")
@@ -167,8 +194,9 @@ func RootCmd() *cobra.Command {
 	f.StringVar(&o.severity, "severity", "", "low, medium, high or critical (--new)")
 	f.StringArrayVar(&o.cwes, "cwe", nil, "CWE-NNN (--new; repeatable)")
 	f.StringVar(&o.pkg, "package", "", "ecosystem:name, e.g. go:github.com/go-authn/krb5 (--new)")
-	f.StringVar(&o.affected, "affected", "", `affected range, e.g. "< v0.3.4" (--new)`)
-	f.StringVar(&o.patched, "patched", "", "first patched version, e.g. v0.3.4 (--new)")
+	f.StringVar(&o.affected, "affected", "", `affected range, e.g. "< v0.3.4" (--new, edit)`)
+	f.StringVar(&o.patched, "patched", "", "first patched version, e.g. v0.3.4 (--new, edit)")
+	f.BoolVar(&o.clearPatched, "clear-patched", false, "edit: set patched_versions to null (no fix yet)")
 	f.StringVar(&o.cveID, "cve-id", "", "an existing CVE id (--new)")
 	f.StringArrayVar(&o.credits, "credit", nil, "login or login:type (--new; repeatable)")
 	f.StringVar(&o.state, "state", "", "list: only this state")
@@ -391,15 +419,22 @@ func runList(cmd *cobra.Command, owner, repo string, o opts) error {
 // correction of something already read.
 func runEdit(cmd *cobra.Command, owner, repo, id string, o opts) error {
 	out := cmd.OutOrStdout()
-	if !ghsaRe.MatchString(id) {
+	if !validGHSA(id) {
 		return fmt.Errorf("%q: want GHSA-xxxx-xxxx-xxxx", id)
 	}
-	if o.bodyFile == "" {
-		return errors.New("edit needs --body-file: the file is the NEW description")
+	versions := strings.TrimSpace(o.patched) != "" || strings.TrimSpace(o.affected) != "" || o.clearPatched
+	if o.clearPatched && strings.TrimSpace(o.patched) != "" {
+		return errors.New("--patched and --clear-patched are exclusive")
 	}
-	body, err := readBody(o.bodyFile, o.privWaiver, o.parityWaiver)
-	if err != nil {
-		return err
+	if o.bodyFile == "" && !versions {
+		return errors.New("edit needs --body-file (the NEW description) and/or --patched, --affected or --clear-patched")
+	}
+	var body string
+	if o.bodyFile != "" {
+		var err error
+		if body, err = readBody(o.bodyFile, o.privWaiver, o.parityWaiver); err != nil {
+			return err
+		}
 	}
 	tok, err := readToken(o.tokFile)
 	if err != nil {
@@ -421,12 +456,34 @@ func runEdit(cmd *cobra.Command, owner, repo, id string, o opts) error {
 	if a.State != "draft" {
 		return fmt.Errorf("refused: %s is %s; only a draft is edited", id, a.State)
 	}
-	fmt.Fprintf(out, "\n-- description diff (- old, + new) --\n%s", lineDiff(a.Description, body))
+	req := map[string]any{}
+	idx := 0
+	if o.bodyFile != "" {
+		fmt.Fprintf(out, "\n-- description diff (- old, + new) --\n%s", lineDiff(a.Description, body))
+		req["description"] = body
+	}
+	if versions {
+		var raw struct {
+			Vulnerabilities json.RawMessage `json:"vulnerabilities"`
+		}
+		if err := json.Unmarshal(b, &raw); err != nil {
+			return fmt.Errorf("advisory: %w", err)
+		}
+		vs, i, err := versionsPayload(raw.Vulnerabilities, o)
+		if err != nil {
+			return err
+		}
+		idx = i
+		req["vulnerabilities"] = vs
+		fmt.Fprintf(out, "\n-- versions of %s: patched %q -> %q, affected %q -> %q --\n", vs[idx].pkgKey(),
+			a.Vulnerabilities[idx].PatchedVersions, vs[idx].str("patched_versions"),
+			a.Vulnerabilities[idx].VulnerableVersionRange, vs[idx].str("vulnerable_version_range"))
+	}
 	if o.dryRun {
 		fmt.Fprintln(out, "NOT sent (--dry-run)")
 		return nil
 	}
-	payload, err := json.Marshal(map[string]string{"description": body})
+	payload, err := json.Marshal(req)
 	if err != nil {
 		return err
 	}
@@ -438,14 +495,152 @@ func runEdit(cmd *cobra.Command, owner, repo, id string, o opts) error {
 	if err := json.Unmarshal(b, &got); err != nil {
 		return fmt.Errorf("edit: %w", err)
 	}
-	if strings.TrimSpace(got.Description) != strings.TrimSpace(body) {
+	if o.bodyFile != "" && strings.TrimSpace(got.Description) != strings.TrimSpace(body) {
 		return errors.New("edit: accepted, but the description the API reports is not the one sent")
+	}
+	if versions {
+		sent := req["vulnerabilities"].([]patchVuln)[idx]
+		if len(got.Vulnerabilities) != len(a.Vulnerabilities) || idx >= len(got.Vulnerabilities) {
+			return errors.New("edit: accepted, but the API reports a different number of vulnerabilities than before")
+		}
+		g := got.Vulnerabilities[idx]
+		if g.PatchedVersions != sent.str("patched_versions") || g.VulnerableVersionRange != sent.str("vulnerable_version_range") {
+			return fmt.Errorf("edit: accepted, but the API reports patched %q affected %q, not the %q and %q sent",
+				g.PatchedVersions, g.VulnerableVersionRange, sent.str("patched_versions"), sent.str("vulnerable_version_range"))
+		}
+		for i, v := range got.Vulnerabilities {
+			if i != idx && v != a.Vulnerabilities[i] {
+				return fmt.Errorf("edit: accepted, but vulnerability %d, which was not edited, changed", i)
+			}
+		}
 	}
 	fmt.Fprintf(out, "edited: %s [%s]\n", got.GHSAID, got.State)
 	if got.State != "draft" {
 		return fmt.Errorf("the API reports state %q after the edit, not draft", got.State)
 	}
 	return nil
+}
+
+// validGHSA reports whether s has the shape of a GHSA id. The check runs before
+// any request, and before the token file is read.
+func validGHSA(s string) bool { return ghsaRe.MatchString(s) }
+
+// runFork asks GitHub for the advisory's temporary private fork and prints its
+// full_name and clone_url, one per line on stdout, nothing else there: a script
+// reads the two lines. Notes go to stderr.
+//
+// The endpoint answers 202 and forks asynchronously ("may take up to 5
+// minutes"); the docs do not say what a second call returns, so 200 is accepted
+// too, and the answer is trusted only if it names the fork and its clone URL.
+func runFork(cmd *cobra.Command, owner, repo, id string, o opts) error {
+	if !validGHSA(id) {
+		return fmt.Errorf("%q: want GHSA-xxxx-xxxx-xxxx", id)
+	}
+	tok, err := readToken(o.tokFile)
+	if err != nil {
+		return err
+	}
+	u := advURL(o.base, owner, repo, id) + "/forks"
+	b, code, err := do(newClient(), http.MethodPost, u, tok, nil, 200, 202)
+	if err != nil {
+		return forkError(owner, repo, id, code, err)
+	}
+	var f struct {
+		FullName string `json:"full_name"`
+		CloneURL string `json:"clone_url"`
+	}
+	if err := json.Unmarshal(b, &f); err != nil {
+		return fmt.Errorf("fork: %w", err)
+	}
+	if f.FullName == "" || f.CloneURL == "" {
+		return errors.New("fork: accepted with no full_name or clone_url, so nothing proves the fork exists")
+	}
+	if code == 202 {
+		fmt.Fprintln(cmd.ErrOrStderr(), "note: GitHub forks asynchronously; the fork may take up to 5 minutes to become accessible")
+	}
+	out := cmd.OutOrStdout()
+	fmt.Fprintln(out, f.FullName)
+	fmt.Fprintln(out, f.CloneURL)
+	return nil
+}
+
+// forkError maps a refused fork to the fleet's statuses: 3 absent, 4 not
+// allowed (the permission is named), 2 anything else.
+func forkError(owner, repo, id string, code int, err error) error {
+	switch code {
+	case 404:
+		return &cli.Exit{Code: 3, Err: fmt.Errorf("404: advisory %s or repository %s/%s absent (or hidden from this token): %w", id, owner, repo, err)}
+	case 401, 403:
+		return &cli.Exit{Code: 4, Err: fmt.Errorf("%d: not allowed to fork %s: needs repository admin, organization owner, security manager or advisory collaborator, and a token with the repo or repository_advisories:write scope: %w", code, id, err)}
+	case 422:
+		return &cli.Exit{Code: 2, Err: fmt.Errorf("422: GitHub refused the fork of %s (validation failed, or the endpoint was called too often; wait and retry): %w", id, err)}
+	}
+	return err
+}
+
+// patchVuln is one vulnerabilities[] entry as the API reports it, kept raw so
+// that a PATCH sends back every field it did not change (package, range,
+// vulnerable_functions) exactly as read.
+type patchVuln map[string]json.RawMessage
+
+func (v patchVuln) pkgKey() string {
+	var p vulnPackage
+	_ = json.Unmarshal(v["package"], &p)
+	return p.Ecosystem + ":" + p.Name
+}
+
+func (v patchVuln) str(k string) string {
+	var s *string
+	_ = json.Unmarshal(v[k], &s)
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+// versionsPayload reads the advisory's vulnerabilities from the raw reply and
+// returns the whole array with only patched_versions and/or the range changed
+// on the selected entry (nil patched string with clear = JSON null).
+func versionsPayload(raw json.RawMessage, o opts) ([]patchVuln, int, error) {
+	var vs []patchVuln
+	if err := json.Unmarshal(raw, &vs); err != nil {
+		return nil, 0, fmt.Errorf("vulnerabilities: %w", err)
+	}
+	if len(vs) == 0 {
+		return nil, 0, errors.New("refused: the advisory names no vulnerability to change")
+	}
+	for _, v := range vs {
+		for k := range v { // only the documented, writable fields go back
+			switch k {
+			case "package", "vulnerable_version_range", "patched_versions", "vulnerable_functions":
+			default:
+				delete(v, k)
+			}
+		}
+	}
+	idx := -1
+	for i, v := range vs {
+		if o.pkg == "" || v.pkgKey() == o.pkg {
+			if idx >= 0 {
+				return nil, 0, errors.New("refused: the advisory names several vulnerabilities; select one with --package ecosystem:name")
+			}
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return nil, 0, fmt.Errorf("refused: no vulnerability for --package %q", o.pkg)
+	}
+	if o.clearPatched {
+		vs[idx]["patched_versions"] = json.RawMessage("null")
+	} else if strings.TrimSpace(o.patched) != "" {
+		b, _ := json.Marshal(noV(o.patched))
+		vs[idx]["patched_versions"] = b
+	}
+	if strings.TrimSpace(o.affected) != "" {
+		b, _ := json.Marshal(noV(o.affected))
+		vs[idx]["vulnerable_version_range"] = b
+	}
+	return vs, idx, nil
 }
 
 // lineDiff is a line diff by longest common subsequence: "- " for a line only
