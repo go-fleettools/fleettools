@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"os/exec"
@@ -214,7 +216,7 @@ func TestGoListFailuresAreUnreadable(t *testing.T) {
 		"no such dir":     {"--dir", filepath.Join(dir, "absent"), "--pkg", "."},
 	} {
 		a := append([]string{"check", "--baseline", base, "--rounds", "1", "--deny", "regexp"}, args...)
-		if code, out, e := run(t, append(a, bin)...); code != 2 || !strings.Contains(e, "go list -deps") {
+		if code, out, e := run(t, append(a, bin)...); code != 2 || !strings.Contains(e, "go list -deps") || (name == "no such package" && !strings.Contains(e, "exit status")) {
 			t.Errorf("%s: exit %d out %q err %q", name, code, out, e)
 		}
 	}
@@ -264,7 +266,7 @@ func TestRunPrintsRowsSortedByClockWithATotal(t *testing.T) {
 
 func TestZeroInitLinesIsUnreadableNeverAPass(t *testing.T) {
 	bin := script(t, "echo hello >&2")
-	for _, args := range [][]string{{"run", bin}, {"check", "--baseline", "x", "--write-baseline", bin}} {
+	for _, args := range [][]string{{"run", bin}, {"check", "--baseline", filepath.Join(t.TempDir(), "b.json"), "--write-baseline", bin}} {
 		if code, _, e := run(t, args...); code != 2 || !strings.Contains(e, "no inittrace line") {
 			t.Errorf("%v: exit %d err %q", args, code, e)
 		}
@@ -329,24 +331,27 @@ func TestArgumentsAfterTheBinaryReachItAndTheSeparatorIsDropped(t *testing.T) {
 func TestUsageErrorsExitTwo(t *testing.T) {
 	bin := script(t, lines(fooLine))
 	base := filepath.Join(t.TempDir(), "b.json")
-	cases := [][]string{
-		{},
-		{"bogus"},
-		{"run"},
-		{"run", "--rounds", "0", bin},
-		{"run", "--rounds", "101", bin},
-		{"run", "--timeout", "0s", bin},
-		{"check", bin},
-		{"check", "--baseline", base},
-		{"check", "--baseline", base, bin}, // baseline file does not exist
-		{"check", "--baseline", base, "--deny", "regexp", bin},
-		{"check", "--baseline", base, "--write-baseline", "--deny", "a,,b", "--pkg", ".", bin},
-		{"check", "--baseline", filepath.Join(t.TempDir(), "no", "dir", "b.json"), "--write-baseline", bin},
-		{"run", "--no-such-flag"},
+	cases := []struct {
+		args []string
+		msg  string
+	}{
+		{[]string{}, "usage: initcost"},
+		{[]string{"bogus"}, "usage: initcost"},
+		{[]string{"run"}, "no binary given"},
+		{[]string{"run", "--rounds", "0", bin}, "--rounds must be"},
+		{[]string{"run", "--rounds", "101", bin}, "--rounds must be"},
+		{[]string{"run", "--timeout", "0s", bin}, "--timeout must be positive"},
+		{[]string{"check", bin}, "--baseline is required"},
+		{[]string{"check", "--baseline", base}, "no binary given"},
+		{[]string{"check", "--baseline", base, bin}, "cannot read the baseline"},
+		{[]string{"check", "--baseline", base, "--deny", "regexp", bin}, "--deny needs --pkg"},
+		{[]string{"check", "--baseline", base, "--write-baseline", "--deny", "a,,b", "--pkg", ".", bin}, "bad package path"},
+		{[]string{"check", "--baseline", filepath.Join(t.TempDir(), "no", "dir", "b.json"), "--write-baseline", bin}, "cannot write the baseline"},
+		{[]string{"run", "--no-such-flag"}, "unknown flag"},
 	}
-	for _, args := range cases {
-		if code, out, e := run(t, args...); code != 2 {
-			t.Errorf("%v: exit %d out %q err %q", args, code, out, e)
+	for _, c := range cases {
+		if code, out, e := run(t, c.args...); code != 2 || !strings.Contains(out+e, c.msg) {
+			t.Errorf("%v: exit %d out %q err %q, want %q", c.args, code, out, e, c.msg)
 		}
 	}
 }
@@ -442,11 +447,14 @@ func TestReadBaselineRefusesWhatItCannotTrust(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	if _, err := readBaseline(filepath.Join(d, "absent")); err == nil {
-		t.Error("a missing file was read")
+	if _, err := readBaseline(w("big", cases["too large"])); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Errorf("too large: %v", err)
 	}
-	if _, err := readBaseline(d); err == nil {
-		t.Error("a directory was read")
+	if _, err := readBaseline(filepath.Join(d, "absent")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a missing file: %v", err)
+	}
+	if _, err := readBaseline(d); err == nil || strings.Contains(err.Error(), "JSON") || strings.Contains(err.Error(), "EOF") {
+		t.Errorf("a directory was not refused as a read error: %v", err)
 	}
 }
 
@@ -495,10 +503,11 @@ func TestCtxOfWithoutAContext(t *testing.T) {
 	if ctxOf(&cobra.Command{}) == nil {
 		t.Error("nil context")
 	}
+	type key struct{}
 	c := &cobra.Command{}
-	c.SetContext(context.Background())
-	if ctxOf(c) == nil {
-		t.Error("nil context")
+	c.SetContext(context.WithValue(context.Background(), key{}, "v"))
+	if ctxOf(c).Value(key{}) != "v" {
+		t.Error("the command's own context was replaced")
 	}
 }
 
@@ -586,6 +595,8 @@ func TestParseStderrBounds(t *testing.T) {
 	} {
 		if _, err := parseStderr(strings.NewReader(s)); err == nil {
 			t.Errorf("%s: accepted", name)
+		} else if name == "long line" && !strings.Contains(err.Error(), "longer than") {
+			t.Errorf("long line: %v", err)
 		}
 	}
 	if _, err := parseStderr(errReader{}); err == nil {

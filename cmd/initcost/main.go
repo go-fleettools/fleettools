@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-fleettools/fleettools/internal/fleet"
 	cli "github.com/go-fleettools/fleettools/internal/hcli"
 	"github.com/go-hamadryad/hamadryad/cobra"
 )
@@ -75,7 +76,10 @@ const (
 // maxGoList bounds the output of `go list -deps`; a variable so a test can lower it.
 var maxGoList = 8 << 20
 
-func main() { cli.Run(RootCmd()) }
+func main() {
+	fleet.WarnIfStale(os.Stderr)
+	cli.Run(RootCmd())
+}
 
 type options struct {
 	rounds   int
