@@ -75,6 +75,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -89,10 +90,13 @@ const (
 
 // passRecord says that vet passed for the tree.
 type passRecord struct {
-	Tree    string    `json:"tree"`
-	Dir     string    `json:"dir"` // where it was vetted; informational only
-	Configs []string  `json:"configs"`
-	At      time.Time `json:"at"`
+	Tree    string   `json:"tree"`
+	Dir     string   `json:"dir"` // where it was vetted; informational only
+	Configs []string `json:"configs"`
+	// Unjudged are the pairs nobody could judge on the host that vetted: they are
+	// not among the passed ones, and the push gate says so, loudly, for each.
+	Unjudged []string  `json:"unjudged,omitempty"`
+	At       time.Time `json:"at"`
 }
 
 func recordDir() (string, error) {
@@ -220,13 +224,22 @@ func recordVet(stderr io.Writer, dir string, f finding) {
 		return
 	}
 	tree = strings.TrimSpace(tree)
-	var cfgs []string
+	// The pairs nobody judged are filed as such and never listed among the passed.
+	un := append([]string(nil), f.unjudged...)
+	sort.Strings(un)
+	var passed []string
 	for _, c := range f.configs {
-		cfgs = append(cfgs, c.key())
+		if !slices.Contains(un, c.goos+"/"+c.goarch) {
+			passed = append(passed, c.key())
+		}
 	}
-	sort.Strings(cfgs)
-	if err := storeRecord(passRecord{Tree: tree, Dir: abs, Configs: cfgs, At: time.Now().UTC()}); err != nil {
+	sort.Strings(passed)
+	if err := storeRecord(passRecord{Tree: tree, Dir: abs, Configs: passed, Unjudged: un, At: time.Now().UTC()}); err != nil {
 		fmt.Fprintf(stderr, "buildscan: no record: %v\n", oneLine(err))
+		return
+	}
+	if len(un) > 0 {
+		fmt.Fprintf(stderr, "buildscan: recorded a vet pass for tree %s under %d of %d; NOT JUDGED: %s (GOOSPKG)\n", tree[:12], len(passed), len(f.configs), strings.Join(un, ", "))
 		return
 	}
 	fmt.Fprintf(stderr, "buildscan: recorded a vet pass for tree %s\n", tree[:12])
@@ -325,15 +338,27 @@ func oneLine(err error) string { return strings.Join(strings.Fields(err.Error())
 // pushBase is the commit the pushed range starts from: where HEAD leaves the
 // remote's default branch.
 func pushBase(dir string) (string, error) {
+	cut := ""
 	for _, ref := range []string{"origin/HEAD", "origin/main", "origin/master"} {
 		if _, err := gitIn(dir, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err != nil {
 			continue
 		}
 		mb, err := gitIn(dir, "merge-base", "HEAD", ref)
 		if err != nil {
+			if cut == "" {
+				cut = ref
+			}
 			continue
 		}
 		return strings.TrimSpace(mb), nil
+	}
+	// The ref exists but shares no history the clone holds: in a shallow clone that
+	// is the cut, not an absent ref. The range cannot be measured soundly from a
+	// boundary, so the decision stays NOT JUDGED, with the true reason.
+	if cut != "" {
+		if s, err := gitIn(dir, "rev-parse", "--is-shallow-repository"); err == nil && strings.TrimSpace(s) == "true" {
+			return "", errors.New("shallow clone: git cannot find where HEAD leaves " + cut + " in the history this clone holds (run `git fetch --unshallow` to judge the range)")
+		}
 	}
 	return "", errors.New("no origin/HEAD, origin/main or origin/master to measure the pushed range from")
 }
@@ -457,6 +482,10 @@ type decision struct {
 	reason string // the refusal, or the notice of an allowance; "" = silent allow
 }
 
+// gorootHitsFn is a seam: the second listing of a range fails only when the
+// repository changes between two git calls, which a test cannot time.
+var gorootHitsFn = gorootHits
+
 // judgePush returns (refusal, notice) for one push.
 func judgePush(ps push) (refusal, notice string) {
 	top, err := gitIn(ps.dir, "rev-parse", "--show-toplevel")
@@ -485,6 +514,12 @@ func judgePush(ps push) (refusal, notice string) {
 	if err != nil {
 		return "", "buildscan gate: NOT JUDGED in " + top + " (could not list the pushed range: " + oneLine(err) + "); allowed, not counted as vetted"
 	}
+	if isGoroot(top) && len(hits) == 0 {
+		var herr error
+		if hits, herr = gorootHitsFn(top, base); herr != nil {
+			return "", "buildscan gate: NOT JUDGED in " + top + " (could not list the pushed range of a GOROOT checkout: " + oneLine(herr) + "); allowed, not counted as vetted"
+		}
+	}
 	var said []string
 	if len(unread) > 0 {
 		said = append(said, "buildscan gate: NOT JUDGED "+strings.Join(unread, "; "))
@@ -497,10 +532,16 @@ func judgePush(ps push) (refusal, notice string) {
 		return "", "buildscan gate: NOT JUDGED in " + top + " (" + oneLine(err) + "); allowed, not counted as vetted"
 	}
 	tree = strings.TrimSpace(tree)
-	_, ok, err := lookupRecord(tree)
+	rec, ok, err := lookupRecord(tree)
 	if err != nil {
 		return "in " + top + ": the record for tree " + tree[:12] + " cannot be read (" + oneLine(err) +
 			"); a record that cannot be read is one a new vet replaces: run `buildscan --dir " + top + " --vet`", ""
+	}
+	// A record vouches only for what it judged: a pair it lists as unjudged is
+	// the existing NOT JUDGED path, allowed and said, never a silent pass.
+	if ok && len(rec.Unjudged) > 0 {
+		said = append(said, "buildscan gate: NOT JUDGED in "+top+" ("+strings.Join(rec.Unjudged, ", ")+
+			": the vet recorded for tree "+tree[:12]+" could not judge them on its host); allowed, not counted as vetted for them")
 	}
 	if ok {
 		return "", strings.Join(said, "\n")
@@ -519,8 +560,15 @@ func judgePush(ps push) (refusal, notice string) {
 		said = append(said, "buildscan gate: NOT JUDGED in "+top+" (the CI declares no configuration to vet); allowed, not counted as vetted")
 		return "", strings.Join(said, "\n")
 	}
+	vet := "Vet every configuration the CI compiles (from a clean, committed tree):\n  buildscan --dir " + top + " --vet"
+	if isGoroot(top) {
+		// Executing a checkout's own toolchain is the user's decision, never a
+		// command this refusal hands to a session (goroot.go).
+		vet = "This is a GOROOT checkout: it is judged by its own toolchain, which this gate never runs and never suggests running; " +
+			"that is a decision of its owner, taken on buildscan's own command line. A pair the host cannot build is recorded as NOT JUDGED, never as passed."
+	}
 	return "in " + top + ": this push adds or changes platform-specific Go code, and no `buildscan --vet` pass is recorded for tree " +
-		tree[:12] + ":\n" + list + "\n\nVet every configuration the CI compiles (from a clean, committed tree):\n  buildscan --dir " + top + " --vet\n\n" +
+		tree[:12] + ":\n" + list + "\n\n" + vet + "\n\n" +
 		"A deliberate exception is `" + skipEnv + "=1 gitpush ...`, and it is shown to the user.", ""
 }
 

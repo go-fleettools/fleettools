@@ -746,3 +746,68 @@ func TestGithubWorkflowReadsAsTheWorkflowName(t *testing.T) {
 		t.Fatalf("%+v, want the root", cfgs)
 	}
 }
+
+// A record that lists an unjudged pair vouches for the rest only: the range it
+// would let through silently with a plain record is allowed with a loud line
+// naming the pair.
+func TestARecordWithAnUnjudgedPairAllowsAndSaysSo(t *testing.T) {
+	dir := newClone(t, true)
+	commit(t, dir, "x_windows.go", "package a\n")
+	tree := git(t, dir, "rev-parse", "HEAD^{tree}")
+	if err := storeRecord(passRecord{Tree: tree, Configs: []string{"linux/amd64"}, Unjudged: []string{"tamago/s390x"}}); err != nil {
+		t.Fatal(err)
+	}
+	d := decide(pushOf(dir))
+	if d.deny {
+		t.Fatalf("an unjudged pair is the NOT JUDGED path, which allows: %+v", d)
+	}
+	for _, want := range []string{"NOT JUDGED", "tamago/s390x", "allowed", tree[:12]} {
+		if !strings.Contains(d.reason, want) {
+			t.Errorf("the push-time line does not say %q: %q", want, d.reason)
+		}
+	}
+	rec, ok, err := lookupRecord(tree)
+	if err != nil || !ok || len(rec.Unjudged) != 1 || rec.Unjudged[0] != "tamago/s390x" {
+		t.Fatalf("the record does not round-trip its unjudged pair: %+v %v %v", rec, ok, err)
+	}
+}
+
+// A shallow clone's merge-base failure is said as what it is.
+func TestAShallowCloneIsSaidShallowNotAbsentOrigin(t *testing.T) {
+	t.Setenv(recordsEnv, t.TempDir())
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	up, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, up, "init", "-q", "-b", "main")
+	write(t, up, "go.mod", "module example.test\n\ngo 1.27\n")
+	commit(t, up, "a.go", "package a\n")
+	commit(t, up, "b.go", "package a\n")
+	cl, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, cl, "clone", "-q", "--depth", "1", "file://"+up, ".")
+	commit(t, up, "c.go", "package a\n")
+	git(t, cl, "fetch", "-q", "--depth", "1", "origin", "main")
+	git(t, cl, "update-ref", "refs/remotes/origin/main", "FETCH_HEAD")
+	if _, err := gitIn(cl, "merge-base", "HEAD", "origin/main"); err == nil {
+		t.Skip("this git finds a merge base across the shallow cut; nothing to say")
+	}
+	_, err = pushBase(cl)
+	if err == nil || !strings.Contains(err.Error(), "shallow") || strings.Contains(err.Error(), "no origin/HEAD") {
+		t.Fatalf("pushBase = %v, want the shallow reason", err)
+	}
+	_, notice := judgePush(push{dir: cl})
+	if !strings.Contains(notice, "NOT JUDGED") || !strings.Contains(notice, "shallow") {
+		t.Fatalf("the gate does not say shallow: %q", notice)
+	}
+	// Not shallow: the old reason stays true.
+	plain := newClone(t, false)
+	git(t, plain, "update-ref", "-d", "refs/remotes/origin/main")
+	if _, err := pushBase(plain); err == nil || !strings.Contains(err.Error(), "no origin/HEAD") {
+		t.Fatalf("pushBase without origin = %v", err)
+	}
+}

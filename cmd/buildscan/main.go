@@ -100,6 +100,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"go/build"
 	"io"
@@ -111,6 +112,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/go-fleettools/fleettools/internal/checkout"
 	"github.com/go-fleettools/fleettools/internal/fleet"
@@ -136,7 +138,10 @@ type finding struct {
 	unbuilt map[string]int
 	open    []unresolved
 	vetFail []vetFailure
-	noCI    bool
+	// unjudged are the GOOS/GOARCH pairs of a GOROOT checkout this host could not
+	// judge: neither failed nor passed, so no pass is recorded.
+	unjudged []string
+	noCI     bool
 	// noRemote: no origin at all, so this tree exists only on this disk.
 	//
 	// ⛔ It is the difference between a repository with no CI and a directory
@@ -215,11 +220,35 @@ GOOS/GOARCH file name, or syscall / unsafe / golang.org/x/sys) unless a vet pass
 is recorded for the tree being pushed. BUILDSCAN_SKIP=1 gitpush ... waives it,
 and the waiver is shown. What it cannot read, it allows and says so.
 
+⛔ A GOROOT checkout (src/make.bash and src/cmd/dist: a fork of the Go toolchain)
+adds GOOS/GOARCH pairs only the toolchain it builds knows. Executing a file a
+repository holds is never done by default: the run says its bin/go is NOT
+executed and the host go judges. Only
+  buildscan --dir <checkout> --vet --goroot-checkout
+(--dir only, never a sweep) runs <checkout>/bin/go, and only when git shows it
+was built here: bin/go and pkg/tool untracked AND ignored, nothing under them
+linking outside the checkout. It runs under GOTOOLCHAIN=local, GOENV=off,
+GOROOT=<checkout> and no GOFLAGS/GOROOT_FINAL from the host, as the file that was
+validated (re-checked before each exec). It vets what the toolchain's CI vets,
+"go vet std" from src/, for the host and each GOOS/GOARCH the workflows name; a
+GOOS the toolchain refuses on this host for want of a GOOSPKG is said NOT JUDGED,
+never passed, and a record lists it as unjudged. go.env may set only GOPROXY, GOSUMDB
+and GOTOOLCHAIN; at most 32 pairs run, each under a deadline. bin/go is trusted as built from this tree: its age is not judged.
+Without a built bin/go it refuses, with "GOROOT checkout without a built
+toolchain: run src/make.bash, then push". The gate asks for a vet pass for a push
+that changes Go, assembly, C, build scripts, go.*, VERSION or workflows in such a
+checkout; documentation-only pushes need none.
+
 ⛔ A tree with no REMOTE is not a repository missing a lane: nothing can run CI
 for something nobody can fetch. It is still printed, because "it exists only on
 this disk" is worth seeing — just not counted as a decision.
 
 Exit status: 0, or 1 with --fail when anything is found.`
+
+// gorootOK is --goroot-checkout. A package variable, not one more heap-allocated
+// local of RootCmd: the hook starts once per tool call and its allocations are a
+// contract (hookallocs_test.go).
+var gorootOK bool
 
 // RootCmd builds the command. Tests drive it through run, below.
 func RootCmd() *cobra.Command {
@@ -240,7 +269,7 @@ func RootCmd() *cobra.Command {
 		if hook {
 			return cli.FromStatus(hookMode(cli.Out(cmd), cli.Err(cmd), cmd.InOrStdin()))
 		}
-		return cli.FromStatus(scanAll(cli.Out(cmd), cli.Err(cmd), root, only, one, vet, all, fail))
+		return cli.FromStatus(scanAll(cli.Out(cmd), cli.Err(cmd), root, only, one, vet, all, fail, gorootOK))
 	}
 	f := c.Flags()
 	f.StringVar(&root, "root", "", "directory holding the checkouts (default: the fleet's GitHub root)")
@@ -248,6 +277,8 @@ func RootCmd() *cobra.Command {
 	f.StringVar(&one, "dir", "", "scan this directory, whatever it is called:\n"+
 		"a worktree made for a measurement is not under owner/name")
 	f.BoolVar(&vet, "vet", false, "also run go vet under each configuration, which COMPILES the tree")
+	f.BoolVar(&gorootOK, "goroot-checkout", false, "with --dir and --vet, EXECUTE a GOROOT checkout's own bin/go (built here: untracked and ignored)\n"+
+		"to vet it as its CI does (`go vet std`); never done without this flag")
 	f.BoolVar(&hook, "hook", false, "answer a Claude Code PreToolUse payload on stdin: refuse a gitpush that adds or changes\n"+
 		"platform-specific Go code with no recorded --vet pass for the pushed tree (BUILDSCAN_SKIP=1 waives, shown)")
 	f.BoolVar(&all, "all", false, "list the repositories with nothing to report too")
@@ -262,10 +293,21 @@ func run(argv []string, stdout, stderr io.Writer) int {
 
 // scanAll is the command's work. The name avoids `scan`, which this package
 // already uses for one repository.
-func scanAll(stdout, stderr io.Writer, root, only, one string, vet, all, fail bool) int {
+func scanAll(stdout, stderr io.Writer, root, only, one string, vet, all, fail, gorootOK bool) int {
 	if one != "" && (only != "" || root != "") {
 		fmt.Fprintln(stderr, "buildscan: --dir names one directory; --root and --repo name a place in the fleet's layout")
 		return 2
+	}
+	if gorootOK && one == "" {
+		fmt.Fprintln(stderr, "buildscan: --goroot-checkout needs --dir: executing a checkout's own toolchain is done for one named directory, never for a sweep")
+		return 2
+	}
+	if one != "" {
+		// A relative --dir ("." or "fork") must not reach a path that is joined to
+		// another directory later (the toolchain runs with cmd.Dir set).
+		if abs, err := filepath.Abs(one); err == nil {
+			one = abs
+		}
 	}
 
 	dir := root
@@ -309,7 +351,12 @@ func scanAll(stdout, stderr io.Writer, root, only, one string, vet, all, fail bo
 			continue
 		}
 		if vet {
-			f.vetFail = vetAll(f, path)
+			announceGoroot(stderr, path, gorootOK)
+			if gorootOK && isGoroot(path) {
+				f.vetFail, f.unjudged = vetGoroot(f, path, stderr)
+			} else {
+				f.vetFail = vetAll(f, path)
+			}
 			recordVet(stderr, path, f)
 		}
 		found = append(found, f)
@@ -685,6 +732,10 @@ func vetOnce(c config, modDir string, exempt map[string][]string, exclude []*reg
 	if len(exps) > 0 {
 		env = append(env, "GOEXPERIMENT="+strings.Join(exps, ","))
 	}
+	if c.goroot != "" {
+		// Last, so nothing before it (the host's, a workflow's) can steer the toolchain.
+		env = gorootEnv(env, c.goroot)
+	}
 	tags := make([]string, 0, len(realTags))
 	for _, tg := range realTags {
 		if tg == "race" {
@@ -700,7 +751,24 @@ func vetOnce(c config, modDir string, exempt map[string][]string, exclude []*reg
 		base = append(base, testVetFlags()...)
 	}
 	run := func(args ...string) ([]byte, error) {
-		cmd := exec.Command("go", args...)
+		prog := "go"
+		if c.goroot != "" {
+			// The path that was validated, and the file that was validated.
+			prog = c.gorootTool
+			if err := gorootRecheck(prog, c.gorootFI); err != nil {
+				return []byte(err.Error()), err
+			}
+		}
+		if c.goroot != "" {
+			// A deadline on the checkout's toolchain: a vet of std that never ends is
+			// killed, and WaitDelay frees the output pipe a child may still hold.
+			ctx, cancel := context.WithTimeout(context.Background(), gorootExecTimeout)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, prog, args...)
+			cmd.Dir, cmd.Env, cmd.WaitDelay = modDir, env, 2*time.Second
+			return cmd.CombinedOutput()
+		}
+		cmd := exec.Command(prog, args...)
 		cmd.Dir = modDir
 		cmd.Env = env
 		return cmd.CombinedOutput()
@@ -950,6 +1018,14 @@ func report(found []finding, verbose, all, fail, vetted bool, w io.Writer) int {
 			for _, v := range f.vetFail {
 				fmt.Fprintf(w, "    %s in %s\n      %s\n", v.cfg.String(), v.module, v.err)
 			}
+		} else if len(f.unjudged) > 0 {
+			k := 0
+			for _, c := range f.configs {
+				if !slices.Contains(f.unjudged, c.goos+"/"+c.goarch) {
+					k++
+				}
+			}
+			fmt.Fprintf(w, "  go vet passed under %d of %d; NOT JUDGED: %s (GOOSPKG)\n", k, len(f.configs), strings.Join(f.unjudged, ", "))
 		} else if vetted && len(f.configs) > 0 {
 			fmt.Fprintf(w, "  go vet passed under all %d\n", len(f.configs))
 		}

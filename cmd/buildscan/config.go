@@ -54,6 +54,13 @@ type config struct {
 	// testOnly: the CI compiles this only through `go test`, whose built-in vet
 	// runs a high-confidence subset (see testVetFlags), not the full `go vet`.
 	testOnly bool
+	// goroot: the checkout is a Go toolchain fork; vet with its own bin/go
+	// (gorootTool, the validated path, whose identity gorootFI re-checks before
+	// every exec). Set by vetGoroot only, never read from a workflow, so none of
+	// the three is in key().
+	goroot     string
+	gorootTool string
+	gorootFI   os.FileInfo
 }
 
 // vetVerbRE finds a `go vet` command among a step's commands.
