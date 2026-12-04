@@ -1,0 +1,446 @@
+// Command initcost gates the start-up init cost of a Go binary.
+//
+// A package-level `var x = f()` runs at every start, even when x is never
+// read. Measured by go-hamadryad: cobra's regexp.MustCompile cost 28 µs and
+// 258 KB per start, and replystamp's `init main` cost 0.12 ms and 680 allocs.
+// For a CLI started per tool call or per CI step that is paid thousands of
+// times, and nothing in a test notices it.
+//
+// initcost reads what the runtime already reports: with GODEBUG=inittrace=1 it
+// prints one stderr line per package with init work (format documented in
+// https://pkg.go.dev/runtime, Environment Variables; see parseLine).
+//
+// Allocations are deterministic, so they are the gate. Wall clock is reported
+// and never gated: it is a startbench measurement, and an allocation count is
+// not a time proxy.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"sort"
+	"strings"
+	"time"
+
+	cli "github.com/go-fleettools/fleettools/internal/hcli"
+	"github.com/go-hamadryad/hamadryad/cobra"
+)
+
+const longHelp = `Gates the start-up init cost of a Go binary, from GODEBUG=inittrace=1.
+
+  initcost run [--rounds N] <binary> [-- args]
+      run the binary N times (default 5) and print one row per package with
+      init work: median clock, allocs, bytes; sorted by clock, plus a total.
+
+  initcost check --baseline initcost.json [--pkg <import path>] [--deny a,b]
+                 [--write-baseline] <binary> [-- args]
+      refuse (exit 1) when the total allocs, or any package's allocs, exceed
+      the baseline. --write-baseline records the current numbers instead.
+      --deny lists packages (exact, or "path/..." for a subtree) that must not
+      be linked into --pkg: inittrace prints only packages that DO init work,
+      so a linked package with none is found by 'go list -deps <pkg>' instead
+      (run in --dir, default the current directory).
+
+Allocations are the gate: they are deterministic. Clock is reported only; wall
+time is a startbench measurement, and allocations are not a time proxy. A
+package absent from the baseline that now allocates counts as a rise; if a
+package's allocs vary between rounds the maximum is gated and the variation
+is said.
+
+stdin of the binary is /dev/null and each run is bounded by --timeout. GODEBUG
+is merged with the environment's own. Exit status: 0 ok, 1 refused, 2 unreadable
+(no inittrace line, binary will not start, a non-Go binary, usage).
+
+Example, a CI step:
+
+  go build -o /tmp/replystamp ./cmd/replystamp   # any durable dir
+  initcost check --baseline cmd/replystamp/initcost.json \
+      --pkg ./cmd/replystamp --deny regexp,github.com/spf13/cobra/... \
+      ./replystamp
+  initcost check --baseline cmd/replystamp/initcost.json --write-baseline ./replystamp`
+
+const (
+	defaultRounds  = 5
+	maxRounds      = 100
+	maxBaseline    = 1 << 20
+	defaultTimeout = 30 * time.Second
+)
+
+// maxGoList bounds the output of `go list -deps`; a variable so a test can lower it.
+var maxGoList = 8 << 20
+
+func main() { cli.Run(RootCmd()) }
+
+type options struct {
+	rounds   int
+	timeout  time.Duration
+	baseline string
+	pkg      string
+	deny     string
+	dir      string
+	write    bool
+}
+
+// RootCmd is the command, driven by tests through SetArgs/SetOut/SetErr.
+func RootCmd() *cobra.Command {
+	root := cli.New("initcost <run|check> [flags] <binary> [-- args]", "Gate the start-up init cost of a Go binary", longHelp)
+	root.RunE = func(*cobra.Command, []string) error {
+		return cli.Unanswerable("usage: initcost <run|check> [flags] <binary> [-- args]")
+	}
+
+	var ro options
+	run := cli.New("run [--rounds N] <binary> [-- args]", "Print the init cost per package", longHelp)
+	run.RunE = func(cmd *cobra.Command, args []string) error {
+		return doRun(ctxOf(cmd), cli.Out(cmd), ro, args)
+	}
+	addCommon(run, &ro)
+
+	var co options
+	check := cli.New("check --baseline initcost.json [flags] <binary> [-- args]", "Refuse an init-cost rise over the baseline", longHelp)
+	check.RunE = func(cmd *cobra.Command, args []string) error {
+		return doCheck(ctxOf(cmd), cli.Out(cmd), co, args)
+	}
+	addCommon(check, &co)
+	check.Flags().StringVar(&co.baseline, "baseline", "", "baseline `file` (JSON)")
+	check.Flags().StringVar(&co.pkg, "pkg", "", "import path whose `go list -deps` --deny reads")
+	check.Flags().StringVar(&co.deny, "deny", "", "comma-separated package paths that must not be linked (exact, or path/...)")
+	check.Flags().StringVar(&co.dir, "dir", ".", "directory `go list` runs in")
+	check.Flags().BoolVar(&co.write, "write-baseline", false, "write the baseline from this measurement and exit 0")
+
+	root.AddCommand(run, check)
+	return root
+}
+
+func addCommon(c *cobra.Command, o *options) {
+	c.Flags().IntVar(&o.rounds, "rounds", defaultRounds, "runs of the binary")
+	c.Flags().DurationVar(&o.timeout, "timeout", defaultTimeout, "limit for each run")
+}
+
+func ctxOf(cmd *cobra.Command) context.Context {
+	if ctx := cmd.Context(); ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+// target splits the operands into the binary and its arguments; a single
+// leading "--" is the separator and is dropped.
+func target(args []string, o options) (bin string, rest []string, err error) {
+	if len(args) == 0 {
+		return "", nil, cli.Unanswerable("initcost: no binary given")
+	}
+	if o.rounds < 1 || o.rounds > maxRounds {
+		return "", nil, cli.Unanswerable("initcost: --rounds must be 1..%d, got %d", maxRounds, o.rounds)
+	}
+	if o.timeout <= 0 {
+		return "", nil, cli.Unanswerable("initcost: --timeout must be positive")
+	}
+	rest = args[1:]
+	if len(rest) > 0 && rest[0] == "--" {
+		rest = rest[1:]
+	}
+	return args[0], rest, nil
+}
+
+func doRun(ctx context.Context, out io.Writer, o options, args []string) error {
+	bin, rest, err := target(args, o)
+	if err != nil {
+		return err
+	}
+	rows, total, err := measure(ctx, bin, rest, o)
+	if err != nil {
+		return cli.Unanswerable("initcost: %v", err)
+	}
+	printTable(out, rows, total, nil)
+	return nil
+}
+
+// withInittrace returns env with inittrace=1 added to GODEBUG, keeping the
+// other settings and replacing any inittrace the environment already had.
+func withInittrace(env []string) []string {
+	out := make([]string, 0, len(env)+1)
+	var godebug []string
+	for _, e := range env {
+		v, ok := strings.CutPrefix(e, "GODEBUG=")
+		if !ok {
+			out = append(out, e)
+			continue
+		}
+		for _, s := range strings.Split(v, ",") {
+			if s != "" && !strings.HasPrefix(s, "inittrace=") {
+				godebug = append(godebug, s)
+			}
+		}
+	}
+	godebug = append(godebug, "inittrace=1")
+	return append(out, "GODEBUG="+strings.Join(godebug, ","))
+}
+
+// capped keeps at most max bytes and says whether it had to drop any. It always
+// reports the whole write as accepted, so the child never blocks on a full pipe.
+type capped struct {
+	buf  bytes.Buffer
+	max  int
+	over bool
+}
+
+func (c *capped) Write(p []byte) (int, error) {
+	n := len(p)
+	if room := c.max - c.buf.Len(); n > room {
+		c.over = true
+		p = p[:room]
+	}
+	c.buf.Write(p)
+	return n, nil
+}
+
+// once runs the binary once and returns its inittrace lines.
+func once(ctx context.Context, bin string, args []string, timeout time.Duration) ([]Init, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	c := exec.CommandContext(ctx, bin, args...)
+	c.Env = withInittrace(os.Environ())
+	c.Stdin = nil // /dev/null
+	c.WaitDelay = time.Second
+	c.Stdout = nil
+	errBuf := &capped{max: maxStderr + 1}
+	c.Stderr = errBuf
+	err := c.Run()
+	var ee *exec.ExitError
+	switch {
+	case ctx.Err() != nil:
+		return nil, fmt.Errorf("%s: did not finish within %v", bin, timeout)
+	case err != nil && !errors.As(err, &ee):
+		return nil, fmt.Errorf("%s: cannot start: %v", bin, err)
+	}
+	// A non-zero exit is not an error here: a hook or CLI given no arguments
+	// often exits 1 or 2, and its init lines were printed before main ran.
+	inits, perr := parseStderr(&errBuf.buf)
+	if perr != nil {
+		return nil, fmt.Errorf("%s: unreadable stderr: %v", bin, perr)
+	}
+	if len(inits) == 0 {
+		return nil, fmt.Errorf("%s: no inittrace line on stderr: not a Go binary, or built without init work (nothing was measured)", bin)
+	}
+	return inits, nil
+}
+
+func measure(ctx context.Context, bin string, args []string, o options) ([]Row, Row, error) {
+	rounds := make([][]Init, 0, o.rounds)
+	for i := 0; i < o.rounds; i++ {
+		in, err := once(ctx, bin, args, o.timeout)
+		if err != nil {
+			return nil, Row{}, err
+		}
+		rounds = append(rounds, in)
+	}
+	rows, total := aggregate(rounds)
+	return rows, total, nil
+}
+
+// printTable prints the rows, the total, and the baseline beside each when one
+// is given.
+func printTable(w io.Writer, rows []Row, total Row, base *baseline) {
+	line := func(r Row) {
+		fmt.Fprintf(w, "%9.3f ms  %7d allocs  %9d bytes  %s", r.Clock, r.Allocs, r.Bytes, r.Pkg)
+		if r.Varies() {
+			fmt.Fprintf(w, "  (allocs vary %d..%d between rounds; max gated)", r.AllocsMin, r.Allocs)
+		}
+		if base != nil {
+			if b, ok := base.Packages[r.Pkg]; ok {
+				fmt.Fprintf(w, "  [baseline %d]", b)
+			} else {
+				fmt.Fprint(w, "  [not in baseline]")
+			}
+		}
+		fmt.Fprintln(w)
+	}
+	for _, r := range rows {
+		line(r)
+	}
+	line(total)
+}
+
+// baseline is the file `check` compares against. encoding/json sorts the map
+// keys, so the output is stable.
+type baseline struct {
+	TotalAllocs uint64            `json:"total_allocs"`
+	Packages    map[string]uint64 `json:"packages"`
+}
+
+func newBaseline(rows []Row, total Row) baseline {
+	b := baseline{TotalAllocs: total.Allocs, Packages: map[string]uint64{}}
+	for _, r := range rows {
+		b.Packages[r.Pkg] = r.Allocs
+	}
+	return b
+}
+
+func writeBaseline(path string, b baseline) error {
+	data, _ := json.MarshalIndent(b, "", "  ") // a struct of a uint64 and a string map cannot fail
+	return os.WriteFile(path, append(data, '\n'), 0o644)
+}
+
+func readBaseline(path string) (baseline, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return baseline{}, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBaseline+1))
+	if err != nil {
+		return baseline{}, err
+	}
+	if len(data) > maxBaseline {
+		return baseline{}, fmt.Errorf("%s is larger than %d bytes", path, maxBaseline)
+	}
+	var b baseline
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&b); err != nil {
+		return baseline{}, fmt.Errorf("%s: %v", path, err)
+	}
+	if b.Packages == nil {
+		return baseline{}, fmt.Errorf("%s: no \"packages\" object", path)
+	}
+	return b, nil
+}
+
+func doCheck(ctx context.Context, out io.Writer, o options, args []string) error {
+	bin, rest, err := target(args, o)
+	if err != nil {
+		return err
+	}
+	if o.baseline == "" {
+		return cli.Unanswerable("initcost: --baseline is required")
+	}
+	denyList, err := parseDeny(o.deny)
+	if err != nil {
+		return cli.Unanswerable("initcost: %v", err)
+	}
+	if len(denyList) > 0 && o.pkg == "" {
+		return cli.Unanswerable("initcost: --deny needs --pkg, the package whose dependencies are read")
+	}
+	var base baseline
+	if !o.write {
+		if base, err = readBaseline(o.baseline); err != nil {
+			return cli.Unanswerable("initcost: cannot read the baseline: %v", err)
+		}
+	}
+	rows, total, err := measure(ctx, bin, rest, o)
+	if err != nil {
+		return cli.Unanswerable("initcost: %v", err)
+	}
+	if o.write {
+		if err := writeBaseline(o.baseline, newBaseline(rows, total)); err != nil {
+			return cli.Unanswerable("initcost: cannot write the baseline: %v", err)
+		}
+		printTable(out, rows, total, nil)
+		fmt.Fprintf(out, "initcost: wrote %s (%d packages, %d allocs)\n", o.baseline, len(rows), total.Allocs)
+		return nil
+	}
+	printTable(out, rows, total, &base)
+	var refusals []string
+	if total.Allocs > base.TotalAllocs {
+		refusals = append(refusals, fmt.Sprintf("total allocs %d > baseline %d", total.Allocs, base.TotalAllocs))
+	}
+	for _, r := range rows {
+		b, ok := base.Packages[r.Pkg]
+		switch {
+		case !ok && r.Allocs > 0:
+			refusals = append(refusals, fmt.Sprintf("%s: new init work, %d allocs, not in the baseline", r.Pkg, r.Allocs))
+		case ok && r.Allocs > b:
+			refusals = append(refusals, fmt.Sprintf("%s: allocs %d > baseline %d", r.Pkg, r.Allocs, b))
+		}
+	}
+	if len(denyList) > 0 {
+		deps, err := goList(ctx, o.dir, o.pkg)
+		if err != nil {
+			return cli.Unanswerable("initcost: %v", err)
+		}
+		for _, r := range rows {
+			deps = append(deps, r.Pkg)
+		}
+		refusals = append(refusals, denyHits(deps, denyList)...)
+	}
+	fmt.Fprintln(out, "note: clock is reported, never gated: wall time is a startbench measurement (allocations are not a time proxy)")
+	if len(refusals) == 0 {
+		fmt.Fprintln(out, "initcost: ok")
+		return nil
+	}
+	for _, r := range refusals {
+		fmt.Fprintln(out, "REFUSED "+r)
+	}
+	return cli.Found("initcost: %d refusal(s)", len(refusals))
+}
+
+func parseDeny(s string) ([]string, error) {
+	if s == "" {
+		return nil, nil
+	}
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		p = strings.TrimSpace(p)
+		if p == "" || p == "/..." || strings.ContainsAny(p, " \t\n") {
+			return nil, fmt.Errorf("--deny: bad package path %q", p)
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// matches reports whether pkg is pat, or, for "path/...", path or below it.
+func matches(pat, pkg string) bool {
+	if root, ok := strings.CutSuffix(pat, "/..."); ok {
+		return pkg == root || strings.HasPrefix(pkg, root+"/")
+	}
+	return pkg == pat
+}
+
+// denyHits names each denied package found, once, sorted.
+func denyHits(pkgs, deny []string) []string {
+	seen := map[string]bool{}
+	var hits []string
+	for _, p := range pkgs {
+		for _, d := range deny {
+			if matches(d, p) && !seen[p] {
+				seen[p] = true
+				hits = append(hits, fmt.Sprintf("denied package %s is linked (--deny %s)", p, d))
+			}
+		}
+	}
+	sort.Strings(hits)
+	return hits
+}
+
+// goList runs `go list -deps` with an argument vector, never through a shell,
+// and returns the import paths of pkg and everything it links.
+func goList(ctx context.Context, dir, pkg string) ([]string, error) {
+	if strings.HasPrefix(pkg, "-") {
+		return nil, fmt.Errorf("package %q looks like a flag", pkg)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	c := exec.CommandContext(ctx, "go", "list", "-deps", "-f", "{{.ImportPath}}", pkg)
+	c.Dir = dir
+	c.Stdin = nil
+	so, se := &capped{max: maxGoList}, &capped{max: 8192}
+	c.Stdout, c.Stderr = so, se
+	if err := c.Run(); err != nil {
+		return nil, fmt.Errorf("go list -deps %s: %v: %s", pkg, err, strings.TrimSpace(se.buf.String()))
+	}
+	if so.over {
+		return nil, fmt.Errorf("go list -deps %s: output larger than %d bytes", pkg, maxGoList)
+	}
+	deps := strings.Fields(so.buf.String())
+	if len(deps) == 0 {
+		return nil, fmt.Errorf("go list -deps %s: no package listed", pkg)
+	}
+	return deps, nil
+}
