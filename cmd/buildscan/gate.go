@@ -95,8 +95,10 @@ type passRecord struct {
 	Configs []string `json:"configs"`
 	// Unjudged are the pairs nobody could judge on the host that vetted: they are
 	// not among the passed ones, and the push gate says so, loudly, for each.
-	Unjudged []string  `json:"unjudged,omitempty"`
-	At       time.Time `json:"at"`
+	Unjudged []string `json:"unjudged,omitempty"`
+	// Inherited are findings the merge-base tree has too, which the pass does not judge.
+	Inherited []string  `json:"inherited,omitempty"`
+	At        time.Time `json:"at"`
 }
 
 func recordDir() (string, error) {
@@ -234,7 +236,7 @@ func recordVet(stderr io.Writer, dir string, f finding) {
 		}
 	}
 	sort.Strings(passed)
-	if err := storeRecord(passRecord{Tree: tree, Dir: abs, Configs: passed, Unjudged: un, At: time.Now().UTC()}); err != nil {
+	if err := storeRecord(passRecord{Tree: tree, Dir: abs, Configs: passed, Unjudged: un, Inherited: f.inherited, At: time.Now().UTC()}); err != nil {
 		fmt.Fprintf(stderr, "buildscan: no record: %v\n", oneLine(err))
 		return
 	}
