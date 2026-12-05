@@ -647,7 +647,12 @@ func vetAll(f finding, dir string) []vetFailure {
 			// ⛔ NoGoError alone is "no file of this package belongs to this
 			// GOOS/GOARCH", not a build that fails (see noGoOnly).
 			if noGoOnly(string(b)) {
-				continue
+				// ⛔ go reports package-load errors INSTEAD of vetting the rest, so
+				// the other packages of the list have not been judged: vet each one.
+				b, err = vetEachPackage(c, filepath.Join(dir, m), exempt, exclude)
+				if err == nil {
+					continue
+				}
 			}
 			out = append(out, vetFailure{cfg: c, module: m, err: firstError(string(b), err), line: allErrLines(string(b), err)})
 		}

@@ -46,6 +46,28 @@ func noGoOnly(out string) bool {
 	return seen
 }
 
+// vetEachPackage vets the configuration's packages one at a time, after a run
+// that printed nothing but NoGoErrors: go reports package-load errors INSTEAD of
+// vetting the rest. It fails with the output of every package that fails for
+// another reason; a package that is only a NoGoError is skipped.
+func vetEachPackage(c config, modDir string, exempt map[string][]string, exclude []*regexp.Regexp) ([]byte, error) {
+	var all []byte
+	var first error
+	for _, p := range c.pkgs {
+		t := c
+		t.pkgs = []string{p}
+		b, err := vetModule(t, modDir, exempt, exclude)
+		if err == nil || noGoOnly(string(b)) {
+			continue
+		}
+		all = append(all, b...)
+		if first == nil {
+			first = err
+		}
+	}
+	return all, first
+}
+
 // where names a configuration and module.
 func (v vetFailure) where() string { return v.cfg.key() + "\x00" + v.module }
 

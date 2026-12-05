@@ -72,6 +72,11 @@ func TestABaseThatCannotBeVettedKeepsTheFinding(t *testing.T) {
 // A package none of whose files belong to the configuration is not a broken build
 // (cmd/go's NoGoError); a real error beside it still is.
 func TestAPackageWithNoFileForTheConfigurationIsNotAFailure(t *testing.T) {
+	// A clean base: were the NoGoError a finding, it would be an ADDED one, not
+	// inherited, and refuse.
+	old := vetBase
+	defer func() { vetBase = old }()
+	vetBase = func(finding, string) []vetFailure { return nil }
 	dir := newClone(t, false)
 	write(t, dir, ".github/workflows/ci.yml",
 		"jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: go vet ./ ./sub\n")
@@ -82,6 +87,41 @@ func TestAPackageWithNoFileForTheConfigurationIsNotAFailure(t *testing.T) {
 	commit(t, dir, "y_windows.go", "package a\n")
 	if msg := vetRun(t, dir); !strings.Contains(msg, "recorded a vet pass") {
 		t.Fatalf("NoGoError counted as a failure: %q", msg)
+	}
+}
+
+// Several NoGoError packages in one configuration beside a real error in another
+// package: the real error still refuses.
+func TestNoGoErrorsDoNotHideARealOne(t *testing.T) {
+	dir := newClone(t, false)
+	write(t, dir, ".github/workflows/ci.yml",
+		"jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: go vet ./ ./sub ./sub2 ./bad\n")
+	write(t, dir, "sub/x_windows.go", "package sub\n")
+	write(t, dir, "sub2/x_windows.go", "package sub2\n")
+	write(t, dir, "bad/b.go", "package bad\n\nvar v int = \"x\"\n")
+	git(t, dir, "add", "-A")
+	git(t, dir, "commit", "-q", "-m", "ci")
+	git(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+	commit(t, dir, "y_windows.go", "package a\n")
+	// the base holds the same real error: it must be SEEN (and named inherited),
+	// not skipped along with the NoGo lines.
+	msg := vetRun(t, dir)
+	if !strings.Contains(msg, "inherited from base") {
+		t.Fatalf("a real error was hidden by NoGo lines: %q", msg)
+	}
+	// An added real error (not in the base) must refuse outright.
+	dir2 := newClone(t, false)
+	write(t, dir2, ".github/workflows/ci.yml",
+		"jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: go vet ./ ./sub ./sub2 ./bad\n")
+	write(t, dir2, "sub/x_windows.go", "package sub\n")
+	write(t, dir2, "sub2/x_windows.go", "package sub2\n")
+	write(t, dir2, "bad/b.go", "package bad\n")
+	git(t, dir2, "add", "-A")
+	git(t, dir2, "commit", "-q", "-m", "ci")
+	git(t, dir2, "update-ref", "refs/remotes/origin/main", "HEAD")
+	commit(t, dir2, "bad/b.go", "package bad\n\nvar v int = \"x\"\n")
+	if msg := vetRun(t, dir2); strings.Contains(msg, "recorded a vet pass") {
+		t.Fatalf("an added real error beside NoGo lines was recorded: %q", msg)
 	}
 }
 
