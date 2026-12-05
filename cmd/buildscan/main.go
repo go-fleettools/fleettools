@@ -138,6 +138,9 @@ type finding struct {
 	unbuilt map[string]int
 	open    []unresolved
 	vetFail []vetFailure
+	// inherited are the vet findings the merge-base tree has too: printed, filed
+	// in the record, and not a reason to refuse a diff that did not add them.
+	inherited []string
 	// unjudged are the GOOS/GOARCH pairs of a GOROOT checkout this host could not
 	// judge: neither failed nor passed, so no pass is recorded.
 	unjudged []string
@@ -171,6 +174,7 @@ type vetFailure struct {
 	cfg    config
 	module string
 	err    string
+	line   string // every complaint, for comparing with the base's
 }
 
 // interesting decides whether to PRINT the repository at all. Something this
@@ -356,6 +360,7 @@ func scanAll(stdout, stderr io.Writer, root, only, one string, vet, all, fail, g
 				f.vetFail, f.unjudged = vetGoroot(f, path, stderr)
 			} else {
 				f.vetFail = vetAll(f, path)
+				f = judgeAgainstBase(stderr, path, f)
 			}
 			recordVet(stderr, path, f)
 		}
@@ -639,7 +644,12 @@ func vetAll(f finding, dir string) []vetFailure {
 			if err == nil {
 				continue
 			}
-			out = append(out, vetFailure{cfg: c, module: m, err: firstError(string(b), err)})
+			// ⛔ NoGoError alone is "no file of this package belongs to this
+			// GOOS/GOARCH", not a build that fails (see noGoOnly).
+			if noGoOnly(string(b)) {
+				continue
+			}
+			out = append(out, vetFailure{cfg: c, module: m, err: firstError(string(b), err), line: allErrLines(string(b), err)})
 		}
 	}
 	return out
@@ -868,13 +878,38 @@ func modules(dir string) ([]string, error) {
 // firstError is the line of vet's output worth printing: its first real
 // complaint, not the "# package" header above it.
 func firstError(out string, err error) string {
+	line := firstErrLine(out, err)
+	// The fallback (err's own text, no output line) was never truncated.
+	if line != err.Error() && len(line) > 160 {
+		line = line[:157] + "…"
+	}
+	return line
+}
+
+// allErrLines is EVERY complaint of the output, newline-joined and untruncated:
+// two findings are compared by it, because vet's first line alone would let a
+// diff hide a new error behind an inherited one.
+func allErrLines(out string, err error) string {
+	var ls []string
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		if len(line) > 160 {
-			line = line[:157] + "…"
+		ls = append(ls, line)
+	}
+	if len(ls) == 0 {
+		return err.Error()
+	}
+	return strings.Join(ls, "\n")
+}
+
+// firstErrLine is the first of those, untruncated.
+func firstErrLine(out string, err error) string {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
 		}
 		return line
 	}
