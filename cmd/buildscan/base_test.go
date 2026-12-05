@@ -69,6 +69,22 @@ func TestABaseThatCannotBeVettedKeepsTheFinding(t *testing.T) {
 	}
 }
 
+// A package none of whose files belong to the configuration is not a broken build
+// (cmd/go's NoGoError); a real error beside it still is.
+func TestAPackageWithNoFileForTheConfigurationIsNotAFailure(t *testing.T) {
+	dir := newClone(t, false)
+	write(t, dir, ".github/workflows/ci.yml",
+		"jobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: go vet ./ ./sub\n")
+	write(t, dir, "sub/x_windows.go", "package sub\n")
+	git(t, dir, "add", "-A")
+	git(t, dir, "commit", "-q", "-m", "ci")
+	git(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+	commit(t, dir, "y_windows.go", "package a\n")
+	if msg := vetRun(t, dir); !strings.Contains(msg, "recorded a vet pass") {
+		t.Fatalf("NoGoError counted as a failure: %q", msg)
+	}
+}
+
 func TestNoGoOnly(t *testing.T) {
 	ng := "# p\npackage p: build constraints exclude all Go files in /x\n"
 	for out, want := range map[string]bool{
