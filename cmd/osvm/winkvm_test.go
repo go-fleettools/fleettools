@@ -289,3 +289,81 @@ func TestDiskBytes(t *testing.T) {
 		t.Errorf("diskBytes = %d, %v", n, ok)
 	}
 }
+
+func TestDiskStalled(t *testing.T) {
+	for _, c := range []struct {
+		name                  string
+		ticks, lastTick, line int
+		want                  bool
+	}{
+		{"before any guest line, not yet", 100 + stallTicks - 1, 100, 0, false},
+		{"before any guest line, stalled", 100 + stallTicks, 100, 0, true},
+		{"after the first line, same stall", 100 + stallTicks*3, 100, 50, false},
+	} {
+		if got := diskStalled(c.ticks, c.lastTick, c.line); got != c.want {
+			t.Errorf("%s: diskStalled = %t", c.name, got)
+		}
+	}
+}
+
+func TestLastGuestLine(t *testing.T) {
+	if got := lastGuestLine("x\r\nOSVM: specialize pass\r\nnoise\r\nOSVM: setupcomplete\r\n"); got != "setupcomplete" {
+		t.Errorf("got %q", got)
+	}
+	if got := lastGuestLine("none"); got != "" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestGuestQuiet(t *testing.T) {
+	for _, c := range []struct {
+		ticks, last int
+		want        bool
+	}{{9999, 0, false}, {100 + quietTicks - 1, 100, false}, {100 + quietTicks, 100, true}} {
+		if got := guestQuiet(c.ticks, c.last); got != c.want {
+			t.Errorf("guestQuiet(%d, %d) = %t", c.ticks, c.last, got)
+		}
+	}
+}
+
+func TestConsoleSilence(t *testing.T) {
+	cases := []struct {
+		name           string
+		ticks, first   int
+		started, fails bool
+	}{
+		{"fresh", 10, 0, false, false},
+		{"no console at all for 80 minutes", noConsoleTicks, 0, false, true},
+		{"script started", noConsoleTicks * 2, 0, true, false},
+		{"line seen, script not yet due", 100 + provisionTicks - 1, 100, false, false},
+		{"line seen, no script 25 minutes later", 100 + provisionTicks, 100, false, true},
+		{"script started in time", 100 + provisionTicks*3, 100, true, false},
+	}
+	for _, c := range cases {
+		got := consoleSilence(c.ticks, c.first, c.started)
+		if (got != "") != c.fails {
+			t.Errorf("%s: consoleSilence = %q, fails = %v", c.name, got, c.fails)
+		}
+	}
+}
+
+func TestBootRetryDue(t *testing.T) {
+	cases := []struct {
+		name     string
+		since    int
+		size     int64
+		resets   int
+		wantDone bool
+	}{
+		{"too early", bootRetryTicks - 1, 92 << 20, 0, false},
+		{"stuck at the UEFI shell", bootRetryTicks, 92 << 20, 0, true},
+		{"installing: disk grew", bootRetryTicks * 3, bootGrewBytes, 0, false},
+		{"after two resets", bootRetryTicks, 92 << 20, 2, true},
+		{"out of resets", bootRetryTicks * 9, 92 << 20, maxBootResets, false},
+	}
+	for _, c := range cases {
+		if got := bootRetryDue(c.since, c.size, c.resets); got != c.wantDone {
+			t.Errorf("%s: bootRetryDue = %v, want %v", c.name, got, c.wantDone)
+		}
+	}
+}

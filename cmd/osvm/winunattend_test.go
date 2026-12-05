@@ -28,7 +28,7 @@ func TestUnattendXMLContent(t *testing.T) {
 			t.Errorf("missing LabConfig bypass %s", k)
 		}
 	}
-	for _, want := range []string{genericProKeyValue, "<Value>Windows 11 Pro</Value>", provisionName, "<Value>s3cret</Value>"} {
+	for _, want := range []string{genericProKeyValue, "<Value>Windows 11 Pro</Value>", firstLogonName, "<Value>s3cret</Value>"} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("answer file lacks %q", want)
 		}
@@ -102,6 +102,41 @@ func TestProvisionScriptFollowsCloudbase(t *testing.T) {
 	}
 }
 
+// Run 46305394801: sysprep was still removing Appx packages when a fixed
+// 10-minute sleep expired and the script declared failure.
+func TestProvisionScriptWaitsForSysprep(t *testing.T) {
+	for _, want := range []string{"Start-Process", "sysprep still running after", "$sp.WaitForExit(60000)", "-ge 90"} {
+		if !strings.Contains(provisionScript, want) {
+			t.Errorf("winprovision.ps1 lacks %q", want)
+		}
+	}
+	// Run 46662461965: sysprep said "Unable to parse command-line arguments"
+	// for /unattend:"<path with spaces>"; the whole argument must be quoted,
+	// as PowerShell does for a native command (the form run 46305394801 ran).
+	const argLine = `$spArgs = "/generalize /oobe /shutdown /unattend:$ua"`
+	if !strings.Contains(provisionScript, argLine) {
+		t.Errorf("winprovision.ps1 lacks %q", argLine)
+	}
+	if !strings.Contains(provisionScript, `$ua = 'C:\Windows\Temp\osvm-unattend.xml'`) {
+		t.Error("the answer file must be copied to a path without spaces")
+	}
+	// The argument string and the path must need no quoting at all.
+	if strings.ContainsAny(`/generalize /oobe /shutdown /unattend:C:\Windows\Temp\osvm-unattend.xml`, "\"'`") {
+		t.Error("sysprep arguments must hold no quote character")
+	}
+	if strings.Contains(`C:\Windows\Temp\osvm-unattend.xml`, " ") {
+		t.Error("the answer file path must hold no space")
+	}
+	for _, want := range []string{`Say "sysprep arguments: $spArgs"`, "Unable to parse"} {
+		if !strings.Contains(provisionScript, want) {
+			t.Errorf("winprovision.ps1 lacks %q", want)
+		}
+	}
+	if strings.Contains(provisionScript, "/unattend:\"$cb\\conf\\Unattend.xml\"\n    Start-Sleep 600") {
+		t.Error("sysprep must be waited for, not followed by a fixed sleep")
+	}
+}
+
 func TestBuilderBlockDevices(t *testing.T) {
 	bd := builderBlockDevices("root", "boot", "iso", "ans")
 	if len(bd) != 4 {
@@ -141,5 +176,125 @@ func TestValidate(t *testing.T) {
 	up := winOpts{ISO: "x.iso", Edition: "e", Timeout: 1, UploadOnly: true}
 	if err := up.validate(); err != nil {
 		t.Errorf("upload-only needs no network: %v", err)
+	}
+}
+
+// The first-logon command must show a console and write to COM1 itself, and the
+// specialize pass must announce itself on COM1, so a silent guest is told apart
+// from one whose command never ran.
+func TestUnattendXMLReportsOnCOM1(t *testing.T) {
+	doc := unattendXML("Windows 11 Pro", "pw")
+	for _, want := range []string{"-WindowStyle Normal", `\\.\COM1`, "OSVM: specialize pass", "<Description>", firstLogonName} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("answer file lacks %q", want)
+		}
+	}
+	if !strings.Contains(provisionScript, `cmd.exe /c "echo OSVM: $c>\\.\COM1"`) {
+		t.Error("the provisioning script does not write COM1 through cmd echo")
+	}
+	// no PowerShell write to COM1 anywhere: it was never shown to work
+	for name, s := range map[string]string{"answer file": doc, "script": provisionScript} {
+		if strings.Contains(s, "OpenWrite") || strings.Contains(s, "SerialPort 'COM1'") {
+			t.Errorf("%s writes COM1 from PowerShell", name)
+		}
+	}
+}
+
+// The three markers, in the order a healthy guest shows them: specialize,
+// SetupComplete (OOBE finished), first-logon pass (before PowerShell starts).
+func TestUnattendXMLMarkers(t *testing.T) {
+	doc := unattendXML("Windows 11 Pro", "pw")
+	order := []string{"OSVM: specialize pass", "SetupComplete.cmd echo echo OSVM: setupcomplete^&gt;\\\\.\\COM1", "cmd.exe /c echo OSVM: firstlogon pass&gt;\\\\.\\COM1", "osvm provisioning"}
+	last := -1
+	for _, w := range order {
+		i := strings.Index(doc, w)
+		if i < 0 {
+			t.Fatalf("answer file lacks %q", w)
+		}
+		if i < last {
+			t.Errorf("%q is out of order", w)
+		}
+		last = i
+	}
+	if strings.Contains(doc, "pass>\\") {
+		t.Error("an unescaped > in the answer file")
+	}
+}
+
+// maxCommandLine is Microsoft's documented limit for a FirstLogonCommands or
+// RunSynchronous command: "a string with a maximum length of 1024 characters"
+// (microsoft-windows-shell-setup-firstlogoncommands-synchronouscommand-
+// commandline). 980dfa3 shipped a ~1.5 KB line and Setup refused the answer
+// file.
+const maxCommandLine = 1024
+
+func TestEveryCommandLineFitsTheDocumentedLimit(t *testing.T) {
+	doc := unattendXML("Windows 11 Pro", "pw")
+	dec := xml.NewDecoder(strings.NewReader(doc))
+	n := 0
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok || (se.Name.Local != "CommandLine" && se.Name.Local != "Path") {
+			continue
+		}
+		var s string
+		if err := dec.DecodeElement(&s, &se); err != nil {
+			t.Fatal(err)
+		}
+		n++
+		if len(s) > maxCommandLine {
+			t.Errorf("%s of %d characters exceeds %d: %.80s...", se.Name.Local, len(s), maxCommandLine, s)
+		}
+	}
+	if n < 4 {
+		t.Fatalf("only %d command lines found: the test reads nothing", n)
+	}
+}
+
+func TestFirstLogonWrapperIsOnTheMedia(t *testing.T) {
+	for _, want := range []string{"osvm-provision.ps1", "provisioning script exit code", `\\.\COM1`, "Select-Object -Last 12"} {
+		if !strings.Contains(firstLogonScript, want) {
+			t.Errorf("first-logon wrapper lacks %q", want)
+		}
+	}
+}
+
+// Run 46256498375: AMSI blocked the provisioning script as malicious content.
+// The Defender exclusion is Setup's job (specialize), not the script's.
+func TestDefenderExclusionIsSetBySetupNotByTheScript(t *testing.T) {
+	if strings.Contains(provisionScript, "Add-MpPreference") {
+		t.Error("the provisioning script asks Defender for an exclusion itself: AMSI blocked it for that")
+	}
+	if !strings.Contains(unattendXML("Windows 11 Pro", "pw"), `Windows Defender\Exclusions\Paths`) {
+		t.Error("the answer file does not set the Defender exclusion")
+	}
+}
+
+// Run 46270302698: the host's silence bound fired inside a slow Go install. An
+// installer must be waited on with a heartbeat on COM1, not an opaque -Wait.
+func TestInstallersHeartbeatWhileTheyRun(t *testing.T) {
+	if strings.Contains(provisionScript, "-Wait") {
+		t.Error("the provisioning script waits on an installer with -Wait: the console goes silent")
+	}
+	if strings.Count(provisionScript, "Wait-Process-Say $p") != 2 || !strings.Contains(provisionScript, "still running after") {
+		t.Error("Install-Exe and Install-Msi must both report progress while they wait")
+	}
+}
+
+// Run 46290231186: the first, unretried Invoke-RestMethod ended the build with
+// "The underlying connection was closed". Every network call retries.
+func TestProvisionNetworkCallsRetry(t *testing.T) {
+	if n := strings.Count(provisionScript, "Invoke-RestMethod"); n != 2 {
+		t.Errorf("Invoke-RestMethod appears %d times: only Rest (twice, with and without headers) may call it", n)
+	}
+	if strings.Count(provisionScript, "Rest '") != 2 || !strings.Contains(provisionScript, "request retry") {
+		t.Error("the Git and Go release lookups must go through the retrying Rest")
 	}
 }
