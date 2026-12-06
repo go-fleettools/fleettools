@@ -21,6 +21,8 @@ type volFake struct {
 	oversize bool
 	posts    []string
 	deleted  []string
+	volList  string // answer of the volume listing (default: none); snapshots use snapsBody
+	image    string // answer of GET of image i / i1 (default: active, min_disk 0)
 }
 
 func (v *volFake) next(list *[]string) string {
@@ -54,6 +56,18 @@ func newVolFake(t *testing.T) *volFake {
 			} else {
 				reply(202, `{"snapshot":{"id":"sn1","size":200,"status":"creating","volume_id":"v1"}}`)
 			}
+		case "GET /volume/v3/p1/volumes/detail":
+			if v.volList == "" {
+				reply(200, `{"volumes":[]}`)
+				return
+			}
+			reply(200, v.volList)
+		case "GET /image/v2/images/i", "GET /image/v2/images/i1":
+			if v.image == "" {
+				reply(200, `{"id":"i1","status":"active","min_disk":0}`)
+				return
+			}
+			reply(200, v.image)
 		case "GET /volume/v3/p1/volumes/nv":
 			if v.oversize {
 				io.WriteString(w, `{"volume":{"id":"nv","status":"creating","name":"`+strings.Repeat("a", 5<<20)+`"}}`)
@@ -120,7 +134,7 @@ func TestVolumeFromImageTimeoutKeepsVolume(t *testing.T) {
 	v := newVolFake(t)
 	v.statuses = []string{"downloading"}
 	out, err := run(cloudArg, "volume-from-image", "--image=i1", "--name=g", "--size-gb=60", "--timeout=10s")
-	if err == nil || !strings.Contains(err.Error(), "still downloading after 10s") || !strings.Contains(out, "id=nv not available") {
+	if err == nil || !strings.Contains(err.Error(), "still downloading after 10s") || !strings.Contains(out, "volume nv is kept") {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	if len(v.deleted) != 0 {
@@ -285,7 +299,7 @@ func TestVolumeSnapshotErrorAndTimeout(t *testing.T) {
 	}
 	v.snaps = []string{"creating"}
 	out, err := run(cloudArg, "volume-snapshot", "--volume=v1", "--name=s", "--timeout=10s")
-	if err == nil || !strings.Contains(err.Error(), "still creating after 10s") || !strings.Contains(out, "snapshot id=sn1 not available") {
+	if err == nil || !strings.Contains(err.Error(), "still creating after 10s") || !strings.Contains(out, "snapshot sn1 is kept") {
 		t.Fatalf("timeout: %v\n%s", err, out)
 	}
 	if len(v.deleted) != 0 {

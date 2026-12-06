@@ -11,6 +11,7 @@ import (
 
 	"github.com/gophercloud/gophercloud/v2/openstack/blockstorage/v3/snapshots"
 	"github.com/gophercloud/gophercloud/v2/openstack/blockstorage/v3/volumes"
+	"github.com/gophercloud/gophercloud/v2/openstack/image/v2/images"
 	"github.com/spf13/cobra"
 )
 
@@ -85,22 +86,47 @@ func connectBounded(ctx context.Context, cloud string) (*clients, error) {
 	return c, nil
 }
 
+// maxTransient is how many failed looks in a row end a wait.
+const maxTransient = 5
+
+// transient says whether a failed look is worth another try: a 5xx or an error
+// below HTTP (the network). A 4xx, a bound hit or a cancelled context is not.
+func transient(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errBodyTooLarge) {
+		return false
+	}
+	var rc interface{ GetStatusCode() int }
+	if errors.As(err, &rc) {
+		return rc.GetStatusCode() >= 500
+	}
+	return true
+}
+
 // waitStatus polls get until it reports want. A status starting with "error"
 // fails at once; so does the bound, saying what is still there.
+//
+// A transient failure of one look (a 5xx or a network error) is tolerated up to
+// maxTransient in a row; a 4xx, an oversized answer or a cancelled context
+// fails at once.
 func waitStatus(ctx context.Context, what string, timeout time.Duration, want string, get func(context.Context) (string, error)) error {
 	deadline := volNow().Add(timeout)
-	last := ""
+	last := "unknown"
+	fails := 0
 	for {
 		st, err := get(ctx)
 		if err != nil {
-			return fmt.Errorf("%s: %w", what, err)
-		}
-		last = st
-		if st == want {
-			return nil
-		}
-		if strings.HasPrefix(st, "error") {
-			return fmt.Errorf("%s ended in status %s", what, st)
+			if fails++; fails >= maxTransient || !transient(err) {
+				return fmt.Errorf("%s: %w", what, err)
+			}
+		} else {
+			fails = 0
+			last = st
+			if st == want {
+				return nil
+			}
+			if strings.HasPrefix(st, "error") {
+				return fmt.Errorf("%s ended in status %s", what, st)
+			}
 		}
 		if !volNow().Before(deadline) {
 			return fmt.Errorf("%s still %s after %s", what, last, timeout)
@@ -126,7 +152,10 @@ func volumeFromImageCmd(cloud *string) *cobra.Command {
 			if image == "" || name == "" || size <= 0 {
 				return errors.New("--image, --name and a positive --size-gb are required")
 			}
-			return volumeFromImageCLI(cmd.Context(), *cloud, image, name, size, timeout, cmd.OutOrStdout())
+			if timeout <= 0 {
+				return errors.New("--timeout must be positive")
+			}
+			return volumeFromImageCLI(cmd.Context(), *cloud, image, name, size, timeout, cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
 	}
 	f := c.Flags()
@@ -137,15 +166,93 @@ func volumeFromImageCmd(cloud *string) *cobra.Command {
 	return c
 }
 
-func volumeFromImageCLI(ctx context.Context, cloud, image, name string, size int, timeout time.Duration, w io.Writer) error {
+// findVolume returns the one volume named name, nil when there is none, and
+// refuses when several are: Cinder allows duplicate names, and guessing would
+// wait on (or hand back) the wrong one. The name filter is also applied here.
+func findVolume(ctx context.Context, c *clients, name string) (*volumes.Volume, error) {
+	vs, err := collect(ctx, volumes.List(c.volume, volumes.ListOpts{Name: name}), volumes.ExtractVolumes)
+	if err != nil {
+		return nil, fmt.Errorf("look up volume %q: %w", name, err)
+	}
+	var ids []string
+	var found *volumes.Volume
+	for i := range vs {
+		if vs[i].Name == name {
+			found = &vs[i]
+			ids = append(ids, vs[i].ID)
+		}
+	}
+	if len(ids) > 1 {
+		return nil, fmt.Errorf("%d volumes are named %q (%s): refusing to pick one; delete or rename the extras", len(ids), name, strings.Join(ids, ", "))
+	}
+	return found, nil
+}
+
+// findSnapshot is findVolume for the snapshots of one volume.
+func findSnapshot(ctx context.Context, c *clients, volume, name string) (*snapshots.Snapshot, error) {
+	ss, err := collect(ctx, snapshots.List(c.volume, snapshots.ListOpts{Name: name, VolumeID: volume}), snapshots.ExtractSnapshots)
+	if err != nil {
+		return nil, fmt.Errorf("look up snapshot %q of volume %s: %w", name, volume, err)
+	}
+	var ids []string
+	var found *snapshots.Snapshot
+	for i := range ss {
+		if ss[i].Name == name && ss[i].VolumeID == volume {
+			found = &ss[i]
+			ids = append(ids, ss[i].ID)
+		}
+	}
+	if len(ids) > 1 {
+		return nil, fmt.Errorf("%d snapshots of volume %s are named %q (%s): refusing to pick one; delete or rename the extras", len(ids), volume, name, strings.Join(ids, ", "))
+	}
+	return found, nil
+}
+
+// reusable refuses an existing resource that cannot become available: one in
+// error (a re-run must not pile a second one beside it) or in a state that is
+// going away.
+func reusable(what, id, status string, ok ...string) error {
+	if strings.HasPrefix(status, "error") {
+		return fmt.Errorf("%s %s is in status %s: delete it or choose another --name; nothing was created", what, id, status)
+	}
+	for _, s := range ok {
+		if status == s {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s %s is in status %s: not creating another; wait for it or choose another --name", what, id, status)
+}
+
+func volumeFromImageCLI(ctx context.Context, cloud, image, name string, size int, timeout time.Duration, w, ew io.Writer) error {
 	c, err := connectBounded(ctx, cloud)
 	if err != nil {
 		return err
 	}
 	start := volNow()
-	v, err := volumes.Create(ctx, c.volume, volumes.CreateOpts{Size: size, Name: name, ImageID: image}, nil).Extract()
+	v, err := findVolume(ctx, c, name)
 	if err != nil {
-		return fmt.Errorf("create volume from image %s: %w", image, err)
+		return err
+	}
+	if v != nil {
+		if err := reusable("volume", v.ID, v.Status, "creating", "downloading", "available"); err != nil {
+			return err
+		}
+		fmt.Fprintf(w, "volume %q already exists: id=%s status=%s; not creating another\n", name, v.ID, v.Status)
+	} else {
+		img, err := images.Get(ctx, c.image, image).Extract()
+		if err != nil {
+			return fmt.Errorf("image %s: %w", image, err)
+		}
+		if string(img.Status) != "active" {
+			return fmt.Errorf("image %s is %s: only an active image can be a volume source", image, img.Status)
+		}
+		if img.MinDiskGigabytes > size {
+			return fmt.Errorf("--size-gb %d is below the %d GB the image %s requires (min_disk)", size, img.MinDiskGigabytes, image)
+		}
+		v, err = volumes.Create(ctx, c.volume, volumes.CreateOpts{Size: size, Name: name, ImageID: image}, nil).Extract()
+		if err != nil {
+			return fmt.Errorf("create volume from image %s: %w", image, err)
+		}
 	}
 	size = v.Size
 	err = waitStatus(ctx, "volume "+v.ID, timeout, "available", func(ctx context.Context) (string, error) {
@@ -157,7 +264,7 @@ func volumeFromImageCLI(ctx context.Context, cloud, image, name string, size int
 		return g.Status, nil
 	})
 	if err != nil {
-		fmt.Fprintf(w, "volume id=%s not available; it is kept, nothing was deleted\n", v.ID)
+		fmt.Fprintf(ew, "volume-from-image incomplete: volume %s is kept; nothing was deleted\n", v.ID)
 		return err
 	}
 	fmt.Fprintf(w, "volume available: id=%s size=%dGB elapsed=%s\n", v.ID, size, volNow().Sub(start).Round(time.Millisecond))
@@ -178,7 +285,10 @@ func volumeSnapshotCmd(cloud *string) *cobra.Command {
 			if volume == "" || name == "" {
 				return errors.New("--volume and --name are required")
 			}
-			return volumeSnapshot(cmd.Context(), *cloud, volume, name, timeout, cmd.OutOrStdout())
+			if timeout <= 0 {
+				return errors.New("--timeout must be positive")
+			}
+			return volumeSnapshot(cmd.Context(), *cloud, volume, name, timeout, cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
 	}
 	f := c.Flags()
@@ -188,7 +298,7 @@ func volumeSnapshotCmd(cloud *string) *cobra.Command {
 	return c
 }
 
-func volumeSnapshot(ctx context.Context, cloud, volume, name string, timeout time.Duration, w io.Writer) error {
+func volumeSnapshot(ctx context.Context, cloud, volume, name string, timeout time.Duration, w, ew io.Writer) error {
 	c, err := connectBounded(ctx, cloud)
 	if err != nil {
 		return err
@@ -197,13 +307,24 @@ func volumeSnapshot(ctx context.Context, cloud, volume, name string, timeout tim
 	if err != nil {
 		return fmt.Errorf("volume %s: %w", volume, err)
 	}
-	if v.Status != "available" {
-		return fmt.Errorf("volume %s is %s: only an available volume is snapshotted", v.ID, v.Status)
-	}
 	start := volNow()
-	s, err := snapshots.Create(ctx, c.volume, snapshots.CreateOpts{VolumeID: v.ID, Name: name, Force: false}).Extract()
+	s, err := findSnapshot(ctx, c, v.ID, name)
 	if err != nil {
-		return fmt.Errorf("snapshot volume %s: %w", v.ID, err)
+		return err
+	}
+	if s != nil {
+		if err := reusable("snapshot", s.ID, s.Status, "creating", "available"); err != nil {
+			return err
+		}
+		fmt.Fprintf(w, "snapshot %q of volume %s already exists: id=%s status=%s; not creating another\n", name, v.ID, s.ID, s.Status)
+	} else {
+		if v.Status != "available" {
+			return fmt.Errorf("volume %s is %s: only an available volume is snapshotted", v.ID, v.Status)
+		}
+		s, err = snapshots.Create(ctx, c.volume, snapshots.CreateOpts{VolumeID: v.ID, Name: name, Force: false}).Extract()
+		if err != nil {
+			return fmt.Errorf("snapshot volume %s: %w", v.ID, err)
+		}
 	}
 	size := s.Size
 	err = waitStatus(ctx, "snapshot "+s.ID, timeout, "available", func(ctx context.Context) (string, error) {
@@ -215,7 +336,7 @@ func volumeSnapshot(ctx context.Context, cloud, volume, name string, timeout tim
 		return g.Status, nil
 	})
 	if err != nil {
-		fmt.Fprintf(w, "snapshot id=%s not available; it is kept, nothing was deleted\n", s.ID)
+		fmt.Fprintf(ew, "volume-snapshot incomplete: snapshot %s is kept; nothing was deleted\n", s.ID)
 		return err
 	}
 	fmt.Fprintf(w, "snapshot available: id=%s size=%dGB elapsed=%s\n", s.ID, size, volNow().Sub(start).Round(time.Millisecond))
