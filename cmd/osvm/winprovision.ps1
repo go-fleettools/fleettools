@@ -10,7 +10,7 @@ $ProgressPreference = 'SilentlyContinue'
 function Say($m) {
     Add-Content -Path C:\osvm-provision.log -Value $m
     Write-Host $m
-    # cmd /c echo ...>\\.\COM1: the form that reached the host from the specialize
+    # cmd /c ">\\.\COM1 echo ...": same device as the form that reached the host from the specialize
     # pass of run 46121232483 (the first-logon command writes the same way);
     # shell metacharacters are blanked so a message cannot inject a command
     # (redirection first: a message ending in a digit would read as a handle)
@@ -140,11 +140,13 @@ try {
     # The answer file's specialize pass excluded all of C:\ from Defender so this
     # script could run; the published image must not keep that. Remove it
     # (never ask Defender for an exclusion from here: AMSI) and verify before the marker.
+    # Registry cmdlets, no native stderr: under 'Stop' on PowerShell 5.1 a redirected
+    # reg.exe error line terminates the script exactly when the removal worked.
+    $k = 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths'
     Remove-MpPreference -ExclusionPath 'C:\'
-    reg delete "HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths" /v C:\ /f | Out-Null
-    if ((Get-MpPreference).ExclusionPath -contains 'C:\') { throw 'FAILED: Defender still excludes C:\ (Get-MpPreference)' }
-    reg query "HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths" /v C:\ 2>$null | Out-Null
-    if ($LASTEXITCODE -eq 0) { throw 'FAILED: Defender exclusion C:\ is still in the registry' }
+    Remove-ItemProperty -Path $k -Name 'C:\' -ErrorAction SilentlyContinue
+    if ((Get-MpPreference).ExclusionPath -contains 'C:\') { throw 'Defender still excludes C:\ (Get-MpPreference)' }
+    if ($null -ne (Get-ItemProperty -Path $k -Name 'C:\' -ErrorAction SilentlyContinue)) { throw 'Defender still excludes C:\ (registry)' }
     Say 'Defender exclusion of C:\ removed'
     Say 'OSVM-IMAGE-BUILD-OK'
     Start-Sleep 20

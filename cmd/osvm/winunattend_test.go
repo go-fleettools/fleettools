@@ -122,14 +122,22 @@ func TestProvisionScriptWaitsForSysprep(t *testing.T) {
 	}
 	// The argument string and the path must need no quoting at all.
 	// (checked on the script's own text, not on literals of this test)
-	if i := strings.Index(provisionScript, `$spArgs = "`); i < 0 {
-		t.Error("no $spArgs line")
-	} else if rest := provisionScript[i+len(`$spArgs = "`):]; strings.ContainsAny(rest[:strings.Index(rest, "\n")][:strings.LastIndex(rest[:strings.Index(rest, "\n")], `"`)], "\"'`") {
+	between := func(open, close string) string {
+		i := strings.Index(provisionScript, open)
+		if i < 0 {
+			t.Fatalf("winprovision.ps1 lacks %q", open)
+		}
+		rest := provisionScript[i+len(open):]
+		j := strings.Index(rest, close)
+		if j < 0 {
+			t.Fatalf("winprovision.ps1: no %q after %q", close, open)
+		}
+		return rest[:j]
+	}
+	if strings.ContainsAny(between(`$spArgs = "`, `"`), "\"'`") {
 		t.Error("sysprep arguments must hold no quote character")
 	}
-	if i := strings.Index(provisionScript, `$ua = '`); i < 0 {
-		t.Error("no $ua line")
-	} else if rest := provisionScript[i+len(`$ua = '`):]; strings.Contains(rest[:strings.Index(rest, `'`)], " ") {
+	if strings.Contains(between(`$ua = '`, `'`), " ") {
 		t.Error("the answer file path must hold no space")
 	}
 	for _, want := range []string{`Say "sysprep arguments: $spArgs"`, "Unable to parse"} {
@@ -296,12 +304,26 @@ func TestProvisionScriptRemovesDefenderExclusionBeforeSysprep(t *testing.T) {
 		t.Fatal("marker or sysprep not found in order")
 	}
 	last := -1
+	first := strings.Index(provisionScript, `Remove-MpPreference -ExclusionPath 'C:\'`)
+	if first < 0 || first > marker {
+		t.Fatal("the exclusion removal is missing or after the marker")
+	}
+	// PowerShell 5.1 under 'Stop': a redirected native stderr line terminates
+	// the script, and reg.exe errors exactly when the removal worked.
+	block := provisionScript[first:marker]
+	for _, bad := range []string{"2>", "reg delete", "reg query", "reg.exe"} {
+		if strings.Contains(block, bad) {
+			t.Errorf("the Defender block holds %q: use registry cmdlets", bad)
+		}
+	}
+	if strings.Contains(block, "FAILED:") {
+		t.Error("the catch block adds FAILED:, the throw must not")
+	}
 	for _, want := range []string{
 		`Remove-MpPreference -ExclusionPath 'C:\'`,
-		`reg delete "HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths" /v C:\ /f`,
-		`(Get-MpPreference).ExclusionPath`,
-		`reg query "HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths" /v C:\`,
-		"throw 'FAILED: Defender exclusion C:\\ is still in the registry'",
+		`Remove-ItemProperty -Path $k -Name 'C:\' -ErrorAction SilentlyContinue`,
+		`(Get-MpPreference).ExclusionPath -contains 'C:\') { throw 'Defender still excludes C:\ (Get-MpPreference)' }`,
+		`Get-ItemProperty -Path $k -Name 'C:\' -ErrorAction SilentlyContinue)) { throw 'Defender still excludes C:\ (registry)' }`,
 	} {
 		i := strings.Index(provisionScript, want)
 		if i < 0 {
