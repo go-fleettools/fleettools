@@ -263,10 +263,27 @@ func volumeFromImageCLI(ctx context.Context, cloud, image, name string, size int
 		if err := reusable("volume", v.ID, v.Status, "creating", "downloading", "available"); err != nil {
 			return err
 		}
+		fmt.Fprintf(w, "volume %q already exists: id=%s status=%s; not creating another\n", name, v.ID, v.Status)
+		if v.Status != "available" {
+			// Cinder copies volume_image_metadata only after the image
+			// download ends: wait first, then confirm the source.
+			var g *volumes.Volume
+			err := waitStatus(ctx, "volume "+v.ID, timeout, "available", func(ctx context.Context) (string, error) {
+				var err error
+				if g, err = volumes.Get(ctx, c.volume, v.ID).Extract(); err != nil {
+					return "", err
+				}
+				return g.Status, nil
+			})
+			if err != nil {
+				fmt.Fprintf(ew, "volume-from-image incomplete: volume %s is kept; nothing was deleted\n", v.ID)
+				return err
+			}
+			v = g
+		}
 		if err := sourceMatches(v, image, size); err != nil {
 			return err
 		}
-		fmt.Fprintf(w, "volume %q already exists: id=%s status=%s; not creating another\n", name, v.ID, v.Status)
 	} else {
 		img, err := images.Get(ctx, c.image, image).Extract()
 		if err != nil {

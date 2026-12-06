@@ -16,7 +16,11 @@ var fromImage = []string{cloudArg, "volume-from-image", "--image=i1", "--name=go
 var snapshotArgs = []string{cloudArg, "volume-snapshot", "--volume=v1", "--name=snap"}
 
 func vol(id, name, status string) string {
-	return volWith(id, name, status, 60, `"volume_image_metadata":{"image_id":"i1"}`)
+	meta := `"volume_image_metadata":{"image_id":"i1"}`
+	if status == "creating" || status == "downloading" {
+		meta = "" // Cinder records the image only after the copy ends
+	}
+	return volWith(id, name, status, 60, meta)
 }
 
 // volWith is a listed volume of the given size; meta is a raw JSON member (or "").
@@ -45,11 +49,10 @@ func dupAfterPost(v *volFake, path, body string) {
 
 func TestVolumeFromImageRefusesAReusedVolumeOfAnotherImageSizeOrUnknownSource(t *testing.T) {
 	for name, tc := range map[string]struct{ list, want string }{
-		"other image":     {volWith("nv", "golden", "available", 60, `"volume_image_metadata":{"image_id":"old"}`), "was made from image old, not i1"},
-		"smaller":         {volWith("nv", "golden", "available", 59, `"volume_image_metadata":{"image_id":"i1"}`), "59 GB, smaller than --size-gb 60"},
-		"no metadata":     {volWith("nv", "golden", "available", 60, ""), "no volume_image_metadata image_id"},
-		"no image_id":     {volWith("nv", "golden", "available", 60, `"volume_image_metadata":{"x":"y"}`), "no volume_image_metadata image_id"},
-		"other, creating": {volWith("nv", "golden", "creating", 60, `"volume_image_metadata":{"image_id":"old"}`), "was made from image old"},
+		"other image": {volWith("nv", "golden", "available", 60, `"volume_image_metadata":{"image_id":"old"}`), "was made from image old, not i1"},
+		"smaller":     {volWith("nv", "golden", "available", 59, `"volume_image_metadata":{"image_id":"i1"}`), "59 GB, smaller than --size-gb 60"},
+		"no metadata": {volWith("nv", "golden", "available", 60, ""), "no volume_image_metadata image_id"},
+		"no image_id": {volWith("nv", "golden", "available", 60, `"volume_image_metadata":{"x":"y"}`), "no volume_image_metadata image_id"},
 	} {
 		fakeClock(t)
 		v := newVolFake(t)
@@ -176,12 +179,65 @@ func TestVolumeFromImageReusesAVolumeStillDownloading(t *testing.T) {
 	v := newVolFake(t)
 	v.volList = `{"volumes":[` + vol("nv", "golden", "downloading") + `]}`
 	v.statuses = []string{"downloading", "downloading", "available"}
+	v.getMeta = `"volume_image_metadata":{"image_id":"i1"}`
 	out, err := run(fromImage...)
 	if err != nil || !strings.Contains(out, "volume available: id=nv") {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	if len(v.posts) != 0 {
 		t.Fatalf("posted %v", v.posts)
+	}
+}
+
+func TestVolumeFromImageRefusesADownloadingVolumeOfAnotherImageAfterTheWait(t *testing.T) {
+	for _, status := range []string{"creating", "downloading"} {
+		fakeClock(t)
+		v := newVolFake(t)
+		v.volList = `{"volumes":[` + vol("nv", "golden", status) + `]}`
+		v.statuses = []string{status, "available"}
+		v.getMeta = `"volume_image_metadata":{"image_id":"old"}`
+		_, err := run(fromImage...)
+		if err == nil || !strings.Contains(err.Error(), "was made from image old, not i1") {
+			t.Errorf("%s: err = %v", status, err)
+		}
+		if len(v.posts) != 0 || len(v.deleted) != 0 {
+			t.Errorf("%s: posted %v deleted %v", status, v.posts, v.deleted)
+		}
+	}
+}
+
+func TestVolumeFromImageRefusesADownloadingVolumeWithNoImageAfterTheWait(t *testing.T) {
+	fakeClock(t)
+	v := newVolFake(t)
+	v.volList = `{"volumes":[` + vol("nv", "golden", "downloading") + `]}`
+	v.statuses = []string{"downloading", "available"}
+	_, err := run(fromImage...)
+	if err == nil || !strings.Contains(err.Error(), "no volume_image_metadata image_id") || len(v.posts) != 0 {
+		t.Fatalf("err = %v posts %v", err, v.posts)
+	}
+}
+
+func TestVolumeFromImageRefusesADownloadingVolumeThatTimesOutOrFails(t *testing.T) {
+	for name, tc := range map[string]struct {
+		statuses []string
+		want     string
+	}{
+		"timeout": {[]string{"downloading"}, "still downloading after 10s"},
+		"error":   {[]string{"downloading", "error"}, "ended in status error"},
+	} {
+		fakeClock(t)
+		v := newVolFake(t)
+		v.volList = `{"volumes":[` + vol("nv", "golden", "downloading") + `]}`
+		v.statuses = tc.statuses
+		v.getMeta = `"volume_image_metadata":{"image_id":"i1"}`
+		var out, errw bytes.Buffer
+		err := volumeFromImageCLI(context.Background(), "test", "i1", "golden", 60, 10*time.Second, &out, &errw)
+		if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(errw.String(), "nothing was deleted") {
+			t.Errorf("%s: err = %v stderr %q", name, err, errw.String())
+		}
+		if len(v.posts) != 0 || len(v.deleted) != 0 {
+			t.Errorf("%s: posted %v deleted %v", name, v.posts, v.deleted)
+		}
 	}
 }
 

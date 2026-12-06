@@ -22,6 +22,7 @@ type volFake struct {
 	posts    []string
 	deleted  []string
 	volList  string // answer of the volume listing (default: none); snapshots use snapsBody
+	getMeta  string // raw JSON member added to GET of nv once it is available
 	image    string // answer of GET of image i / i1 (default: active, min_disk 0)
 }
 
@@ -73,7 +74,12 @@ func newVolFake(t *testing.T) *volFake {
 				io.WriteString(w, `{"volume":{"id":"nv","status":"creating","name":"`+strings.Repeat("a", 5<<20)+`"}}`)
 				return
 			}
-			reply(200, `{"volume":{"id":"nv","size":60,"status":"`+v.next(&v.statuses)+`"}}`)
+			// like Cinder, the image metadata appears only once the copy is done
+			st, meta := v.next(&v.statuses), ""
+			if st == "available" && v.getMeta != "" {
+				meta = "," + v.getMeta
+			}
+			reply(200, `{"volume":{"id":"nv","size":60,"status":"`+st+`"`+meta+`}}`)
 		case "GET /volume/v3/p1/snapshots/sn1":
 			reply(200, `{"snapshot":{"id":"sn1","size":200,"status":"`+v.next(&v.snaps)+`","volume_id":"v1"}}`)
 		default:
