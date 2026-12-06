@@ -4,8 +4,8 @@
 # finds and runs this file.
 function Com($m) {
     Write-Host $m
-    $m = $m -replace '[&|<>^%]', ' '
-    try { cmd.exe /c ('echo OSVM: ' + $m + '>\\.\COM1') | Out-Null } catch { }
+    $m = $m -replace '[&|<>^%"]', ' ' -replace '[\r\n]', ' '
+    try { cmd.exe /c ('>\\.\COM1 echo OSVM: ' + $m) | Out-Null } catch { }
 }
 Com 'firstlogon wrapper started'
 $p = Join-Path $PSScriptRoot 'osvm-provision.ps1'
@@ -16,6 +16,7 @@ try {
     $o = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\osvm-provision.ps1 2>&1 | Out-String)
     $rc = $LASTEXITCODE
     Com ('provisioning script exit code ' + $rc)
+    if ($rc -ne 0) { Com ('FAILED: provisioning script exit code ' + $rc) }
     foreach ($l in (($o -split [char]10) | Select-Object -Last 12)) { Com ('script: ' + $l.Trim()) }
     if (Test-Path C:\osvm-provision.log) {
         foreach ($l in (Get-Content C:\osvm-provision.log -Tail 6)) { Com ('log: ' + $l) }

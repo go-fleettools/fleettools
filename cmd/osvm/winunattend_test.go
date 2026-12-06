@@ -111,8 +111,8 @@ func TestProvisionScriptWaitsForSysprep(t *testing.T) {
 		}
 	}
 	// Run 46662461965: sysprep said "Unable to parse command-line arguments"
-	// for /unattend:"<path with spaces>"; the whole argument must be quoted,
-	// as PowerShell does for a native command (the form run 46305394801 ran).
+	// for /unattend:"<path with spaces>"; the path now has no space, so the
+	// argument string holds no quote at all.
 	const argLine = `$spArgs = "/generalize /oobe /shutdown /unattend:$ua"`
 	if !strings.Contains(provisionScript, argLine) {
 		t.Errorf("winprovision.ps1 lacks %q", argLine)
@@ -121,10 +121,15 @@ func TestProvisionScriptWaitsForSysprep(t *testing.T) {
 		t.Error("the answer file must be copied to a path without spaces")
 	}
 	// The argument string and the path must need no quoting at all.
-	if strings.ContainsAny(`/generalize /oobe /shutdown /unattend:C:\Windows\Temp\osvm-unattend.xml`, "\"'`") {
+	// (checked on the script's own text, not on literals of this test)
+	if i := strings.Index(provisionScript, `$spArgs = "`); i < 0 {
+		t.Error("no $spArgs line")
+	} else if rest := provisionScript[i+len(`$spArgs = "`):]; strings.ContainsAny(rest[:strings.Index(rest, "\n")][:strings.LastIndex(rest[:strings.Index(rest, "\n")], `"`)], "\"'`") {
 		t.Error("sysprep arguments must hold no quote character")
 	}
-	if strings.Contains(`C:\Windows\Temp\osvm-unattend.xml`, " ") {
+	if i := strings.Index(provisionScript, `$ua = '`); i < 0 {
+		t.Error("no $ua line")
+	} else if rest := provisionScript[i+len(`$ua = '`):]; strings.Contains(rest[:strings.Index(rest, `'`)], " ") {
 		t.Error("the answer file path must hold no space")
 	}
 	for _, want := range []string{`Say "sysprep arguments: $spArgs"`, "Unable to parse"} {
@@ -189,8 +194,17 @@ func TestUnattendXMLReportsOnCOM1(t *testing.T) {
 			t.Errorf("answer file lacks %q", want)
 		}
 	}
-	if !strings.Contains(provisionScript, `cmd.exe /c "echo OSVM: $c>\\.\COM1"`) {
+	// redirection first: "echo OSVM: 1>\\.\COM1" would read the 1 as a handle
+	if !strings.Contains(provisionScript, `cmd.exe /c ">\\.\COM1 echo OSVM: $c"`) {
 		t.Error("the provisioning script does not write COM1 through cmd echo")
+	}
+	if !strings.Contains(firstLogonScript, `'>\\.\COM1 echo OSVM: '`) {
+		t.Error("the first-logon wrapper does not put the redirection first")
+	}
+	for name, s := range map[string]string{"script": provisionScript, "wrapper": firstLogonScript} {
+		if !strings.Contains(s, `'[\r\n]'`) || !strings.Contains(s, `'[&|<>^%"]'`) {
+			t.Errorf("%s does not blank quotes and line breaks in console messages", name)
+		}
 	}
 	// no PowerShell write to COM1 anywhere: it was never shown to work
 	for name, s := range map[string]string{"answer file": doc, "script": provisionScript} {
@@ -263,6 +277,43 @@ func TestFirstLogonWrapperIsOnTheMedia(t *testing.T) {
 		if !strings.Contains(firstLogonScript, want) {
 			t.Errorf("first-logon wrapper lacks %q", want)
 		}
+	}
+}
+
+func TestFirstLogonWrapperReportsNonZeroExit(t *testing.T) {
+	if !strings.Contains(firstLogonScript, `if ($rc -ne 0) { Com ('FAILED: provisioning script exit code ' + $rc) }`) {
+		t.Error("a non-zero provisioning exit code is not reported as FAILED")
+	}
+}
+
+// The specialize pass excludes C:\ from Defender; the image must not keep it:
+// removal and verification come after the last install and before the marker
+// and sysprep, and the script never adds an exclusion (AMSI).
+func TestProvisionScriptRemovesDefenderExclusionBeforeSysprep(t *testing.T) {
+	marker := strings.Index(provisionScript, "Say 'OSVM-IMAGE-BUILD-OK'")
+	sysprep := strings.Index(provisionScript, "sysprep.exe")
+	if marker < 0 || sysprep < 0 || marker > sysprep {
+		t.Fatal("marker or sysprep not found in order")
+	}
+	last := -1
+	for _, want := range []string{
+		`Remove-MpPreference -ExclusionPath 'C:\'`,
+		`reg delete "HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths" /v C:\ /f`,
+		`(Get-MpPreference).ExclusionPath`,
+		`reg query "HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths" /v C:\`,
+		"throw 'FAILED: Defender exclusion C:\\ is still in the registry'",
+	} {
+		i := strings.Index(provisionScript, want)
+		if i < 0 {
+			t.Fatalf("winprovision.ps1 lacks %q", want)
+		}
+		if i < last || i > marker {
+			t.Errorf("%q is out of order or after the marker", want)
+		}
+		last = i
+	}
+	if strings.Contains(provisionScript, "Add-MpPreference") {
+		t.Error("the script must never add a Defender exclusion")
 	}
 }
 

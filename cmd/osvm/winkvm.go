@@ -165,7 +165,8 @@ const stallTicks = 150
 // (long before the desktop) and the first-logon command "OSVM: firstlogon ...":
 // once any line is there, the script must say "provision start" within
 // provisionTicks (60 min: run 46121232483 was still working 25 min after
-// specialize; the build's --timeout 100m stays the outer bound); with no line at all the guest has no working console by
+// specialize; the build's --timeout, 300m in the workflow, stays the outer bound);
+// with no line at all the guest has no working console by
 // noConsoleTicks (80 min, Setup took 55 in the longest run).
 const (
 	provisionTicks = 360

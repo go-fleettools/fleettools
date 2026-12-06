@@ -336,7 +336,7 @@ func TestConsoleSilence(t *testing.T) {
 		{"no console at all for 80 minutes", noConsoleTicks, 0, false, true},
 		{"script started", noConsoleTicks * 2, 0, true, false},
 		{"line seen, script not yet due", 100 + provisionTicks - 1, 100, false, false},
-		{"line seen, no script 25 minutes later", 100 + provisionTicks, 100, false, true},
+		{"line seen, no script 60 minutes later", 100 + provisionTicks, 100, false, true},
 		{"script started in time", 100 + provisionTicks*3, 100, true, false},
 	}
 	for _, c := range cases {
