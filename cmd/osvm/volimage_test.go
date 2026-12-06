@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -80,7 +81,14 @@ func fakeClock(t *testing.T) {
 	on, os := volNow, volSleep
 	var now time.Time = time.Unix(1_000_000, 0)
 	volNow = func() time.Time { now = now.Add(time.Second); return now }
-	volSleep = func(context.Context, time.Duration) error { return nil }
+	sleeps := 0
+	// a loop that no longer ends fails after 500 sleeps instead of hanging
+	volSleep = func(context.Context, time.Duration) error {
+		if sleeps++; sleeps > 500 {
+			return errors.New("runaway poll loop")
+		}
+		return nil
+	}
 	t.Cleanup(func() { volNow, volSleep = on, os })
 }
 
@@ -151,6 +159,88 @@ func TestLimitedBodyBoundary(t *testing.T) {
 	if _, err := io.ReadAll(over); err != errBodyTooLarge {
 		t.Fatalf("past the bound: %v", err)
 	}
+}
+
+// countReader counts the reads that reach the wrapped body.
+type countReader struct {
+	io.Reader
+	reads int
+}
+
+func (c *countReader) Read(p []byte) (int, error) { c.reads++; return c.Reader.Read(p) }
+func (c *countReader) Close() error               { return nil }
+
+func TestLimitedBodyFailsAtOnceAndStaysFailed(t *testing.T) {
+	cr := &countReader{Reader: strings.NewReader("abcdefgh")}
+	b := &limitedBody{ReadCloser: cr, left: 4}
+	buf := make([]byte, 64)
+	if n, err := b.Read(buf); n != 0 || err != errBodyTooLarge {
+		t.Fatalf("first read past the bound: n=%d err=%v", n, err)
+	}
+	reads := cr.reads
+	if n, err := b.Read(buf); n != 0 || err != errBodyTooLarge || cr.reads != reads {
+		t.Fatalf("read after the failure: n=%d err=%v, underlying reads %d -> %d", n, err, reads, cr.reads)
+	}
+}
+
+func TestVolumeVerbsRefuseWithoutAuthOrBlockStorage(t *testing.T) {
+	for _, verb := range [][]string{
+		{"volume-from-image", "--image=i", "--name=g", "--size-gb=1"},
+		{"volume-snapshot", "--volume=v1", "--name=s"},
+	} {
+		f := newVolFake(t)
+		f.denyAuth = true
+		if _, err := run(append([]string{cloudArg}, verb...)...); err == nil || !strings.Contains(err.Error(), "authenticate") {
+			t.Errorf("%s denied auth: %v", verb[0], err)
+		}
+		f = newVolFake(t)
+		f.services = []string{"compute", "network", "image", "identity"}
+		if _, err := run(append([]string{cloudArg}, verb...)...); err == nil || !strings.Contains(err.Error(), "no block storage service") {
+			t.Errorf("%s without block storage: %v", verb[0], err)
+		}
+	}
+}
+
+func TestVolumeVerbsReportApiFailures(t *testing.T) {
+	fakeClock(t)
+	cases := map[string]struct {
+		key  string
+		args []string
+		want string
+	}{
+		"create volume":   {"POST /volume/v3/p1/volumes", []string{"volume-from-image", "--image=i", "--name=g", "--size-gb=1"}, "create volume from image i"},
+		"read volume":     {"GET /volume/v3/p1/volumes/nv", []string{"volume-from-image", "--image=i", "--name=g", "--size-gb=1"}, "volume nv"},
+		"get volume":      {"GET /volume/v3/p1/volumes/v1", []string{"volume-snapshot", "--volume=v1", "--name=s"}, "volume v1"},
+		"create snapshot": {"POST /volume/v3/p1/snapshots", []string{"volume-snapshot", "--volume=v1", "--name=s"}, "snapshot volume v1"},
+		"read snapshot":   {"GET /volume/v3/p1/snapshots/sn1", []string{"volume-snapshot", "--volume=v1", "--name=s"}, "snapshot sn1"},
+		"list snapshots":  {"GET /volume/v3/p1/snapshots", []string{"volume-delete", "--id=v1", "--name=vm-data", "--confirm"}, "list snapshots of volume v1"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newVolFake(t)
+			f.statuses, f.snaps = []string{"creating"}, []string{"creating"}
+			f.fail[c.key] = 0 // every call to it answers 500
+			f.srv.Config.Handler = failing(f.srv.Config.Handler, c.key)
+			_, err := run(append([]string{cloudArg}, c.args...)...)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want %q", err, c.want)
+			}
+			if len(f.deleted) != 0 {
+				t.Fatalf("deleted %v", f.deleted)
+			}
+		})
+	}
+}
+
+// failing answers 500 to the one method+path key and delegates the rest.
+func failing(next http.Handler, key string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method+" "+r.URL.Path == key {
+			http.Error(w, `{"error":"boom"}`, 500)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func TestVolumeSnapshotSuccess(t *testing.T) {
