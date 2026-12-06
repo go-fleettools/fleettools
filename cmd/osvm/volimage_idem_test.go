@@ -16,7 +16,112 @@ var fromImage = []string{cloudArg, "volume-from-image", "--image=i1", "--name=go
 var snapshotArgs = []string{cloudArg, "volume-snapshot", "--volume=v1", "--name=snap"}
 
 func vol(id, name, status string) string {
-	return fmt.Sprintf(`{"id":%q,"name":%q,"size":60,"status":%q}`, id, name, status)
+	return volWith(id, name, status, 60, `"volume_image_metadata":{"image_id":"i1"}`)
+}
+
+// volWith is a listed volume of the given size; meta is a raw JSON member (or "").
+func volWith(id, name, status string, size int, meta string) string {
+	if meta != "" {
+		meta = "," + meta
+	}
+	return fmt.Sprintf(`{"id":%q,"name":%q,"size":%d,"status":%q%s}`, id, name, size, status, meta)
+}
+
+// dupAfterPost makes the listing at path answer body once a POST was made.
+func dupAfterPost(v *volFake, path, body string) {
+	h := v.srv.Config.Handler
+	v.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		v.vmu.Lock()
+		posted := len(v.posts) > 0
+		v.vmu.Unlock()
+		if posted && r.Method == http.MethodGet && r.URL.Path == path {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, body)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+func TestVolumeFromImageRefusesAReusedVolumeOfAnotherImageSizeOrUnknownSource(t *testing.T) {
+	for name, tc := range map[string]struct{ list, want string }{
+		"other image":     {volWith("nv", "golden", "available", 60, `"volume_image_metadata":{"image_id":"old"}`), "was made from image old, not i1"},
+		"smaller":         {volWith("nv", "golden", "available", 59, `"volume_image_metadata":{"image_id":"i1"}`), "59 GB, smaller than --size-gb 60"},
+		"no metadata":     {volWith("nv", "golden", "available", 60, ""), "no volume_image_metadata image_id"},
+		"no image_id":     {volWith("nv", "golden", "available", 60, `"volume_image_metadata":{"x":"y"}`), "no volume_image_metadata image_id"},
+		"other, creating": {volWith("nv", "golden", "creating", 60, `"volume_image_metadata":{"image_id":"old"}`), "was made from image old"},
+	} {
+		fakeClock(t)
+		v := newVolFake(t)
+		v.volList = `{"volumes":[` + tc.list + `]}`
+		_, err := run(fromImage...)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+		if len(v.posts) != 0 {
+			t.Errorf("%s: posted %v", name, v.posts)
+		}
+	}
+}
+
+func TestVolumeFromImageReusesALargerVolumeOfTheSameImage(t *testing.T) {
+	fakeClock(t)
+	v := newVolFake(t)
+	v.volList = `{"volumes":[` + volWith("nv", "golden", "available", 61, `"volume_image_metadata":{"image_id":"i1"}`) + `]}`
+	v.statuses = []string{"available"}
+	if _, err := run(fromImage...); err != nil || len(v.posts) != 0 {
+		t.Fatalf("%v posts %v", err, v.posts)
+	}
+}
+
+func TestVolumeFromImageStopsWhenTheListAfterCreateHasTwo(t *testing.T) {
+	fakeClock(t)
+	v := newVolFake(t)
+	dupAfterPost(v, "/volume/v3/p1/volumes/detail", `{"volumes":[`+vol("nv", "golden", "creating")+`,`+vol("other", "golden", "creating")+`]}`)
+	v.statuses = []string{"available"}
+	var out, errw bytes.Buffer
+	err := volumeFromImageCLI(context.Background(), "test", "i1", "golden", 60, time.Minute, &out, &errw)
+	if err == nil || !strings.Contains(err.Error(), "nv, other") || !strings.Contains(errw.String(), "nv, other") || out.Len() != 0 {
+		t.Fatalf("err %v out %q errw %q", err, out.String(), errw.String())
+	}
+	if len(v.deleted) != 0 {
+		t.Fatalf("deleted %v", v.deleted)
+	}
+}
+
+func TestVolumeSnapshotStopsWhenTheListAfterCreateHasTwo(t *testing.T) {
+	fakeClock(t)
+	v := newVolFake(t)
+	dupAfterPost(v, "/volume/v3/p1/snapshots", `{"snapshots":[`+snap("sn1", "v1", "snap", "creating")+`,`+snap("other", "v1", "snap", "creating")+`]}`)
+	v.snaps = []string{"available"}
+	var out, errw bytes.Buffer
+	err := volumeSnapshot(context.Background(), "test", "v1", "snap", time.Minute, &out, &errw)
+	if err == nil || !strings.Contains(err.Error(), "sn1, other") || !strings.Contains(errw.String(), "sn1, other") || out.Len() != 0 {
+		t.Fatalf("err %v out %q errw %q", err, out.String(), errw.String())
+	}
+	if len(v.deleted) != 0 {
+		t.Fatalf("deleted %v", v.deleted)
+	}
+}
+
+func TestVolumeVerbsDocumentTheConcurrencyLimit(t *testing.T) {
+	for _, verb := range []string{"volume-from-image", "volume-snapshot"} {
+		out, err := run(cloudArg, verb, "--help")
+		if err != nil || !strings.Contains(out, "Cinder cannot prevent it") || !strings.Contains(out, "refuses the duplicates") {
+			t.Errorf("%s: %v\n%s", verb, err, out)
+		}
+	}
+}
+
+func TestVolumeSnapshotReuseIsPinnedToTheVolume(t *testing.T) {
+	fakeClock(t)
+	v := newVolFake(t)
+	// the same name on ANOTHER volume must not be reused
+	v.snapsBody = `{"snapshots":[` + snap("o1", "v9", "snap", "available") + `]}`
+	v.snaps = []string{"available"}
+	if _, err := run(snapshotArgs...); err != nil || len(v.posts) != 1 {
+		t.Fatalf("%v posts %v", err, v.posts)
+	}
 }
 
 func snap(id, volume, name, status string) string {

@@ -163,6 +163,7 @@ func volumeFromImageCmd(cloud *string) *cobra.Command {
 	f.StringVar(&name, "name", "", "volume name")
 	f.IntVar(&size, "size-gb", 0, "volume size in GiB")
 	f.DurationVar(&timeout, "timeout", 30*time.Minute, "give up waiting after this long; the volume is then kept")
+	c.Long = concurrencyNote("volume")
 	return c
 }
 
@@ -223,6 +224,31 @@ func reusable(what, id, status string, ok ...string) error {
 	return fmt.Errorf("%s %s is in status %s: not creating another; wait for it or choose another --name", what, id, status)
 }
 
+// concurrencyNote is the --help text both verbs share.
+func concurrencyNote(what string) string {
+	return "Idempotent by --name: an existing " + what + " of that name is reused, not duplicated.\n\n" +
+		"Two runs started at the same time can each create a " + what + ", because Cinder cannot prevent it.\n" +
+		"After creating, the verb lists by name again; if more than one carries the name it prints every id\n" +
+		"to stderr and exits non-zero without deleting anything, and the next run refuses the duplicates."
+}
+
+// sourceMatches refuses a volume that cannot be confirmed to be the one asked for:
+// reusing a stale volume after the image was rebuilt would exit 0 with the old
+// contents. Cinder records the source in volume_image_metadata.image_id.
+func sourceMatches(v *volumes.Volume, image string, size int) error {
+	got, ok := v.VolumeImageMetadata["image_id"]
+	if !ok {
+		return fmt.Errorf("volume %s has no volume_image_metadata image_id: it cannot be confirmed to come from image %s; delete it or choose another --name", v.ID, image)
+	}
+	if got != image {
+		return fmt.Errorf("volume %s was made from image %s, not %s: delete it or choose another --name", v.ID, got, image)
+	}
+	if v.Size < size {
+		return fmt.Errorf("volume %s is %d GB, smaller than --size-gb %d: delete it or choose another --name", v.ID, v.Size, size)
+	}
+	return nil
+}
+
 func volumeFromImageCLI(ctx context.Context, cloud, image, name string, size int, timeout time.Duration, w, ew io.Writer) error {
 	c, err := connectBounded(ctx, cloud)
 	if err != nil {
@@ -235,6 +261,9 @@ func volumeFromImageCLI(ctx context.Context, cloud, image, name string, size int
 	}
 	if v != nil {
 		if err := reusable("volume", v.ID, v.Status, "creating", "downloading", "available"); err != nil {
+			return err
+		}
+		if err := sourceMatches(v, image, size); err != nil {
 			return err
 		}
 		fmt.Fprintf(w, "volume %q already exists: id=%s status=%s; not creating another\n", name, v.ID, v.Status)
@@ -252,6 +281,12 @@ func volumeFromImageCLI(ctx context.Context, cloud, image, name string, size int
 		v, err = volumes.Create(ctx, c.volume, volumes.CreateOpts{Size: size, Name: name, ImageID: image}, nil).Extract()
 		if err != nil {
 			return fmt.Errorf("create volume from image %s: %w", image, err)
+		}
+		// Cinder cannot make a create unique by name: a concurrent run may
+		// have created its own. Nothing is deleted; the pipeline just stops.
+		if _, err := findVolume(ctx, c, name); err != nil {
+			fmt.Fprintf(ew, "volume-from-image: created volume %s; duplicate check failed: %v\n", v.ID, err)
+			return fmt.Errorf("created volume %s: %w", v.ID, err)
 		}
 	}
 	size = v.Size
@@ -295,6 +330,7 @@ func volumeSnapshotCmd(cloud *string) *cobra.Command {
 	f.StringVar(&volume, "volume", "", "volume id")
 	f.StringVar(&name, "name", "", "snapshot name")
 	f.DurationVar(&timeout, "timeout", 30*time.Minute, "give up waiting after this long; the snapshot is then kept")
+	c.Long = concurrencyNote("snapshot")
 	return c
 }
 
@@ -324,6 +360,11 @@ func volumeSnapshot(ctx context.Context, cloud, volume, name string, timeout tim
 		s, err = snapshots.Create(ctx, c.volume, snapshots.CreateOpts{VolumeID: v.ID, Name: name, Force: false}).Extract()
 		if err != nil {
 			return fmt.Errorf("snapshot volume %s: %w", v.ID, err)
+		}
+		// see volumeFromImageCLI: a concurrent run may have created its own
+		if _, err := findSnapshot(ctx, c, v.ID, name); err != nil {
+			fmt.Fprintf(ew, "volume-snapshot: created snapshot %s; duplicate check failed: %v\n", s.ID, err)
+			return fmt.Errorf("created snapshot %s: %w", s.ID, err)
 		}
 	}
 	size := s.Size
