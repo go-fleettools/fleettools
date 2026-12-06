@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -154,5 +156,183 @@ func TestSplitInheritedComparesByConfigModuleAndMessage(t *testing.T) {
 	added, inh := splitInherited(cur, base, "/c", "/b")
 	if len(inh) != 1 || len(added) != 3 {
 		t.Fatalf("added %d inherited %d", len(added), len(inh))
+	}
+}
+
+// ---- judgeAgainstBase, one guard at a time ----------------------------------
+
+var boom = vetFailure{cfg: config{goos: "linux", goarch: "amd64"}, module: ".", err: "boom", line: "boom"}
+
+// judged runs judgeAgainstBase on dir with the findings, counting the calls vetBase
+// gets and the tree it was handed.
+func judged(t *testing.T, dir string, fails []vetFailure) (f finding, stderr string, calls int, tree string) {
+	t.Helper()
+	old := vetBase
+	defer func() { vetBase = old }()
+	vetBase = func(_ finding, d string) []vetFailure { calls++; tree = d; return nil }
+	var b strings.Builder
+	f = judgeAgainstBase(&b, dir, finding{vetFail: fails})
+	return f, b.String(), calls, tree
+}
+
+// aDiffOnABase is a clean clone whose HEAD is one commit past origin/main.
+func aDiffOnABase(t *testing.T) string {
+	t.Helper()
+	dir := newClone(t, true)
+	commit(t, dir, "x_windows.go", "package a\n")
+	return dir
+}
+
+// homeAt points the user config directory at a place under root.
+func homeAt(t *testing.T, root string) {
+	t.Helper()
+	t.Setenv("HOME", root)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg"))
+}
+
+func TestComplaintsFallBackToTheErrorWhenThereIsNoLine(t *testing.T) {
+	v := vetFailure{err: "/d/a.go:1: first\n/d/b.go:2: second"}
+	got := v.complaints("/d")
+	if len(got) != 2 || got[0] != "<dir>/a.go:1: first" || got[1] != "<dir>/b.go:2: second" {
+		t.Fatalf("%q", got)
+	}
+	if got := (vetFailure{err: "ignored", line: "the line"}).complaints("/d"); len(got) != 1 || got[0] != "the line" {
+		t.Fatalf("the line must win over the error: %q", got)
+	}
+}
+
+func TestShortCutsAtTwelve(t *testing.T) {
+	for in, want := range map[string]string{
+		"": "", "abc": "abc", "123456789012": "123456789012",
+		"1234567890123": "123456789012", "123456789012345678": "123456789012",
+	} {
+		if got := short(in); got != want {
+			t.Errorf("short(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestNoFindingMeansTheBaseIsNeverTouched(t *testing.T) {
+	dir := aDiffOnABase(t)
+	f, msg, calls, _ := judged(t, dir, nil)
+	if calls != 0 || msg != "" || len(f.vetFail) != 0 || len(f.inherited) != 0 {
+		t.Fatalf("calls %d msg %q f %+v", calls, msg, f)
+	}
+}
+
+func TestADirtyTreeKeepsTheFindingsWithoutTouchingTheBase(t *testing.T) {
+	dir := aDiffOnABase(t)
+	write(t, dir, "untracked.txt", "x\n")
+	f, msg, calls, _ := judged(t, dir, []vetFailure{boom})
+	if calls != 0 || msg != "" || len(f.vetFail) != 1 {
+		t.Fatalf("calls %d msg %q f %+v", calls, msg, f)
+	}
+}
+
+func TestADirectoryThatIsNotARepositoryKeepsTheFindingsInSilence(t *testing.T) {
+	f, msg, calls, _ := judged(t, t.TempDir(), []vetFailure{boom})
+	if calls != 0 || msg != "" || len(f.vetFail) != 1 {
+		t.Fatalf("calls %d msg %q f %+v", calls, msg, f)
+	}
+}
+
+func TestAHeadThatIsTheBaseHasNothingToInherit(t *testing.T) {
+	dir := newClone(t, true) // HEAD == origin/main
+	f, msg, calls, _ := judged(t, dir, []vetFailure{boom})
+	if calls != 0 || msg != "" || len(f.vetFail) != 1 || len(f.inherited) != 0 {
+		t.Fatalf("calls %d msg %q f %+v", calls, msg, f)
+	}
+}
+
+func TestNoConfigDirectoryKeepsTheFindingsAndSaysWhy(t *testing.T) {
+	dir := aDiffOnABase(t)
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	f, msg, calls, _ := judged(t, dir, []vetFailure{boom})
+	if calls != 0 || len(f.vetFail) != 1 || !strings.Contains(msg, "findings kept: no place for the base tree: ") ||
+		!strings.Contains(msg, "HOME") {
+		t.Fatalf("calls %d msg %q", calls, msg)
+	}
+}
+
+func TestAConfigDirectoryThatCannotBeCreatedKeepsTheFindingsAndSaysWhy(t *testing.T) {
+	dir := aDiffOnABase(t)
+	root := t.TempDir()
+	// a FILE where a directory is needed: HOME/Library on macOS, XDG elsewhere
+	write(t, root, "Library", "file\n")
+	write(t, root, "xdg", "file\n")
+	homeAt(t, root)
+	f, msg, calls, _ := judged(t, dir, []vetFailure{boom})
+	if calls != 0 || len(f.vetFail) != 1 || !strings.Contains(msg, "findings kept: no place for the base tree: ") ||
+		!strings.Contains(msg, "not a directory") {
+		t.Fatalf("calls %d msg %q", calls, msg)
+	}
+}
+
+func TestAnUnwritableParentKeepsTheFindingsAndSaysWhy(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes anywhere")
+	}
+	dir := aDiffOnABase(t)
+	homeAt(t, t.TempDir())
+	cfg, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(cfg, "buildscan", "base")
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(parent, 0o755) })
+	f, msg, calls, _ := judged(t, dir, []vetFailure{boom})
+	if calls != 0 || len(f.vetFail) != 1 || !strings.Contains(msg, "findings kept: no place for the base tree: ") ||
+		!strings.Contains(msg, "permission denied") {
+		t.Fatalf("calls %d msg %q", calls, msg)
+	}
+}
+
+func TestABaseThatCannotBeCheckedOutKeepsTheFindingsAndSaysWhy(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes anywhere")
+	}
+	dir := aDiffOnABase(t)
+	homeAt(t, t.TempDir())
+	gitDir := filepath.Join(dir, ".git")
+	if err := os.Chmod(gitDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(gitDir, 0o755) })
+	f, msg, calls, _ := judged(t, dir, []vetFailure{boom})
+	if calls != 0 || len(f.vetFail) != 1 || !strings.Contains(msg, "findings kept: the base tree ") ||
+		!strings.Contains(msg, " cannot be read: git worktree add") {
+		t.Fatalf("calls %d msg %q", calls, msg)
+	}
+}
+
+func TestTheBaseIsVettedUnderItsResolvedPathAndLeftNothingBehind(t *testing.T) {
+	dir := aDiffOnABase(t)
+	real := t.TempDir()
+	link := real + "-link"
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(link) })
+	homeAt(t, link)
+	_, _, calls, tree := judged(t, dir, []vetFailure{boom})
+	if calls != 1 {
+		t.Fatalf("vetBase called %d times", calls)
+	}
+	resolved, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(tree, resolved) || strings.Contains(tree, "-link") {
+		t.Fatalf("the base was vetted under %q, not under the resolved %q", tree, resolved)
+	}
+	if _, err := os.Stat(tree); err == nil {
+		t.Fatalf("base worktree %q was not removed", tree)
 	}
 }
