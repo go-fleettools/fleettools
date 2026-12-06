@@ -104,6 +104,35 @@ func TestVolumeSnapshotStopsWhenTheListAfterCreateHasTwo(t *testing.T) {
 	}
 }
 
+// failList makes GET path answer 403.
+func failList(v *volFake, path string) {
+	h := v.srv.Config.Handler
+	v.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == path {
+			http.Error(w, `{"error":"no"}`, http.StatusForbidden)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+func TestVolumeVerbsStopWhenTheLookupByNameFails(t *testing.T) {
+	fakeClock(t)
+	v := newVolFake(t)
+	failList(v, "/volume/v3/p1/volumes/detail")
+	_, err := run(fromImage...)
+	if err == nil || !strings.Contains(err.Error(), `look up volume "golden"`) || len(v.posts) != 0 {
+		t.Fatalf("volume: err %v posts %v", err, v.posts)
+	}
+	fakeClock(t)
+	v = newVolFake(t)
+	failList(v, "/volume/v3/p1/snapshots")
+	_, err = run(snapshotArgs...)
+	if err == nil || !strings.Contains(err.Error(), `look up snapshot "snap"`) || len(v.posts) != 0 {
+		t.Fatalf("snapshot: err %v posts %v", err, v.posts)
+	}
+}
+
 func TestVolumeVerbsDocumentTheConcurrencyLimit(t *testing.T) {
 	for _, verb := range []string{"volume-from-image", "volume-snapshot"} {
 		out, err := run(cloudArg, verb, "--help")
