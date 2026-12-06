@@ -140,6 +140,24 @@ func TestVolumeFromImageArgs(t *testing.T) {
 	}
 }
 
+func TestVolumeSnapshotNeedsACloud(t *testing.T) {
+	newVolFake(t)
+	if _, err := run("volume-snapshot", "--volume=v1", "--name=s"); err == nil || !strings.Contains(err.Error(), "--cloud is required") {
+		t.Errorf("no cloud: %v", err)
+	}
+}
+
+func TestWaitStatusReportsAnInterruptedSleep(t *testing.T) {
+	fakeClock(t)
+	volSleep = func(context.Context, time.Duration) error { return errors.New("interrupted") }
+	v := newVolFake(t)
+	v.statuses = []string{"creating"}
+	_, err := run(cloudArg, "volume-from-image", "--image=i", "--name=g", "--size-gb=1")
+	if err == nil || !strings.Contains(err.Error(), "still creating: interrupted") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
 func TestVolumeVerbsBoundTheAnswer(t *testing.T) {
 	fakeClock(t)
 	v := newVolFake(t)
@@ -219,6 +237,7 @@ func TestVolumeVerbsReportApiFailures(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newVolFake(t)
 			f.statuses, f.snaps = []string{"creating"}, []string{"creating"}
+			f.track = true    // a delete that wrongly goes ahead finishes at once
 			f.fail[c.key] = 0 // every call to it answers 500
 			f.srv.Config.Handler = failing(f.srv.Config.Handler, c.key)
 			_, err := run(append([]string{cloudArg}, c.args...)...)
