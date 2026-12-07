@@ -37,3 +37,20 @@ func TestCheck(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckRefusesQueryAndFragment(t *testing.T) {
+	for _, b := range []string{
+		"https://api.github.com?x=", "https://api.github.com/?x=", "https://api.github.com?",
+		"https://api.github.com#f", "https://api.github.com/#", "https://api.github.com/x?y#z",
+		"http://127.0.0.1:8080?x=", "http://127.0.0.1:8080/?", "http://127.0.0.1:8080#f", "http://127.0.0.1:8080/#",
+	} {
+		if err := Check(b, nil); err == nil {
+			t.Errorf("Check(%q) = nil; want a refusal", b)
+		}
+	}
+	for _, b := range []string{"https://api.github.com", "https://api.github.com/", "http://127.0.0.1:8080"} {
+		if err := Check(b, nil); err != nil {
+			t.Errorf("Check(%q) = %v; want nil", b, err)
+		}
+	}
+}

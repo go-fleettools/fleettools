@@ -118,6 +118,14 @@ issue. It shows what it is about to delete first, refuses a pull request (GitHub
 does not delete those), and reads GraphQL's errors, which arrive behind an HTTP
 200. It exists because an edit does NOT undo a published disclosure.
 
+--delete --comment <id> removes one comment PERMANENTLY, edit history included
+(REST DELETE, 204), which --edit --comment cannot do:
+
+  ghissue <owner/repo> --delete --comment <id> --confirm <owner/repo>#comment-<id>
+
+It prints the author and first line, refuses without the retyped reference, and
+after the 204 reads the id again and requires a 404.
+
 ⛔ THE PULL-REQUEST GATE. Posting text (a comment, or --new) is REFUSED unless
 --instead-of-pr "<why this is not a pull request>" is given: findings go into a
 PR (a regression test plus the fix, or a draft PR carrying a prototype), and
@@ -206,8 +214,11 @@ func RootCmd() *cobra.Command {
 			// check: --comment with an issue number is a line whose author meant
 			// one of two different objects.
 			if commentI != 0 {
-				if doNew || doDelete {
-					return errors.New("--comment addresses an existing comment; --new opens an issue and --delete destroys one")
+				if doNew {
+					return errors.New("--comment addresses an existing comment; --new opens an issue")
+				}
+				if doDelete {
+					return runDeleteComment(cmd, args, o)
 				}
 				return runEditComment(cmd, args, o)
 			}
@@ -590,10 +601,26 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 
 func splitRepo(s string) (owner, repo string, err error) {
 	owner, repo, ok := strings.Cut(strings.TrimSpace(s), "/")
-	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
-		return "", "", fmt.Errorf("repository %q: want owner/repo", s)
+	if !ok || !repoName(owner) || !repoName(repo) {
+		return "", "", fmt.Errorf("repository %q: want owner/repo, each part only letters, digits, '.', '_' or '-'", s)
 	}
 	return owner, repo, nil
+}
+
+// repoName reports whether s is safe as one URL path segment of a repository
+// reference: non-empty, only [A-Za-z0-9._-], and not "." or "..". Anything
+// else (?, #, %, space, /) would let a crafted argument rewrite the request path.
+func repoName(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	for _, r := range s {
+		ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // readBody reads the comment, refusing an empty one: a comment with no text is

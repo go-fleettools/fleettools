@@ -30,12 +30,18 @@ func IsLoopback(base string) bool {
 // Server), or a loopback http test base. Credentials in the URL and a custom
 // https port are refused. The refusal names the host.
 func Check(base string, allow []string) error {
-	if IsLoopback(base) {
-		return nil
-	}
 	u, err := url.Parse(base)
 	if err != nil {
 		return fmt.Errorf("base %q: not a URL", base)
+	}
+	// A query or fragment would swallow the path appended to the base
+	// ("<base>?x=/repos/o/r" requests the base itself), so refuse it for every
+	// consumer, loopback test bases included.
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" || strings.ContainsAny(base, "?#") {
+		return fmt.Errorf("base %q: a query or fragment is not allowed", base)
+	}
+	if IsLoopback(base) {
+		return nil
 	}
 	if u.Scheme != "https" || u.User != nil || (u.Port() != "" && u.Port() != "443") {
 		return fmt.Errorf("base %q: https only, with no credentials and no custom port (host %s)", base, u.Hostname())
