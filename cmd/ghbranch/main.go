@@ -293,6 +293,14 @@ func branchOK(b string) error {
 			bad = true
 		}
 	}
+	// git check-ref-format: no slash-separated component may begin with "."
+	// nor end with ".lock". A "." component is also a path segment the server
+	// resolves away ("./main" reaches main), past the string guards in check.
+	for _, part := range strings.Split(b, "/") {
+		if strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
+			bad = true
+		}
+	}
 	if bad {
 		return fmt.Errorf("branch %q: not a branch name this tool will send", b)
 	}
