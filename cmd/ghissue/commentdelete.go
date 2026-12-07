@@ -62,6 +62,9 @@ func runDeleteComment(cmd *cobra.Command, args []string, o opts) error {
 	if err != nil {
 		return err
 	}
+	if cm.ID != o.commentID {
+		return fmt.Errorf("refusing: the server returned comment %d, not %d; nothing was deleted", cm.ID, o.commentID)
+	}
 	fmt.Fprintf(out, "%s  %s  by %s\n  %s\n", want, cm.HTMLURL, cm.User.Login, firstLine(cm.Body))
 	if o.dryRun {
 		fmt.Fprintf(out, "dry run: would delete %s permanently; nothing was sent\n", want)

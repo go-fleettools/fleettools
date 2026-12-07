@@ -601,10 +601,26 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 
 func splitRepo(s string) (owner, repo string, err error) {
 	owner, repo, ok := strings.Cut(strings.TrimSpace(s), "/")
-	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
-		return "", "", fmt.Errorf("repository %q: want owner/repo", s)
+	if !ok || !repoName(owner) || !repoName(repo) {
+		return "", "", fmt.Errorf("repository %q: want owner/repo, each part only letters, digits, '.', '_' or '-'", s)
 	}
 	return owner, repo, nil
+}
+
+// repoName reports whether s is safe as one URL path segment of a repository
+// reference: non-empty, only [A-Za-z0-9._-], and not "." or "..". Anything
+// else (?, #, %, space, /) would let a crafted argument rewrite the request path.
+func repoName(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	for _, r := range s {
+		ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // readBody reads the comment, refusing an empty one: a comment with no text is
