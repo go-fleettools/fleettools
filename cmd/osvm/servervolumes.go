@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
+	"unicode"
 
 	"github.com/gophercloud/gophercloud/v2"
 	"github.com/gophercloud/gophercloud/v2/openstack/blockstorage/v3/volumes"
@@ -28,6 +30,9 @@ func serverVolumesCmd(cloud *string) *cobra.Command {
 			if server == "" {
 				return errors.New("--server is required")
 			}
+			if err := checkID("--server", server); err != nil {
+				return err
+			}
 			return serverVolumes(cmd.Context(), *cloud, server, cmd.OutOrStdout())
 		},
 	}
@@ -47,17 +52,35 @@ func serverVolumes(ctx context.Context, cloud, server string, w io.Writer) error
 		}
 		return fmt.Errorf("server %s: %w", server, err)
 	}
+	if s.ID != server {
+		return fmt.Errorf("server %s: the answer is for server %q", server, s.ID)
+	}
 	if len(s.AttachedVolumes) == 0 {
 		fmt.Fprintf(w, "server %s has no attached volume\n", server)
 		return nil
 	}
 	for _, a := range s.AttachedVolumes {
+		if err := checkID("volume id of server "+server, a.ID); err != nil {
+			return err
+		}
 		v, err := volumes.Get(ctx, c.volume, a.ID).Extract()
 		if err != nil {
 			return fmt.Errorf("volume %s of server %s: %w", a.ID, server, err)
 		}
-		fmt.Fprintf(w, "volume=%s size=%dGiB bootable=%s snapshot_id=%s image_id=%s image_name=%s\n",
+		// free text from the cloud is quoted, image_name (chosen by an image
+		// owner) last, so it cannot forge a field or a line
+		fmt.Fprintf(w, "volume=%s size=%dGiB bootable=%q snapshot_id=%q image_id=%q image_name=%q\n",
 			v.ID, v.Size, v.Bootable, v.SnapshotID, v.VolumeImageMetadata["image_id"], v.VolumeImageMetadata["image_name"])
+	}
+	return nil
+}
+
+// checkID refuses a value that is not a plain id: it is joined into a URL path
+// as typed, so "/?#" would reach another endpoint, and a wildcard, a space or a
+// control character is never part of an id.
+func checkID(what, id string) error {
+	if strings.ContainsAny(id, "/?#*[]%\\") || strings.IndexFunc(id, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return fmt.Errorf("%s %q is not an id", what, id)
 	}
 	return nil
 }

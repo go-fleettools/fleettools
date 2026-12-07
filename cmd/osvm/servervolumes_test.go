@@ -50,8 +50,8 @@ func TestServerVolumesListsEachVolume(t *testing.T) {
 		t.Fatal(err, out)
 	}
 	for _, want := range []string{
-		"volume=root size=100GiB bootable=true snapshot_id=50df464e-2786-496f-8aed-9a5a6a568e7e image_id=img9 image_name=win\n",
-		"volume=data size=10GiB bootable=false snapshot_id= image_id= image_name=\n",
+		`volume=root size=100GiB bootable="true" snapshot_id="50df464e-2786-496f-8aed-9a5a6a568e7e" image_id="img9" image_name="win"` + "\n",
+		`volume=data size=10GiB bootable="false" snapshot_id="" image_id="" image_name=""` + "\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in\n%s", want, out)
@@ -119,5 +119,39 @@ func TestServerVolumesNeedsACloudAndAuth(t *testing.T) {
 	f.denyAuth = true
 	if _, err := run(cloudArg, "server-volumes", "--server=sv1"); err == nil || !strings.Contains(err.Error(), "authenticate") {
 		t.Fatalf("denied auth: %v", err)
+	}
+}
+
+func TestServerVolumesRefusesNonIDs(t *testing.T) {
+	for _, id := range []string{"a/b", "a?b", "a#b", "a*b", "a[b", "a]b", "a b", "a\tb", "a\x01b", "a%2fb", `a\b`} {
+		svFake(t, `[]`)
+		if _, err := run(cloudArg, "server-volumes", "--server="+id); err == nil || !strings.Contains(err.Error(), "is not an id") {
+			t.Errorf("--server %q: %v", id, err)
+		}
+	}
+	// a volume id returned by Nova gets the same check, and no volume is read
+	_, seen := svFake(t, `[{"id":"../x"}]`)
+	if _, err := run(cloudArg, "server-volumes", "--server=sv1"); err == nil || !strings.Contains(err.Error(), "is not an id") {
+		t.Fatalf("volume id: %v", err)
+	}
+	if len(*seen) != 1 {
+		t.Fatalf("requests %v", *seen)
+	}
+}
+
+func TestServerVolumesRefusesAnAnswerForAnotherServer(t *testing.T) {
+	f, _ := svFake(t, `[]`)
+	inner := f.srv.Config.Handler
+	f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/compute/v2.1/servers/sv1" {
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"server":{"id":"other","os-extended-volumes:volumes_attached":[]}}`)
+			return
+		}
+		inner.ServeHTTP(w, r)
+	})
+	out, err := run(cloudArg, "server-volumes", "--server=sv1")
+	if err == nil || !strings.Contains(err.Error(), "the answer is for server") || strings.Contains(out, "no attached") {
+		t.Fatalf("%v\n%s", err, out)
 	}
 }
