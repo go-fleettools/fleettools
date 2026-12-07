@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/flavors"
 	"net/http"
@@ -340,7 +341,8 @@ func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 			reply(202, ``)
 			return
 		}
-		reply(200, `{"output":`+strconv.Quote(f.console)+`}`)
+		out, _ := json.Marshal(f.console) // strconv.Quote writes \x1b, which is not JSON
+		reply(200, `{"output":`+string(out)+`}`)
 	case "POST /image/v2/images":
 		f.record(r)
 		reply(201, `{"id":"img1","name":"new","status":"queued"}`)
@@ -354,6 +356,9 @@ func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 		f.record(r)
 		reply(204, ``)
 	case "GET /image/v2/images/img1":
+		reply(200, f.imageStatus())
+	case "PATCH /image/v2/images/img1":
+		f.record(r)
 		reply(200, f.imageStatus())
 	case "GET /compute/v2.1/os-quota-sets/p1/detail":
 		reply(200, `{"quota_set":{"id":"p1","instances":{"in_use":1,"reserved":0,"limit":10},"cores":{"in_use":4,"reserved":0,"limit":64},"ram":{"in_use":8192,"reserved":0,"limit":131072}}}`)

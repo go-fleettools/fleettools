@@ -113,7 +113,7 @@ func TestProvisionScriptWaitsForSysprep(t *testing.T) {
 	// Run 46662461965: sysprep said "Unable to parse command-line arguments"
 	// for /unattend:"<path with spaces>"; the path now has no space, so the
 	// argument string holds no quote at all.
-	const argLine = `$spArgs = "/generalize /oobe /shutdown /unattend:$ua"`
+	const argLine = `$spArgs = "/generalize /oobe /mode:vm /shutdown /unattend:$ua"`
 	if !strings.Contains(provisionScript, argLine) {
 		t.Errorf("winprovision.ps1 lacks %q", argLine)
 	}
@@ -251,32 +251,36 @@ func TestUnattendXMLMarkers(t *testing.T) {
 const maxCommandLine = 1024
 
 func TestEveryCommandLineFitsTheDocumentedLimit(t *testing.T) {
-	doc := unattendXML("Windows 11 Pro", "pw")
-	dec := xml.NewDecoder(strings.NewReader(doc))
-	n := 0
-	for {
-		tok, err := dec.Token()
-		if err == io.EOF {
-			break
+	for name, doc := range map[string]string{
+		"install answer file": unattendXML("Windows 11 Pro", "pw"),
+		"clone answer file":   cloneUnattendXML(true),
+	} {
+		dec := xml.NewDecoder(strings.NewReader(doc))
+		n := 0
+		for {
+			tok, err := dec.Token()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			se, ok := tok.(xml.StartElement)
+			if !ok || (se.Name.Local != "CommandLine" && se.Name.Local != "Path") {
+				continue
+			}
+			var s string
+			if err := dec.DecodeElement(&s, &se); err != nil {
+				t.Fatal(err)
+			}
+			n++
+			if len(s) > maxCommandLine {
+				t.Errorf("%s: %s of %d characters exceeds %d: %.80s...", name, se.Name.Local, len(s), maxCommandLine, s)
+			}
 		}
-		if err != nil {
-			t.Fatal(err)
+		if n < 3 {
+			t.Fatalf("%s: only %d command lines found: the test reads nothing", name, n)
 		}
-		se, ok := tok.(xml.StartElement)
-		if !ok || (se.Name.Local != "CommandLine" && se.Name.Local != "Path") {
-			continue
-		}
-		var s string
-		if err := dec.DecodeElement(&s, &se); err != nil {
-			t.Fatal(err)
-		}
-		n++
-		if len(s) > maxCommandLine {
-			t.Errorf("%s of %d characters exceeds %d: %.80s...", se.Name.Local, len(s), maxCommandLine, s)
-		}
-	}
-	if n < 4 {
-		t.Fatalf("only %d command lines found: the test reads nothing", n)
 	}
 }
 

@@ -12,6 +12,10 @@ $p = Join-Path $PSScriptRoot 'osvm-provision.ps1'
 if (-not (Test-Path $p)) { Com ('FAILED: ' + $p + ' not found'); exit 1 }
 Com ('running ' + $p)
 try {
+    # the clone answer file (sysprep's /unattend) rides on the same media
+    $cu = Join-Path $PSScriptRoot 'osvm-clone-unattend.xml'
+    if (-not (Test-Path $cu)) { Com ('FAILED: ' + $cu + ' not found'); exit 1 }
+    Copy-Item $cu C:\osvm-clone-unattend.xml -Force
     Copy-Item $p C:\osvm-provision.ps1 -Force
     $o = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\osvm-provision.ps1 2>&1 | Out-String)
     $rc = $LASTEXITCODE

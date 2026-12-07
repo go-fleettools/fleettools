@@ -12,10 +12,8 @@ import (
 	"time"
 
 	"github.com/gophercloud/gophercloud/v2/openstack/blockstorage/v3/volumes"
-	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/flavors"
 	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/servers"
 	"github.com/gophercloud/gophercloud/v2/openstack/image/v2/images"
-	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/networks"
 	"github.com/spf13/cobra"
 )
 
@@ -44,6 +42,7 @@ type winOpts struct {
 	Timeout                                           time.Duration
 	UploadOnly, KeepBuilder, DryRun                   bool
 	Resume                                            string
+	CloneTimeout                                      time.Duration
 }
 
 func (o winOpts) validate() error {
@@ -93,6 +92,7 @@ func imageBuildWindowsCmd(cloud *string) *cobra.Command {
 	f.StringVar(&o.Flavor, "flavor", "", "builder flavor (default: smallest with 8 GB RAM and an 80 GB root disk)")
 	f.StringVar(&o.Edition, "edition", "Windows 11 Pro", "install.wim image name to install")
 	f.DurationVar(&o.Timeout, "timeout", 2*time.Hour, "bound on the whole build")
+	f.DurationVar(&o.CloneTimeout, "clone-timeout", 40*time.Minute, "bound on the clone gate: a clone of the snapshot must print its first-boot markers before the image gets its name")
 	f.StringVar(&o.Resume, "resume-builder", "", "server id of a builder that is still installing: watch it, snapshot it as --name, delete it")
 	f.BoolVar(&o.UploadOnly, "upload-only", false, "upload the installer ISO and stop")
 	f.BoolVar(&o.KeepBuilder, "keep-builder", false, "leave the builder and its disks after a failure, for inspection")
@@ -136,8 +136,7 @@ func prepareBootDisk(ctx context.Context, o winOpts, dst string, w io.Writer) (s
 	}
 	answer := answerISOPath(dst)
 	fmt.Fprintf(w, "building answer ISO %s\n", answer)
-	files := map[string][]byte{"autounattend.xml": []byte(unattendXML(o.Edition, pw)), provisionName: []byte(provisionScript), firstLogonName: []byte(firstLogonScript)}
-	if err := buildAnswerISO(answer, files); err != nil {
+	if err := buildAnswerISO(answer, buildMediaFiles(o.Edition, pw)); err != nil {
 		os.Remove(dst)
 		os.Remove(answer)
 		return "", err
@@ -168,7 +167,11 @@ func imageBuildWindows(ctx context.Context, cloud string, o winOpts, w io.Writer
 	defer cancel()
 	if o.Resume != "" {
 		fmt.Fprintln(w, "resuming builder:", o.Resume)
-		return finishBuild(bctx, c, o.Resume, o.Name, w)
+		env, err := resolveCloneEnv(bctx, c, o.Network, o.Group, o.Flavor)
+		if err != nil {
+			return err
+		}
+		return finishBuild(bctx, c, o.Resume, o.Name, env, o, w)
 	}
 	isoID, err := ensureSourceImage(bctx, c, sourceImage{Name: windowsISOName, Path: o.ISO, Format: "iso", Props: windowsImageProps}, o.ISOSHA, w)
 	if err != nil {
@@ -179,19 +182,7 @@ func imageBuildWindows(ctx context.Context, cloud string, o winOpts, w io.Writer
 		return nil
 	}
 
-	ns, err := collect(bctx, networks.List(c.network, networks.ListOpts{Name: o.Network}), networks.ExtractNetworks)
-	if err != nil || len(ns) != 1 {
-		return fmt.Errorf("network %q: want exactly one, got %d (%v)", o.Network, len(ns), err)
-	}
-	sg, err := oneGroup(bctx, c, o.Group)
-	if err != nil {
-		return err
-	}
-	fl, err := collect(bctx, flavors.ListDetail(c.compute, nil), flavors.ExtractFlavors)
-	if err != nil {
-		return err
-	}
-	flavor, err := pickFlavor(fl, o.Flavor, builderRAMMB, 0)
+	env, err := resolveCloneEnv(bctx, c, o.Network, o.Group, o.Flavor)
 	if err != nil {
 		return err
 	}
@@ -202,7 +193,7 @@ func imageBuildWindows(ctx context.Context, cloud string, o winOpts, w io.Writer
 	if len(have) != 0 {
 		return fmt.Errorf("an image named %q already exists (id=%s)", o.Name, have[0].ID)
 	}
-	fmt.Fprintf(w, "plan: flavor=%s network=%s group=%s image=%s edition=%q\n", flavor.Name, ns[0].Name, sg.Name, o.Name, o.Edition)
+	fmt.Fprintf(w, "plan: flavor=%s network=%s group=%s image=%s edition=%q\n", env.FlavorName, env.NetworkName, env.Group, o.Name, o.Edition)
 
 	bootPath, cleanup, err := newBootDiskPath(o)
 	if err != nil {
@@ -271,9 +262,9 @@ func imageBuildWindows(ctx context.Context, cloud string, o winOpts, w io.Writer
 	}
 
 	srv, err := servers.Create(bctx, c.compute, servers.CreateOpts{
-		Name: o.Name + "-builder", FlavorRef: flavor.ID,
-		Networks:       []servers.Network{{UUID: ns[0].ID}},
-		SecurityGroups: []string{sg.Name},
+		Name: o.Name + "-builder", FlavorRef: env.FlavorID,
+		Networks:       []servers.Network{{UUID: env.NetworkID}},
+		SecurityGroups: []string{env.Group},
 		BlockDevice:    builderBlockDevices(ids["root"], ids["boot"], ids["iso"], ids["answer"]),
 	}, nil).Extract()
 	if err != nil {
@@ -298,7 +289,7 @@ func imageBuildWindows(ctx context.Context, cloud string, o winOpts, w io.Writer
 		fmt.Fprintln(w, "builder deleted:", srv.ID)
 	}()
 
-	if err := finishBuild(bctx, c, srv.ID, o.Name, w); err != nil {
+	if err := finishBuild(bctx, c, srv.ID, o.Name, env, o, w); err != nil {
 		return err
 	}
 	deleted = true
@@ -308,17 +299,40 @@ func imageBuildWindows(ctx context.Context, cloud string, o winOpts, w io.Writer
 // finishBuild follows a running builder to its power-off, snapshots it to the
 // image name and deletes it. --resume-builder enters here for a builder whose
 // watching client died (a keystone token lapsed, a laptop slept).
-func finishBuild(ctx context.Context, c *clients, serverID, name string, w io.Writer) error {
+//
+// The snapshot is taken under "<name>-candidate", a clone of it must reach the
+// four first-boot markers (the clone gate), and only then does it get its name:
+// an image that cannot specialize never carries the name a runner pool uses.
+func finishBuild(ctx context.Context, c *clients, serverID, name string, env cloneEnv, o winOpts, w io.Writer) error {
 	if err := watchWindowsBuild(ctx, c, serverID, w); err != nil {
 		return err
 	}
-	id, err := servers.CreateImage(ctx, c.compute, serverID, servers.CreateImageOpts{Name: name}).ExtractImageID()
+	cand := name + "-candidate"
+	id, err := servers.CreateImage(ctx, c.compute, serverID, servers.CreateImageOpts{Name: cand}).ExtractImageID()
 	if err != nil {
 		return fmt.Errorf("snapshot: %w", err)
 	}
-	fmt.Fprintf(w, "snapshot started: %s id=%s\n", name, id)
+	fmt.Fprintf(w, "snapshot started: %s id=%s\n", cand, id)
 	if err := waitImageActive(ctx, c, id); err != nil {
 		return err
+	}
+	fmt.Fprintf(w, "candidate active: %s id=%s\n", cand, id)
+	ct := o.CloneTimeout
+	if ct <= 0 {
+		ct = 40 * time.Minute
+	}
+	if err := cloneGate(ctx, c, env, id, name, ct, w); err != nil {
+		if o.KeepBuilder {
+			fmt.Fprintf(w, "candidate image %s kept (--keep-builder)\n", id)
+		} else if derr := images.Delete(context.WithoutCancel(ctx), c.image, id).ExtractErr(); derr != nil {
+			fmt.Fprintf(w, "WARNING: candidate image %s was NOT deleted: %v\n", id, derr)
+		} else {
+			fmt.Fprintln(w, "candidate image deleted:", id)
+		}
+		return err
+	}
+	if err := renameImage(ctx, c, id, name); err != nil {
+		return fmt.Errorf("rename candidate to %q: %w", name, err)
 	}
 	fmt.Fprintf(w, "image active: %s id=%s\n", name, id)
 	if err := servers.Delete(ctx, c.compute, serverID).ExtractErr(); err != nil {

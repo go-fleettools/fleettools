@@ -113,6 +113,13 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "SetSetupComplete.cmd exited $LASTEXITCODE" }
     if (-not (Test-Path "$env:windir\Setup\Scripts\SetupComplete.cmd")) { throw 'SetupComplete.cmd was not written' }
     Say 'SetSetupComplete.cmd ran'
+    # Put a COM1 line first in SetupComplete.cmd: the clone gate reads it to know
+    # that a clone's OOBE reached Setup's last step.
+    $sc = "$env:windir\Setup\Scripts\SetupComplete.cmd"
+    $scBody = Get-Content -Raw $sc
+    Set-Content -Path $sc -Value ("echo OSVM: clone-setupcomplete>\\.\COM1`r`n" + $scBody) -Encoding Ascii
+    if (-not ((Get-Content -Raw $sc).StartsWith('echo OSVM: clone-setupcomplete'))) { throw 'SetupComplete.cmd marker was not written' }
+    Say 'SetupComplete.cmd marker written'
 
     # virtio drivers (when the virtio-win CD is attached): staged in the driver
     # store so a virtio NIC or disk can be switched on later; best effort.
@@ -157,8 +164,16 @@ try {
     # The answer file is copied to a path without spaces so that no argument
     # needs a quote (run 46662461965: sysprep could not parse /unattend:"C:\Program Files\...").
     $ua = 'C:\Windows\Temp\osvm-unattend.xml'
-    Copy-Item "$cb\conf\Unattend.xml" $ua -Force
-    $spArgs = "/generalize /oobe /shutdown /unattend:$ua"
+    # osvm's clone answer file (cloudbase's Unattend.xml plus the OOBE skips and
+    # VMModeOptimizations), not cloudbase's copy. Sysprep may ignore /unattend
+    # under /mode:vm, so the same file is also registered where Setup looks for
+    # an answer file on the first boot of every clone (HKLM\System\Setup\UnattendFile).
+    if (-not (Test-Path C:\osvm-clone-unattend.xml)) { throw 'C:\osvm-clone-unattend.xml is missing (the first-logon wrapper copies it)' }
+    Copy-Item C:\osvm-clone-unattend.xml $ua -Force
+    Set-ItemProperty -Path 'HKLM:\System\Setup' -Name UnattendFile -Value $ua -Type String
+    if ((Get-ItemProperty -Path 'HKLM:\System\Setup' -Name UnattendFile).UnattendFile -ne $ua) { throw 'HKLM\System\Setup\UnattendFile was not set' }
+    Say "UnattendFile registered: $ua"
+    $spArgs = "/generalize /oobe /mode:vm /shutdown /unattend:$ua"
     Say "sysprep arguments: $spArgs"
     $sp = Start-Process -FilePath "$env:windir\System32\Sysprep\sysprep.exe" -ArgumentList $spArgs -PassThru
     $n = 0
