@@ -110,3 +110,14 @@ func TestServerVolumesBoundsTheAnswer(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestServerVolumesNeedsACloudAndAuth(t *testing.T) {
+	if _, err := run("server-volumes", "--server=sv1"); err == nil || !strings.Contains(err.Error(), "--cloud is required") {
+		t.Fatalf("no cloud: %v", err)
+	}
+	f, _ := svFake(t, `[]`)
+	f.denyAuth = true
+	if _, err := run(cloudArg, "server-volumes", "--server=sv1"); err == nil || !strings.Contains(err.Error(), "authenticate") {
+		t.Fatalf("denied auth: %v", err)
+	}
+}
