@@ -134,8 +134,6 @@ func TestEditCommentRefusals(t *testing.T) {
 			[]string{"o/r", "--comment", "42", "--body-file", body}, "needs --edit"},
 		{"with --new",
 			[]string{"o/r", "--new", "--comment", "42", "--title", "t", "--body-file", body}, "--new opens an issue"},
-		{"with --delete",
-			[]string{"o/r", "--delete", "--comment", "42"}, "--delete destroys one"},
 		{"with --close",
 			[]string{"o/r", "--edit", "--comment", "42", "--close", "--body-file", body}, "act on the issue"},
 		{"with a title",

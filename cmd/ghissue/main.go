@@ -118,6 +118,14 @@ issue. It shows what it is about to delete first, refuses a pull request (GitHub
 does not delete those), and reads GraphQL's errors, which arrive behind an HTTP
 200. It exists because an edit does NOT undo a published disclosure.
 
+--delete --comment <id> removes one comment PERMANENTLY, edit history included
+(REST DELETE, 204), which --edit --comment cannot do:
+
+  ghissue <owner/repo> --delete --comment <id> --confirm <owner/repo>#comment-<id>
+
+It prints the author and first line, refuses without the retyped reference, and
+after the 204 reads the id again and requires a 404.
+
 ⛔ THE PULL-REQUEST GATE. Posting text (a comment, or --new) is REFUSED unless
 --instead-of-pr "<why this is not a pull request>" is given: findings go into a
 PR (a regression test plus the fix, or a draft PR carrying a prototype), and
@@ -206,8 +214,11 @@ func RootCmd() *cobra.Command {
 			// check: --comment with an issue number is a line whose author meant
 			// one of two different objects.
 			if commentI != 0 {
-				if doNew || doDelete {
-					return errors.New("--comment addresses an existing comment; --new opens an issue and --delete destroys one")
+				if doNew {
+					return errors.New("--comment addresses an existing comment; --new opens an issue")
+				}
+				if doDelete {
+					return runDeleteComment(cmd, args, o)
 				}
 				return runEditComment(cmd, args, o)
 			}
