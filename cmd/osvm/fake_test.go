@@ -72,6 +72,7 @@ type fakeCloud struct {
 	srvGone, volGone  bool
 	attachments, fips string
 	volNames          map[string]string // volume id -> name
+	snapsBody         string            // answer of the snapshot listing (default: none)
 }
 
 const (
@@ -378,6 +379,14 @@ func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reply(200, `{"volume":{"id":"v1","name":"vm-data","status":"available","size":200}}`)
+	case "GET /volume/v3/p1/snapshots":
+		f.mu.Lock()
+		body := f.snapsBody
+		f.mu.Unlock()
+		if body == "" {
+			body = `{"snapshots":[]}`
+		}
+		reply(200, body)
 	case "POST /compute/v2.1/servers/s1/os-volume_attachments":
 		f.record(r)
 		reply(200, `{"volumeAttachment":{"id":"v1","volumeId":"v1"}}`)

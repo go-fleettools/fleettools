@@ -82,6 +82,13 @@ func volumeDelete(ctx context.Context, cloud string, o idName, w io.Writer) erro
 	if len(v.Attachments) != 0 || v.Status != "available" {
 		return fmt.Errorf("volume %s is %s with %d attachment(s): only an unattached volume is deleted", o.ID, v.Status, len(v.Attachments))
 	}
+	snaps, err := snapshotIDs(ctx, c, v.ID)
+	if err != nil {
+		return err
+	}
+	if len(snaps) != 0 {
+		return fmt.Errorf("volume %s has %d snapshot(s) (%s): delete them first", v.ID, len(snaps), strings.Join(snaps, ", "))
+	}
 	fmt.Fprintf(w, "plan: delete volume %s id=%s size=%dGB status=%s\n", v.Name, v.ID, v.Size, v.Status)
 	if !o.Confirm {
 		fmt.Fprintln(w, "dry run: nothing deleted; pass --confirm to act")
