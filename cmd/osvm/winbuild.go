@@ -166,12 +166,7 @@ func imageBuildWindows(ctx context.Context, cloud string, o winOpts, w io.Writer
 	bctx, cancel := context.WithTimeout(ctx, o.Timeout)
 	defer cancel()
 	if o.Resume != "" {
-		fmt.Fprintln(w, "resuming builder:", o.Resume)
-		env, err := resolveCloneEnv(bctx, c, o.Network, o.Group, o.Flavor)
-		if err != nil {
-			return err
-		}
-		return finishBuild(bctx, c, o.Resume, o.Name, env, o, w)
+		return resumeBuild(bctx, c, o, w)
 	}
 	isoID, err := ensureSourceImage(bctx, c, sourceImage{Name: windowsISOName, Path: o.ISO, Format: "iso", Props: windowsImageProps}, o.ISOSHA, w)
 	if err != nil {
@@ -294,6 +289,17 @@ func imageBuildWindows(ctx context.Context, cloud string, o winOpts, w io.Writer
 	}
 	deleted = true
 	return nil
+}
+
+// resumeBuild is the --resume-builder path: the clone gate needs the network,
+// group and flavor, so they are resolved (and refused when unknown) first.
+func resumeBuild(ctx context.Context, c *clients, o winOpts, w io.Writer) error {
+	fmt.Fprintln(w, "resuming builder:", o.Resume)
+	env, err := resolveCloneEnv(ctx, c, o.Network, o.Group, o.Flavor)
+	if err != nil {
+		return err
+	}
+	return finishBuild(ctx, c, o.Resume, o.Name, env, o, w)
 }
 
 // finishBuild follows a running builder to its power-off, snapshots it to the

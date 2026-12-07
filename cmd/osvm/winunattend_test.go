@@ -375,3 +375,18 @@ func TestProvisionNetworkCallsRetry(t *testing.T) {
 		t.Error("the Git and Go release lookups must go through the retrying Rest")
 	}
 }
+
+// F4: with debug on, cloudbase-init logs the userdata (a runner registration
+// token) to COM1, and COM1 is the Nova console log anyone with read access sees.
+func TestProvisionScriptTurnsCloudbaseDebugOff(t *testing.T) {
+	for _, want := range []string{`cloudbase-init.conf`, `'debug=false'`, `'cloudbase-init debug is still on'`, `LOGGINGSERIALPORTNAME=COM1`} {
+		if !strings.Contains(provisionScript, want) {
+			t.Errorf("winprovision.ps1 lacks %q", want)
+		}
+	}
+	rewrite := strings.Index(provisionScript, `'debug=false'`)
+	sysprep := strings.Index(provisionScript, "/generalize")
+	if rewrite < 0 || sysprep < 0 || rewrite > sysprep {
+		t.Errorf("debug is turned off at %d, after sysprep at %d", rewrite, sysprep)
+	}
+}

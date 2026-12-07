@@ -106,6 +106,17 @@ try {
     if (-not (Test-Path "$cb\conf\Unattend.xml")) { throw 'cloudbase-init Unattend.xml is missing' }
     if (-not (Get-Service cloudbase-init -ErrorAction SilentlyContinue)) { throw 'cloudbase-init service is missing' }
 
+    # debug=true plus the COM1 log would print the multipart userdata (a runner
+    # registration token) on the Nova console log: the installer's debug is turned off.
+    $conf = "$cb\conf\cloudbase-init.conf"
+    if (-not (Test-Path $conf)) { throw 'cloudbase-init.conf is missing' }
+    $confText = [IO.File]::ReadAllText($conf)
+    $confText = [regex]::Replace($confText, '(?m)^\s*debug\s*=.*$', 'debug=false')
+    if ($confText -notmatch '(?m)^debug=false\s*$') { $confText = $confText.TrimEnd() + "`r`ndebug=false`r`n" }
+    [IO.File]::WriteAllText($conf, $confText)
+    if ((Get-Content -Raw $conf) -match '(?mi)^\s*debug\s*=\s*true') { throw 'cloudbase-init debug is still on' }
+    Say 'cloudbase-init debug off'
+
     # cloudbase's Logon.ps1 runs this before sysprep: it sets the service to
     # start on demand and writes SetupComplete.cmd, so the service starts only
     # once Windows Setup has completed on the deployed instance.
