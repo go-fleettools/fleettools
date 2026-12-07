@@ -31,6 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/go-fleettools/fleettools/internal/reponame"
 	"io"
 	"net/http"
 	"net/url"
@@ -310,13 +311,9 @@ func escapeRef(b string) string {
 func refURL(repoURL, b string) string    { return repoURL + "/git/refs/heads/" + escapeRef(b) }
 func branchURL(repoURL, b string) string { return repoURL + "/branches/" + escapeRef(b) }
 
-func splitRepo(s string) (owner, repo string, err error) {
-	owner, repo, ok := strings.Cut(strings.TrimSpace(s), "/")
-	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
-		return "", "", fmt.Errorf("repository %q: want owner/repo", s)
-	}
-	return owner, repo, nil
-}
+// splitRepo is the shared checked validator: owner and repo become URL path
+// segments, so URL metacharacters must be refused.
+var splitRepo = reponame.Split
 
 func getJSON(c *http.Client, u, tok string, into any) error {
 	_, b, err := do(c, http.MethodGet, u, tok, http.StatusOK)
