@@ -51,6 +51,17 @@ func tildeHome(p string) string {
 	return p
 }
 
+// writeInPlace truncates the open file and writes data, then syncs.
+func writeInPlace(w *os.File, data []byte) error {
+	if err := w.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := w.WriteAt(data, 0); err != nil {
+		return err
+	}
+	return w.Sync()
+}
+
 // replaceFile replaces path's contents atomically: the new text is written to a
 // temporary file in the same directory and renamed over it, so a failure at any
 // point leaves the original whole. A symlink is followed, its target replaced.
@@ -67,6 +78,15 @@ func replaceFile(path string, data []byte) (err error) {
 	w, err := os.OpenFile(target, os.O_WRONLY, 0)
 	if err != nil {
 		return err
+	}
+	// ⛔ A file with another hard link is rewritten IN PLACE: a rename over the
+	// name would leave the other link holding the original, private text while
+	// --fix reports the file fixed. The cost, stated: the write is no longer
+	// atomic for such a file (the original is kept in the backup, which --fix
+	// writes first).
+	if linkCount(fi) > 1 {
+		defer w.Close()
+		return writeInPlace(w, data)
 	}
 	w.Close()
 	tmp, err := createTemp(filepath.Dir(target), ".privscan-fix-*.tmp")
