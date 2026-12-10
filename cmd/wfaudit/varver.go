@@ -74,7 +74,43 @@ func scanScript(script string) (map[string]bool, bool) {
 		}
 		names[script[s:e]] = true
 	}
-	return names, dangerRE.MatchString(script)
+	return names, dangerRE.MatchString(script) || dynamicTarget(script)
+}
+
+// A command that assigns variables (export, declare, typeset, readonly, local,
+// read, printf -v) is read only when every target is a plain literal name. A
+// name built from a variable, a quote or a substitution can be any variable,
+// so the script blocks every name.
+var (
+	assignCmdRE = regexp.MustCompile(`\b(export|declare|typeset|readonly|local|read|printf\s+-v)\b`)
+	flagsRE     = regexp.MustCompile(`^(\s*-[A-Za-z]+)*`)
+	targetRE    = regexp.MustCompile(`^\s*[A-Za-z_][A-Za-z0-9_]*(=("[^"]*"|'[^']*'|[^\s;&|"'])*)?`)
+	stopRE      = regexp.MustCompile(`^\s*($|[;&|)\n])`)
+)
+
+func dynamicTarget(script string) bool {
+	for _, m := range assignCmdRE.FindAllStringIndex(script, -1) {
+		rest := script[m[1]:]
+		rest = rest[len(flagsRE.FindString(rest)):]
+		for {
+			if stopRE.MatchString(rest) {
+				break
+			}
+			t := targetRE.FindString(rest)
+			if t == "" {
+				return true
+			}
+			rest = rest[len(t):]
+			// the name must end at the literal: `GO''VER=` or `A$b` is not one
+			if rest != "" && rest[0] != ' ' && rest[0] != '\t' && rest[0] != '\n' && rest[0] != ';' && rest[0] != '&' && rest[0] != '|' && rest[0] != ')' {
+				return true
+			}
+			if script[m[0]] == 'p' {
+				break // printf -v NAME: the rest is the format and its arguments
+			}
+		}
+	}
+	return false
 }
 
 // scriptSets reports whether a run: script may change name: it mentions it

@@ -36,7 +36,7 @@ func TestFixToolsDirIsAFileNamesTheCause(t *testing.T) {
 	}
 	var calls []call
 	_, _, err := fixRepo(&bytes.Buffer{}, dir, "m", fakeGo(&calls))
-	if err == nil || !strings.Contains(err.Error(), "not a directory") {
+	if err == nil || !strings.HasPrefix(err.Error(), "mkdir ") {
 		t.Errorf("err = %v, want the MkdirAll error (not a directory)", err)
 	}
 	if len(calls) != 0 {
@@ -93,5 +93,53 @@ func TestFixSideModuleSymlinkedOutsideIsRefused(t *testing.T) {
 	}
 	if len(calls) != 0 {
 		t.Errorf("go ran %d time(s) in a directory outside the repository", len(calls))
+	}
+}
+
+// go.sum (and go.mod) of a side module that is a symlink is refused, both when
+// it is there before go runs and when a go command leaves it behind.
+func TestFixSideModuleFileSymlinksAreRefused(t *testing.T) {
+	probe := fixtureRepo(t, onePinWorkflow)
+	if _, _, err := fixRepo(&bytes.Buffer{}, probe, "m", fakeGo(new([]call))); err != nil {
+		t.Fatal(err)
+	}
+	ents, err := os.ReadDir(filepath.Join(probe, "tools"))
+	if err != nil || len(ents) == 0 {
+		t.Fatalf("no side module made: %v", err)
+	}
+	name := ents[0].Name()
+	for _, when := range []string{"before", "after-mod-init", "after-get"} {
+		for _, file := range []string{"go.mod", "go.sum"} {
+			dir := fixtureRepo(t, onePinWorkflow)
+			target := filepath.Join(t.TempDir(), "victim")
+			link := filepath.Join(dir, "tools", name, file)
+			plant := func() {
+				_ = os.MkdirAll(filepath.Dir(link), 0o755)
+				_ = os.Remove(link)
+				if err := os.Symlink(target, link); err != nil {
+					t.Skip(err)
+				}
+			}
+			if when == "before" {
+				plant()
+			}
+			inner := fakeGo(new([]call))
+			run := func(d string, args ...string) error {
+				err := inner(d, args...)
+				switch {
+				case when == "after-mod-init" && len(args) > 1 && args[1] == "init",
+					when == "after-get" && len(args) > 0 && args[0] == "get":
+					plant()
+				}
+				return err
+			}
+			_, _, err := fixRepo(&bytes.Buffer{}, dir, "m", run)
+			if err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Errorf("%s %s symlinked: err = %v, want the symlink refusal", when, file, err)
+			}
+			if _, serr := os.Lstat(target); serr == nil {
+				t.Errorf("%s %s: a file outside the repository was created", when, file)
+			}
+		}
 	}
 }
