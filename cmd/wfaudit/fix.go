@@ -378,6 +378,16 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 	if len(wfs) == 0 {
 		return nil, nil, fmt.Errorf("no .github/workflows under %s", dir)
 	}
+	// A workflow or tools/ that is a symlink would be read and written outside
+	// the repository, and `--commit` would stage the unchanged link.
+	for _, f := range wfs {
+		if err := insideRepo(dir, f); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := insideRepo(dir, filepath.Join(dir, "tools")); err != nil {
+		return nil, nil, err
+	}
 	pins, srcs, err := findPins(wfs)
 	if err != nil {
 		return nil, nil, err
@@ -474,6 +484,9 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 		if err := os.MkdirAll(mdir, 0o755); err != nil {
 			return nil, nil, err
 		}
+		if err := insideRepo(dir, mdir); err != nil {
+			return nil, nil, err
+		}
 		if _, err := os.Stat(filepath.Join(mdir, "go.mod")); err != nil {
 			if err := goRun(mdir, "mod", "init", module+"/"+rel); err != nil {
 				return nil, nil, err
@@ -527,6 +540,31 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 		fmt.Fprintf(out, "rewrote %d step(s) in %s\n", n, rel)
 	}
 	return changed, pinned, nil
+}
+
+// insideRepo refuses a path that exists and whose real location (symlinks
+// resolved) is not under the real repository directory. A path that does not
+// exist yet is fine: it will be created under dir.
+func insideRepo(dir, p string) error {
+	if _, err := os.Lstat(p); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	root, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return err
+	}
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(root, real)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("refusing %s: it resolves to %s, outside the repository", p, real)
+	}
+	return nil
 }
 
 // commitFiles stages the paths and commits them with msg on the current branch.
