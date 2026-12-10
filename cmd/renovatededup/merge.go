@@ -74,13 +74,20 @@ nor --no-review, and this command never adds --no-review. Without
 With --review-from-comments, each green PR's comments are read. A comment NAMES
 the head when a line of it is exactly the PR's full 40-character head SHA (prose
 that merely mentions the SHA does not). Of the comments that name the head, the
-LATEST decides: if it carries a "Reviewed-by: <who>" line and the line
-"Verdict: MERGE-OK" it is passed as ghmerge --review <its html_url>; if it
-carries any other verdict (DEFECT, CHANGES, ...) or lacks a line, the head has NO
-review, even when an earlier comment approved it. Only comments written by the
-token's own account count (anyone else's is ignored). Comment text is untrusted
-and read line by line, at most 64 KiB each. No approval: NO-REVIEW <repo>#<n>,
-not merged, exit 2 after the rest, counted as "no review" in the summary.
+LATEST approving one -- with a "Reviewed-by: <who>" line and the line
+"Verdict: MERGE-OK" -- is passed as ghmerge --review <its html_url>, UNLESS any
+comment of the account on that head carries another verdict (DEFECT, CHANGES,
+...) or lacks a line: a negative verdict vetoes whatever the order (a defect is
+fixed by a new head). Any line that looks like a verdict (decorated, lower-case,
+homoglyph, zero-width, split by a lone CR) and is not exactly the approving line
+counts as negative, wherever it sits; the SHA, Reviewed-by and approving lines
+count only as visible text (not inside an HTML comment or a code fence). An
+approval whose body was edited after posting (updated_at differs from
+created_at) is ignored. Only comments written by the token's own account count
+(anyone else's is ignored). Comment text is untrusted, at most 64 KiB each;
+comments are paged up to 100000, past which the PR is UNREAD. No approval:
+NO-REVIEW <repo>#<n>, not merged, exit 2 after the rest, counted as "no review"
+in the summary.
 
 Output: one line per pull request, MERGED <url>, WOULD-MERGE, PENDING,
 NO-CHECKS, NO-REVIEW, RED, CONFLICTING, UNREAD, SKIP or NOT-VISITED (past --max or after a
@@ -293,8 +300,14 @@ func (s *mergeState) verify(repo string, n int) (string, error) {
 // Review comments (--review-from-comments). A comment is untrusted text: it is
 // read line by line, exactly, and only up to maxReviewBody bytes.
 const (
-	maxReviewBody     = 64 << 10
-	reviewPages       = 10 // 100 comments a page: the newest are LAST, so a cut would lose them
+	maxReviewBody = 64 << 10
+	// 100 comments a page, the newest LAST: a cut would lose the newest, so the
+	// ceiling is high (maxReviewPages, 100000 comments, 1000 requests, itself
+	// stopped earlier by the client's REST reserve) and past it the PR is UNREAD,
+	// never guessed. reviewPages is the size of a flood that used to be refused
+	// (10 pages); a page that repeats the previous one is an error, too.
+	reviewPages       = 10
+	maxReviewPages    = 1000
 	reviewApproveLine = "Verdict: MERGE-OK"
 )
 
@@ -326,30 +339,102 @@ func verdictOf(body, head string) reviewVerdict {
 	if !reHexSHA.MatchString(head) || len(body) > maxReviewBody {
 		return notAboutHead
 	}
-	var sha, by, ok, bad bool
-	for _, l := range strings.Split(body, "\n") {
+	var sha, by, ok, bad, mention bool
+	for _, l := range splitLines(body) {
+		l = strings.TrimSpace(l)
+		// Any line that looks like a verdict, however decorated, and is not
+		// exactly the approving line is a negative one -- wherever it sits,
+		// rendered or not. When in doubt the comment does not approve.
+		switch {
+		case l == reviewApproveLine:
+			ok = true
+		case verdictLike(l):
+			bad = true
+		}
+	}
+	for _, l := range visibleLines(body) {
 		l = strings.TrimSpace(l)
 		switch {
 		case strings.HasPrefix(l, "Reviewed-by:"):
 			by = strings.TrimSpace(strings.TrimPrefix(l, "Reviewed-by:")) != ""
-		case strings.HasPrefix(l, "Verdict:"):
-			if l == reviewApproveLine {
-				ok = true
-			} else {
-				bad = true
-			}
-		}
-		if strings.ToLower(l) == head {
+		case strings.ToLower(l) == head:
 			sha = true
 		}
 	}
-	switch {
-	case !sha:
-		return notAboutHead
-	case by && ok && !bad:
-		return approves
+	// A visible approving line is what counts: one inside an HTML comment or a
+	// code fence is not the comment's statement.
+	vis := false
+	for _, l := range visibleLines(body) {
+		if strings.TrimSpace(l) == reviewApproveLine {
+			vis = true
+		}
 	}
-	return blocks
+	for _, l := range splitLines(body) {
+		for _, tok := range strings.FieldsFunc(strings.ToLower(l), func(r rune) bool {
+			return (r < '0' || r > '9') && (r < 'a' || r > 'f')
+		}) {
+			if tok == head {
+				mention = true
+			}
+		}
+	}
+	switch {
+	case sha && by && ok && vis && !bad:
+		return approves
+	case sha, mention && bad:
+		return blocks
+	}
+	return notAboutHead
+}
+
+// splitLines splits on every line terminator, \r included (a lone CR hides a
+// line from a split on \n only).
+func splitLines(body string) []string {
+	return strings.FieldsFunc(body, func(r rune) bool { return r == '\n' || r == '\r' })
+}
+
+// visibleLines are the lines GitHub shows as the comment's own text: not inside
+// an HTML comment, not inside a fenced code block.
+func visibleLines(body string) []string {
+	for {
+		i := strings.Index(body, "<!--")
+		if i < 0 {
+			break
+		}
+		j := strings.Index(body[i:], "-->")
+		if j < 0 {
+			body = body[:i]
+			break
+		}
+		body = body[:i] + body[i+j+3:]
+	}
+	var out []string
+	fenced := false
+	for _, l := range splitLines(body) {
+		t := strings.TrimSpace(l)
+		if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
+			fenced = !fenced
+			continue
+		}
+		if !fenced {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// verdictLike says whether a line might state a verdict: it keeps only the
+// ASCII letters (dropping zero-width characters, homoglyphs, full-width forms,
+// markup) and looks for "rdict", so "Vеrdict", "**Verdict:**" and "- verdict :"
+// all qualify.
+func verdictLike(l string) bool {
+	var b strings.Builder
+	for _, r := range strings.ToLower(l) {
+		if r >= 'a' && r <= 'z' {
+			b.WriteRune(r)
+		}
+	}
+	return strings.Contains(b.String(), "rdict")
 }
 
 // reviewURL returns the html_url of the LATEST comment of the pull request that
@@ -358,12 +443,22 @@ func verdictOf(body, head string) reviewVerdict {
 // none names head. A later non-approving verdict cancels an earlier approval.
 func (s *mergeState) reviewURL(repo string, n int, head string) (string, error) {
 	var found string
+	var vetoed bool
+	done := func() string {
+		if vetoed {
+			return ""
+		}
+		return found
+	}
 	base := "repos/" + pathOf(strings.Split(repo, "/")...) + "/issues/" + strconv.Itoa(n) + "/comments?per_page=100&page="
-	for page := 1; page <= reviewPages; page++ {
+	var prevFirst string
+	for page := 1; page <= maxReviewPages; page++ {
 		var cs []struct {
-			Body    string `json:"body"`
-			HTMLURL string `json:"html_url"`
-			User    struct {
+			Body      string `json:"body"`
+			HTMLURL   string `json:"html_url"`
+			CreatedAt string `json:"created_at"`
+			UpdatedAt string `json:"updated_at"`
+			User      struct {
 				Login string `json:"login"`
 			} `json:"user"`
 		}
@@ -374,6 +469,12 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (string, error) 
 		if status != http.StatusOK {
 			return "", fmt.Errorf("GET comments: HTTP %d", status)
 		}
+		if len(cs) > 0 {
+			if cs[0].HTMLURL != "" && cs[0].HTMLURL == prevFirst {
+				return "", fmt.Errorf("GET comments: page %d repeats page %d", page, page-1)
+			}
+			prevFirst = cs[0].HTMLURL
+		}
 		for _, c := range cs {
 			// Only the token's own account counts: the reviews are posted
 			// through ghissue with that token, and anyone else who can comment
@@ -381,20 +482,27 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (string, error) 
 			if c.HTMLURL == "" || !strings.EqualFold(c.User.Login, s.me) {
 				continue
 			}
-			// The latest comment that names the head decides: a DEFECT posted
-			// after a MERGE-OK (all reviewers use the one token) vetoes it.
+			// A negative verdict on the head vetoes it whatever the order (all
+			// reviewers post with the one token, and a DEFECT is fixed by a new
+			// head, not by a later comment).
 			switch verdictOf(c.Body, head) {
 			case approves:
-				found = c.HTMLURL
+				// `user` names who CREATED the comment; whoever can write to the
+				// repository can edit the body afterwards. An edited approval is
+				// not evidence of what the account wrote: ignored (a negative
+				// verdict still counts, edited or not).
+				if c.UpdatedAt == c.CreatedAt {
+					found = c.HTMLURL
+				}
 			case blocks:
-				found = ""
+				vetoed = true
 			}
 		}
 		if len(cs) < 100 {
-			return found, nil
+			return done(), nil
 		}
 	}
-	return "", fmt.Errorf("more than %d comments: the newest were not read", reviewPages*100)
+	return "", fmt.Errorf("more than %d comments: the newest were not read", maxReviewPages*100)
 }
 
 // landed reads the pull request again and says whether GitHub has it merged.
