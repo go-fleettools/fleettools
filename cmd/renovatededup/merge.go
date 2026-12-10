@@ -71,14 +71,16 @@ too.
 Review: since gitsafe v0.81.0 ghmerge refuses a merge with neither --review <url>
 nor --no-review, and this command never adds --no-review. Without
 --review-from-comments it calls ghmerge with neither, so ghmerge refuses (UNREAD).
-With --review-from-comments, each green PR's comments are read and the LATEST one
-that carries (each on its own line) the PR's full 40-character head SHA, a
-"Reviewed-by: <who>" line and the line "Verdict: MERGE-OK" is passed as
-ghmerge --review <its html_url>. Only comments written by the token's own
-account count (anyone else's is ignored). Any other Verdict value, a comment about an
-older head, or a missing line does not count; comment text is untrusted and read
-line by line, at most 64 KiB each. No such comment: NO-REVIEW <repo>#<n>, not
-merged, exit 2 after the rest.
+With --review-from-comments, each green PR's comments are read. A comment NAMES
+the head when a line of it is exactly the PR's full 40-character head SHA (prose
+that merely mentions the SHA does not). Of the comments that name the head, the
+LATEST decides: if it carries a "Reviewed-by: <who>" line and the line
+"Verdict: MERGE-OK" it is passed as ghmerge --review <its html_url>; if it
+carries any other verdict (DEFECT, CHANGES, ...) or lacks a line, the head has NO
+review, even when an earlier comment approved it. Only comments written by the
+token's own account count (anyone else's is ignored). Comment text is untrusted
+and read line by line, at most 64 KiB each. No approval: NO-REVIEW <repo>#<n>,
+not merged, exit 2 after the rest, counted as "no review" in the summary.
 
 Output: one line per pull request, MERGED <url>, WOULD-MERGE, PENDING,
 NO-CHECKS, NO-REVIEW, RED, CONFLICTING, UNREAD, SKIP or NOT-VISITED (past --max or after a
@@ -298,14 +300,31 @@ const (
 
 var reHexSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
-// isApproval says whether body is a review summary of exactly head: a line that
-// holds the full 40-character SHA as a token, a "Reviewed-by:" line with a
-// value, and a "Verdict:" line that is MERGE-OK (any other Verdict line, or
-// none, is not an approval).
-func isApproval(body, head string) bool {
+// reviewVerdict is what a comment says about the head.
+type reviewVerdict int
+
+const (
+	// notAboutHead: no line of the comment is exactly the head SHA (or it is
+	// over the size bound, or head is not a 40-hex SHA).
+	notAboutHead reviewVerdict = iota
+	// blocks: the comment names the head but does not approve it.
+	blocks
+	// approves: the comment names the head, has a Reviewed-by value and
+	// exactly one verdict line, MERGE-OK.
+	approves
+)
+
+// isApproval says whether body is an approving review summary of exactly head.
+func isApproval(body, head string) bool { return verdictOf(body, head) == approves }
+
+// verdictOf classifies body for head: it names the head when a line of it, once
+// trimmed, IS the full 40-character SHA (a line that merely mentions it does
+// not); it then approves with a "Reviewed-by:" line with a value and a
+// "Verdict:" line that is MERGE-OK (any other Verdict line, or none, blocks).
+func verdictOf(body, head string) reviewVerdict {
 	head = strings.ToLower(head)
 	if !reHexSHA.MatchString(head) || len(body) > maxReviewBody {
-		return false
+		return notAboutHead
 	}
 	var sha, by, ok, bad bool
 	for _, l := range strings.Split(body, "\n") {
@@ -320,20 +339,23 @@ func isApproval(body, head string) bool {
 				bad = true
 			}
 		}
-		for _, tok := range strings.FieldsFunc(strings.ToLower(l), func(r rune) bool {
-			return (r < '0' || r > '9') && (r < 'a' || r > 'f')
-		}) {
-			if tok == head {
-				sha = true
-			}
+		if strings.ToLower(l) == head {
+			sha = true
 		}
 	}
-	return sha && by && ok && !bad
+	switch {
+	case !sha:
+		return notAboutHead
+	case by && ok && !bad:
+		return approves
+	}
+	return blocks
 }
 
 // reviewURL returns the html_url of the LATEST comment of the pull request that
-// approves exactly head and was written by the token's own account, or ""
-// when none does.
+// names head (a line that is exactly the SHA) and was written by the token's
+// own account, provided that comment approves it; "" when it does not, or when
+// none names head. A later non-approving verdict cancels an earlier approval.
 func (s *mergeState) reviewURL(repo string, n int, head string) (string, error) {
 	var found string
 	base := "repos/" + pathOf(strings.Split(repo, "/")...) + "/issues/" + strconv.Itoa(n) + "/comments?per_page=100&page="
@@ -356,8 +378,16 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (string, error) 
 			// Only the token's own account counts: the reviews are posted
 			// through ghissue with that token, and anyone else who can comment
 			// on a public repository could otherwise forge an approval.
-			if c.HTMLURL != "" && strings.EqualFold(c.User.Login, s.me) && isApproval(c.Body, head) {
+			if c.HTMLURL == "" || !strings.EqualFold(c.User.Login, s.me) {
+				continue
+			}
+			// The latest comment that names the head decides: a DEFECT posted
+			// after a MERGE-OK (all reviewers use the one token) vetoes it.
+			switch verdictOf(c.Body, head) {
+			case approves:
 				found = c.HTMLURL
+			case blocks:
+				found = ""
 			}
 		}
 		if len(cs) < 100 {
@@ -578,8 +608,8 @@ func runMerge(a api, me string, orgs []string, o mergeOptions, out, errw io.Writ
 	if o.dryRun {
 		verb = "would be merged"
 	}
-	fmt.Fprintf(out, "\n%d %s, %d pending, %d no checks, %d red, %d conflicting, %d unread, %d skipped, %d not visited\n",
-		s.merged, verb, s.pending, s.noChecks, s.red, s.conflict, s.unread, s.skipped, s.notVisit+s.orgsLeft)
+	fmt.Fprintf(out, "\n%d %s, %d pending, %d no checks, %d red, %d conflicting, %d unread, %d no review, %d skipped, %d not visited\n",
+		s.merged, verb, s.pending, s.noChecks, s.red, s.conflict, s.unread, s.noReview, s.skipped, s.notVisit+s.orgsLeft)
 	switch {
 	case s.stopped != nil:
 		fmt.Fprintf(errw, "renovatededup merge: stopped after %d %s: %v\n", s.merged, verb, s.stopped)
