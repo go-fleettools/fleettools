@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -62,6 +63,7 @@ sometimes a public log. --show prints the match, for a local run.
 --fix rewrites FILES only. A forge body cannot be fixed by rewriting: the edit
 history keeps the original, so the remedy there is to delete and re-create.
 
+Private: the account, a host and a share. Document and folder names are KEPT.
 --fix removes only the private PREFIX of a path and keeps the rest, which is
 public text: a toolchain under the module cache becomes $GOROOT/src/..., the
 module cache $GOMODCACHE/..., a path in a local clone that clone's module path
@@ -69,15 +71,19 @@ module cache $GOMODCACHE/..., a path in a local clone that clone's module path
 under home ~/.... Path components are never hunted as bare words; the account
 name is. A clone directory whose name differs from the public one is elided from
 the prose only with --repo owner/name, and only if that public repository does
-not contain the name. The original is kept as FILE.privscan-bak (an existing
-backup refuses the fix). A table of every replaced string and its count is
-printed before the verdict: "clean" certifies privacy, NOT readability.
+not contain the name. The original is kept under the user config dir
+(fleettools/privscan/backups), never beside the file, so it cannot be committed;
+an existing backup refuses the fix, and a file that would still leak after the
+rewrite is not touched. A table of every replaced kind and its count is printed
+before the verdict (the private text itself only with --show): "clean" certifies
+privacy, NOT readability.
 
     privscan export SRC OUT     the only sanctioned way to make a file for readers
-                                outside GitHub: rewrites SRC into OUT, re-scans
-                                OUT, removes it and exits 1 if anything private
-                                is left, and records OUT's sha256 under the user
-                                config dir (fleettools/privscan/exports).
+                                outside GitHub: rewrites SRC, re-scans the result
+                                BEFORE it has the name OUT, writes nothing and
+                                exits 1 if anything private is left, and records
+                                OUT's sha256 under the user config dir
+                                (fleettools/privscan/exports).
 
 The account of the user running the command is hunted by default, so that a body
 naming it with no path in it is still caught; --no-self turns that off.
@@ -255,6 +261,9 @@ func scan(out, errOut io.Writer, o options, files []string) int {
 	if o.fix && len(o.repos) == 1 {
 		o.publicRepo, o.repos = o.repos[0], nil
 	}
+	if o.fix && !validRepo(errOut, o) {
+		return 2
+	}
 
 	known := o.names
 	if o.self {
@@ -349,23 +358,29 @@ func scanFile(out, errOut io.Writer, o options, known []string, path string, r *
 		// 301 elisions and kept nothing. The backup is written first, with
 		// O_EXCL: an existing backup is refused, never overwritten, because it
 		// may be the only copy of an earlier original.
-		bak := path + backupSuffix
-		if err := writeNew(bak, b, 0o600); err != nil {
+		if rest := privpath.ScanKnown(res.Text, append(append([]string{}, known...), privpath.Identities(text)...)); len(rest) > 0 {
+			fmt.Fprintf(errOut, "privscan: %s still holds %d finding(s) after the fix; the file was not rewritten\n", path, len(rest))
+			return len(rest), 2
+		}
+		// The backup holds the private text: it lives under the user config dir,
+		// where `git add .` cannot reach it.
+		bak, err := backupPath(path)
+		if err == nil {
+			err = os.MkdirAll(filepath.Dir(bak), 0o700)
+		}
+		if err == nil {
+			err = writeNew(bak, b, 0o600)
+		}
+		if err != nil {
 			fmt.Fprintf(errOut, "privscan: not rewriting %s: cannot keep the original (%v)\n", path, err)
 			return 0, 2
 		}
-		if err := os.WriteFile(path, []byte(res.Text), 0o644); err != nil {
-			fmt.Fprintf(errOut, "privscan: %v (the original is untouched; backup at %s)\n", err, bak)
+		if err := replaceFile(path, []byte(res.Text)); err != nil {
+			fmt.Fprintf(errOut, "privscan: %v (the original is untouched; backup at %s)\n", err, tildeHome(bak))
 			return 0, 2
 		}
-		printTable(out, res)
-		// ⛔ Checked after the write, against the accounts the paths named: once
-		// the path is gone, Scan cannot learn the account from it.
-		if rest := privpath.ScanKnown(res.Text, append(append([]string{}, known...), privpath.Accounts(text)...)); len(rest) > 0 {
-			fmt.Fprintf(errOut, "privscan: %s still holds %d finding(s) after the fix\n", path, len(rest))
-			return len(rest), 2
-		}
-		fmt.Fprintf(out, "%s: %d replacement(s); original kept as %s\n", path, res.Total(), bak)
+		printTable(out, res, o.show)
+		fmt.Fprintf(out, "%s: %d replacement(s); original kept as %s\n", path, res.Total(), tildeHome(bak))
 		return res.Total(), 0
 	}
 	for _, f := range found {
