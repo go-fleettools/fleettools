@@ -62,7 +62,11 @@ type pin struct {
 	start, end int    // 0-based file lines of the command
 	refuse     string // why the step cannot be rewritten; empty when it can
 	dropped    string // output-only go run flags the rewrite drops
+	raw        string // the version as written after the @ (a variable name, when ver was resolved from env)
 }
+
+// text is the pin's argument as the workflow spells it.
+func (p pin) text() string { return p.pkg + "@" + p.raw }
 
 // treeRefusal says why ${{ github.workspace }}/tools/<name> may not exist when
 // step si runs, or "" when it provably does. The side module is committed on the
@@ -183,7 +187,22 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 						if !ok {
 							continue
 						}
-						out = append(out, pin{f, p.Verb, pkg, ver, base + p.Start, base + p.End, why, dropped})
+						raw, pwhy := ver, why
+						if dynamicVersion(ver) {
+							pwhy = varLeftAlone
+							if name, isVar := versionVar(ver); isVar {
+								var scripts []string
+								for _, s2 := range steps.Content {
+									if _, r2 := get(s2, "run"); r2 != nil {
+										scripts = append(scripts, r2.Value)
+									}
+								}
+								if lit, w := resolveVar(name, doc.Content[0], jobs.Content[i], st, scripts); w == "" {
+									ver, pwhy = lit, why
+								}
+							}
+						}
+						out = append(out, pin{f, p.Verb, pkg, ver, base + p.Start, base + p.End, pwhy, dropped, raw})
 					}
 				}
 			}
@@ -270,7 +289,7 @@ func rewriteLines(src []byte, pins []pin, use map[string]string, skip map[pin]bo
 		done[k] = true
 		dir := `"${{ github.workspace }}/tools/` + use[p.ver] + `"`
 		block := strings.Join(lines[p.start:p.end+1], "\n")
-		at := strings.Index(block, p.pkg+"@"+p.ver)
+		at := strings.Index(block, p.text())
 		if at < 0 {
 			continue
 		}
@@ -282,7 +301,7 @@ func rewriteLines(src []byte, pins []pin, use map[string]string, skip map[pin]bo
 		head, verb, tail := block[:v[0]], block[v[0]:v[1]], block[v[1]:]
 		for _, q := range pins {
 			if q.start == p.start && q.end == p.end && !skip[q] {
-				tail = strings.Replace(tail, q.pkg+"@"+q.ver, q.pkg, 1)
+				tail = strings.Replace(tail, q.text(), q.pkg, 1)
 			}
 		}
 		if p.verb == "install" {
@@ -458,7 +477,11 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 			}
 		}
 		for _, p := range m.pkgs {
-			if err := goRun(mdir, "get", "-tool", p+"@"+m.ver); err != nil {
+			arg, err := goGetArg(p, m.ver)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := goRun(mdir, "get", "-tool", arg); err != nil {
 				return nil, nil, err
 			}
 			if !floating(m.ver) {
