@@ -93,7 +93,13 @@ func (f Finding) Reveal() string {
 // Unix and `/Users` is capitalised on macOS; only the Windows spelling is
 // genuinely case-insensitive, so only it is folded. The loss is `/HOME/x` and
 // macOS's case-insensitive `/users/x`, which nobody writes.
-var homePath = regexp.MustCompile(`(?:/Users|/home|(?:[A-Za-z]:)?\\(?i:Users))[/\\]([A-Za-z0-9][A-Za-z0-9._-]*)((?:[/\\][A-Za-z0-9._-]+)*)`)
+var homePath = regexp.MustCompile(`(?:/Users|/home|(?:[A-Za-z]:)?\\(?i:Users))[/\\]([\p{L}\p{N}][\p{L}\p{N}._-]*)((?:[/\\][\p{L}\p{N}._-]+)*)`)
+
+// spacedAccount reads a Windows account of several words
+// (`C:\Users\Jean Dupont\…`): homePath stops at the first space, so every word
+// after the first is a name nothing else would find. A space is accepted only
+// when a separator follows the last word, so prose after a path is not eaten.
+var spacedAccount = regexp.MustCompile(`(?:[A-Za-z]:)?\\(?i:Users)\\([\p{L}\p{N}][\p{L}\p{N}._-]*(?: [\p{L}\p{N}._-]+)+)[/\\]`)
 
 // uncPath matches a Windows share, which names a machine as well as a person.
 //
@@ -338,6 +344,11 @@ func Identities(text string) []string {
 	}
 	for _, a := range Accounts(text) {
 		keep(a)
+	}
+	for _, m := range spacedAccount.FindAllStringSubmatch(text, -1) {
+		for _, w := range strings.Fields(m[1]) {
+			keep(trimAccount(w))
+		}
 	}
 	for _, m := range uncPath.FindAllStringSubmatch(text, -1) {
 		keep(strings.TrimSuffix(m[1], "$"))
