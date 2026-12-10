@@ -51,8 +51,16 @@ func tildeHome(p string) string {
 	return p
 }
 
+// inPlaceFile is the part of *os.File writeInPlace uses, so a test can fail each
+// step on its own.
+type inPlaceFile interface {
+	Truncate(size int64) error
+	WriteAt(p []byte, off int64) (int, error)
+	Sync() error
+}
+
 // writeInPlace truncates the open file and writes data, then syncs.
-func writeInPlace(w *os.File, data []byte) error {
+func writeInPlace(w inPlaceFile, data []byte) error {
 	if err := w.Truncate(0); err != nil {
 		return err
 	}
