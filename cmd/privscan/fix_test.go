@@ -254,3 +254,64 @@ func TestReadBoundedRefusesAHugeInput(t *testing.T) {
 		t.Error("an input over the bound was read")
 	}
 }
+
+func TestFixOnACleanFileSaysCleanAndKeepsNoBackup(t *testing.T) {
+	machine(t)
+	p := write(t, "clean.md", "nothing private here\n")
+	var out, errOut bytes.Buffer
+	if code := run([]string{"--no-self", "--fix", p}, &out, &errOut); code != 0 {
+		t.Fatalf("exit %d stderr=%s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), p+": clean") {
+		t.Errorf("no clean verdict:\n%s", out.String())
+	}
+	if _, err := os.Stat(p + ".privscan-bak"); err == nil {
+		t.Error("a backup was written for a file with nothing to replace")
+	}
+	if strings.Contains(out.String(), "replacement(s)") {
+		t.Errorf("a clean file reported replacements:\n%s", out.String())
+	}
+}
+
+func TestFixUnwritableFileIsNamedAndItsOriginalIsKept(t *testing.T) {
+	machine(t)
+	if os.Geteuid() == 0 {
+		t.Skip("root writes through mode 0o400")
+	}
+	p := write(t, "report.md", caddyReport)
+	if err := os.Chmod(p, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if code := run([]string{"--no-self", "--fix", p}, &out, &errOut); code != 2 {
+		t.Fatalf("exit %d, want 2; stderr=%s", code, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "the original is untouched") {
+		t.Errorf("refusal does not say the original is untouched:\n%s", errOut.String())
+	}
+	if got, _ := os.ReadFile(p); string(got) != caddyReport {
+		t.Error("the file changed although it could not be written")
+	}
+	if strings.Contains(out.String(), "replacement(s)") {
+		t.Errorf("a failed write printed a success verdict:\n%s", out.String())
+	}
+}
+
+func TestFixSaysSoWhenAFindingSurvivesTheRewrite(t *testing.T) {
+	machine(t)
+	// The tail of a path is kept as public text, and here it holds a second home
+	// path: the rewrite removes the first prefix only, so the re-scan must find
+	// /home/bobby/x and refuse to call the file fixed.
+	p := write(t, "report.md", "/Users/alicia/notes/home/bobby/x\n")
+	var out, errOut bytes.Buffer
+	code := run([]string{"--no-self", "--fix", p}, &out, &errOut)
+	if code != 2 {
+		t.Fatalf("exit %d, want 2; out=%s err=%s", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "still holds 1 finding(s) after the fix") {
+		t.Errorf("no residual refusal:\n%s", errOut.String())
+	}
+	if strings.Contains(out.String(), "original kept as") {
+		t.Errorf("a residual finding printed the success verdict:\n%s", out.String())
+	}
+}
