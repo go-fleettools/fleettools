@@ -7,7 +7,7 @@ import (
 )
 
 func summary(sha, by, verdict string) string {
-	s := "Review summary\nHead: " + sha + "\n"
+	s := "Review summary\n" + sha + "\n"
 	if by != "" {
 		s += "Reviewed-by: " + by + "\n"
 	}
@@ -40,10 +40,50 @@ func TestAnApprovingSummaryOfTheHeadIsPassedToGhmerge(t *testing.T) {
 	}
 }
 
-func TestTheLatestApprovingSummaryWins(t *testing.T) {
-	w := reviewWorld(summary(headSHA, "a", "MERGE-OK"), summary(headSHA, "b", "MERGE-OK"), summary(headSHA, "c", "CHANGES"))
-	if code, out, _ := w.drive(t, "--orgs", "acme", "--max", "5", "--review-from-comments"); code != 0 || reviewArg(w) != "https://x/c/1" {
-		t.Fatalf("exit %d, review %q\n%s", code, reviewArg(w), out)
+// The latest comment that names the head decides. This test used to expect a
+// trailing CHANGES to be ignored (approval c/1); that locked in the bug that a
+// later DEFECT could not veto an earlier MERGE-OK.
+func TestTheLatestVerdictOnTheHeadDecides(t *testing.T) {
+	args := []string{"--orgs", "acme", "--max", "5", "--review-from-comments"}
+	w := reviewWorld(summary(headSHA, "a", "MERGE-OK"), summary(headSHA, "b", "MERGE-OK"))
+	if code, out, _ := w.drive(t, args...); code != 0 || reviewArg(w) != "https://x/c/1" {
+		t.Fatalf("latest approval: exit %d, review %q\n%s", code, reviewArg(w), out)
+	}
+	w = reviewWorld(summary(headSHA, "a", "MERGE-OK"), summary(headSHA, "b", "MERGE-OK"), summary(headSHA, "c", "CHANGES"))
+	if code, out, _ := w.drive(t, args...); code != 2 || w.merged() != 0 || !strings.Contains(out, "NO-REVIEW") {
+		t.Fatalf("trailing CHANGES: exit %d, merged %d\n%s", code, w.merged(), out)
+	}
+	// A DEFECT followed by a fresh MERGE-OK (the defect was fixed) approves.
+	w = reviewWorld(summary(headSHA, "a", "DEFECT"), summary(headSHA, "b", "MERGE-OK"))
+	if code, out, _ := w.drive(t, args...); code != 0 || reviewArg(w) != "https://x/c/1" {
+		t.Fatalf("approval after defect: exit %d, review %q\n%s", code, reviewArg(w), out)
+	}
+	// A comment that does not name the head neither approves nor vetoes.
+	other := "fedcba9876543210fedcba9876543210fedcba98"
+	w = reviewWorld(summary(headSHA, "a", "MERGE-OK"), summary(other, "b", "DEFECT"), "chatter")
+	if code, out, _ := w.drive(t, args...); code != 0 || reviewArg(w) != "https://x/c/0" {
+		t.Fatalf("other-head defect vetoed: exit %d, review %q\n%s", code, reviewArg(w), out)
+	}
+	// A stranger's later DEFECT cannot veto either (only the token's account counts).
+	w = reviewWorld(summary(headSHA, "a", "MERGE-OK"), summary(headSHA, "b", "DEFECT"))
+	w.commentAuthors = map[int]string{1: "stranger"}
+	if code, out, _ := w.drive(t, args...); code != 0 || reviewArg(w) != "https://x/c/0" {
+		t.Fatalf("stranger vetoed: exit %d, review %q\n%s", code, reviewArg(w), out)
+	}
+}
+
+func TestTheHeadMustBeOnALineOfItsOwn(t *testing.T) {
+	for name, body := range map[string]string{
+		"prefix on the line": "Head: " + headSHA + "\nReviewed-by: a\nVerdict: MERGE-OK\n",
+		"suffix on the line": headSHA + " reviewed\nReviewed-by: a\nVerdict: MERGE-OK\n",
+		"in prose":           "see " + headSHA + "\nReviewed-by: a\nVerdict: MERGE-OK\n",
+	} {
+		if isApproval(body, headSHA) {
+			t.Errorf("%s: counted as an approval", name)
+		}
+	}
+	if !isApproval("  "+strings.ToUpper(headSHA)+"  \nReviewed-by: a\nVerdict: MERGE-OK\n", headSHA) {
+		t.Error("an indented, upper-case SHA alone on a line must count")
 	}
 }
 
