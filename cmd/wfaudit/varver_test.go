@@ -197,6 +197,22 @@ func TestResolveVarSkipsScopesWithoutEnv(t *testing.T) {
 	}
 }
 
+// An env: that is not a mapping (an expression) cannot be read, and an outer
+// scope's value must not stand in for it: the step may set the name to anything.
+func TestResolveVarUnreadableEnvDoesNotFallThrough(t *testing.T) {
+	node := func(src string) *yaml.Node {
+		var d yaml.Node
+		if err := yaml.Unmarshal([]byte(src), &d); err != nil {
+			t.Fatal(err)
+		}
+		return d.Content[0]
+	}
+	step, job, root := node("env: ${{ fromJSON(inputs.e) }}"), node("env:\n  V: v1.2.3"), node("name: ci")
+	if got, why := resolveVar("V", root, job, step, nil, 0); got != "" || why != varLeftAlone {
+		t.Errorf("unreadable step env = %q, %q; want left alone", got, why)
+	}
+}
+
 // A literal version the shell would still expand never reaches go get: fixRepo
 // stops with goGetArg's refusal and runs no `go get`.
 func TestFixRepoRefusesShellActiveLiteral(t *testing.T) {
