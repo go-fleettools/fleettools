@@ -53,12 +53,12 @@ func readBounded(p string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	if fi, err := f.Stat(); err != nil {
+	if fi, err := statOpen(f); err != nil {
 		return nil, err
 	} else if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", p)
 	}
-	b, err := io.ReadAll(io.LimitReader(f, maxInput+1))
+	b, err := readAll(io.LimitReader(f, maxInput+1))
 	if err != nil {
 		return nil, err
 	}
@@ -70,6 +70,11 @@ func readBounded(p string) ([]byte, error) {
 
 // Seams: a test replaces them with stubs that fail where a disk fails.
 var (
+	// statOpen and readAll are readBounded's two steps that a regular file
+	// does not fail at.
+	statOpen = func(f *os.File) (fs.FileInfo, error) { return f.Stat() }
+	readAll  = io.ReadAll
+
 	openNew = func(p string, mode os.FileMode) (io.WriteCloser, error) {
 		return os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	}
