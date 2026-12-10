@@ -227,9 +227,8 @@ func once(ctx context.Context, bin string, args []string, timeout time.Duration)
 	}
 	// A non-zero exit is not an error here: a hook or CLI given no arguments
 	// often exits 1 or 2, and its init lines were printed before main ran.
-	if errBuf.over {
-		return nil, fmt.Errorf("%s: unreadable stderr: more than %d bytes of stderr", bin, maxStderr)
-	}
+	// errBuf holds at most maxStderr+1 bytes, so parseStderr refuses an
+	// oversized stream by the bytes it reads: errBuf.over need not be read.
 	inits, perr := parseStderr(&errBuf.buf)
 	if perr != nil {
 		return nil, fmt.Errorf("%s: unreadable stderr: %v", bin, perr)

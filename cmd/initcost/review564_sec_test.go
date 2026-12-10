@@ -1,3 +1,5 @@
+//go:build !windows
+
 package main
 
 // Security review of go-fleettools/fleettools#564. Each TestR564Sec* test that
