@@ -30,19 +30,22 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 
 	"github.com/go-fleettools/fleettools/internal/cli"
 	"github.com/go-fleettools/fleettools/internal/fleet"
 	"github.com/go-fleettools/fleettools/internal/privpath"
 	"github.com/spf13/cobra"
 )
+
+// maxForge bounds one forge answer held in memory by decodeItems.
+var maxForge = 1 << 30
 
 const longHelp = `Reports every place a text names a person's own file system: a home directory,
 the account name inside it, and the project and document names along the path.
@@ -343,7 +346,7 @@ func selfAccount() string {
 func scanFile(out, errOut io.Writer, o options, known []string, path string, r *roll) (int, int) {
 	b, err := readBounded(path)
 	if err != nil {
-		fmt.Fprintf(errOut, "privscan: %v\n", err)
+		fmt.Fprintf(errOut, "privscan: %s\n", scrub(err))
 		return 0, 2
 	}
 	text := string(b)
@@ -369,14 +372,19 @@ func scanFile(out, errOut io.Writer, o options, known []string, path string, r *
 			err = os.MkdirAll(filepath.Dir(bak), 0o700)
 		}
 		if err == nil {
+			// MkdirAll leaves an existing directory as it is: one made 0755 by
+			// another tool would list the base name of every fixed report.
+			err = os.Chmod(filepath.Dir(bak), 0o700)
+		}
+		if err == nil {
 			err = writeNew(bak, b, 0o600)
 		}
 		if err != nil {
-			fmt.Fprintf(errOut, "privscan: not rewriting %s: cannot keep the original (%v)\n", path, err)
+			fmt.Fprintf(errOut, "privscan: not rewriting %s: cannot keep the original (%s)\n", tildeHome(path), scrub(err))
 			return 0, 2
 		}
 		if err := replaceFile(path, []byte(res.Text)); err != nil {
-			fmt.Fprintf(errOut, "privscan: %v (the original is untouched; backup at %s)\n", err, tildeHome(bak))
+			fmt.Fprintf(errOut, "privscan: %s (the original is untouched; backup at %s)\n", scrub(err), tildeHome(bak))
 			return 0, 2
 		}
 		printTable(out, res, o.show)
@@ -400,7 +408,7 @@ type item struct {
 func scanRepo(out, errOut io.Writer, o options, known []string, repo string, r *roll) (int, int) {
 	items, err := forgeText(repo)
 	if err != nil {
-		fmt.Fprintf(errOut, "privscan: %s: %v\n", repo, err)
+		fmt.Fprintf(errOut, "privscan: %s: %s\n", repo, scrub(err))
 		return 0, 2
 	}
 	found := 0
@@ -452,8 +460,11 @@ func forgeText(repo string) ([]item, error) {
 // decodeItems reads gh's --paginate output, which concatenates one JSON array
 // per page rather than merging them.
 func decodeItems(raw []byte, repo, kind string) ([]item, error) {
+	if len(raw) > maxForge {
+		return nil, fmt.Errorf("%s of %s: the answer is larger than %d bytes", kind, repo, maxForge)
+	}
 	var out []item
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	// ⛔ The loop ends on ANY error by construction: no branch has to remember to
 	// return, so a decoder that keeps failing cannot loop for ever.
 	var err error
