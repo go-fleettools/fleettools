@@ -522,9 +522,18 @@ func TestStatusAndShapeErrorsAreUnread(t *testing.T) {
 func TestPrText(t *testing.T) {
 	in := renovatecfg.Inherited{Repo: "acme/.github", File: "default.json"}
 	commit, body := prText("acme", in, "renovate.json", renovatecfg.Stub, []string{"github>acme/.github"})
-	for _, w := range []string{"acme/.github", "default.json", "- `github>acme/.github`", "requireConfig", "kept on purpose", "`renovate.json`"} {
+	for _, w := range []string{"acme/.github", "default.json", "- `github>acme/.github`", "kept on purpose", "`renovate.json`"} {
 		if !strings.Contains(body, w) {
 			t.Errorf("stub body lacks %q", w)
+		}
+	}
+	// The tool never reads the organisation's requireConfig (go-authn/.github
+	// sets "optional"), so no text it writes may assert a value for it.
+	for _, text := range []string{body, longHelp} {
+		for _, w := range []string{"defaults to", "is skipped)", "defaults to \"required\""} {
+			if strings.Contains(text, w) {
+				t.Errorf("text asserts what was never read: %q", w)
+			}
 		}
 	}
 	if !strings.HasPrefix(commit, prTitle+"\n\n") || strings.Contains(commit, "`") || strings.Contains(commit, "#") {
