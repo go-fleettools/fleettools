@@ -329,42 +329,50 @@ func writeBaseline(path string, b baseline) error {
 // noDuplicateKeys walks the JSON in data and refuses an object that repeats a
 // key: encoding/json would silently keep the last one.
 func noDuplicateKeys(data []byte) error {
-	// Validity first: on valid JSON no Token call below can fail, so their
-	// errors are not read (and an unchecked failure could not loop).
-	if !json.Valid(data) {
-		// json.Valid also refuses a second value or garbage after the first.
-		return errors.New("not one valid JSON value (malformed, or data after the baseline object)")
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	var dup string // the first repeated key; the walk stops once found is set
-	found := false
-	var walk func()
-	walk = func() {
-		tok, _ := dec.Token()
+	return walkKeys(json.NewDecoder(bytes.NewReader(data)))
+}
+
+// tokenReader is the part of *json.Decoder walkKeys reads; a test drives each
+// error path with a scripted one.
+type tokenReader interface {
+	Token() (json.Token, error)
+	More() bool
+}
+
+// walkKeys reads one JSON value from dec and refuses a repeated object key at
+// any depth, or any error the decoder reports.
+func walkKeys(dec tokenReader) error {
+	var walk func() error
+	walk = func() error {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
 		d, ok := tok.(json.Delim)
 		if !ok {
-			return
+			return nil
 		}
 		seen := map[string]bool{}
-		for !found && dec.More() {
+		for dec.More() {
 			if d == '{' {
-				kt, _ := dec.Token()
-				k := kt.(string)
+				kt, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				k, _ := kt.(string) // an object key is always a string
 				if seen[k] {
-					dup, found = k, true
-					return
+					return fmt.Errorf("duplicate key %q", k)
 				}
 				seen[k] = true
 			}
-			walk()
+			if err := walk(); err != nil {
+				return err
+			}
 		}
-		dec.Token() // the closing delimiter
+		_, err = dec.Token() // the closing delimiter
+		return err
 	}
-	walk()
-	if found {
-		return fmt.Errorf("duplicate key %q", dup)
-	}
-	return nil
+	return walk()
 }
 
 func readBaseline(path string) (baseline, error) {
@@ -389,6 +397,9 @@ func readBaseline(path string) (baseline, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&b); err != nil {
 		return baseline{}, fmt.Errorf("%s: %v", path, err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return baseline{}, fmt.Errorf("%s: data after the baseline object", path)
 	}
 	if b.Packages == nil {
 		return baseline{}, fmt.Errorf("%s: no \"packages\" object", path)
