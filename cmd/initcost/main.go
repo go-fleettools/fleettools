@@ -24,8 +24,10 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/go-fleettools/fleettools/internal/fleet"
@@ -225,6 +227,9 @@ func once(ctx context.Context, bin string, args []string, timeout time.Duration)
 	}
 	// A non-zero exit is not an error here: a hook or CLI given no arguments
 	// often exits 1 or 2, and its init lines were printed before main ran.
+	if errBuf.over {
+		return nil, fmt.Errorf("%s: unreadable stderr: more than %d bytes of stderr", bin, maxStderr)
+	}
 	inits, perr := parseStderr(&errBuf.buf)
 	if perr != nil {
 		return nil, fmt.Errorf("%s: unreadable stderr: %v", bin, perr)
@@ -288,27 +293,95 @@ func newBaseline(rows []Row, total Row) baseline {
 
 func writeBaseline(path string, b baseline) error {
 	data, _ := json.MarshalIndent(b, "", "  ") // a struct of a uint64 and a string map cannot fail
-	return os.WriteFile(path, append(data, '\n'), 0o644)
+	// Write a temp file in the same directory, then rename it over the path:
+	// rename replaces a symlink itself, never its target, and a crash leaves
+	// the old baseline whole.
+	f, err := os.CreateTemp(filepath.Dir(path), ".initcost-baseline-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, err = f.Write(append(data, '\n'))
+	if err == nil {
+		err = f.Chmod(0o644)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
+}
+
+// noDuplicateKeys walks the JSON in data and refuses an object that repeats a
+// key: encoding/json would silently keep the last one.
+func noDuplicateKeys(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	var walk func() error
+	walk = func() error {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		d, ok := tok.(json.Delim)
+		if !ok {
+			return nil
+		}
+		seen := map[string]bool{}
+		for dec.More() {
+			if d == '{' {
+				kt, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				k := kt.(string)
+				if seen[k] {
+					return fmt.Errorf("duplicate key %q", k)
+				}
+				seen[k] = true
+			}
+			if err := walk(); err != nil {
+				return err
+			}
+		}
+		_, err = dec.Token() // the closing delimiter
+		return err
+	}
+	return walk()
 }
 
 func readBaseline(path string) (baseline, error) {
-	f, err := os.Open(path)
+	// O_NONBLOCK: opening a FIFO must not wait for a writer.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return baseline{}, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxBaseline+1))
-	if err != nil {
-		return baseline{}, err
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+		return baseline{}, fmt.Errorf("%s is not a regular file", path)
 	}
-	if len(data) > maxBaseline {
-		return baseline{}, fmt.Errorf("%s is larger than %d bytes", path, maxBaseline)
+	data, err := io.ReadAll(io.LimitReader(f, maxBaseline+1))
+	if err != nil || len(data) > maxBaseline {
+		return baseline{}, fmt.Errorf("%s is unreadable or larger than %d bytes", path, maxBaseline)
+	}
+	if err := noDuplicateKeys(data); err != nil {
+		return baseline{}, fmt.Errorf("%s: %v", path, err)
 	}
 	var b baseline
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&b); err != nil {
 		return baseline{}, fmt.Errorf("%s: %v", path, err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return baseline{}, fmt.Errorf("%s: data after the baseline object", path)
 	}
 	if b.Packages == nil {
 		return baseline{}, fmt.Errorf("%s: no \"packages\" object", path)
@@ -434,6 +507,7 @@ func goList(ctx context.Context, dir, pkg string) ([]string, error) {
 	c := exec.CommandContext(ctx, "go", "list", "-deps", "-f", "{{.ImportPath}}", pkg)
 	c.Dir = dir
 	c.Stdin = nil
+	c.WaitDelay = time.Second
 	so, se := &capped{max: maxGoList}, &capped{max: 8192}
 	c.Stdout, c.Stderr = so, se
 	if err := c.Run(); err != nil {

@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Bounds on what a child's stderr may make this tool do. stderr is untrusted
@@ -54,6 +56,11 @@ func parseLine(line string) (in Init, ok bool, err error) {
 	}
 	if len(f[1]) > maxPkgLen {
 		return Init{}, false, fmt.Errorf("package name of %d bytes in %q", len(f[1]), clip(line))
+	}
+	for _, r := range f[1] {
+		if r == utf8.RuneError || !unicode.IsGraphic(r) {
+			return Init{}, false, fmt.Errorf("package name with a control or invalid byte in %q", clip(line))
+		}
 	}
 	if _, err := ms(f[2][1:]); err != nil {
 		return Init{}, false, fmt.Errorf("start time in %q: %v", clip(line), err)
@@ -107,7 +114,8 @@ func count(s string) (uint64, error) {
 
 // parseStderr reads every inittrace line of one run, within the bounds above.
 func parseStderr(r io.Reader) ([]Init, error) {
-	sc := bufio.NewScanner(io.LimitReader(r, maxStderr+1))
+	lr := &io.LimitedReader{R: r, N: maxStderr + 1}
+	sc := bufio.NewScanner(lr)
 	sc.Buffer(make([]byte, 0, 4096), maxLine)
 	var out []Init
 	var lines, total int
@@ -137,6 +145,11 @@ func parseStderr(r io.Reader) ([]Init, error) {
 			return nil, fmt.Errorf("a stderr line is longer than %d bytes", maxLine)
 		}
 		return nil, err
+	}
+	// The scanner strips CR and LF, so counting its lines under-counts: the
+	// bytes actually read are the measure.
+	if lr.N <= 0 {
+		return nil, fmt.Errorf("more than %d bytes of stderr", maxStderr)
 	}
 	return out, nil
 }
