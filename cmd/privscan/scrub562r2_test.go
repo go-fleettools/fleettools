@@ -40,9 +40,16 @@ func TestReadBoundedFailsWhereAnOpenFileDoes(t *testing.T) {
 	oldStat, oldRead := statOpen, readAll
 	defer func() { statOpen, readAll = oldStat, oldRead }()
 	statOpen = func(*os.File) (fs.FileInfo, error) { return nil, errors.New("stat boom") }
-	if _, err := readBounded(p); err == nil || !strings.Contains(err.Error(), "stat boom") {
-		t.Errorf("a failed fstat: %v", err)
-	}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("a failed fstat went on to use its nil result: %v", r)
+			}
+		}()
+		if _, err := readBounded(p); err == nil || !strings.Contains(err.Error(), "stat boom") {
+			t.Errorf("a failed fstat: %v", err)
+		}
+	}()
 	statOpen = oldStat
 	readAll = func(io.Reader) ([]byte, error) { return nil, errors.New("read boom") }
 	if _, err := readBounded(p); err == nil || !strings.Contains(err.Error(), "read boom") {
