@@ -414,20 +414,20 @@ func floating(ver string) bool {
 // the longest required module path that is pkg or a parent of it.
 func resolvedVersion(gomod []byte, pkg string) (string, error) {
 	f, err := modfile.ParseLax("go.mod", gomod, nil)
-	if err != nil {
-		return "", err
-	}
-	best, ver := "", ""
-	for _, r := range f.Require {
-		p := r.Mod.Path
-		if (pkg == p || strings.HasPrefix(pkg, p+"/")) && len(p) > len(best) {
-			best, ver = p, r.Mod.Version
+	if err == nil {
+		best, ver := "", ""
+		for _, r := range f.Require {
+			p := r.Mod.Path
+			if (pkg == p || strings.HasPrefix(pkg, p+"/")) && len(p) > len(best) {
+				best, ver = p, r.Mod.Version
+			}
 		}
+		if best == "" {
+			return "", fmt.Errorf("go.mod requires no module that holds %s", pkg)
+		}
+		return ver, nil
 	}
-	if best == "" {
-		return "", fmt.Errorf("go.mod requires no module that holds %s", pkg)
-	}
-	return ver, nil
+	return "", err
 }
 
 // fixRepo rewrites one repository. It returns the paths it wrote or changed,
@@ -795,16 +795,16 @@ func runFixWith(out, errw io.Writer, opt fixOpts, dirs []string, goRun goRunner)
 // that does not exist yet is fine.
 func plainFile(p string) error {
 	fi, err := os.Lstat(p)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
+	if err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing %s: it is a symlink", p)
 		}
-		return err
+		return nil
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing %s: it is a symlink", p)
+	if os.IsNotExist(err) {
+		return nil
 	}
-	return nil
+	return err
 }
 
 // sideModuleFiles refuses a side module directory that is not a directory and
