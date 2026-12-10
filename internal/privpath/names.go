@@ -13,21 +13,16 @@ import (
 // and macOS, and a signature capitalises a name: the hunt must not be
 // byte-exact.
 func fold(s string) string {
-	ascii, changes := true, false
+	ascii := true
 	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= utf8.RuneSelf {
+		if s[i] >= utf8.RuneSelf {
 			ascii = false
 			break
 		}
-		if 'A' <= c && c <= 'Z' {
-			changes = true
-		}
 	}
 	if ascii {
-		if !changes {
-			return s
-		}
+		// strings.ToLower returns s itself, with no allocation, when it holds
+		// no capital: a guard here would only repeat that check.
 		return strings.ToLower(s)
 	}
 	var b strings.Builder
