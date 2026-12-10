@@ -64,3 +64,34 @@ func TestFixWorkflowVanishingBeforeWriteIsAnError(t *testing.T) {
 		t.Error("the workflow was written back after it vanished")
 	}
 }
+
+// A side module directory that is a symlink leaving the repository is refused
+// by the containment check after MkdirAll (fix.go insideRepo on mdir).
+func TestFixSideModuleSymlinkedOutsideIsRefused(t *testing.T) {
+	probe := fixtureRepo(t, onePinWorkflow)
+	if _, _, err := fixRepo(&bytes.Buffer{}, probe, "m", fakeGo(new([]call))); err != nil {
+		t.Fatal(err)
+	}
+	ents, err := os.ReadDir(filepath.Join(probe, "tools"))
+	if err != nil || len(ents) == 0 {
+		t.Fatalf("no side module made: %v", err)
+	}
+	dir := fixtureRepo(t, onePinWorkflow)
+	outside := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "tools"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if err := os.Symlink(outside, filepath.Join(dir, "tools", e.Name())); err != nil {
+			t.Skip(err)
+		}
+	}
+	var calls []call
+	_, _, err = fixRepo(&bytes.Buffer{}, dir, "m", fakeGo(&calls))
+	if err == nil || !strings.Contains(err.Error(), "outside the repository") {
+		t.Errorf("err = %v, want the containment refusal", err)
+	}
+	if len(calls) != 0 {
+		t.Errorf("go ran %d time(s) in a directory outside the repository", len(calls))
+	}
+}
