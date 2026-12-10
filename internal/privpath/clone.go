@@ -103,10 +103,9 @@ func cleanModule(m string) string {
 func originModule(dir string, fi os.FileInfo) string {
 	gitdir := filepath.Join(dir, ".git")
 	if !fi.IsDir() {
-		b, err := readSmall(gitdir)
-		if err != nil {
-			return ""
-		}
+		// An unreadable .git file reads as empty, which is not a pointer: the
+		// error needs no branch of its own.
+		b, _ := readSmall(gitdir)
 		l := strings.TrimSpace(string(b))
 		if !strings.HasPrefix(l, "gitdir:") {
 			return ""
@@ -123,10 +122,8 @@ func originModule(dir string, fi os.FileInfo) string {
 			gitdir = cd
 		}
 	}
-	b, err := readSmall(filepath.Join(gitdir, "config"))
-	if err != nil {
-		return ""
-	}
+	// An unreadable config reads as empty, and an empty one names no remote.
+	b, _ := readSmall(filepath.Join(gitdir, "config"))
 	return remoteModule(string(b))
 }
 
