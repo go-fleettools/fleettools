@@ -176,10 +176,8 @@ func remoteModule(cfg string) string {
 // within resolves symlinks in p and in root and returns p's real path when it
 // lies under root's, "" otherwise (or when either cannot be resolved).
 func within(p, root string) string {
-	rp, err := filepath.EvalSymlinks(p)
-	if err != nil {
-		return ""
-	}
+	// A p that cannot be resolved reads as "" below, which lies under no root.
+	rp, _ := filepath.EvalSymlinks(p)
 	rr, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return ""

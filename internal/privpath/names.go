@@ -97,9 +97,6 @@ type nameHit struct {
 
 // find returns the leftmost-longest non-overlapping occurrences in text.
 func (s *nameSet) find(text string) []nameHit {
-	if len(s.names) == 0 {
-		return nil
-	}
 	// Every occurrence, grouped by its start; only the longest per start is kept.
 	best := map[int]nameHit{}
 	var starts []int

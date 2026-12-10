@@ -142,12 +142,9 @@ func Rewrite(text string, known []string, env Env) Result {
 	for k := range names {
 		ordered = append(ordered, k)
 	}
-	sort.Slice(ordered, func(i, j int) bool {
-		if len(ordered[i]) != len(ordered[j]) {
-			return len(ordered[i]) > len(ordered[j])
-		}
-		return ordered[i] < ordered[j]
-	})
+	// The automaton keeps the longest match at each start, so the order of the
+	// names only has to be deterministic.
+	sort.Strings(ordered)
 
 	sort.SliceStable(pieces, func(i, j int) bool { return pieces[i].start < pieces[j].start })
 
