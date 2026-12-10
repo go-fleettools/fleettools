@@ -79,14 +79,39 @@ func Rewrite(text string, known []string, env Env) Result {
 			names[k] = true
 		}
 	}
+	// ⛔ Every identity the text discloses is hunted bare: accounts, and the host
+	// and share of a UNC path (a path that is replaced whole still leaves its
+	// host in the prose around it otherwise).
+	for _, k := range Identities(text) {
+		names[k] = true
+	}
 	counts := map[[2]string]int{}
 	var pieces []piece
 	var dirs []string
 	seenDir := map[string]bool{}
 
+	// UNC paths are replaced whole, and found FIRST: a home-path match that
+	// overlaps one (`\\host\share\Users\x`) is part of that share, not a second path.
+	uncSpans := uncPath.FindAllStringIndex(text, -1)
+	for _, loc := range uncSpans {
+		pieces = append(pieces, piece{loc[0], loc[1], Placeholder})
+		counts[[2]string{text[loc[0]:loc[1]], Placeholder}]++
+	}
+	overlapsUNC := func(a, b int) bool {
+		for _, u := range uncSpans {
+			if a < u[1] && u[0] < b {
+				return true
+			}
+		}
+		return false
+	}
+
 	for _, loc := range rewritePath.FindAllStringSubmatchIndex(text, -1) {
-		account := text[loc[2]:loc[3]]
-		if genericAccounts[account] {
+		if overlapsUNC(loc[0], loc[1]) {
+			continue
+		}
+		account := trimAccount(text[loc[2]:loc[3]])
+		if account == "" || genericAccounts[account] {
 			continue
 		}
 		if len(account) >= minBareAccount {
@@ -124,19 +149,19 @@ func Rewrite(text string, known []string, env Env) Result {
 		return ordered[i] < ordered[j]
 	})
 
+	sort.SliceStable(pieces, func(i, j int) bool { return pieces[i].start < pieces[j].start })
+
 	var b strings.Builder
+	set := newNameSet(ordered)
 	prose := func(seg string) {
-		seg = uncPath.ReplaceAllStringFunc(seg, func(m string) string {
-			counts[[2]string{m, Placeholder}]++
-			return Placeholder
-		})
-		for _, k := range ordered {
-			if c := strings.Count(seg, k); c > 0 {
-				seg = strings.ReplaceAll(seg, k, NamePlaceholder)
-				counts[[2]string{k, NamePlaceholder}] += c
-			}
+		at := 0
+		for _, h := range set.find(seg) {
+			b.WriteString(seg[at:h.start])
+			b.WriteString(NamePlaceholder)
+			counts[[2]string{ordered[h.name], NamePlaceholder}]++
+			at = h.end
 		}
-		b.WriteString(seg)
+		b.WriteString(seg[at:])
 	}
 	at := 0
 	for _, p := range pieces {

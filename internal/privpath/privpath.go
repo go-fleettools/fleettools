@@ -212,10 +212,10 @@ func Names(text string) []string {
 		keep(n)
 	}
 	for _, m := range homePath.FindAllStringSubmatch(text, -1) {
-		if genericAccounts[m[1]] {
+		if genericAccounts[trimAccount(m[1])] {
 			continue
 		}
-		keep(m[1])
+		keep(trimAccount(m[1]))
 		// ⛔ NOTHING UNDER A DOT-DIRECTORY IS HUNTED BARE. A component beginning
 		// with a dot is a TOOL's directory, and everything below it belongs to
 		// that tool's layout, not to the person. Measured 2026-11-09 on the one
@@ -299,9 +299,45 @@ func Accounts(text string) []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, m := range homePath.FindAllStringSubmatch(text, -1) {
-		if a := m[1]; !genericAccounts[a] && !seen[a] {
+		if a := trimAccount(m[1]); a != "" && !genericAccounts[a] && !seen[a] {
 			seen[a] = true
 			out = append(out, a)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// trimAccount drops the dots a sentence puts after a path. The account class
+// admits dots ("first.last"), so "/Users/alice." in prose read as the account
+// "alice." and the bare name "alice" was never hunted.
+func trimAccount(a string) string { return strings.TrimRight(a, ".") }
+
+// Identities returns every name a text discloses that a redaction must have
+// removed: accounts (without a sentence's trailing dot), UNC hosts and UNC
+// share names. Document names are not included: a kept document name is a
+// separate decision.
+//
+// ⛔ Every checker of a redaction (fix, export, the re-scan after Rewrite) holds
+// this list from BEFORE the rewrite, because Scan cannot see a name once its
+// path is gone.
+func Identities(text string) []string {
+	seen := map[string]bool{}
+	var out []string
+	keep := func(n string) {
+		if n == "" || genericAccounts[n] || seen[n] || len(n) < minBareAccount {
+			return
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	for _, a := range Accounts(text) {
+		keep(a)
+	}
+	for _, m := range uncPath.FindAllStringSubmatch(text, -1) {
+		keep(strings.TrimSuffix(m[1], "$"))
+		if parts := strings.Split(m[2], `\`); len(parts) > 0 {
+			keep(parts[0])
 		}
 	}
 	sort.Strings(out)
@@ -337,8 +373,8 @@ func ScanKnown(text string, known []string) []Finding {
 	for i, line := range lines {
 		for _, loc := range homePath.FindAllStringSubmatchIndex(line, -1) {
 			m := line[loc[0]:loc[1]]
-			account := line[loc[2]:loc[3]]
-			if genericAccounts[account] {
+			account := trimAccount(line[loc[2]:loc[3]])
+			if account == "" || genericAccounts[account] {
 				continue
 			}
 			for _, n := range Names(m) {
