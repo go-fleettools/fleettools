@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // ⛔ A pass is a statement about what a push ADDS. `--vet` recorded nothing when
@@ -71,47 +72,6 @@ func vetEachPackage(c config, modDir string, exempt map[string][]string, exclude
 // where names a configuration and module.
 func (v vetFailure) where() string { return v.cfg.key() + "\x00" + v.module }
 
-// complaints are the finding's lines with the tree's directory taken out.
-func (v vetFailure) complaints(dir string) []string {
-	line := v.line
-	if line == "" {
-		line = v.err
-	}
-	return strings.Split(strings.ReplaceAll(line, dir, "<dir>"), "\n")
-}
-
-// splitInherited separates the findings the base also has from those the
-// diff adds. A finding is inherited only when the base has one for the same
-// configuration and module whose complaints include EVERY complaint of this
-// one: a new error behind an inherited first line is an addition.
-func splitInherited(cur, base []vetFailure, curDir, baseDir string) (added, inherited []vetFailure) {
-	have := map[string]map[string]bool{}
-	for _, b := range base {
-		m := have[b.where()]
-		if m == nil {
-			m = map[string]bool{}
-			have[b.where()] = m
-		}
-		for _, l := range b.complaints(baseDir) {
-			m[l] = true
-		}
-	}
-	for _, c := range cur {
-		m, ok := have[c.where()]
-		for _, l := range c.complaints(curDir) {
-			if !m[l] {
-				ok = false
-			}
-		}
-		if ok {
-			inherited = append(inherited, c)
-		} else {
-			added = append(added, c)
-		}
-	}
-	return added, inherited
-}
-
 // judgeAgainstBase moves the findings the merge-base tree already has out of
 // f.vetFail into f.inherited. It touches nothing it cannot read: on any error
 // f keeps every finding, and says why.
@@ -140,6 +100,7 @@ func judgeAgainstBase(stderr io.Writer, dir string, f finding) finding {
 		fmt.Fprintf(stderr, "buildscan: findings kept: no place for the base tree: %s\n", oneLine(err))
 		return f
 	}
+	sweepStale(dir, parent, time.Now())
 	wt, err := os.MkdirTemp(parent, "base-")
 	if err != nil {
 		fmt.Fprintf(stderr, "buildscan: findings kept: no place for the base tree: %s\n", oneLine(err))
@@ -150,29 +111,66 @@ func judgeAgainstBase(stderr io.Writer, dir string, f finding) finding {
 		fmt.Fprintf(stderr, "buildscan: findings kept: the base tree %s cannot be read: %s\n", short(base), oneLine(err))
 		return f
 	}
+	// Only OUR worktree goes: a repository-wide `git worktree prune` would also
+	// drop another session's registration whose directory is momentarily away.
 	defer func() {
 		gitIn(dir, "worktree", "remove", "--force", wt)
 		os.RemoveAll(wt)
-		gitIn(dir, "worktree", "prune")
 	}()
 	if resolved, err := filepath.EvalSymlinks(wt); err == nil {
 		wt = resolved
 	}
-	added, inherited := splitInherited(f.vetFail, vetBase(f, wt), dir, wt)
+	// ⛔ The base is vetted under the BASE's configurations, read from the base
+	// tree's own workflows: a lane the diff adds has no base finding to inherit.
+	bf, err := scan(wt, "")
+	if err != nil {
+		fmt.Fprintf(stderr, "buildscan: findings kept: the configurations of the base tree cannot be read: %s\n", oneLine(err))
+		return f
+	}
+	added, inherited := splitInherited(f.vetFail, vetBase(bf, wt), dir, wt)
 	for _, v := range inherited {
+		cs, _ := parseComplaints(v.out, dir)
+		if touchedBy(dir, base, v, cs) {
+			fmt.Fprintf(stderr, "buildscan: not inherited: %s in %s: the diff changes code of the package, or of one importing it, "+
+				"so vet's output there is no longer the base's to vouch for: %s\n", v.cfg.goos+"/"+v.cfg.goarch, v.module, v.err)
+			added = append(added, v)
+			continue
+		}
 		fmt.Fprintf(stderr, "buildscan: inherited from base %s: %s in %s: %s\n", short(base), v.cfg.goos+"/"+v.cfg.goarch, v.module, v.err)
+		f.inherited = append(f.inherited, short(base)+": "+v.cfg.goos+"/"+v.cfg.goarch+" "+v.module+": "+v.err)
+		f.inheritedCfg = append(f.inheritedCfg, v.cfg.key())
 	}
 	f.vetFail = added
-	f.inherited = append(f.inherited, inheritedKeys(inherited, short(base))...)
+	if len(f.inherited) > 0 {
+		f.base = base
+	}
 	return f
 }
 
-func inheritedKeys(vs []vetFailure, base string) []string {
-	var out []string
-	for _, v := range vs {
-		out = append(out, base+": "+v.cfg.goos+"/"+v.cfg.goarch+" "+v.module+": "+v.err)
+// staleAfter is how old a base-* directory must be to be a casualty of a killed
+// run rather than the work of a run still going in another session.
+const staleAfter = time.Hour
+
+// sweepStale removes the base worktrees a killed run left under parent: those
+// this repository still has registered are removed through git, the rest are
+// deleted. Nothing younger than staleAfter is touched.
+func sweepStale(dir, parent string, now time.Time) {
+	ents, err := os.ReadDir(parent)
+	if err != nil {
+		return
 	}
-	return out
+	for _, e := range ents {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "base-") {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil || now.Sub(fi.ModTime()) < staleAfter {
+			continue
+		}
+		p := filepath.Join(parent, e.Name())
+		gitIn(dir, "worktree", "remove", "--force", p)
+		os.RemoveAll(p)
+	}
 }
 
 func short(sha string) string {
