@@ -25,7 +25,11 @@ type mergePR struct {
 	waitTx string
 	mergSt int
 	mergTx string
+
+	comments []string // bodies, oldest first; html_url is "https://x/c/<index>"
 }
+
+const headSHA = "0123456789abcdef0123456789abcdef01234567"
 
 type mergeWorld struct {
 	prs        []mergePR
@@ -38,13 +42,16 @@ type mergeWorld struct {
 
 	lastGhmergeArgs []string
 
-	searchStatus int    // non-zero: the search answers this status
-	searchBody   string // non-empty: the search answers this body
-	badRepoURL   string // non-empty: the first item names this repository_url
-	pullErr      error
-	pullStatus   int // non-zero: GET pull request answers this status
-	pullGets     int
-	mergedAfter  bool // GET pull request says it is merged (ghmerge failed after merging)
+	searchStatus   int    // non-zero: the search answers this status
+	searchBody     string // non-empty: the search answers this body
+	badRepoURL     string // non-empty: the first item names this repository_url
+	pullErr        error
+	pullStatus     int // non-zero: GET pull request answers this status
+	pullGets       int
+	commentAuthors map[int]string // comment index -> author login (default "me", the token's account)
+	commentsErr    error
+	commentsStatus int  // non-zero: GET comments answers this status
+	mergedAfter    bool // GET pull request says it is merged (ghmerge failed after merging)
 }
 
 func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) {
@@ -90,6 +97,27 @@ func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) 
 			items[0]["repository_url"] = w.badRepoURL
 		}
 		return reply(map[string]any{"total_count": len(items), "incomplete_results": w.incomplete, "items": items})
+	case method == http.MethodGet && strings.Contains(u.Path, "/issues/") && strings.HasSuffix(u.Path, "/comments"):
+		if w.commentsErr != nil {
+			return nil, w.commentsErr
+		}
+		if w.commentsStatus != 0 {
+			return &ghclient.Response{Status: w.commentsStatus, Body: []byte(`{}`)}, nil
+		}
+		for _, p := range w.prs {
+			if u.Path == fmt.Sprintf("repos/%s/issues/%d/comments", p.repo, p.n) {
+				var cs []map[string]any
+				for i, b := range p.comments {
+					who := "me"
+					if a, ok := w.commentAuthors[i]; ok {
+						who = a
+					}
+					cs = append(cs, map[string]any{"body": b, "html_url": fmt.Sprintf("https://x/c/%d", i), "user": map[string]string{"login": who}})
+				}
+				return reply(cs)
+			}
+		}
+		return &ghclient.Response{Status: http.StatusNotFound, Body: []byte(`{}`)}, nil
 	case method == http.MethodGet && strings.Contains(u.Path, "/pulls/"):
 		w.pullGets++
 		if w.pullErr != nil {
@@ -116,7 +144,7 @@ func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) 
 					"state":  st,
 					"merged": st == "closed",
 					"user":   map[string]string{"login": p.author},
-					"head":   map[string]any{"ref": ref, "repo": map[string]string{"full_name": head}},
+					"head":   map[string]any{"ref": ref, "sha": headSHA, "repo": map[string]string{"full_name": head}},
 					"base":   map[string]any{"repo": map[string]string{"full_name": p.repo}},
 				})
 			}

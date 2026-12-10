@@ -68,12 +68,24 @@ open path, which stops, saying how many it merged, when the hourly budget
 reaches the fleet's reserve; prwait's own quota stop (exit 3) stops the run
 too.
 
+Review: since gitsafe v0.81.0 ghmerge refuses a merge with neither --review <url>
+nor --no-review, and this command never adds --no-review. Without
+--review-from-comments it calls ghmerge with neither, so ghmerge refuses (UNREAD).
+With --review-from-comments, each green PR's comments are read and the LATEST one
+that carries (each on its own line) the PR's full 40-character head SHA, a
+"Reviewed-by: <who>" line and the line "Verdict: MERGE-OK" is passed as
+ghmerge --review <its html_url>. Only comments written by the token's own
+account count (anyone else's is ignored). Any other Verdict value, a comment about an
+older head, or a missing line does not count; comment text is untrusted and read
+line by line, at most 64 KiB each. No such comment: NO-REVIEW <repo>#<n>, not
+merged, exit 2 after the rest.
+
 Output: one line per pull request, MERGED <url>, WOULD-MERGE, PENDING,
-NO-CHECKS, RED, CONFLICTING, UNREAD, SKIP or NOT-VISITED (past --max or after a
+NO-CHECKS, NO-REVIEW, RED, CONFLICTING, UNREAD, SKIP or NOT-VISITED (past --max or after a
 stop), then a summary line.
 
 Exit status: 0 every pull request found was merged, 1 some are left to wait for
-(pending, no checks, past --max), 2 any is red, conflicting or unread, or the run
+(pending, no checks, past --max), 2 any is red, conflicting, unread or NO-REVIEW, or the run
 was stopped -- 2 outranks 1.`
 
 // mergePause is the time between two pull requests: ghmerge is a write, and the
@@ -100,15 +112,18 @@ type mergeOptions struct {
 	orgs   string
 	max    int
 	dryRun bool
+
+	reviewFromComments bool
 }
 
 func mergeCmd(newAPI func() (api, error)) *cobra.Command {
 	var o mergeOptions
-	c := cli.New("merge --orgs ORG[,ORG...] --max N [--dry-run]", "Merge the pull requests renovatededup opened, once prwait says green", mergeLongHelp)
+	c := cli.New("merge --orgs ORG[,ORG...] --max N [--dry-run] [--review-from-comments]", "Merge the pull requests renovatededup opened, once prwait says green", mergeLongHelp)
 	f := c.Flags()
 	f.StringVar(&o.orgs, "orgs", "", "comma-separated organisations (REQUIRED, no default)")
 	f.IntVar(&o.max, "max", 0, "number of pull requests to merge this run (REQUIRED, no default)")
 	f.BoolVar(&o.dryRun, "dry-run", false, "judge each pull request, merge nothing")
+	f.BoolVar(&o.reviewFromComments, "review-from-comments", false, "pass the latest approving review comment of each green PR to ghmerge --review (none: NO-REVIEW, not merged)")
 	c.RunE = func(cmd *cobra.Command, args []string) error {
 		if len(args) > 0 {
 			return cli.Unanswerable("usage: %s", mergeUsageLine)
@@ -160,6 +175,8 @@ type mergeState struct {
 	red      int
 	conflict int
 	unread   int
+	noReview int
+	head     string // full head SHA of the pull request last verified
 	skipped  int
 	notVisit int
 	orgsLeft int
@@ -228,7 +245,10 @@ const apiRepos = "https://api.github.com/repos/"
 // verify reads the pull request itself and keeps only what is ours: open, its
 // head the dedup branch of THIS repository, its author the token's account.
 // It returns "" when it is, or the reason it is not.
+// It also keeps the full head SHA as the pull request itself states it
+// (never rebuilt from a prefix) in s.head.
 func (s *mergeState) verify(repo string, n int) (string, error) {
+	s.head = ""
 	var p struct {
 		State string `json:"state"`
 		User  struct {
@@ -236,6 +256,7 @@ func (s *mergeState) verify(repo string, n int) (string, error) {
 		} `json:"user"`
 		Head struct {
 			Ref  string `json:"ref"`
+			SHA  string `json:"sha"`
 			Repo *struct {
 				FullName string `json:"full_name"`
 			} `json:"repo"`
@@ -263,7 +284,87 @@ func (s *mergeState) verify(repo string, n int) (string, error) {
 	case p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, p.Base.Repo.FullName):
 		return "its head is not in this repository (a fork)", nil
 	}
+	s.head = p.Head.SHA
 	return "", nil
+}
+
+// Review comments (--review-from-comments). A comment is untrusted text: it is
+// read line by line, exactly, and only up to maxReviewBody bytes.
+const (
+	maxReviewBody     = 64 << 10
+	reviewPages       = 10 // 100 comments a page: the newest are LAST, so a cut would lose them
+	reviewApproveLine = "Verdict: MERGE-OK"
+)
+
+var reHexSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+// isApproval says whether body is a review summary of exactly head: a line that
+// holds the full 40-character SHA as a token, a "Reviewed-by:" line with a
+// value, and a "Verdict:" line that is MERGE-OK (any other Verdict line, or
+// none, is not an approval).
+func isApproval(body, head string) bool {
+	head = strings.ToLower(head)
+	if !reHexSHA.MatchString(head) || len(body) > maxReviewBody {
+		return false
+	}
+	var sha, by, ok, bad bool
+	for _, l := range strings.Split(body, "\n") {
+		l = strings.TrimSpace(l)
+		switch {
+		case strings.HasPrefix(l, "Reviewed-by:"):
+			by = strings.TrimSpace(strings.TrimPrefix(l, "Reviewed-by:")) != ""
+		case strings.HasPrefix(l, "Verdict:"):
+			if l == reviewApproveLine {
+				ok = true
+			} else {
+				bad = true
+			}
+		}
+		for _, tok := range strings.FieldsFunc(strings.ToLower(l), func(r rune) bool {
+			return (r < '0' || r > '9') && (r < 'a' || r > 'f')
+		}) {
+			if tok == head {
+				sha = true
+			}
+		}
+	}
+	return sha && by && ok && !bad
+}
+
+// reviewURL returns the html_url of the LATEST comment of the pull request that
+// approves exactly head and was written by the token's own account, or ""
+// when none does.
+func (s *mergeState) reviewURL(repo string, n int, head string) (string, error) {
+	var found string
+	base := "repos/" + pathOf(strings.Split(repo, "/")...) + "/issues/" + strconv.Itoa(n) + "/comments?per_page=100&page="
+	for page := 1; page <= reviewPages; page++ {
+		var cs []struct {
+			Body    string `json:"body"`
+			HTMLURL string `json:"html_url"`
+			User    struct {
+				Login string `json:"login"`
+			} `json:"user"`
+		}
+		status, err := (&state{a: s.a}).get(base+strconv.Itoa(page), &cs)
+		if err != nil {
+			return "", err
+		}
+		if status != http.StatusOK {
+			return "", fmt.Errorf("GET comments: HTTP %d", status)
+		}
+		for _, c := range cs {
+			// Only the token's own account counts: the reviews are posted
+			// through ghissue with that token, and anyone else who can comment
+			// on a public repository could otherwise forge an approval.
+			if c.HTMLURL != "" && strings.EqualFold(c.User.Login, s.me) && isApproval(c.Body, head) {
+				found = c.HTMLURL
+			}
+		}
+		if len(cs) < 100 {
+			return found, nil
+		}
+	}
+	return "", fmt.Errorf("more than %d comments: the newest were not read", reviewPages*100)
 }
 
 // landed reads the pull request again and says whether GitHub has it merged.
@@ -354,6 +455,7 @@ func (s *mergeState) one(it searchItem, first bool) {
 		time.Sleep(mergePause)
 	}
 	why, err := s.verify(repo, it.Number)
+	head := s.head
 	if err != nil {
 		s.unread++
 		s.stop(err)
@@ -370,12 +472,28 @@ func (s *mergeState) one(it searchItem, first bool) {
 	v, detail := classify(wout, wst, werr)
 	switch v {
 	case vGreen:
+		margs := []string{"--delete-branch"}
+		if s.o.reviewFromComments {
+			url, err := s.reviewURL(repo, it.Number, head)
+			if err != nil {
+				s.unread++
+				s.stop(err)
+				s.line(ref, "UNREAD", "review comments: %v", err)
+				return
+			}
+			if url == "" {
+				s.noReview++
+				s.line(ref, "NO-REVIEW", "%s: no comment approves head %s (needs its SHA, Reviewed-by: and %q)", ref, head, reviewApproveLine)
+				return
+			}
+			margs = append(margs, "--review", url)
+		}
 		if s.o.dryRun {
 			s.merged++
 			s.line(ref, "WOULD-MERGE", "%s", it.HTMLURL)
 			return
 		}
-		mout, mst, merr := runTool("ghmerge", "--delete-branch", repo, num)
+		mout, mst, merr := runTool("ghmerge", append(margs, repo, num)...)
 		if merr != nil || mst != 0 {
 			// ghmerge can fail AFTER it merged (a retarget that fails, an issue
 			// left open): ask GitHub, not the exit status, whether it landed.
@@ -466,7 +584,7 @@ func runMerge(a api, me string, orgs []string, o mergeOptions, out, errw io.Writ
 	case s.stopped != nil:
 		fmt.Fprintf(errw, "renovatededup merge: stopped after %d %s: %v\n", s.merged, verb, s.stopped)
 		return 2
-	case s.red > 0 || s.conflict > 0 || s.unread > 0:
+	case s.red > 0 || s.conflict > 0 || s.unread > 0 || s.noReview > 0:
 		return 2
 	case s.pending > 0 || s.noChecks > 0 || s.notVisit > 0 || s.orgsLeft > 0:
 		fmt.Fprintf(out, "work left: wait for the checks, or run again (cap of %d)\n", o.max)
