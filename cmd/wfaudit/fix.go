@@ -526,6 +526,20 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 		changed = append(changed, path.Join(rel, "go.mod"), path.Join(rel, "go.sum"))
 		fmt.Fprintf(out, "side module %s pins %s at %s\n", rel, strings.Join(m.pkgs, ", "), m.ver)
 	}
+	// `go get` ran for seconds: a workflow edited meanwhile must not be
+	// overwritten from the old read. Check every file before writing any.
+	for _, f := range order {
+		if _, ok := nexts[f]; !ok {
+			continue
+		}
+		cur, err := os.ReadFile(f)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !bytes.Equal(cur, srcs[f]) {
+			return nil, nil, fmt.Errorf("refusing to write %s: it changed while the side modules were built; run wfaudit --fix again", f)
+		}
+	}
 	for _, f := range order {
 		next, ok := nexts[f]
 		if !ok {
