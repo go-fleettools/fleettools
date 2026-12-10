@@ -41,23 +41,129 @@ func dynamicVersion(ver string) bool {
 	return strings.ContainsAny(ver, "$`{}")
 }
 
-// scriptSets reports whether a run: script assigns, exports, reads into or
-// loops over name, or writes it to GITHUB_ENV: then the env: map is not what
-// the shell sees, and the variable is not a literal.
+// The rule is fail-closed: a variable is pinned only when the job provably
+// cannot change it between the env: map and the use site. A script is read
+// once; any mention of the name other than the plain reads `$NAME` and
+// `${NAME}` (assignment, read, printf -v, unset, export, declare, a bare word)
+// blocks the name from that step on, and a script that can write variables
+// behind our back (eval, source, `.`, `export $(`, GITHUB_ENV, BASH_ENV) blocks
+// every name. So does an earlier `uses:` other than actions/checkout (an
+// action can write GITHUB_ENV), a run: that is not a plain scalar (an alias
+// hides the script), and a shell that is not bash or sh.
+var (
+	identRE  = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
+	dangerRE = regexp.MustCompile(`\b(eval|source)\b|\bexport\s+\$|(^|[\s;&|({])\.\s|\bGITHUB_ENV\b|\bBASH_ENV\b`)
+)
+
+const never = int(^uint(0) >> 1)
+
+// scanScript returns the names a script mentions other than as a plain read,
+// and whether it can write variables behind the scan's back.
+func scanScript(script string) (map[string]bool, bool) {
+	var names map[string]bool
+	for _, m := range identRE.FindAllStringIndex(script, -1) {
+		s, e := m[0], m[1]
+		if s >= 1 && script[s-1] == '$' {
+			continue // $NAME
+		}
+		if s >= 2 && script[s-2:s] == "${" && e < len(script) && script[e] == '}' {
+			continue // ${NAME}
+		}
+		if names == nil {
+			names = map[string]bool{}
+		}
+		names[script[s:e]] = true
+	}
+	return names, dangerRE.MatchString(script)
+}
+
+// scriptSets reports whether a run: script may change name: it mentions it
+// other than as a read, or it can write variables the scan cannot see.
 func scriptSets(script, name string) bool {
-	q := regexp.QuoteMeta(name)
-	assign := regexp.MustCompile(`(^|[\s;&|({"'])(export\s+|declare\s+(-\w+\s+)?|local\s+|readonly\s+|typeset\s+)?` + q + `\+?=`)
-	read := regexp.MustCompile(`(^|[\s;&|({])(read\s+(-\w+\s+)*([A-Za-z_][A-Za-z0-9_]*\s+)*|for\s+)` + q + `(\s|$)`)
-	return assign.MatchString(script) || read.MatchString(script)
+	names, danger := scanScript(script)
+	return danger || names[name]
+}
+
+// jobScan is what one job's steps can do to a variable, built once per job:
+// the index of the first step from which each hazard applies.
+type jobScan struct {
+	uses    int            // first non-checkout uses: step
+	danger  int            // first step that can write any variable
+	mention map[string]int // name -> first step whose script mentions it other than as a read
+}
+
+func newJobScan(root, job *yaml.Node, steps []*yaml.Node) *jobScan {
+	js := &jobScan{uses: never, danger: never, mention: map[string]int{}}
+	for _, scope := range []*yaml.Node{root, job} {
+		_, d := get(scope, "defaults")
+		_, r := get(d, "run")
+		if _, sh := get(r, "shell"); sh != nil && !bashShell(sh.Value) {
+			js.danger = 0
+		}
+	}
+	for i, st := range steps {
+		if _, u := get(st, "uses"); u != nil && !strings.HasPrefix(u.Value, "actions/checkout@") && i < js.uses {
+			js.uses = i
+		}
+		if _, sh := get(st, "shell"); sh != nil && !bashShell(sh.Value) && i < js.danger {
+			js.danger = i
+		}
+		_, run := get(st, "run")
+		if run == nil {
+			continue
+		}
+		if run.Kind != yaml.ScalarNode {
+			if i < js.danger {
+				js.danger = i // an alias or a non-scalar hides the script
+			}
+			continue
+		}
+		names, danger := scanScript(run.Value)
+		if danger && i < js.danger {
+			js.danger = i
+		}
+		for n := range names {
+			if _, seen := js.mention[n]; !seen {
+				js.mention[n] = i
+			}
+		}
+	}
+	return js
+}
+
+// changes reports whether name may differ from its env: value at step si.
+func (js *jobScan) changes(name string, si int) bool {
+	if js.uses <= si || js.danger <= si {
+		return true
+	}
+	i, ok := js.mention[name]
+	return ok && i <= si
+}
+
+// reservedVar is a name the workflow's env: cannot set: the runner owns
+// GITHUB_*, RUNNER_* and CI (GitHub "Variables reference": default variables
+// cannot be overwritten), and bash sets or computes the others itself.
+func reservedVar(name string) bool {
+	for _, p := range []string{"GITHUB_", "RUNNER_", "BASH_", "COMP_"} {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	switch name {
+	case "CI", "_", "BASH", "SECONDS", "RANDOM", "SRANDOM", "LINENO", "BASHPID", "PPID", "UID", "EUID", "GROUPS",
+		"FUNCNAME", "PIPESTATUS", "DIRSTACK", "HISTCMD", "EPOCHSECONDS", "EPOCHREALTIME", "SHLVL", "PWD", "OLDPWD",
+		"IFS", "OPTIND", "OPTARG", "REPLY", "SHELLOPTS", "HOSTNAME", "HOSTTYPE", "OSTYPE", "MACHTYPE", "COLUMNS", "LINES":
+		return true
+	}
+	return false
 }
 
 // resolveVar looks name up in step, job and workflow env, innermost first. It
-// returns the literal value, or why the variable cannot be pinned.
-func resolveVar(name string, root, job, step *yaml.Node, scripts []string) (string, string) {
-	for _, s := range scripts {
-		if scriptSets(s, name) {
-			return "", varLeftAlone
-		}
+// returns the literal value, or why the variable cannot be pinned. js and si
+// say what the job can do to the name before step si; a nil js is unchecked.
+func resolveVar(name string, root, job, step *yaml.Node, js *jobScan, si int) (string, string) {
+	if reservedVar(name) || (js != nil && js.changes(name, si)) {
+		return "", varLeftAlone
 	}
 	for _, scope := range []*yaml.Node{step, job, root} {
 		_, env := get(scope, "env")
@@ -68,7 +174,9 @@ func resolveVar(name string, root, job, step *yaml.Node, scripts []string) (stri
 			return "", varLeftAlone // an expression or alias: not readable
 		}
 		if _, v := get(env, name); v != nil {
-			if v.Kind != yaml.ScalarNode || !literalVerRE.MatchString(v.Value) {
+			// !!str only: YAML types 1.20, 0x10, 1e3, null and true as
+			// something else, and the runner exports another string.
+			if v.Kind != yaml.ScalarNode || v.ShortTag() != "!!str" || !literalVerRE.MatchString(v.Value) {
 				return "", varLeftAlone
 			}
 			return v.Value, ""

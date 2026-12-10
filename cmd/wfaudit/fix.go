@@ -156,13 +156,14 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 			if steps == nil || steps.Kind != yaml.SequenceNode {
 				continue
 			}
+			var js *jobScan // built once per job, on the first variable pin
+			flines := strings.Split(string(src), "\n")
 			for si, st := range steps.Content {
 				_, run := get(st, "run")
 				if run == nil || run.Kind != yaml.ScalarNode {
 					continue
 				}
 				base := runBase(run) - 1 // 0-based
-				flines := strings.Split(string(src), "\n")
 				for _, p := range goPinnedSteps(run.Value) {
 					why := jobWhy
 					if why == "" {
@@ -182,6 +183,8 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 							why = spanRefusal(block, p.Verb, p.Args, strings.Fields(dropped))
 						}
 					}
+					first := len(out)
+					cmdWhy := ""
 					for _, a := range p.Args {
 						pkg, ver, ok := splitPin(a)
 						if !ok {
@@ -191,18 +194,23 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 						if dynamicVersion(ver) {
 							pwhy = varLeftAlone
 							if name, isVar := versionVar(ver); isVar {
-								var scripts []string
-								for _, s2 := range steps.Content {
-									if _, r2 := get(s2, "run"); r2 != nil {
-										scripts = append(scripts, r2.Value)
-									}
+								if js == nil {
+									js = newJobScan(doc.Content[0], jobs.Content[i], steps.Content)
 								}
-								if lit, w := resolveVar(name, doc.Content[0], jobs.Content[i], st, scripts); w == "" {
+								if lit, w := resolveVar(name, doc.Content[0], jobs.Content[i], st, js, si); w == "" {
 									ver, pwhy = lit, why
 								}
 							}
 						}
+						if pwhy != "" && cmdWhy == "" {
+							cmdWhy = pwhy
+						}
 						out = append(out, pin{f, p.Verb, pkg, ver, base + p.Start, base + p.End, pwhy, dropped, raw})
+					}
+					// One command is rewritten whole or not at all: a refused
+					// pin leaves its sibling pins alone too.
+					for k := first; k < len(out) && cmdWhy != ""; k++ {
+						out[k].refuse = cmdWhy
 					}
 				}
 			}

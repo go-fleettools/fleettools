@@ -32,6 +32,9 @@ func goPinnedArgs(cmd string) (verb string, args []string) {
 		verb = w[i+1]
 		for j := i + 2; j < len(w); j++ {
 			a := strings.Trim(w[j], `"'`)
+			if len(w[j]) > 1 && w[j][0] == '\'' && strings.Contains(w[j], "$") {
+				a = w[j] // single-quoted: the shell expands nothing, so keep the quote and the text is no variable
+			}
 			if strings.HasPrefix(a, "-") {
 				if goRunValueFlags[a] {
 					j++
