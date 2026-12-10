@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 // getCalls returns the `go get -tool` arguments among the recorded calls.
@@ -168,6 +170,61 @@ func TestVersionVarAndDynamic(t *testing.T) {
 		if scriptSets(s, "V") {
 			t.Errorf("scriptSets false positive %q", s)
 		}
+	}
+}
+
+// A scope with no env is skipped, not read: the value comes from the next
+// scope out. The recover turns a nil dereference into a plain assertion.
+func TestResolveVarSkipsScopesWithoutEnv(t *testing.T) {
+	node := func(src string) *yaml.Node {
+		var d yaml.Node
+		if err := yaml.Unmarshal([]byte(src), &d); err != nil {
+			t.Fatal(err)
+		}
+		return d.Content[0]
+	}
+	step, job, root := node("run: x"), node("env:\n  V: v1.2.3"), node("name: ci")
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("resolveVar panicked on a scope without env: %v", r)
+		}
+	}()
+	if got, why := resolveVar("V", root, job, step, nil); got != "v1.2.3" || why != "" {
+		t.Errorf("resolveVar = %q, %q; want v1.2.3", got, why)
+	}
+	if got, why := resolveVar("V", root, node("run: x"), step, nil); got != "" || why != varLeftAlone {
+		t.Errorf("no env anywhere = %q, %q; want left alone", got, why)
+	}
+}
+
+// A literal version the shell would still expand never reaches go get: fixRepo
+// stops with goGetArg's refusal and runs no `go get`.
+func TestFixRepoRefusesShellActiveLiteral(t *testing.T) {
+	for _, v := range []string{"v1*", "v1?", "v1!", "v1<", "v1>"} {
+		dir := fixtureRepo(t, "name: ci\non: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - uses: actions/checkout@v7\n      - run: go run github.com/o/p/cmd/a@"+v+" x\n")
+		var calls []call
+		var out bytes.Buffer
+		_, _, err := fixRepo(&out, dir, "github.com/o/r", fakeGo(&calls))
+		if err == nil || !strings.Contains(err.Error(), "not a literal") {
+			t.Errorf("%q: err = %v", v, err)
+		}
+		if len(getCalls(calls)) != 0 {
+			t.Errorf("%q: go get ran: %v", v, getCalls(calls))
+		}
+	}
+}
+
+// A step env that is an expression hides what the variable is: an outer
+// literal must not be used in its place.
+func TestResolveVarStepEnvExpressionBeatsOuterLiteral(t *testing.T) {
+	dir := fixtureRepo(t, "name: ci\non: push\nenv:\n  V: v1.2.3\njobs:\n  a:\n    runs-on: x\n    steps:\n      - uses: actions/checkout@v7\n      - env: ${{ fromJSON(vars.E) }}\n        run: go run github.com/o/p/cmd/a@${V} x\n")
+	var calls []call
+	var out bytes.Buffer
+	if _, _, err := fixRepo(&out, dir, "github.com/o/r", fakeGo(&calls)); err != nil {
+		t.Fatal(err)
+	}
+	if len(getCalls(calls)) != 0 || !strings.Contains(out.String(), varLeftAlone) {
+		t.Fatalf("calls %v\n%s", calls, out.String())
 	}
 }
 
