@@ -25,6 +25,19 @@ func TestFoldKeepsTheLengthAndLowersCase(t *testing.T) {
 	}
 }
 
+// The ASCII fast path costs nothing for a lowercase line, which is most of
+// them: the string comes back itself, and a capital costs one copy.
+func TestFoldASCIIAllocations(t *testing.T) {
+	lower := "already lower, long enough to be a line of prose"
+	if n := testing.AllocsPerRun(50, func() { _ = fold(lower) }); n != 0 {
+		t.Errorf("fold of a lowercase ASCII line allocates %v times, want 0", n)
+	}
+	mixed := "Already Lower, long enough to be a line of prose"
+	if n := testing.AllocsPerRun(50, func() { _ = fold(mixed) }); n != 1 {
+		t.Errorf("fold of a capitalised ASCII line allocates %v times, want 1", n)
+	}
+}
+
 func TestNameSetIgnoresCaseAndReportsTextOffsets(t *testing.T) {
 	text := "x ÉMILIE and Émilie, ALICIA"
 	s := newNameSet([]string{"alicia", "émilie"})
