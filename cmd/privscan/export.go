@@ -56,9 +56,17 @@ func readBounded(p string) ([]byte, error) {
 	return b, nil
 }
 
+// Seams: a test replaces them with stubs that fail where a disk fails.
+var (
+	openNew = func(p string, mode os.FileMode) (io.WriteCloser, error) {
+		return os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	}
+	readBack = readBounded
+)
+
 // writeNew creates p and refuses if it exists.
 func writeNew(p string, b []byte, mode os.FileMode) error {
-	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	f, err := openNew(p, mode)
 	if err != nil {
 		return err
 	}
@@ -160,10 +168,9 @@ Exit status: 0 exported, 1 refused (something private remained), 2 could not.`)
 }
 
 func runExport(out, errOut io.Writer, o options, src, dst string) int {
-	if sameFile(src, dst) {
-		fmt.Fprintln(errOut, "privscan export: SRC and OUT are the same file")
-		return 2
-	}
+	// OUT existing is refused here, which also covers SRC == OUT (a path, a
+	// symlink or a hard link: SRC exists, so OUT does). A separate same-file test
+	// was removed as redundant: no input reached it that this check did not stop.
 	if _, err := os.Lstat(dst); err == nil {
 		fmt.Fprintf(errOut, "privscan export: %s exists; refusing to overwrite it\n", dst)
 		return 2
@@ -188,7 +195,7 @@ func runExport(out, errOut io.Writer, o options, src, dst string) int {
 	// ⛔ The re-scan reads OUT back from disk, not the string in memory, and
 	// holds the accounts from BEFORE the rewrite (Scan cannot learn them from
 	// paths that are gone).
-	back, err := readBounded(dst)
+	back, err := readBack(dst)
 	if err != nil {
 		os.Remove(dst)
 		fmt.Fprintf(errOut, "privscan export: %v\n", err)
@@ -211,17 +218,6 @@ func runExport(out, errOut io.Writer, o options, src, dst string) int {
 	}
 	fmt.Fprintf(out, "privscan export: wrote %s (sha256 %s), %d replacement(s)\n", dst, hex.EncodeToString(sum[:]), res.Total())
 	return 0
-}
-
-func sameFile(a, b string) bool {
-	aa, e1 := filepath.Abs(a)
-	bb, e2 := filepath.Abs(b)
-	if e1 == nil && e2 == nil && aa == bb {
-		return true
-	}
-	fa, e1 := os.Stat(a)
-	fb, e2 := os.Stat(b)
-	return e1 == nil && e2 == nil && os.SameFile(fa, fb)
 }
 
 // markerDir is where export records what it produced.

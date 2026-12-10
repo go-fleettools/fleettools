@@ -1,6 +1,8 @@
 package privpath
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -99,6 +101,18 @@ func TestFSCloneRemembersAnAnswer(t *testing.T) {
 	os.Remove(gm)
 	if _, m, ok := f(filepath.Join(proj, "sub"), home); !ok || m != "example.org/p" {
 		t.Errorf("second lookup was not served from the memo: %q %v", m, ok)
+	}
+}
+
+func TestReadSmallReportsWhyItFailed(t *testing.T) {
+	_, err := readSmall(filepath.Join(t.TempDir(), "absent"))
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a missing file must say so, got %v", err)
+	}
+	p := filepath.Join(t.TempDir(), "big")
+	os.WriteFile(p, make([]byte, maxCloneRead+10), 0o644)
+	if b, err := readSmall(p); err != nil || len(b) != maxCloneRead {
+		t.Errorf("a big file is cut at the bound: %d %v", len(b), err)
 	}
 }
 
