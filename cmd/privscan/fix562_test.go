@@ -311,7 +311,7 @@ func TestRepoFlagMustBeOwnerSlashRepo(t *testing.T) {
 			t.Errorf("--repo %q: the file was rewritten", bad)
 		}
 		src := write(t, "s", "plain\n")
-		code, _, _ := exportWith(t, src, filepath.Join(t.TempDir(), "o"), "--repo", bad)
+		code, _, _ := exportWith(t, "--repo", bad, src, filepath.Join(t.TempDir(), "o"))
 		if code != 2 {
 			t.Errorf("export --repo %q: exit %d, want 2", bad, code)
 		}

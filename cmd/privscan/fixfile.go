@@ -10,10 +10,27 @@ import (
 	"strings"
 )
 
+// tempFile is what a temporary file must do; it is an interface so a test can
+// make each step fail.
+type tempFile interface {
+	Write([]byte) (int, error)
+	Chmod(os.FileMode) error
+	Sync() error
+	Close() error
+	Name() string
+}
+
+// Seams for the calls a test makes fail.
+var (
+	createTemp = func(dir, pattern string) (tempFile, error) { return os.CreateTemp(dir, pattern) }
+	absPath    = filepath.Abs
+	statFile   = os.Stat
+)
+
 // backupPath is where --fix keeps the original of path: under the user config
 // dir, keyed by the file's absolute path, never in the work tree.
 func backupPath(path string) (string, error) {
-	abs, err := filepath.Abs(path)
+	abs, err := absPath(path)
 	if err != nil {
 		return "", err
 	}
@@ -42,7 +59,7 @@ func replaceFile(path string, data []byte) (err error) {
 	if err != nil {
 		return err
 	}
-	fi, err := os.Stat(target)
+	fi, err := statFile(target)
 	if err != nil {
 		return err
 	}
@@ -52,7 +69,7 @@ func replaceFile(path string, data []byte) (err error) {
 		return err
 	}
 	w.Close()
-	tmp, err := os.CreateTemp(filepath.Dir(target), ".privscan-fix-*.tmp")
+	tmp, err := createTemp(filepath.Dir(target), ".privscan-fix-*.tmp")
 	if err != nil {
 		return err
 	}
