@@ -487,6 +487,9 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 		if err := insideRepo(dir, mdir); err != nil {
 			return nil, nil, err
 		}
+		if err := sideModuleFiles(mdir); err != nil {
+			return nil, nil, err
+		}
 		if _, err := os.Stat(filepath.Join(mdir, "go.mod")); err != nil {
 			if err := goRun(mdir, "mod", "init", module+"/"+rel); err != nil {
 				return nil, nil, err
@@ -505,6 +508,9 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 			if err := goRun(mdir, "get", "-tool", arg); err != nil {
 				return nil, nil, err
 			}
+			if err := sideModuleFiles(mdir); err != nil {
+				return nil, nil, err
+			}
 			if !floating(m.ver) {
 				continue
 			}
@@ -519,6 +525,9 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 			line := fmt.Sprintf("pinned %s@%s → %s", p, m.ver, v)
 			fmt.Fprintln(out, line)
 			pinned = append(pinned, line)
+		}
+		if err := sideModuleFiles(mdir); err != nil {
+			return nil, nil, err
 		}
 		if err := goRun(mdir, "mod", "tidy"); err != nil {
 			return nil, nil, err
@@ -657,4 +666,37 @@ func runFixWith(out, errw io.Writer, opt fixOpts, dirs []string, goRun goRunner)
 		fmt.Fprintln(out, "committed", len(changed), "file(s)")
 	}
 	return 0
+}
+
+// plainFile refuses p when it is a symlink: go mod reads and writes go.mod and
+// go.sum of a side module, and through a link it would write anywhere. A path
+// that does not exist yet is fine.
+func plainFile(p string) error {
+	fi, err := os.Lstat(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing %s: it is a symlink", p)
+	}
+	return nil
+}
+
+// sideModuleFiles refuses a side module directory that is not a directory and
+// a go.mod or go.sum that is a symlink.
+func sideModuleFiles(mdir string) error {
+	if fi, err := os.Stat(mdir); err != nil {
+		return err
+	} else if !fi.IsDir() {
+		return fmt.Errorf("refusing %s: not a directory", mdir)
+	}
+	for _, n := range []string{"go.mod", "go.sum"} {
+		if err := plainFile(filepath.Join(mdir, n)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
