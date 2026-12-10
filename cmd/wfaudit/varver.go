@@ -92,7 +92,8 @@ func dynamicTarget(script string) bool {
 	for _, m := range assignCmdRE.FindAllStringIndex(script, -1) {
 		rest := script[m[1]:]
 		rest = rest[len(flagsRE.FindString(rest)):]
-		for {
+		// every pass consumes at least one byte, so len(rest)+1 passes are the bound
+		for n := len(rest) + 1; n > 0; n-- {
 			if stopRE.MatchString(rest) {
 				break
 			}

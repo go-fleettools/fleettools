@@ -10,18 +10,28 @@ import (
 )
 
 func TestPlainShell(t *testing.T) {
+	// An empty command line has no w[0]: the recover turns an index panic into
+	// an assertion.
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("plainShell panicked on an empty or blank command line: %v", r)
+		}
+	}()
+	if plainShell("   ") {
+		t.Error(`plainShell("   ") = true, want false`)
+	}
 	for s, want := range map[string]bool{
-		"bash":                                     true,
-		"sh":                                       true,
-		"bash -e {0}":                              true,
+		"bash":        true,
+		"sh":          true,
+		"bash -e {0}": true,
 		"bash --noprofile --norc -eo pipefail {0}": true,
-		"bash -eux {0}":                            false,
-		"bash -c 'X=1; . {0}'":                     false,
-		"bash -l {0}":                              false,
-		"bash --rcfile /x {0}":                     false,
-		"pwsh":                                     false,
-		"":                                         false,
-		"zsh {0}":                                  false,
+		"bash -eux {0}":        false,
+		"bash -c 'X=1; . {0}'": false,
+		"bash -l {0}":          false,
+		"bash --rcfile /x {0}": false,
+		"pwsh":                 false,
+		"":                     false,
+		"zsh {0}":              false,
 	} {
 		if got := plainShell(s); got != want {
 			t.Errorf("plainShell(%q) = %v, want %v", s, got, want)
@@ -53,6 +63,13 @@ func envNode(t *testing.T, doc string) *yaml.Node {
 }
 
 func TestEnvStartup(t *testing.T) {
+	// A node with no env: has nothing to read: the recover turns a nil
+	// dereference into an assertion.
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("envStartup panicked on a node without env: %v", r)
+		}
+	}()
 	for doc, want := range map[string]bool{
 		"env: {V: v1.0.0}":                false,
 		"x: 1":                            false,
