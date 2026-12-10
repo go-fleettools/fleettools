@@ -141,6 +141,11 @@ type finding struct {
 	// inherited are the vet findings the merge-base tree has too: printed, filed
 	// in the record, and not a reason to refuse a diff that did not add them.
 	inherited []string
+	// inheritedCfg are the keys of the configurations those findings are in: a
+	// configuration with an inherited finding is NOT judged, so it is never filed
+	// as passed. base is the merge-base the findings were compared with.
+	inheritedCfg []string
+	base         string
 	// unjudged are the GOOS/GOARCH pairs of a GOROOT checkout this host could not
 	// judge: neither failed nor passed, so no pass is recorded.
 	unjudged []string
@@ -174,7 +179,7 @@ type vetFailure struct {
 	cfg    config
 	module string
 	err    string
-	line   string // every complaint, for comparing with the base's
+	out    string // vet's raw output, for comparing with the base's (parseComplaints)
 }
 
 // interesting decides whether to PRINT the repository at all. Something this
@@ -654,7 +659,7 @@ func vetAll(f finding, dir string) []vetFailure {
 					continue
 				}
 			}
-			out = append(out, vetFailure{cfg: c, module: m, err: firstError(string(b), err), line: allErrLines(string(b), err)})
+			out = append(out, vetFailure{cfg: c, module: m, err: firstError(string(b), err), out: string(b)})
 		}
 	}
 	return out
@@ -891,24 +896,6 @@ func firstError(out string, err error) string {
 	return line
 }
 
-// allErrLines is EVERY complaint of the output, newline-joined and untruncated:
-// two findings are compared by it, because vet's first line alone would let a
-// diff hide a new error behind an inherited one.
-func allErrLines(out string, err error) string {
-	var ls []string
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		ls = append(ls, line)
-	}
-	if len(ls) == 0 {
-		return err.Error()
-	}
-	return strings.Join(ls, "\n")
-}
-
 // firstErrLine is the first of those, untruncated.
 func firstErrLine(out string, err error) string {
 	for _, line := range strings.Split(out, "\n") {
@@ -1058,6 +1045,9 @@ func report(found []finding, verbose, all, fail, vetted bool, w io.Writer) int {
 			for _, v := range f.vetFail {
 				fmt.Fprintf(w, "    %s in %s\n      %s\n", v.cfg.String(), v.module, v.err)
 			}
+		} else if len(f.inheritedCfg) > 0 {
+			fmt.Fprintf(w, "  go vet judged %d of %d; INHERITED, not judged (the base has the same findings): %s\n",
+				len(f.configs)-len(f.inheritedCfg), len(f.configs), strings.Join(f.inherited, "; "))
 		} else if len(f.unjudged) > 0 {
 			k := 0
 			for _, c := range f.configs {

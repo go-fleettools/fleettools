@@ -145,23 +145,61 @@ func TestNoGoOnly(t *testing.T) {
 func TestSplitInheritedComparesByConfigModuleAndMessage(t *testing.T) {
 	c1 := config{goos: "linux", goarch: "amd64"}
 	c2 := config{goos: "linux", goarch: "arm64"}
-	mk := func(c config, m, line string) vetFailure { return vetFailure{cfg: c, module: m, line: line} }
-	base := []vetFailure{mk(c1, ".", "/b/a.go:1: boom"), mk(c1, "sub", "/b/a.go:1: boom")}
+	mk := func(c config, m, msg string) vetFailure {
+		return vetFailure{cfg: c, module: m, out: "# p\nvet: " + msg + "\n"}
+	}
+	base := []vetFailure{mk(c1, ".", "/b/a.go:1:2: boom"), mk(c1, "sub", "/b/a.go:1:2: boom")}
 	cur := []vetFailure{
-		mk(c1, ".", "/c/a.go:1: boom"),   // same: inherited
-		mk(c2, ".", "/c/a.go:1: boom"),   // other configuration
-		mk(c1, "sub", "/c/a.go:2: boom"), // other message
-		mk(c1, "other", "/c/a.go:1: boom"),
+		mk(c1, ".", "/c/a.go:9:9: boom"),   // same file and message, another line: inherited
+		mk(c2, ".", "/c/a.go:1:2: boom"),   // other configuration
+		mk(c1, "sub", "/c/a.go:2:2: bang"), // other message
+		mk(c1, "other", "/c/a.go:1:2: boom"),
+		mk(c1, "sub", "/c/b.go:1:2: boom"), // other file
 	}
 	added, inh := splitInherited(cur, base, "/c", "/b")
-	if len(inh) != 1 || len(added) != 3 {
+	if len(inh) != 1 || len(added) != 4 {
 		t.Fatalf("added %d inherited %d", len(added), len(inh))
+	}
+}
+
+// The complaints are a multiset: N of them behind N-1 in the base is an addition.
+func TestSplitInheritedCountsComplaintsAsAMultiset(t *testing.T) {
+	c := config{goos: "linux", goarch: "amd64"}
+	one := vetFailure{cfg: c, module: ".", out: "# p\nvet: /b/a.go:1:2: boom\n"}
+	two := vetFailure{cfg: c, module: ".", out: "# p\n/c/a.go:1:2: boom\n/c/a.go:5:2: boom\n"}
+	added, inh := splitInherited([]vetFailure{two}, []vetFailure{one}, "/c", "/b")
+	if len(inh) != 0 || len(added) != 1 {
+		t.Fatalf("two complaints inherited from one: added %d inherited %d", len(added), len(inh))
+	}
+	added, inh = splitInherited([]vetFailure{one}, []vetFailure{two}, "/b", "/c")
+	if len(inh) != 1 || len(added) != 0 {
+		t.Fatalf("one complaint not inherited from two: added %d inherited %d", len(added), len(inh))
+	}
+}
+
+// Only a "file:line:col: message" under a "# pkg" header is a complaint; a load
+// error, an exec error or a "go:" line is never inheritable.
+func TestParseComplaints(t *testing.T) {
+	got, ok := parseComplaints("# p\nvet: /d/sub/a.go:1:2: boom\n./t.go:7:13: bang\n", "/d")
+	if !ok || len(got) != 2 || got[0].file != "sub/a.go" || got[0].msg != "boom" || got[1].file != "t.go" || got[1].msg != "bang" {
+		t.Fatalf("%+v %v", got, ok)
+	}
+	for _, out := range []string{
+		"",
+		"a.go:1:2: no header\n",
+		"# p\nvet: a.go:1:2: boom\ngo: something else\n",
+		"# p\nexec: \"go\": executable file not found\n",
+		"m.go:3:8: no required module provides package x\n\tgo get x\n",
+	} {
+		if _, ok := parseComplaints(out, "/d"); ok {
+			t.Errorf("inheritable: %q", out)
+		}
 	}
 }
 
 // ---- judgeAgainstBase, one guard at a time ----------------------------------
 
-var boom = vetFailure{cfg: config{goos: "linux", goarch: "amd64"}, module: ".", err: "boom", line: "boom"}
+var boom = vetFailure{cfg: config{goos: "linux", goarch: "amd64"}, module: ".", err: "boom", out: "# p\nvet: a.go:1:2: boom\n"}
 
 // judged runs judgeAgainstBase on dir with the findings, counting the calls vetBase
 // gets and the tree it was handed.
@@ -188,17 +226,6 @@ func homeAt(t *testing.T, root string) {
 	t.Helper()
 	t.Setenv("HOME", root)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg"))
-}
-
-func TestComplaintsFallBackToTheErrorWhenThereIsNoLine(t *testing.T) {
-	v := vetFailure{err: "/d/a.go:1: first\n/d/b.go:2: second"}
-	got := v.complaints("/d")
-	if len(got) != 2 || got[0] != "<dir>/a.go:1: first" || got[1] != "<dir>/b.go:2: second" {
-		t.Fatalf("%q", got)
-	}
-	if got := (vetFailure{err: "ignored", line: "the line"}).complaints("/d"); len(got) != 1 || got[0] != "the line" {
-		t.Fatalf("the line must win over the error: %q", got)
-	}
 }
 
 func TestShortCutsAtTwelve(t *testing.T) {
