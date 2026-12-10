@@ -225,8 +225,13 @@ func once(ctx context.Context, bin string, args []string, timeout time.Duration)
 	case err != nil && !errors.As(err, &ee):
 		return nil, fmt.Errorf("%s: cannot start: %v", bin, err)
 	}
-	// A non-zero exit is not an error here: a hook or CLI given no arguments
-	// often exits 1 or 2, and its init lines were printed before main ran.
+	// A non-zero exit or a signal is refused: a panic in init or a kill stops
+	// the inittrace lines at the failing package, which would read as FEWER
+	// allocs than the baseline. Pass the arguments that make the binary exit 0
+	// (for example --help).
+	if err != nil {
+		return nil, fmt.Errorf("%s: did not exit 0 (%v): init may not have completed, nothing was measured", bin, err)
+	}
 	// errBuf holds at most maxStderr+1 bytes, so parseStderr refuses an
 	// oversized stream by the bytes it reads: errBuf.over need not be read.
 	inits, perr := parseStderr(&errBuf.buf)
@@ -255,13 +260,15 @@ func measure(ctx context.Context, bin string, args []string, o options) ([]Row, 
 // printTable prints the rows, the total, and the baseline beside each when one
 // is given.
 func printTable(w io.Writer, rows []Row, total Row, base *baseline) {
-	line := func(r Row) {
+	line := func(r Row, isTotal bool) {
 		fmt.Fprintf(w, "%9.3f ms  %7d allocs  %9d bytes  %s", r.Clock, r.Allocs, r.Bytes, r.Pkg)
 		if r.Varies() {
 			fmt.Fprintf(w, "  (allocs vary %d..%d between rounds; max gated)", r.AllocsMin, r.Allocs)
 		}
 		if base != nil {
-			if b, ok := base.Packages[r.Pkg]; ok {
+			if b, ok := base.Packages[r.Pkg]; isTotal {
+				fmt.Fprintf(w, "  [baseline %d]", base.TotalAllocs)
+			} else if ok {
 				fmt.Fprintf(w, "  [baseline %d]", b)
 			} else {
 				fmt.Fprint(w, "  [not in baseline]")
@@ -270,9 +277,9 @@ func printTable(w io.Writer, rows []Row, total Row, base *baseline) {
 		fmt.Fprintln(w)
 	}
 	for _, r := range rows {
-		line(r)
+		line(r, false)
 	}
-	line(total)
+	line(total, true)
 }
 
 // baseline is the file `check` compares against. encoding/json sorts the map
@@ -465,6 +472,12 @@ func parseDeny(s string) ([]string, error) {
 		p = strings.TrimSpace(p)
 		if p == "" || p == "/..." || strings.ContainsAny(p, " \t\n") {
 			return nil, fmt.Errorf("--deny: bad package path %q", p)
+		}
+		// "..." is a wildcard only as the "/..." suffix; anywhere else the
+		// pattern equals no import path and would silently disarm the gate.
+		root, _ := strings.CutSuffix(p, "/...")
+		if strings.Contains(root, "...") {
+			return nil, fmt.Errorf("--deny: %q can match nothing: \"...\" is only valid as a trailing \"/...\"", p)
 		}
 		out = append(out, p)
 	}

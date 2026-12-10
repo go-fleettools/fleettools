@@ -88,6 +88,24 @@ func TestSec564BaselineMalformedJSONShapes(t *testing.T) {
 	}
 }
 
+// noDuplicateKeys must itself refuse malformed input, not leave it to the
+// decoder that runs after it.
+func TestSec564NoDuplicateKeysReadsSyntax(t *testing.T) {
+	for _, bad := range []string{``, `{`, `{"a":`, `{"a":{`, `{1:2}`, `{"a":[1,`, `[`} {
+		if err := noDuplicateKeys([]byte(bad)); err == nil {
+			t.Errorf("%q: no error", bad)
+		}
+	}
+	for _, good := range []string{`{}`, `{"a":1,"b":{"a":2},"c":[{"a":1},{"a":2}]}`, `7`, `"s"`} {
+		if err := noDuplicateKeys([]byte(good)); err != nil {
+			t.Errorf("%q: %v", good, err)
+		}
+	}
+	if err := noDuplicateKeys([]byte(`{"a":[{"k":1,"k":2}]}`)); err == nil || !strings.Contains(err.Error(), `"k"`) {
+		t.Errorf("a duplicate inside an array: %v", err)
+	}
+}
+
 func TestSec564BaselineDirectoryIsNotRegular(t *testing.T) {
 	if _, err := readBaseline(t.TempDir()); err == nil || !strings.Contains(err.Error(), "not a regular file") {
 		t.Errorf("a directory: %v", err)

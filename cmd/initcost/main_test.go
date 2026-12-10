@@ -283,10 +283,27 @@ func TestNonGoBinaryAndMissingBinaryAreUnreadable(t *testing.T) {
 	}
 }
 
-func TestANonZeroExitStillCountsItsInitLines(t *testing.T) {
+func TestANonZeroExitIsUnreadable(t *testing.T) {
 	bin := script(t, lines(fooLine)+"exit 3")
-	if code, out, e := run(t, "run", "--rounds", "1", bin); code != 0 || !strings.Contains(out, " foo") {
+	code, out, e := run(t, "run", "--rounds", "1", bin)
+	if code != 2 || strings.Contains(out, " foo") || !strings.Contains(e, "did not exit 0") || !strings.Contains(e, "exit status 3") {
 		t.Errorf("exit %d out %q err %q", code, out, e)
+	}
+}
+
+func TestADenyPatternTrailingEllipsisStaysValid(t *testing.T) {
+	got, err := parseDeny("a/b/...,c/d")
+	if err != nil || len(got) != 2 {
+		t.Errorf("parseDeny: %v, %v", got, err)
+	}
+}
+
+func TestTheTotalRowNamedLikeAPackageStillShowsTheTotal(t *testing.T) {
+	var b strings.Builder
+	printTable(&b, []Row{{Pkg: "total", Allocs: 1}}, Row{Pkg: "total", Allocs: 5},
+		&baseline{TotalAllocs: 9, Packages: map[string]uint64{"total": 2}})
+	if !strings.Contains(b.String(), "[baseline 2]") || !strings.Contains(b.String(), "[baseline 9]") {
+		t.Errorf("table: %q", b.String())
 	}
 }
 
