@@ -6,15 +6,11 @@ import (
 	"testing"
 )
 
+// summary is a verdict comment in the fleet's format: line 1 is what
+// renovatededup reads; the SHA, Reviewed-by and Verdict lines are what ghmerge
+// --review reads in the same body.
 func summary(sha, by, verdict string) string {
-	s := "Review summary\n" + sha + "\n"
-	if by != "" {
-		s += "Reviewed-by: " + by + "\n"
-	}
-	if verdict != "" {
-		s += "Verdict: " + verdict + "\n"
-	}
-	return s
+	return "Reviewer-agent: reviewer — " + verdict + " on " + sha + "\n" + sha + "\nReviewed-by: " + by + "\nVerdict: " + verdict + "\n"
 }
 
 func reviewWorld(comments ...string) *mergeWorld {
@@ -58,10 +54,12 @@ func TestAnyNegativeVerdictOnTheHeadVetoes(t *testing.T) {
 	if code, out, _ := w.drive(t, args...); code != 2 || w.merged() != 0 {
 		t.Fatalf("approval after defect: exit %d, merged %d\n%s", code, w.merged(), out)
 	}
-	// A defect in a fence or HTML comment vetoes as well (when in doubt: no).
+	// Only line 1 is the verdict (round 2: a free-text scan cannot satisfy both a
+	// prose-tolerant and a veto-everything reading). A "Verdict:" line further
+	// down is ghmerge's to read, and ghmerge refuses a body that contradicts itself.
 	w = reviewWorld(summary(headSHA, "a", "MERGE-OK"), summary(headSHA, "b", "MERGE-OK")+"<!--\nVerdict: DEFECT\n-->\n")
-	if code, _, _ := w.drive(t, args...); code != 2 || w.merged() != 0 {
-		t.Fatalf("hidden defect ignored: exit %d, merged %d", code, w.merged())
+	if code, _, _ := w.drive(t, args...); code != 0 || reviewArg(w) != "https://x/c/1" {
+		t.Fatalf("a hidden later line was read as the verdict: exit %d, review %q", code, reviewArg(w))
 	}
 	// A comment that does not name the head neither approves nor vetoes.
 	other := "fedcba9876543210fedcba9876543210fedcba98"
@@ -77,18 +75,38 @@ func TestAnyNegativeVerdictOnTheHeadVetoes(t *testing.T) {
 	}
 }
 
-func TestTheHeadMustBeOnALineOfItsOwn(t *testing.T) {
+func TestOnlyTheFirstLineRawIsAVerdict(t *testing.T) {
+	line := "Reviewer-agent: opus — MERGE-OK on " + headSHA
 	for name, body := range map[string]string{
-		"prefix on the line": "Head: " + headSHA + "\nReviewed-by: a\nVerdict: MERGE-OK\n",
-		"suffix on the line": headSHA + " reviewed\nReviewed-by: a\nVerdict: MERGE-OK\n",
-		"in prose":           "see " + headSHA + "\nReviewed-by: a\nVerdict: MERGE-OK\n",
+		"the old format, no line 1":  headSHA + "\nReviewed-by: a\nVerdict: MERGE-OK\n",
+		"line 1 is on line 2":        "Thanks.\n" + line + "\n",
+		"blank line first":           "\n" + line + "\n",
+		"leading space":              " " + line + "\n",
+		"leading BOM":                string(rune(0xFEFF)) + line + "\n",
+		"quoted":                     "> " + line + "\n",
+		"in a fence":                 "```\n" + line + "\n```\n",
+		"in an HTML comment":         "<!--\n" + line + "\n-->\n",
+		"indented code":              "    " + line + "\n",
+		"prose mentioning the head":  "see " + headSHA + "\nReviewed-by: a\nVerdict: MERGE-OK\n",
+		"head on a line of its own":  "hello\n" + headSHA + "\nVerdict: MERGE-OK\n",
+		"lower-case prefix":          "reviewer-agent: opus — MERGE-OK on " + headSHA + "\n",
+		"hyphen for the em dash":     "Reviewer-agent: opus - MERGE-OK on " + headSHA + "\n",
+		"upper-case sha":             "Reviewer-agent: opus — MERGE-OK on " + strings.ToUpper(headSHA) + "\n",
+		"abbreviated sha":            "Reviewer-agent: opus — MERGE-OK on " + headSHA[:12] + "\n",
+		"another commit":             "Reviewer-agent: opus — MERGE-OK on " + secOldSHA + "\n",
+		"the head as a second token": "Reviewer-agent: opus — MERGE-OK on " + secOldSHA + " " + headSHA + "\n",
 	} {
 		if isApproval(body, headSHA) {
 			t.Errorf("%s: counted as an approval", name)
 		}
 	}
-	if !isApproval("  "+strings.ToUpper(headSHA)+"  \nReviewed-by: a\nVerdict: MERGE-OK\n", headSHA) {
-		t.Error("an indented, upper-case SHA alone on a line must count")
+	for _, sep := range []string{"\n", "\r\n"} {
+		if !isApproval(line+sep+"details", headSHA) {
+			t.Errorf("line 1 ended by %q must count", sep)
+		}
+	}
+	if !isApproval(line, headSHA) {
+		t.Error("a body that is only line 1 must count")
 	}
 }
 
@@ -97,12 +115,8 @@ func TestSummariesThatDoNotApproveTheHeadAreNotReviews(t *testing.T) {
 	for name, body := range map[string]string{
 		"old head":           summary(old, "a", "MERGE-OK"),
 		"verdict changes":    summary(headSHA, "a", "CHANGES"),
-		"no reviewed-by":     summary(headSHA, "", "MERGE-OK"),
-		"empty reviewed-by":  summary(headSHA, " ", "MERGE-OK"),
-		"no verdict":         summary(headSHA, "a", ""),
 		"prefix only":        summary(headSHA[:12], "a", "MERGE-OK"),
 		"approval lookalike": summary(headSHA, "a", "MERGE-OK-ish"),
-		"two verdicts":       summary(headSHA, "a", "MERGE-OK") + "Verdict: CHANGES\n",
 		"too big":            summary(headSHA, "a", "MERGE-OK") + strings.Repeat("x", maxReviewBody),
 	} {
 		w := reviewWorld(body)
@@ -141,8 +155,17 @@ func TestIsApprovalBoundsTheBodyExactly(t *testing.T) {
 	if !isApproval(pad(maxReviewBody), headSHA) {
 		t.Error("a body of exactly maxReviewBody bytes must count")
 	}
-	if isApproval(pad(maxReviewBody+1), headSHA) {
-		t.Error("a body over maxReviewBody bytes must not count")
+	if got := verdictOf(pad(maxReviewBody+1), headSHA); got != blocks {
+		t.Errorf("a body over maxReviewBody bytes must veto, not be skipped: %d", got)
+	}
+	// GitHub's limit is 65536 characters, 262144 bytes of UTF-8 at most.
+	if maxReviewBody != 4*65536 {
+		t.Errorf("maxReviewBody = %d, want 4*65536", maxReviewBody)
+	}
+	// Over the bound the veto holds for a defect and for a defect whose line 1
+	// is the only thing that names the head; a non-verdict body is just not one.
+	if got := verdictOf("chatter"+strings.Repeat("x", maxReviewBody), headSHA); got != notAboutHead {
+		t.Errorf("a long status comment is not a verdict: %d", got)
 	}
 }
 
@@ -203,36 +226,89 @@ func TestAnEditedApprovalIsIgnoredButAnEditedDefectStillVetoes(t *testing.T) {
 	}
 }
 
-func TestVerdictLinesInHiddenOrDecoratedFormsAreNotApprovals(t *testing.T) {
-	approve := headSHA + "\nReviewed-by: a\nVerdict: MERGE-OK\n"
-	for name, body := range map[string]string{
-		"html comment":         "<!--\n" + approve + "-->\n",
-		"unterminated html":    "<!-- " + approve,
-		"fence":                "```\n" + approve + "```\n",
-		"tilde fence":          "~~~\n" + approve + "~~~\n",
-		"lone CR verdict":      approve + "x\rVerdict: DEFECT\n",
-		"decorated verdict":    approve + "**Verdict:** DEFECT\n",
-		"homoglyph verdict":    approve + "Vеrdict: DEFECT\n",
-		"zero-width verdict":   approve + "​Verdict: DEFECT\n",
-		"fullwidth colon":      approve + "Verdict： DEFECT\n",
-		"mention and defect":   "Head: " + headSHA + "\nVerdict: DEFECT\n",
-		"approve in comment":   headSHA + "\nReviewed-by: a\n<!-- Verdict: MERGE-OK -->\n",
-		"reviewed-by in fence": headSHA + "\n```\nReviewed-by: a\n```\nVerdict: MERGE-OK\n",
+// Fail closed: a comment that starts "Reviewer-agent:" is a verdict attempt, and
+// one that does not parse vetoes the head it names (or names no commit at all).
+func TestAMalformedVerdictLineVetoesTheHeadItNames(t *testing.T) {
+	for name, line := range map[string]string{
+		"no sha":                  "Reviewer-agent: opus — DEFECT",
+		"no sha, approving word":  "Reviewer-agent: opus — MERGE-OK",
+		"no em dash":              "Reviewer-agent: opus DEFECT on " + headSHA,
+		"hyphen for the dash":     "Reviewer-agent: opus - DEFECT on " + headSHA,
+		"lower-case word":         "Reviewer-agent: opus — defect on " + headSHA,
+		"two spaces":              "Reviewer-agent:  opus — DEFECT on " + headSHA,
+		"upper-case sha":          "Reviewer-agent: opus — DEFECT on " + strings.ToUpper(headSHA),
+		"41-hex sha":              "Reviewer-agent: opus — DEFECT on " + headSHA + "0",
+		"trailing text":           "Reviewer-agent: opus — DEFECT on " + headSHA + " (see below)",
+		"approving but malformed": "Reviewer-agent: opus — MERGE-OK-ish on " + headSHA,
+		"short sha in a typo":     "Reviewer-agent: opus -- DEFECT on " + headSHA[:9],
 	} {
-		if isApproval(body, headSHA) {
-			t.Errorf("%s: counted as an approval", name)
+		if got := verdictOf(line+"\n", headSHA); got != blocks {
+			t.Errorf("%s: %q is %d, want blocks", name, line, got)
 		}
 	}
-	// Text after a closed fence or HTML comment is visible again.
-	if !isApproval("<!-- x -->\n```\nnote\n```\n"+approve, headSHA) {
-		t.Error("a visible approval after a hidden block must count")
+	// A malformed line about ANOTHER commit does not veto this head.
+	if got := verdictOf("Reviewer-agent: opus - DEFECT on "+secOldSHA+"\n", headSHA); got != notAboutHead {
+		t.Errorf("a malformed verdict on another commit: %d", got)
 	}
-	// The mention-only rule blocks only a negative: a bare mention is nothing.
-	if verdictOf("see "+headSHA+"\n", headSHA) != notAboutHead {
-		t.Error("a bare mention must not name the head")
+	// An abbreviation of the head: negative vetoes, approving is not an approval.
+	if got := verdictOf("Reviewer-agent: opus — DEFECT on "+headSHA[:7]+"\n", headSHA); got != blocks {
+		t.Errorf("abbreviated DEFECT: %d", got)
 	}
-	if verdictOf("Head: "+headSHA+"\nVerdict: DEFECT\n", headSHA) != blocks {
-		t.Error("a negative verdict that mentions the head must block")
+	if got := verdictOf("Reviewer-agent: opus — MERGE-OK on "+headSHA[:7]+"\n", headSHA); got != notAboutHead {
+		t.Errorf("abbreviated MERGE-OK: %d", got)
+	}
+	if got := verdictOf("Reviewer-agent: opus — DEFECT on 0123\n", headSHA); got != blocks {
+		t.Errorf("4-hex DEFECT: %d", got)
+	}
+	if got := verdictOf("Reviewer-agent: opus — DEFECT on 012\n", headSHA); got == approves {
+		t.Errorf("3-hex: %d", got)
+	}
+	// The message names the vetoing comment.
+	w := reviewWorld(summary(headSHA, "a", "MERGE-OK"), "Reviewer-agent: opus — DEFECT")
+	code, out, _ := w.drive(t, "--orgs", "acme", "--max", "5", "--review-from-comments")
+	if code != 2 || w.merged() != 0 || !strings.Contains(out, "NO-REVIEW") || !strings.Contains(out, "vetoed by the comment https://x/c/1") {
+		t.Fatalf("exit %d, merged %d\n%s", code, w.merged(), out)
+	}
+}
+
+// ghmerge's words: MERGE, MERGE-OK, SOUND and APPROVE approve; DEFECT, BLOCK and
+// anything else do not. An approving word never vetoes.
+func TestTheWordsGhmergeKnowDecide(t *testing.T) {
+	for _, w := range []string{"MERGE", "MERGE-OK", "SOUND", "APPROVE"} {
+		if got := verdictOf(summary(headSHA, "a", w), headSHA); got != approves {
+			t.Errorf("%s: %d, want approves", w, got)
+		}
+	}
+	for _, w := range []string{"DEFECT", "BLOCK", "CHANGES", "HOLD", "MAYBE"} {
+		if got := verdictOf(summary(headSHA, "a", w), headSHA); got != blocks {
+			t.Errorf("%s: %d, want blocks", w, got)
+		}
+	}
+}
+
+// Line 1 decides: later text, even a contradicting Verdict line, is not read by
+// renovatededup (ghmerge refuses a self-contradicting body on its own).
+func TestLine1WinsOverLaterVerdictLines(t *testing.T) {
+	body := "Reviewer-agent: security — DEFECT on " + headSHA + "\n" + headSHA + "\nReviewed-by: 1 agent, fable\nVerdict: MERGE-OK\n"
+	if got := verdictOf(body, headSHA); got != blocks {
+		t.Errorf("DEFECT on line 1 then Verdict: MERGE-OK: %d, want blocks", got)
+	}
+	w := reviewWorld(summary(headSHA, "a", "MERGE-OK"), body)
+	if code, _, _ := w.drive(t, "--orgs", "acme", "--max", "5", "--review-from-comments"); code != 2 || w.merged() != 0 {
+		t.Errorf("exit %d, merged %d", code, w.merged())
+	}
+}
+
+func TestProseAndStatusCommentsAreNeverVerdicts(t *testing.T) {
+	for _, body := range []string{
+		"Round-1 DEFECT verdicts fixed; new head " + headSHA + "\n",
+		"verdict: DEFECT on " + headSHA + "\n",
+		"Verdict: DEFECT\n" + headSHA + "\n",
+		"",
+	} {
+		if got := verdictOf(body, headSHA); got != notAboutHead {
+			t.Errorf("%q: %d, want notAboutHead", body, got)
+		}
 	}
 }
 

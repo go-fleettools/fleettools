@@ -54,6 +54,12 @@ type mergeWorld struct {
 	commentsIgnorePage bool // every page answers page 1
 	commentsStatus     int  // non-zero: GET comments answers this status
 	mergedAfter        bool // GET pull request says it is merged (ghmerge failed after merging)
+
+	commentCreated    map[int]string   // comment index -> created_at ("" = the field is empty)
+	prReviews         []map[string]any // GET pulls/N/reviews answers these (every PR), paged
+	reviewsErr        error
+	reviewsStatus     int  // non-zero: GET reviews answers this status
+	reviewsIgnorePage bool // every page answers page 1
 }
 
 func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) {
@@ -124,6 +130,9 @@ func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) 
 						who = a
 					}
 					created, updated := "t0", "t0"
+					if c, ok := w.commentCreated[i]; ok {
+						created = c
+					}
 					if e, ok := w.commentEdits[i]; ok {
 						updated = e
 					}
@@ -134,6 +143,22 @@ func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) 
 			}
 		}
 		return &ghclient.Response{Status: http.StatusNotFound, Body: []byte(`{}`)}, nil
+	case method == http.MethodGet && strings.Contains(u.Path, "/pulls/") && strings.HasSuffix(u.Path, "/reviews"):
+		if w.reviewsErr != nil {
+			return nil, w.reviewsErr
+		}
+		if w.reviewsStatus != 0 {
+			return &ghclient.Response{Status: w.reviewsStatus, Body: []byte(`{}`)}, nil
+		}
+		page, per := 1, 100
+		fmt.Sscan(u.Query().Get("page"), &page)
+		fmt.Sscan(u.Query().Get("per_page"), &per)
+		if w.reviewsIgnorePage {
+			page = 1
+		}
+		lo := min((page-1)*per, len(w.prReviews))
+		hi := min(lo+per, len(w.prReviews))
+		return reply(append([]map[string]any{}, w.prReviews[lo:hi]...))
 	case method == http.MethodGet && strings.Contains(u.Path, "/pulls/"):
 		w.pullGets++
 		if w.pullErr != nil {
