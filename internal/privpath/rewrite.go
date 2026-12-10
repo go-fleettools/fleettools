@@ -12,7 +12,7 @@ import (
 // cannot read, so a rewrite built on it would stop at `toolchain` and leave
 // `@v0.0.1…` dangling in the prose. The account group is identical, so both
 // regexes agree on WHERE a home path starts and WHOSE it is.
-var rewritePath = regexp.MustCompile(`(?:/Users|/home|(?:[A-Za-z]:)?\\(?i:Users))[/\\]([A-Za-z0-9][A-Za-z0-9._-]*)((?:[/\\][A-Za-z0-9._@+!~-]+)*)`)
+var rewritePath = regexp.MustCompile(`(?:/Users|/home|(?:[A-Za-z]:)?\\(?i:Users))[/\\]([\p{L}\p{N}][\p{L}\p{N}._-]*)((?:[/\\][\p{L}\p{N}._@+!~-]+)*)`)
 
 // Env is everything Rewrite needs to know about the machine, as data, so that a
 // test and a fuzz target can supply it without touching a file system.
