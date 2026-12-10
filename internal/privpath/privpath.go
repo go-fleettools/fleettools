@@ -293,10 +293,9 @@ func SelfNames() []string {
 //	"runner", true  read, and generic: nothing of this machine's to disclose
 //	"alicia", false read, and personal: the name a sweep must look for
 func Self() (name string, generic bool) {
-	h, err := os.UserHomeDir()
-	if err != nil {
-		return "", false
-	}
+	// An unreadable home directory returns "" with an error, and Base("") is
+	// ".", which the test below refuses: one guard, not two.
+	h, _ := os.UserHomeDir()
 	a := filepath.Base(h)
 	if a == "" || a == "." || a == string(filepath.Separator) {
 		return "", false
