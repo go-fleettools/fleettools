@@ -426,9 +426,13 @@ func ScanKnown(text string, known []string) []Finding {
 		var spans [][2]int
 		var reach []int
 		haveSpans := false
+		// The hunt ignores letter case (see fold): `Alicia` in a signature is the
+		// account `alicia`. fold keeps the length, so offsets are the line's own.
+		fline := fold(line)
 		for name, kind := range names {
+			fname := fold(name)
 			for idx := 0; ; {
-				j := strings.Index(line[idx:], name)
+				j := strings.Index(fline[idx:], fname)
 				if j < 0 {
 					break
 				}
