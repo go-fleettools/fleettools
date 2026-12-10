@@ -294,6 +294,34 @@ func TestAnUnwritableParentKeepsTheFindingsAndSaysWhy(t *testing.T) {
 	}
 }
 
+// The parent is ABSENT and its own parent unwritable: it is MkdirAll that fails,
+// and says "permission denied"; without that guard MkdirTemp would fail instead,
+// with "no such file or directory".
+func TestAParentThatCannotBeCreatedKeepsTheFindingsAndSaysWhy(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes anywhere")
+	}
+	dir := aDiffOnABase(t)
+	homeAt(t, t.TempDir())
+	cfg, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs := filepath.Join(cfg, "buildscan")
+	if err := os.MkdirAll(bs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(bs, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(bs, 0o755) })
+	f, msg, calls, _ := judged(t, dir, []vetFailure{boom})
+	if calls != 0 || len(f.vetFail) != 1 || !strings.Contains(msg, "findings kept: no place for the base tree: ") ||
+		!strings.Contains(msg, "permission denied") || strings.Contains(msg, "no such file") {
+		t.Fatalf("calls %d msg %q", calls, msg)
+	}
+}
+
 func TestABaseThatCannotBeCheckedOutKeepsTheFindingsAndSaysWhy(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root writes anywhere")
