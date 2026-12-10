@@ -166,7 +166,7 @@ func TestVersionVarAndDynamic(t *testing.T) {
 			t.Errorf("scriptSets missed %q", s)
 		}
 	}
-	for _, s := range []string{"echo $V", "echo ${V}", "XV=1", "echo V", "read W"} {
+	for _, s := range []string{"echo $V", "echo ${V}", "XV=1", "read W", "echo \"${V}\" \"$V\""} {
 		if scriptSets(s, "V") {
 			t.Errorf("scriptSets false positive %q", s)
 		}
@@ -189,10 +189,10 @@ func TestResolveVarSkipsScopesWithoutEnv(t *testing.T) {
 			t.Errorf("resolveVar panicked on a scope without env: %v", r)
 		}
 	}()
-	if got, why := resolveVar("V", root, job, step, nil); got != "v1.2.3" || why != "" {
+	if got, why := resolveVar("V", root, job, step, nil, 0); got != "v1.2.3" || why != "" {
 		t.Errorf("resolveVar = %q, %q; want v1.2.3", got, why)
 	}
-	if got, why := resolveVar("V", root, node("run: x"), step, nil); got != "" || why != varLeftAlone {
+	if got, why := resolveVar("V", root, node("run: x"), step, nil, 0); got != "" || why != varLeftAlone {
 		t.Errorf("no env anywhere = %q, %q; want left alone", got, why)
 	}
 }
