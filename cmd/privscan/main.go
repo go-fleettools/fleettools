@@ -454,7 +454,10 @@ func forgeText(repo string) ([]item, error) {
 func decodeItems(raw []byte, repo, kind string) ([]item, error) {
 	var out []item
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	for {
+	// ⛔ The loop ends on ANY error by construction: no branch has to remember to
+	// return, so a decoder that keeps failing cannot loop for ever.
+	var err error
+	for err == nil {
 		var page []struct {
 			Number int    `json:"number"`
 			Title  string `json:"title"`
@@ -463,11 +466,7 @@ func decodeItems(raw []byte, repo, kind string) ([]item, error) {
 			Issue  string `json:"issue_url"`
 			PR     string `json:"pull_request_url"`
 		}
-		if err := dec.Decode(&page); err == io.EOF {
-			return out, nil
-		} else if err != nil {
-			return out, fmt.Errorf("%s %s: %w", repo, kind, err)
-		}
+		err = dec.Decode(&page)
 		for _, p := range page {
 			ref := p.URL
 			if p.Number != 0 {
@@ -481,6 +480,10 @@ func decodeItems(raw []byte, repo, kind string) ([]item, error) {
 			out = append(out, item{ref, kind, p.Body})
 		}
 	}
+	if err != io.EOF {
+		return out, fmt.Errorf("%s %s: %w", repo, kind, err)
+	}
+	return out, nil
 }
 
 func report(out io.Writer, o options, name string, found []privpath.Finding) {
