@@ -22,6 +22,18 @@ func hookGo(calls *[]call, fn func(dir string, args []string)) goRunner {
 	}
 }
 
+// noPanic runs fn and reports a panic as a failed assertion, so a guard that is
+// removed shows up as a test saying what it was for, not as a crashed binary.
+func noPanic(t *testing.T, what string, fn func() error) (err error) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("%s panicked: %v", what, r)
+		}
+	}()
+	return fn()
+}
+
 func mustWrite(t *testing.T, p, s string) {
 	t.Helper()
 	if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
@@ -178,8 +190,12 @@ func TestFixWritesNothingWhenTheWorkflowDirBecomesALink(t *testing.T) {
 }
 
 func TestResolvedVersionRefusesAGoModItCannotParse(t *testing.T) {
-	if v, err := resolvedVersion([]byte("require (\n"), "github.com/a/b"); err == nil {
-		t.Errorf("resolvedVersion on a broken go.mod = %q, nil", v)
+	err := noPanic(t, "resolvedVersion", func() error {
+		_, err := resolvedVersion([]byte("require (\n"), "github.com/a/b")
+		return err
+	})
+	if err == nil {
+		t.Error("resolvedVersion on a broken go.mod returned no error")
 	}
 }
 
@@ -191,7 +207,9 @@ func TestReadBoundedRefusesAMissingFile(t *testing.T) {
 
 func TestWriteAtomicRefusals(t *testing.T) {
 	dir := t.TempDir()
-	if err := writeAtomic(filepath.Join(dir, "absent.yml"), []byte("x")); err == nil {
+	if err := noPanic(t, "writeAtomic", func() error {
+		return writeAtomic(filepath.Join(dir, "absent.yml"), []byte("x"))
+	}); err == nil {
 		t.Error("writeAtomic on a missing file returned no error")
 	}
 	if os.Geteuid() == 0 {
@@ -207,7 +225,9 @@ func TestWriteAtomicRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.Chmod(ro, 0o755)
-	if err := writeAtomic(f, []byte("new")); err == nil {
+	if err := noPanic(t, "writeAtomic", func() error {
+		return writeAtomic(f, []byte("new"))
+	}); err == nil {
 		t.Error("writeAtomic into a directory that cannot take a temporary file returned no error")
 	}
 	if got := mustRead(t, f); got != "old" {
@@ -219,10 +239,14 @@ func TestPlainFileAndSideModuleFilesRefusals(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "f")
 	mustWrite(t, file, "x")
-	if err := plainFile(filepath.Join(file, "under")); err == nil {
+	if err := noPanic(t, "plainFile", func() error {
+		return plainFile(filepath.Join(file, "under"))
+	}); err == nil {
 		t.Error("plainFile under a regular file (ENOTDIR) returned no error")
 	}
-	if err := sideModuleFiles(filepath.Join(dir, "absent")); err == nil {
+	if err := noPanic(t, "sideModuleFiles", func() error {
+		return sideModuleFiles(filepath.Join(dir, "absent"))
+	}); err == nil {
 		t.Error("sideModuleFiles on a missing directory returned no error")
 	}
 	if err := sideModuleFiles(file); err == nil || !strings.Contains(err.Error(), "refusing") {
