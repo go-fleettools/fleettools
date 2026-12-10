@@ -53,6 +53,21 @@ func TestFixLeavesAPinAloneAfterARefusedCheckout(t *testing.T) {
 	}
 }
 
+// A step that is itself a checkout and also carries a run: is read for its own
+// checkout refusal first (the branch of treeScan.refusal for a uses step).
+func TestFixRefusesAPinInAStepThatIsItselfAnUnsafeCheckout(t *testing.T) {
+	wf := "name: ci\non: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - uses: actions/checkout@v7\n        with:\n          ref: other\n        run: go run github.com/o/p/cmd/a@v1.0.0 x\n"
+	dir := fixtureRepo(t, wf)
+	var calls []call
+	var out bytes.Buffer
+	if _, _, err := fixRepo(&out, dir, "github.com/o/r", fakeGo(&calls)); err != nil {
+		t.Fatal(err)
+	}
+	if len(getCalls(calls)) != 0 || !strings.Contains(out.String(), "not the triggering commit") {
+		t.Errorf("the pin was rewritten: calls %v, out %q", calls, out.String())
+	}
+}
+
 // A workflow that is a link out of the repository stops the run before any go
 // command: the first sweep over the workflows, not the write, refuses it.
 func TestFixRefusesASymlinkedWorkflowBeforeRunningGo(t *testing.T) {
@@ -169,8 +184,8 @@ func TestResolvedVersionRefusesAGoModItCannotParse(t *testing.T) {
 }
 
 func TestReadBoundedRefusesAMissingFile(t *testing.T) {
-	if _, err := readBounded(filepath.Join(t.TempDir(), "absent.yml")); err == nil {
-		t.Error("readBounded on a missing file returned no error")
+	if _, err := readBounded(filepath.Join(t.TempDir(), "absent.yml")); !os.IsNotExist(err) {
+		t.Errorf("readBounded on a missing file = %v, want the open error", err)
 	}
 }
 
@@ -210,7 +225,7 @@ func TestPlainFileAndSideModuleFilesRefusals(t *testing.T) {
 	if err := sideModuleFiles(filepath.Join(dir, "absent")); err == nil {
 		t.Error("sideModuleFiles on a missing directory returned no error")
 	}
-	if err := sideModuleFiles(file); err == nil || !strings.Contains(err.Error(), "not a directory") {
-		t.Errorf("sideModuleFiles on a file = %v, want not a directory", err)
+	if err := sideModuleFiles(file); err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Errorf("sideModuleFiles on a file = %v, want the refusing message", err)
 	}
 }
