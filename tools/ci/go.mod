@@ -1,6 +1,6 @@
 module github.com/go-fleettools/fleettools/tools/ci
 
-go 1.27.4
+go 1.27.5
 
 tool github.com/go-fleettools/fuzzrun
 
