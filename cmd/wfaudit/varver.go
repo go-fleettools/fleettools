@@ -74,7 +74,7 @@ func scanScript(script string) (map[string]bool, bool) {
 		}
 		names[script[s:e]] = true
 	}
-	return names, dangerRE.MatchString(script) || dynamicTarget(script)
+	return names, dangerRE.MatchString(script) || strings.Contains(script, "${{") || dynamicTarget(script)
 }
 
 // A command that assigns variables (export, declare, typeset, readonly, local,
@@ -128,20 +128,89 @@ type jobScan struct {
 	mention map[string]int // name -> first step whose script mentions it other than as a read
 }
 
+// plainShell is a shell command line that runs the script as it is: bash or sh
+// with only the options the runner itself passes. A -c, a login shell (-l) or
+// an --rcfile runs other code first.
+func plainShell(s string) bool {
+	w := strings.Fields(s)
+	if len(w) == 0 || (w[0] != "bash" && w[0] != "sh") {
+		return false
+	}
+	for _, a := range w[1:] {
+		switch a {
+		case "{0}", "-e", "-eo", "-o", "pipefail", "--noprofile", "--norc", "-u", "-x":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// startupVar is an env: name that makes a shell run other code or change how it
+// reads its script before the first command.
+func startupVar(name string) bool {
+	switch name {
+	case "BASH_ENV", "ENV", "PROMPT_COMMAND", "SHELLOPTS", "BASHOPTS", "PS4", "IFS", "PATH",
+		"LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH":
+		return true
+	}
+	return strings.HasPrefix(name, "BASH_FUNC_")
+}
+
+// envStartup reports whether a node's env: sets a start-up variable, or is not
+// a mapping that can be read.
+func envStartup(n *yaml.Node) bool {
+	_, env := get(deref(n), "env")
+	if env == nil {
+		return false
+	}
+	env = deref(env)
+	if env.Kind != yaml.MappingNode {
+		return true
+	}
+	for i := 0; i+1 < len(env.Content); i += 2 {
+		if startupVar(env.Content[i].Value) {
+			return true
+		}
+	}
+	return false
+}
+
+// deref follows aliases, so `- *step` is read as the step it names.
+func deref(n *yaml.Node) *yaml.Node {
+	for i := 0; n != nil && n.Kind == yaml.AliasNode && i < 64; i++ {
+		n = n.Alias
+	}
+	return n
+}
+
 func newJobScan(root, job *yaml.Node, steps []*yaml.Node) *jobScan {
 	js := &jobScan{uses: never, danger: never, mention: map[string]int{}}
 	for _, scope := range []*yaml.Node{root, job} {
 		_, d := get(scope, "defaults")
 		_, r := get(d, "run")
-		if _, sh := get(r, "shell"); sh != nil && !bashShell(sh.Value) {
+		if _, sh := get(r, "shell"); sh != nil && !plainShell(sh.Value) {
+			js.danger = 0
+		}
+		if envStartup(scope) {
 			js.danger = 0
 		}
 	}
 	for i, st := range steps {
+		st = deref(st)
+		if st == nil || st.Kind != yaml.MappingNode {
+			if i < js.danger {
+				js.danger = i
+			}
+			continue
+		}
 		if _, u := get(st, "uses"); u != nil && !strings.HasPrefix(u.Value, "actions/checkout@") && i < js.uses {
 			js.uses = i
 		}
-		if _, sh := get(st, "shell"); sh != nil && !bashShell(sh.Value) && i < js.danger {
+		if _, sh := get(st, "shell"); sh != nil && !plainShell(sh.Value) && i < js.danger {
+			js.danger = i
+		}
+		if envStartup(st) && i < js.danger {
 			js.danger = i
 		}
 		_, run := get(st, "run")

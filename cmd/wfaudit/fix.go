@@ -75,32 +75,60 @@ func (p pin) text() string { return p.pkg + "@" + p.raw }
 // Refusing is the default: a rewritten path that does not exist breaks only the
 // jobs a pull request does not run (go-vcs/docs, a deploy job whose checkout had
 // `path:` and then switched to gh-pages).
-func treeRefusal(steps []*yaml.Node, si int, run string, line int) string {
-	checkouts := 0
-	for i := 0; i <= si; i++ {
-		_, uses := get(steps[i], "uses")
+//
+// A treeScan is built once per job and reads each step once: the state before
+// step i (the first refusal, the checkouts seen) is kept, so asking about a
+// pin costs the pin's own step only.
+type treeScan struct {
+	steps     []*yaml.Node
+	why       []string // first refusal among the steps before i
+	checkouts []int    // checkouts among the steps before i
+	gitAt     map[int]int
+}
+
+func newTreeScan(steps []*yaml.Node) *treeScan {
+	ts := &treeScan{steps: steps, why: make([]string, len(steps)+1), checkouts: make([]int, len(steps)+1), gitAt: map[int]int{}}
+	for i, st := range steps {
+		ts.why[i+1], ts.checkouts[i+1] = ts.why[i], ts.checkouts[i]
+		if ts.why[i] != "" {
+			continue
+		}
+		_, uses := get(st, "uses")
 		if uses != nil && strings.HasPrefix(uses.Value, "actions/checkout@") {
-			checkouts++
-			if why := checkoutRefusal(steps[i]); why != "" {
-				return why
-			}
+			ts.checkouts[i+1]++
+			ts.why[i+1] = checkoutRefusal(st)
 			continue
 		}
-		if checkouts == 0 {
+		if ts.checkouts[i] == 0 {
 			continue
 		}
-		_, r := get(steps[i], "run")
-		if r == nil || r.Kind != yaml.ScalarNode {
-			continue
+		if _, r := get(st, "run"); r != nil && r.Kind == yaml.ScalarNode && gitMoves(r.Value) {
+			ts.why[i+1] = "a step before it runs git checkout or git switch (or worktree, or reset --hard)"
+		} else if _, sh := get(st, "shell"); sh != nil && !bashShell(sh.Value) && r != nil && r.Kind == yaml.ScalarNode {
+			ts.why[i+1] = "a step before it, or the step itself, sets shell: " + sh.Value + ", and the rewritten command is bash-only"
 		}
-		text := r.Value
-		if i == si {
-			text = strings.Join(strings.Split(run, "\n")[:line], "\n")
+	}
+	return ts
+}
+
+// refusal is the answer for the pin at line `line` (0-based) of step si's
+// script run.
+func (ts *treeScan) refusal(si int, run string, line int) string {
+	if ts.why[si] != "" {
+		return ts.why[si]
+	}
+	st := ts.steps[si]
+	checkouts := ts.checkouts[si]
+	if _, uses := get(st, "uses"); uses != nil && strings.HasPrefix(uses.Value, "actions/checkout@") {
+		checkouts++
+		if why := checkoutRefusal(st); why != "" {
+			return why
 		}
-		if gitMoves(text) {
+	} else if checkouts > 0 {
+		if ts.gitBefore(si, run, line) {
 			return "a step before it runs git checkout or git switch (or worktree, or reset --hard)"
 		}
-		if _, sh := get(steps[i], "shell"); sh != nil && !bashShell(sh.Value) {
+		if _, sh := get(st, "shell"); sh != nil && !bashShell(sh.Value) {
 			return "a step before it, or the step itself, sets shell: " + sh.Value + ", and the rewritten command is bash-only"
 		}
 	}
@@ -108,6 +136,31 @@ func treeRefusal(steps []*yaml.Node, si int, run string, line int) string {
 		return "its job has no actions/checkout, so tools/ is not in the workspace"
 	}
 	return ""
+}
+
+// gitBefore reports whether the first `line` lines of run move the tree. A
+// script that does not move it anywhere does not in any prefix; otherwise the
+// first line that does is found once, by bisection, and kept.
+func (ts *treeScan) gitBefore(si int, run string, line int) bool {
+	at, ok := ts.gitAt[si]
+	if !ok {
+		lines := strings.Split(run, "\n")
+		at = -1
+		if gitMoves(run) {
+			lo, hi := 0, len(lines) // smallest n with gitMoves(first n lines)
+			for lo < hi {
+				mid := (lo + hi) / 2
+				if gitMoves(strings.Join(lines[:mid], "\n")) {
+					hi = mid
+				} else {
+					lo = mid + 1
+				}
+			}
+			at = lo
+		}
+		ts.gitAt[si] = at
+	}
+	return at >= 0 && at <= line
 }
 
 // sideModule is the module that will hold one version's tools.
@@ -134,11 +187,12 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 	var out []pin
 	srcs := map[string][]byte{}
 	for _, f := range files {
-		src, err := os.ReadFile(f)
+		src, err := readBounded(f)
 		if err != nil {
 			return nil, nil, err
 		}
 		srcs[f] = src
+		flines := strings.Split(string(src), "\n") // once per file
 		var doc yaml.Node
 		if err := yaml.Unmarshal(src, &doc); err != nil {
 			return nil, nil, fmt.Errorf("%s: %w", f, err)
@@ -157,7 +211,7 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 				continue
 			}
 			var js *jobScan // built once per job, on the first variable pin
-			flines := strings.Split(string(src), "\n")
+			var ts *treeScan
 			for si, st := range steps.Content {
 				_, run := get(st, "run")
 				if run == nil || run.Kind != yaml.ScalarNode {
@@ -167,7 +221,10 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 				for _, p := range goPinnedSteps(run.Value) {
 					why := jobWhy
 					if why == "" {
-						why = treeRefusal(steps.Content, si, run.Value, p.Start)
+						if ts == nil {
+							ts = newTreeScan(steps.Content)
+						}
+						why = ts.refusal(si, run.Value, p.Start)
 					}
 					dropped := ""
 					if why == "" && p.Verb == "run" {
@@ -261,7 +318,11 @@ func planModules(pins []pin) (mods []sideModule, use map[string]string, skipped 
 		sort.Strings(pkgs)
 		name := sanitizeName(path.Base(pkgs[0]))
 		if taken[name] {
-			name += "-" + sanitizeName(v)
+			base := name + "-" + sanitizeName(v)
+			name = base
+			for n := 2; taken[name]; n++ {
+				name = fmt.Sprintf("%s-%d", base, n)
+			}
 		}
 		taken[name] = true
 		use[v] = name
@@ -541,6 +602,12 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 		if _, ok := nexts[f]; !ok {
 			continue
 		}
+		if err := plainFile(f); err != nil {
+			return nil, nil, err
+		}
+		if err := insideRepo(dir, f); err != nil {
+			return nil, nil, err
+		}
 		cur, err := os.ReadFile(f)
 		if err != nil {
 			return nil, nil, err
@@ -555,7 +622,7 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 			continue
 		}
 		n := counts[f]
-		if err := os.WriteFile(f, next, 0o644); err != nil {
+		if err := writeAtomic(f, next); err != nil {
 			return nil, nil, err
 		}
 		rel, _ := filepath.Rel(dir, f)
@@ -563,6 +630,62 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 		fmt.Fprintf(out, "rewrote %d step(s) in %s\n", n, rel)
 	}
 	return changed, pinned, nil
+}
+
+// maxWorkflowBytes bounds a workflow file the fixer reads: real ones are a few
+// tens of KiB, and the scans cost time in proportion to the size.
+const maxWorkflowBytes = 1 << 20
+
+func readBounded(f string) ([]byte, error) {
+	fh, err := os.Open(f)
+	if err != nil {
+		return nil, err
+	}
+	defer fh.Close()
+	b, err := io.ReadAll(io.LimitReader(fh, maxWorkflowBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxWorkflowBytes {
+		return nil, fmt.Errorf("refusing %s: larger than %d bytes", f, maxWorkflowBytes)
+	}
+	return b, nil
+}
+
+// writeAtomic replaces the regular file f with data: a temporary file in the
+// same directory, then a rename, which replaces a link rather than following
+// it. A link found at f is refused first.
+func writeAtomic(f string, data []byte) error {
+	if err := plainFile(f); err != nil {
+		return err
+	}
+	st, err := os.Stat(f)
+	if err != nil {
+		return err
+	}
+	if st.Mode().Perm()&0o200 == 0 {
+		// a rename would replace it though the owner marked it read-only
+		return fmt.Errorf("refusing %s: it is not writable", f)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(f), ".wfaudit-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	_, werr := tmp.Write(data)
+	if cerr := tmp.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Chmod(name, st.Mode().Perm())
+	}
+	if werr == nil {
+		werr = os.Rename(name, f)
+	}
+	if werr != nil {
+		os.Remove(name)
+	}
+	return werr
 }
 
 // insideRepo refuses a path that exists and whose real location (symlinks
