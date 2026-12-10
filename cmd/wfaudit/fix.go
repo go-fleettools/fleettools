@@ -587,9 +587,8 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 			fmt.Fprintln(out, line)
 			pinned = append(pinned, line)
 		}
-		if err := sideModuleFiles(mdir); err != nil {
-			return nil, nil, err
-		}
+		// no sideModuleFiles here: every `go get` above is followed by one, and
+		// nothing between the last of them and tidy touches the directory
 		if err := goRun(mdir, "mod", "tidy"); err != nil {
 			return nil, nil, err
 		}
