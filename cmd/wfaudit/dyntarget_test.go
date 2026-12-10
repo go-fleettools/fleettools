@@ -28,6 +28,18 @@ func TestDynamicTarget(t *testing.T) {
 		{"export A=1\nexport \"$k=1\"", true},
 		{`read -r "$k"`, true},
 		{`local $x`, true},
+		// printf -v stops after its NAME, so only the name-ends-at-the-literal
+		// check sees what follows the name: each terminator below is accepted,
+		// anything else glued to the name is dynamic.
+		{`printf -v A$b x`, true},
+		{`printf -v GO''VER x`, true},
+		{`printf -v A"$b" x`, true},
+		{"printf -v A\tx", false},
+		{"printf -v A\nx", false},
+		{`printf -v A;x`, false},
+		{`printf -v A&x`, false},
+		{`printf -v A|x`, false},
+		{`printf -v A)`, false},
 	}
 	for _, c := range cases {
 		if got := dynamicTarget(c.script); got != c.want {
