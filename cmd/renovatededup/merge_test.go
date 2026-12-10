@@ -442,9 +442,11 @@ func TestTheReserveStopsTheRun(t *testing.T) {
 }
 
 func TestTheUserLookupFailingRefusesTheRun(t *testing.T) {
-	w := &mergeWorld{userErr: errors.New("no")}
+	w := &mergeWorld{userErr: errors.New("token expired")}
 	code, _, errs := w.drive(t, "--orgs", "acme", "--max", "5")
-	if code != 2 || !strings.Contains(errs, "no") {
+	// The exact wrapped message: a nil-pointer panic recovered by the CLI also
+	// exits 2, and its text contains "no" (the survivor at login's err guard).
+	if code != 2 || !strings.Contains(errs, "GET user: token expired") || strings.Contains(errs, "nil pointer") {
 		t.Fatalf("exit %d: %s", code, errs)
 	}
 }
