@@ -329,13 +329,16 @@ func writeBaseline(path string, b baseline) error {
 // noDuplicateKeys walks the JSON in data and refuses an object that repeats a
 // key: encoding/json would silently keep the last one.
 func noDuplicateKeys(data []byte) error {
+	// Validity first: on valid JSON no Token call below can fail, so their
+	// errors are not read (and an unchecked failure could not loop).
+	if !json.Valid(data) {
+		// json.Valid also refuses a second value or garbage after the first.
+		return errors.New("not one valid JSON value (malformed, or data after the baseline object)")
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	var walk func() error
 	walk = func() error {
-		tok, err := dec.Token()
-		if err != nil {
-			return err
-		}
+		tok, _ := dec.Token()
 		d, ok := tok.(json.Delim)
 		if !ok {
 			return nil
@@ -343,10 +346,7 @@ func noDuplicateKeys(data []byte) error {
 		seen := map[string]bool{}
 		for dec.More() {
 			if d == '{' {
-				kt, err := dec.Token()
-				if err != nil {
-					return err
-				}
+				kt, _ := dec.Token()
 				k := kt.(string)
 				if seen[k] {
 					return fmt.Errorf("duplicate key %q", k)
@@ -357,8 +357,8 @@ func noDuplicateKeys(data []byte) error {
 				return err
 			}
 		}
-		_, err = dec.Token() // the closing delimiter
-		return err
+		dec.Token() // the closing delimiter
+		return nil
 	}
 	return walk()
 }
@@ -385,9 +385,6 @@ func readBaseline(path string) (baseline, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&b); err != nil {
 		return baseline{}, fmt.Errorf("%s: %v", path, err)
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return baseline{}, fmt.Errorf("%s: data after the baseline object", path)
 	}
 	if b.Packages == nil {
 		return baseline{}, fmt.Errorf("%s: no \"packages\" object", path)

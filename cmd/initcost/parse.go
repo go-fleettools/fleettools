@@ -118,16 +118,13 @@ func parseStderr(r io.Reader) ([]Init, error) {
 	sc := bufio.NewScanner(lr)
 	sc.Buffer(make([]byte, 0, 4096), maxLine)
 	var out []Init
-	var lines, total int
+	var lines int
 	for sc.Scan() {
 		lines++
 		if lines > maxLines {
 			return nil, fmt.Errorf("more than %d stderr lines", maxLines)
 		}
-		total += len(sc.Text()) + 1
-		if total > maxStderr {
-			return nil, fmt.Errorf("more than %d bytes of stderr", maxStderr)
-		}
+		// No running byte total here: lr bounds the bytes read, checked below.
 		in, ok, err := parseLine(sc.Text())
 		if err != nil {
 			return nil, err
