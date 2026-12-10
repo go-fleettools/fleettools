@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/go-fleettools/fleettools/internal/cli"
@@ -44,11 +45,19 @@ var envFor = func() privpath.Env {
 }
 
 func readBounded(p string) ([]byte, error) {
-	f, err := os.Open(p)
+	// O_NONBLOCK: opening a FIFO for reading must not wait for a writer. The
+	// fstat of the OPEN file (no gap to swap it) refuses anything but a
+	// regular file, so a named pipe or a device never blocks --fix.
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	if fi, err := f.Stat(); err != nil {
+		return nil, err
+	} else if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", p)
+	}
 	b, err := io.ReadAll(io.LimitReader(f, maxInput+1))
 	if err != nil {
 		return nil, err
@@ -212,7 +221,7 @@ func runExport(out, errOut io.Writer, o options, src, dst string) int {
 	}
 	b, err := readBounded(src)
 	if err != nil {
-		fmt.Fprintf(errOut, "privscan export: %v\n", err)
+		fmt.Fprintf(errOut, "privscan export: %s\n", scrub(err))
 		return 2
 	}
 	text := string(b)
@@ -228,14 +237,14 @@ func runExport(out, errOut io.Writer, o options, src, dst string) int {
 	// final name, unmarked and looking like the product.
 	tmp, err := writeTemp(dst, []byte(res.Text))
 	if err != nil {
-		fmt.Fprintf(errOut, "privscan export: %v\n", err)
+		fmt.Fprintf(errOut, "privscan export: %s\n", scrub(err))
 		return 2
 	}
 	// discard removes the temporary file and says so when it cannot: "was
 	// removed" is only printed for a removal that happened.
 	discard := func() string {
 		if err := removeFile(tmp); err != nil && !os.IsNotExist(err) {
-			return fmt.Sprintf("; ALSO COULD NOT REMOVE %s (%v): delete it by hand", tmp, err)
+			return fmt.Sprintf("; ALSO COULD NOT REMOVE %s (%v): delete it by hand", tildeHome(tmp), scrub(err))
 		}
 		return ""
 	}
@@ -246,7 +255,7 @@ func runExport(out, errOut io.Writer, o options, src, dst string) int {
 	// paths that are gone): accounts, UNC hosts and shares.
 	back, err := readBack(tmp)
 	if err != nil {
-		fmt.Fprintf(errOut, "privscan export: %v%s\n", err, discard())
+		fmt.Fprintf(errOut, "privscan export: %s%s\n", scrub(err), discard())
 		return 2
 	}
 	rest := privpath.ScanKnown(string(back), append(append([]string{}, known...), privpath.Identities(text)...))
@@ -259,11 +268,11 @@ func runExport(out, errOut io.Writer, o options, src, dst string) int {
 	}
 	sum := sha256.Sum256(back)
 	if err := writeMarker(hex.EncodeToString(sum[:]), len(back)); err != nil {
-		fmt.Fprintf(errOut, "privscan export: cannot record the provenance marker (%v); nothing was written to %s%s\n", err, dst, discard())
+		fmt.Fprintf(errOut, "privscan export: cannot record the provenance marker (%s); nothing was written to %s%s\n", scrub(err), tildeHome(dst), discard())
 		return 2
 	}
 	if err := publish(tmp, dst); err != nil {
-		fmt.Fprintf(errOut, "privscan export: cannot give the checked file its name (%v)%s\n", err, discard())
+		fmt.Fprintf(errOut, "privscan export: cannot give the checked file its name (%s)%s\n", scrub(err), discard())
 		return 2
 	}
 	fmt.Fprintf(out, "privscan export: wrote %s (sha256 %s), %d replacement(s)\n", dst, hex.EncodeToString(sum[:]), res.Total())

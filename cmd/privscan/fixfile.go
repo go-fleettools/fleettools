@@ -51,6 +51,20 @@ func tildeHome(p string) string {
 	return p
 }
 
+// scrub is err's text with the home directory written as "~": an OS error
+// carries the path it failed on, and the output of a tool that protects the
+// home directory must not print it.
+func scrub(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := err.Error()
+	if h, e := os.UserHomeDir(); e == nil && h != "" && h != string(filepath.Separator) {
+		s = strings.ReplaceAll(s, h, "~")
+	}
+	return s
+}
+
 // inPlaceFile is the part of *os.File writeInPlace uses, so a test can fail each
 // step on its own.
 type inPlaceFile interface {
