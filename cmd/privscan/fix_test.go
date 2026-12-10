@@ -58,7 +58,8 @@ func TestFixKeepsProseAndWritesTheBackup(t *testing.T) {
 	if string(got) != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
-	bak, err := os.ReadFile(p + ".privscan-bak")
+	bp, _ := backupPath(p)
+	bak, err := os.ReadFile(bp)
 	if err != nil || string(bak) != caddyReport {
 		t.Errorf("the original was not kept: %v", err)
 	}
@@ -71,7 +72,14 @@ func TestFixKeepsProseAndWritesTheBackup(t *testing.T) {
 func TestFixRefusesToOverwriteABackup(t *testing.T) {
 	machine(t)
 	p := write(t, "report.md", caddyReport)
-	if err := os.WriteFile(p+".privscan-bak", []byte("earlier original"), 0o600); err != nil {
+	bp, err := backupPath(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(bp), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bp, []byte("earlier original"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var out, errOut bytes.Buffer
@@ -81,7 +89,7 @@ func TestFixRefusesToOverwriteABackup(t *testing.T) {
 	if got, _ := os.ReadFile(p); string(got) != caddyReport {
 		t.Error("the file was rewritten although the backup could not be written")
 	}
-	if got, _ := os.ReadFile(p + ".privscan-bak"); string(got) != "earlier original" {
+	if got, _ := os.ReadFile(bp); string(got) != "earlier original" {
 		t.Error("an existing backup was overwritten")
 	}
 }
@@ -90,7 +98,9 @@ func TestFixPrintsTheTableBeforeTheVerdictSortedByCount(t *testing.T) {
 	machine(t)
 	p := write(t, "report.md", caddyReport)
 	var out, errOut bytes.Buffer
-	run([]string{"--no-self", "--fix", p}, &out, &errOut)
+	// --show: the raw rows hold the private prefix, which the default table no
+	// longer prints (see TestTableWithoutShowHoldsNoPrivateText).
+	run([]string{"--no-self", "--fix", "--show", p}, &out, &errOut)
 	s := out.String()
 	table := strings.Index(s, "REPLACED STRINGS")
 	verdict := strings.Index(s, "3 replacement(s); original kept as")
@@ -265,7 +275,8 @@ func TestFixOnACleanFileSaysCleanAndKeepsNoBackup(t *testing.T) {
 	if !strings.Contains(out.String(), p+": clean") {
 		t.Errorf("no clean verdict:\n%s", out.String())
 	}
-	if _, err := os.Stat(p + ".privscan-bak"); err == nil {
+	bp, _ := backupPath(p)
+	if _, err := os.Stat(bp); err == nil {
 		t.Error("a backup was written for a file with nothing to replace")
 	}
 	if strings.Contains(out.String(), "replacement(s)") {

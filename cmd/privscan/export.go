@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/go-fleettools/fleettools/internal/cli"
 	"github.com/go-fleettools/fleettools/internal/privpath"
+	"github.com/go-fleettools/fleettools/internal/reponame"
 	"github.com/spf13/cobra"
 )
 
@@ -98,6 +101,19 @@ func rewriteText(errOut io.Writer, o options, known []string, text string) privp
 	return res
 }
 
+// validRepo refuses a --repo that is not owner/repo BEFORE it is put into an API
+// path: "a/../../x" would otherwise reach another endpoint.
+func validRepo(errOut io.Writer, o options) bool {
+	if o.publicRepo == "" {
+		return true
+	}
+	if _, _, err := reponame.Split(o.publicRepo); err != nil {
+		fmt.Fprintf(errOut, "privscan: --repo %q: %v\n", o.publicRepo, err)
+		return false
+	}
+	return true
+}
+
 // huntDir allows a private directory name to be elided only when the public
 // repository was read AND does not contain it. A failed or truncated read
 // answers "keep", never "elide".
@@ -128,10 +144,25 @@ func huntDir(errOut io.Writer, repo string) func(string) bool {
 // 2026-12-10 incident was a "clean" report with 301 replacements nobody could
 // see. A count that is large for a short string is the sign something was
 // hunted as a word.
-func printTable(out io.Writer, res privpath.Result) {
+//
+// ⛔ The table is OUTPUT, and output is sometimes a public log: what was replaced
+// is the private prefix, account and names themselves, so without --show the
+// left column says what KIND of string it was and keeps only the replacement.
+func printTable(out io.Writer, res privpath.Result, show bool) {
 	fmt.Fprintf(out, "\nREPLACED STRINGS (%d replacement(s), %d distinct) — \"clean\" certifies privacy, NOT readability; read this table:\n", res.Total(), len(res.Replacements))
 	for _, r := range res.Replacements {
-		fmt.Fprintf(out, "  %5d  %s  ->  %s\n", r.Count, r.From, r.To)
+		from := r.From
+		if !show {
+			switch r.To {
+			case privpath.NamePlaceholder:
+				from = "<a private name>"
+			case privpath.Placeholder:
+				from = "<a Windows share path>"
+			default:
+				from = "<a private path prefix>"
+			}
+		}
+		fmt.Fprintf(out, "  %5d  %s  ->  %s\n", r.Count, from, r.To)
 	}
 	fmt.Fprintln(out)
 }
@@ -164,6 +195,7 @@ Exit status: 0 exported, 1 refused (something private remained), 2 could not.`)
 	f.BoolVar(&noSelf, "no-self", false, "do not hunt the running account's own name")
 	f.StringArrayVar(&o.names, "name", nil, "also hunt this name")
 	f.StringVar(&o.publicRepo, "repo", "", "public repository a private clone directory name is checked against")
+	f.BoolVar(&o.show, "show", false, "print the replaced strings in the table (a local run, never a log)")
 	return c
 }
 
@@ -173,6 +205,9 @@ func runExport(out, errOut io.Writer, o options, src, dst string) int {
 	// was removed as redundant: no input reached it that this check did not stop.
 	if _, err := os.Lstat(dst); err == nil {
 		fmt.Fprintf(errOut, "privscan export: %s exists; refusing to overwrite it\n", dst)
+		return 2
+	}
+	if !validRepo(errOut, o) {
 		return 2
 	}
 	b, err := readBounded(src)
@@ -186,25 +221,37 @@ func runExport(out, errOut io.Writer, o options, src, dst string) int {
 		known = append(known, privpath.SelfNames()...)
 	}
 	res := rewriteText(errOut, o, known, text)
-	if err := writeNew(dst, []byte(res.Text), 0o644); err != nil {
-		fmt.Fprintf(errOut, "privscan export: %v\n", err)
-		return 2
-	}
-	printTable(out, res)
 
-	// ⛔ The re-scan reads OUT back from disk, not the string in memory, and
-	// holds the accounts from BEFORE the rewrite (Scan cannot learn them from
-	// paths that are gone).
-	back, err := readBack(dst)
+	// ⛔ OUT DOES NOT EXIST UNTIL IT IS CERTIFIED. The rewrite is written to a
+	// temporary file beside OUT, checked there, and only then given its name: a
+	// kill between the write and the verdict used to leave a leaking OUT at its
+	// final name, unmarked and looking like the product.
+	tmp, err := writeTemp(dst, []byte(res.Text))
 	if err != nil {
-		os.Remove(dst)
 		fmt.Fprintf(errOut, "privscan export: %v\n", err)
 		return 2
 	}
-	rest := privpath.ScanKnown(string(back), append(known, privpath.Accounts(text)...))
+	// discard removes the temporary file and says so when it cannot: "was
+	// removed" is only printed for a removal that happened.
+	discard := func() string {
+		if err := removeFile(tmp); err != nil && !os.IsNotExist(err) {
+			return fmt.Sprintf("; ALSO COULD NOT REMOVE %s (%v): delete it by hand", tmp, err)
+		}
+		return ""
+	}
+	printTable(out, res, o.show)
+
+	// ⛔ The re-scan reads the file back from disk, not the string in memory, and
+	// holds every identity from BEFORE the rewrite (Scan cannot learn them from
+	// paths that are gone): accounts, UNC hosts and shares.
+	back, err := readBack(tmp)
+	if err != nil {
+		fmt.Fprintf(errOut, "privscan export: %v%s\n", err, discard())
+		return 2
+	}
+	rest := privpath.ScanKnown(string(back), append(append([]string{}, known...), privpath.Identities(text)...))
 	if len(rest) > 0 {
-		os.Remove(dst)
-		fmt.Fprintf(errOut, "privscan export: REFUSED — %d home path or account match(es) remain in the rewrite; %s was removed\n", len(rest), dst)
+		fmt.Fprintf(errOut, "privscan export: REFUSED — %d home path or account match(es) remain in the rewrite; nothing was written to %s%s\n", len(rest), dst, discard())
 		for _, f := range rest {
 			fmt.Fprintf(errOut, "  %s\n", f.String())
 		}
@@ -212,12 +259,68 @@ func runExport(out, errOut io.Writer, o options, src, dst string) int {
 	}
 	sum := sha256.Sum256(back)
 	if err := writeMarker(hex.EncodeToString(sum[:]), len(back)); err != nil {
-		os.Remove(dst)
-		fmt.Fprintf(errOut, "privscan export: cannot record the provenance marker (%v); %s was removed\n", err, dst)
+		fmt.Fprintf(errOut, "privscan export: cannot record the provenance marker (%v); nothing was written to %s%s\n", err, dst, discard())
+		return 2
+	}
+	if err := publish(tmp, dst); err != nil {
+		fmt.Fprintf(errOut, "privscan export: cannot give the checked file its name (%v)%s\n", err, discard())
 		return 2
 	}
 	fmt.Fprintf(out, "privscan export: wrote %s (sha256 %s), %d replacement(s)\n", dst, hex.EncodeToString(sum[:]), res.Total())
 	return 0
+}
+
+// Seams for the file operations a test makes fail.
+var (
+	removeFile = os.Remove
+	linkFile   = os.Link
+	renameFile = os.Rename
+)
+
+// writeTemp writes b to a new 0o644 file in dst's directory and returns its name.
+func writeTemp(dst string, b []byte) (string, error) {
+	f, err := os.CreateTemp(filepath.Dir(dst), ".privscan-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	fail := func(err error) (string, error) {
+		f.Close()
+		if rerr := removeFile(name); rerr != nil {
+			err = fmt.Errorf("%w (and %s could not be removed: %v)", err, name, rerr)
+		}
+		return "", err
+	}
+	if _, err := f.Write(b); err != nil {
+		return fail(err)
+	}
+	if err := f.Chmod(0o644); err != nil {
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		return fail(err)
+	}
+	return name, nil
+}
+
+// publish gives the checked file tmp the name dst WITHOUT overwriting: a hard
+// link fails if dst exists, which a rename would not. Where links are not
+// available, dst is checked again and renamed.
+func publish(tmp, dst string) error {
+	err := linkFile(tmp, dst)
+	if err == nil {
+		return removeFile(tmp)
+	}
+	if errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	if _, serr := os.Lstat(dst); serr == nil {
+		return fmt.Errorf("%s appeared meanwhile: %w", dst, fs.ErrExist)
+	}
+	return renameFile(tmp, dst)
 }
 
 // markerDir is where export records what it produced.

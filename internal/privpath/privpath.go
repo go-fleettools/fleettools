@@ -14,12 +14,13 @@
 // else can reach, where the measurement itself is the content.
 //
 // ⛔ The rule it enforces, in the user's words: "pas de leak de nom ni de
-// chemin/nom de fichier sur un file system utilisateur". Three things, not one —
-// the account name, the path, AND the file name. Redacting only the home prefix
-// leaves `<path elided>/Documents/fairshare-b300/fairshare-b300.tex`, which
-// still publishes the project and the document. Each of the three also has to be
-// caught ON ITS OWN, away from the path that revealed it: the leak had the path
-// in the measurement section and the bare account in a session label below.
+// chemin/nom de fichier sur un file system utilisateur". User decision
+// 2026-12-10: the account, the host and the share (UNC) are PRIVATE; the
+// private PREFIX of a path is replaced, while document and folder names are
+// KEPT (they are public text a reader needs). Each private identity also has
+// to be caught ON ITS OWN, away from the path that revealed it: the leak had
+// the path in the measurement section and the bare account in a session label
+// below.
 //
 // ⛔ It is a GATE and not a lint, so its default is refusal. Every program that
 // sends a body to a forge asks this package first, before the call, because the

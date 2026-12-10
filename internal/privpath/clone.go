@@ -19,7 +19,7 @@ const maxCloneCache = 4096
 
 var errNotRegular = errors.New("not a regular file")
 
-var modulePathOK =regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~/-]*$`)
+var modulePathOK = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~/-]*$`)
 
 // FSClone returns an Env.Clone that reads the real file system: the nearest
 // go.mod above the path names the module, and a repository root without one
