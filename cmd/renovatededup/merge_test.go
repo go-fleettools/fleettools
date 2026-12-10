@@ -42,16 +42,18 @@ type mergeWorld struct {
 
 	lastGhmergeArgs []string
 
-	searchStatus   int    // non-zero: the search answers this status
-	searchBody     string // non-empty: the search answers this body
-	badRepoURL     string // non-empty: the first item names this repository_url
-	pullErr        error
-	pullStatus     int // non-zero: GET pull request answers this status
-	pullGets       int
-	commentAuthors map[int]string // comment index -> author login (default "me", the token's account)
-	commentsErr    error
-	commentsStatus int  // non-zero: GET comments answers this status
-	mergedAfter    bool // GET pull request says it is merged (ghmerge failed after merging)
+	searchStatus       int    // non-zero: the search answers this status
+	searchBody         string // non-empty: the search answers this body
+	badRepoURL         string // non-empty: the first item names this repository_url
+	pullErr            error
+	pullStatus         int // non-zero: GET pull request answers this status
+	pullGets           int
+	commentAuthors     map[int]string // comment index -> author login (default "me", the token's account)
+	commentEdits       map[int]string // comment index -> updated_at (created_at is always "t0")
+	commentsErr        error
+	commentsIgnorePage bool // every page answers page 1
+	commentsStatus     int  // non-zero: GET comments answers this status
+	mergedAfter        bool // GET pull request says it is merged (ghmerge failed after merging)
 }
 
 func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) {
@@ -107,12 +109,26 @@ func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) 
 		for _, p := range w.prs {
 			if u.Path == fmt.Sprintf("repos/%s/issues/%d/comments", p.repo, p.n) {
 				var cs []map[string]any
-				for i, b := range p.comments {
+				page, per := 1, 100
+				fmt.Sscan(u.Query().Get("page"), &page)
+				if w.commentsIgnorePage {
+					page = 1
+				}
+				fmt.Sscan(u.Query().Get("per_page"), &per)
+				lo := min((page-1)*per, len(p.comments))
+				hi := min(lo+per, len(p.comments))
+				for i := lo; i < hi; i++ {
+					b := p.comments[i]
 					who := "me"
 					if a, ok := w.commentAuthors[i]; ok {
 						who = a
 					}
-					cs = append(cs, map[string]any{"body": b, "html_url": fmt.Sprintf("https://x/c/%d", i), "user": map[string]string{"login": who}})
+					created, updated := "t0", "t0"
+					if e, ok := w.commentEdits[i]; ok {
+						updated = e
+					}
+					cs = append(cs, map[string]any{"body": b, "html_url": fmt.Sprintf("https://x/c/%d", i), "user": map[string]string{"login": who},
+						"created_at": created, "updated_at": updated})
 				}
 				return reply(cs)
 			}

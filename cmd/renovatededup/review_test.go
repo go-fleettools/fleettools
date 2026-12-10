@@ -43,7 +43,7 @@ func TestAnApprovingSummaryOfTheHeadIsPassedToGhmerge(t *testing.T) {
 // The latest comment that names the head decides. This test used to expect a
 // trailing CHANGES to be ignored (approval c/1); that locked in the bug that a
 // later DEFECT could not veto an earlier MERGE-OK.
-func TestTheLatestVerdictOnTheHeadDecides(t *testing.T) {
+func TestAnyNegativeVerdictOnTheHeadVetoes(t *testing.T) {
 	args := []string{"--orgs", "acme", "--max", "5", "--review-from-comments"}
 	w := reviewWorld(summary(headSHA, "a", "MERGE-OK"), summary(headSHA, "b", "MERGE-OK"))
 	if code, out, _ := w.drive(t, args...); code != 0 || reviewArg(w) != "https://x/c/1" {
@@ -53,10 +53,15 @@ func TestTheLatestVerdictOnTheHeadDecides(t *testing.T) {
 	if code, out, _ := w.drive(t, args...); code != 2 || w.merged() != 0 || !strings.Contains(out, "NO-REVIEW") {
 		t.Fatalf("trailing CHANGES: exit %d, merged %d\n%s", code, w.merged(), out)
 	}
-	// A DEFECT followed by a fresh MERGE-OK (the defect was fixed) approves.
+	// A DEFECT BEFORE the approval vetoes too: a defect is fixed by a new head.
 	w = reviewWorld(summary(headSHA, "a", "DEFECT"), summary(headSHA, "b", "MERGE-OK"))
-	if code, out, _ := w.drive(t, args...); code != 0 || reviewArg(w) != "https://x/c/1" {
-		t.Fatalf("approval after defect: exit %d, review %q\n%s", code, reviewArg(w), out)
+	if code, out, _ := w.drive(t, args...); code != 2 || w.merged() != 0 {
+		t.Fatalf("approval after defect: exit %d, merged %d\n%s", code, w.merged(), out)
+	}
+	// A defect in a fence or HTML comment vetoes as well (when in doubt: no).
+	w = reviewWorld(summary(headSHA, "a", "MERGE-OK"), summary(headSHA, "b", "MERGE-OK")+"<!--\nVerdict: DEFECT\n-->\n")
+	if code, _, _ := w.drive(t, args...); code != 2 || w.merged() != 0 {
+		t.Fatalf("hidden defect ignored: exit %d, merged %d", code, w.merged())
 	}
 	// A comment that does not name the head neither approves nor vetoes.
 	other := "fedcba9876543210fedcba9876543210fedcba98"
@@ -175,5 +180,95 @@ func TestWithoutTheFlagGhmergeGetsNoReviewArgument(t *testing.T) {
 		if strings.HasPrefix(a, "--review") || a == "--no-review" {
 			t.Fatalf("ghmerge was given %q", a)
 		}
+	}
+}
+
+func TestAnEditedApprovalIsIgnoredButAnEditedDefectStillVetoes(t *testing.T) {
+	args := []string{"--orgs", "acme", "--max", "5", "--review-from-comments"}
+	w := reviewWorld(summary(headSHA, "a", "MERGE-OK"))
+	w.commentEdits = map[int]string{0: "t1"}
+	if code, out, _ := w.drive(t, args...); code != 2 || w.merged() != 0 || !strings.Contains(out, "NO-REVIEW") {
+		t.Fatalf("edited approval: exit %d, merged %d\n%s", code, w.merged(), out)
+	}
+	// An unedited approval beside an edited one is still found.
+	w = reviewWorld(summary(headSHA, "a", "MERGE-OK"), summary(headSHA, "b", "MERGE-OK"))
+	w.commentEdits = map[int]string{1: "t1"}
+	if code, out, _ := w.drive(t, args...); code != 0 || reviewArg(w) != "https://x/c/0" {
+		t.Fatalf("exit %d, review %q\n%s", code, reviewArg(w), out)
+	}
+	w = reviewWorld(summary(headSHA, "a", "MERGE-OK"), summary(headSHA, "b", "DEFECT"))
+	w.commentEdits = map[int]string{1: "t1"}
+	if code, _, _ := w.drive(t, args...); code != 2 || w.merged() != 0 {
+		t.Fatalf("edited defect ignored: exit %d, merged %d", code, w.merged())
+	}
+}
+
+func TestVerdictLinesInHiddenOrDecoratedFormsAreNotApprovals(t *testing.T) {
+	approve := headSHA + "\nReviewed-by: a\nVerdict: MERGE-OK\n"
+	for name, body := range map[string]string{
+		"html comment":         "<!--\n" + approve + "-->\n",
+		"unterminated html":    "<!-- " + approve,
+		"fence":                "```\n" + approve + "```\n",
+		"tilde fence":          "~~~\n" + approve + "~~~\n",
+		"lone CR verdict":      approve + "x\rVerdict: DEFECT\n",
+		"decorated verdict":    approve + "**Verdict:** DEFECT\n",
+		"homoglyph verdict":    approve + "Vеrdict: DEFECT\n",
+		"zero-width verdict":   approve + "​Verdict: DEFECT\n",
+		"fullwidth colon":      approve + "Verdict： DEFECT\n",
+		"mention and defect":   "Head: " + headSHA + "\nVerdict: DEFECT\n",
+		"approve in comment":   headSHA + "\nReviewed-by: a\n<!-- Verdict: MERGE-OK -->\n",
+		"reviewed-by in fence": headSHA + "\n```\nReviewed-by: a\n```\nVerdict: MERGE-OK\n",
+	} {
+		if isApproval(body, headSHA) {
+			t.Errorf("%s: counted as an approval", name)
+		}
+	}
+	// Text after a closed fence or HTML comment is visible again.
+	if !isApproval("<!-- x -->\n```\nnote\n```\n"+approve, headSHA) {
+		t.Error("a visible approval after a hidden block must count")
+	}
+	// The mention-only rule blocks only a negative: a bare mention is nothing.
+	if verdictOf("see "+headSHA+"\n", headSHA) != notAboutHead {
+		t.Error("a bare mention must not name the head")
+	}
+	if verdictOf("Head: "+headSHA+"\nVerdict: DEFECT\n", headSHA) != blocks {
+		t.Error("a negative verdict that mentions the head must block")
+	}
+}
+
+func TestCommentsArePaginatedAndTheCapIsFailClosed(t *testing.T) {
+	args := []string{"--orgs", "acme", "--max", "5", "--review-from-comments"}
+	flood := func(n int) []string {
+		cs := make([]string, n)
+		for i := range cs {
+			cs[i] = "+1"
+		}
+		return cs
+	}
+	// The account's approval after more than the old cap of 1000 comments.
+	w := reviewWorld(append(flood(1001), summary(headSHA, "a", "MERGE-OK"))...)
+	if code, out, _ := w.drive(t, args...); code != 0 || w.merged() != 1 {
+		t.Fatalf("past 1000 comments: exit %d, merged %d\n%s", code, w.merged(), out)
+	}
+	// A page of exactly 100 comments is followed by the next page.
+	w = reviewWorld(append(flood(99), summary(headSHA, "a", "MERGE-OK"), summary(headSHA, "b", "MERGE-OK"))...)
+	if code, _, _ := w.drive(t, args...); code != 0 || reviewArg(w) != "https://x/c/100" {
+		t.Fatalf("exit %d, review %q", code, reviewArg(w))
+	}
+	// Past the ceiling nothing is guessed: UNREAD.
+	w = reviewWorld(append(flood(maxReviewPages*100), summary(headSHA, "a", "MERGE-OK"))...)
+	if code, out, _ := w.drive(t, args...); code != 2 || w.merged() != 0 || !strings.Contains(out, "UNREAD") {
+		t.Fatalf("over the ceiling: exit %d, merged %d\n%s", code, w.merged(), out)
+	}
+	// Just under it, a short last page ends the read.
+	w = reviewWorld(append(flood(maxReviewPages*100-2), summary(headSHA, "a", "MERGE-OK"))...)
+	if code, out, _ := w.drive(t, args...); code != 0 || w.merged() != 1 {
+		t.Fatalf("under the ceiling: exit %d, merged %d\n%s", code, w.merged(), out)
+	}
+	// A server that ignores `page` (every page identical) is an error, not a loop.
+	w = reviewWorld(flood(150)...)
+	w.commentsIgnorePage = true
+	if code, out, _ := w.drive(t, args...); code != 2 || !strings.Contains(out, "UNREAD  review comments: GET comments: page 2 repeats page 1") {
+		t.Fatalf("repeating page: exit %d\n%s", code, out)
 	}
 }
