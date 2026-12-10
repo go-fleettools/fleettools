@@ -110,7 +110,10 @@ var homePath = regexp.MustCompile(`(?:/Users|/home|(?:[A-Za-z]:)?\\(?i:Users))[/
 // `\\FILESERVER\alicia$\thesis\main.tex` has four. A bare share root is given
 // up deliberately, and a chain of three backslash-separated control words is not
 // how TeX is written, braces being what groups its arguments.
-var uncPath = regexp.MustCompile(`\\\\[A-Za-z0-9._-]{3,}\\([A-Za-z0-9._$-]{2,})((?:\\[A-Za-z0-9._-]+)+)`)
+//
+// Groups: 1 the host (the server, private), 2 the share (private), 3 the tail
+// (the document path, kept).
+var uncPath = regexp.MustCompile(`\\\\([A-Za-z0-9._-]{3,})\\([A-Za-z0-9._$-]{2,})((?:\\[A-Za-z0-9._-]+)+)`)
 
 // genericAccounts are the home-directory names that identify a ROLE rather than
 // a person: a runner, a container, a documentation example. They are the reason
@@ -241,7 +244,8 @@ func Names(text string) []string {
 	}
 	for _, m := range uncPath.FindAllStringSubmatch(text, -1) {
 		keep(strings.TrimSuffix(m[1], "$"))
-		for _, c := range strings.Split(m[2], `\`) {
+		keep(strings.TrimSuffix(m[2], "$"))
+		for _, c := range strings.Split(m[3], `\`) {
 			add(c)
 		}
 	}
@@ -337,9 +341,7 @@ func Identities(text string) []string {
 	}
 	for _, m := range uncPath.FindAllStringSubmatch(text, -1) {
 		keep(strings.TrimSuffix(m[1], "$"))
-		if parts := strings.Split(m[2], `\`); len(parts) > 0 {
-			keep(parts[0])
-		}
+		keep(strings.TrimSuffix(m[2], "$"))
 	}
 	sort.Strings(out)
 	return out
@@ -411,6 +413,9 @@ func ScanKnown(text string, known []string) []Finding {
 		// No length or generic filter here: Names already applied it, and a name
 		// a caller supplied explicitly is one it means. One filter, one place —
 		// two copies of a predicate is how a gate and its fix drift apart.
+		var spans [][2]int
+		var reach []int
+		haveSpans := false
 		for name, kind := range names {
 			for idx := 0; ; {
 				j := strings.Index(line[idx:], name)
@@ -421,7 +426,12 @@ func ScanKnown(text string, known []string) []Finding {
 				idx = at + len(name)
 				// Skip occurrences that sit inside a path already reported on
 				// this line, so one disclosure is not counted twice.
-				if inPath(line, at) {
+				if !haveSpans {
+					spans = pathSpans(line)
+					reach = spanReach(spans)
+					haveSpans = true
+				}
+				if inSpans(reach, spans, at) {
 					continue
 				}
 				f := Finding{
@@ -445,16 +455,39 @@ func ScanKnown(text string, known []string) []Finding {
 	return out
 }
 
-// inPath reports whether the byte at index sits inside a path match.
-func inPath(line string, index int) bool {
+// pathSpans returns the byte ranges of every path match in line, sorted by
+// start. It is computed ONCE per line: asking the regexes again for every
+// occurrence of a name made a line of n occurrences cost n x its length.
+func pathSpans(line string) [][2]int {
+	var spans [][2]int
 	for _, re := range []*regexp.Regexp{homePath, uncPath} {
 		for _, loc := range re.FindAllStringIndex(line, -1) {
-			if index >= loc[0] && index < loc[1] {
-				return true
-			}
+			spans = append(spans, [2]int{loc[0], loc[1]})
 		}
 	}
-	return false
+	sort.Slice(spans, func(i, j int) bool { return spans[i][0] < spans[j][0] })
+	return spans
+}
+
+// inSpans reports whether the byte at index sits inside one of spans (sorted by
+// start): the nearest span at or before index is not enough once spans overlap,
+// so the longest reach among those starting at or before index is tracked.
+func inSpans(reach []int, spans [][2]int, index int) bool {
+	k := sort.Search(len(spans), func(i int) bool { return spans[i][0] > index })
+	return k > 0 && reach[k-1] > index
+}
+
+// spanReach returns, for each span, the furthest end among the spans up to it.
+func spanReach(spans [][2]int) []int {
+	reach := make([]int, len(spans))
+	far := 0
+	for i, s := range spans {
+		if s[1] > far {
+			far = s[1]
+		}
+		reach[i] = far
+	}
+	return reach
 }
 
 // Placeholder is what a redaction leaves where a path was.

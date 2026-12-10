@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -195,6 +196,44 @@ var (
 	remoteSCP = regexp.MustCompile(`^(?:[^@/\s:]+@)?([A-Za-z0-9.-]+):([^/].*|/.+)$`)
 )
 
+// privateSuffixes are the names that only resolve on a private network: mDNS,
+// a router's or an organisation's own zone (RFC 6762, RFC 8375 home.arpa, RFC
+// 6761 localhost, and the names the IETF and ICANN reserved or warned about).
+var privateSuffixes = []string{
+	".local", ".lan", ".internal", ".intranet", ".private", ".corp", ".home",
+	".home.arpa", ".localdomain", ".localhost",
+}
+
+// privateHost reports whether a remote's host names a machine that is not on
+// the public Internet: a private-use suffix, a single label, or an IP literal
+// that is private, loopback, link-local, carrier-grade NAT, unspecified or not
+// an address at all (a dotted run of digits).
+//
+// ⛔ "Dotted" is not "public": `alicia-nas.local` and `192.168.1.10` both
+// contain a dot, and both were written into the text as a module path.
+func privateHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(host, "."))
+	if !strings.Contains(h, ".") {
+		return true
+	}
+	for _, s := range privateSuffixes {
+		if strings.HasSuffix(h, s) {
+			return true
+		}
+	}
+	last := h[strings.LastIndexByte(h, '.')+1:]
+	if last != "" && last[0] >= '0' && last[0] <= '9' {
+		// A top-level label is never numeric: an IP literal or a mistake.
+		ip, err := netip.ParseAddr(h)
+		if err != nil {
+			return true
+		}
+		cgnat := netip.MustParsePrefix("100.64.0.0/10")
+		return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || cgnat.Contains(ip)
+	}
+	return false
+}
+
 // normalizeRemote turns an origin URL into host/owner/repo, or "" when it does
 // not name a PUBLIC-looking host.
 //
@@ -212,7 +251,7 @@ func normalizeRemote(u string) string {
 	} else {
 		return ""
 	}
-	if !strings.Contains(host, ".") || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+	if !strings.Contains(host, ".") || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || privateHost(host) {
 		return ""
 	}
 	rest = strings.TrimSuffix(strings.TrimSuffix(rest, "/"), ".git")

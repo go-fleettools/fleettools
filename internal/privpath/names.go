@@ -28,7 +28,7 @@ func newNameSet(names []string) *nameSet {
 			continue
 		}
 		cur := int32(0)
-		for j := 0; j < len(n); j++ {
+		for j := len(n) - 1; j >= 0; j-- {
 			nx, ok := s.next[cur][n[j]]
 			if !ok {
 				nx = s.add()
@@ -96,12 +96,18 @@ type nameHit struct {
 }
 
 // find returns the leftmost-longest non-overlapping occurrences in text.
+//
+// ⛔ The automaton is built on the REVERSED names and run over the text from its
+// last byte to its first. A match that ends at byte i of that backward walk
+// STARTS at byte i of the text, and the longest pattern ending at a node is the
+// node's own (or its first dictionary link): one O(1) lookup per start. The
+// forward walk had to list every pattern ending at every byte to find the
+// longest per start, which is bytes x names when names are suffixes of one
+// another.
 func (s *nameSet) find(text string) []nameHit {
-	// Every occurrence, grouped by its start; only the longest per start is kept.
-	best := map[int]nameHit{}
-	var starts []int
+	var rev []nameHit // descending start
 	cur := int32(0)
-	for i := 0; i < len(text); i++ {
+	for i := len(text) - 1; i >= 0; i-- {
 		c := text[i]
 		for {
 			if nx, ok := s.next[cur][c]; ok {
@@ -117,27 +123,18 @@ func (s *nameSet) find(text string) []nameHit {
 		if s.end[n] == 0 {
 			n = s.dict[n]
 		}
-		for ; n != 0; n = s.dict[n] {
+		if n != 0 {
 			idx := int(s.end[n]) - 1
-			st := i + 1 - len(s.names[idx])
-			if old, ok := best[st]; !ok {
-				best[st] = nameHit{st, i + 1, idx}
-				starts = append(starts, st)
-			} else if i+1 > old.end {
-				best[st] = nameHit{st, i + 1, idx}
-			}
+			rev = append(rev, nameHit{i, i + len(s.names[idx]), idx})
 		}
 	}
-	sort.Ints(starts)
 	var out []nameHit
 	at := 0
-	for _, st := range starts {
-		h := best[st]
-		if h.start < at {
-			continue
+	for k := len(rev) - 1; k >= 0; k-- {
+		if h := rev[k]; h.start >= at {
+			out = append(out, h)
+			at = h.end
 		}
-		out = append(out, h)
-		at = h.end
 	}
 	return out
 }
