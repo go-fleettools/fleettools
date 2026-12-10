@@ -101,7 +101,17 @@ func TestWriteTempNamesAFailedRemovalToo(t *testing.T) {
 }
 
 func TestTemporaryFileCreationFailureIsReported(t *testing.T) {
-	swapSeam(t, &createTemp, func(string, string) (tempFile, error) { return nil, errors.New("no temp") })
+	// The fake hands back a WORKING file beside the error, so a caller that
+	// ignores the error carries on and returns success, which the assertions
+	// below catch by value, not by a nil dereference.
+	swapSeam(t, &createTemp, func(dir, pat string) (tempFile, error) {
+		f, err := os.CreateTemp(dir, pat)
+		if err != nil {
+			return nil, err
+		}
+		t.Cleanup(func() { os.Remove(f.Name()) })
+		return f, errors.New("no temp")
+	})
 	p := write(t, "f", "original")
 	if err := replaceFile(p, []byte("n")); err == nil || !strings.Contains(err.Error(), "no temp") {
 		t.Errorf("replaceFile: %v", err)
@@ -112,7 +122,10 @@ func TestTemporaryFileCreationFailureIsReported(t *testing.T) {
 }
 
 func TestReplaceFileReportsAFailedStat(t *testing.T) {
-	swapSeam(t, &statFile, func(string) (os.FileInfo, error) { return nil, errors.New("stat refused") })
+	swapSeam(t, &statFile, func(n string) (os.FileInfo, error) {
+		fi, _ := os.Stat(n) // a usable value beside the error: ignoring the error must show as a wrong result
+		return fi, errors.New("stat refused")
+	})
 	p := write(t, "f", "original")
 	if err := replaceFile(p, []byte("n")); err == nil || !strings.Contains(err.Error(), "stat refused") {
 		t.Errorf("err = %v", err)
