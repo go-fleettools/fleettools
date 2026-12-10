@@ -166,8 +166,8 @@ func envStartup(n *yaml.Node) bool {
 		return false
 	}
 	env = deref(env)
-	if env.Kind != yaml.MappingNode {
-		return true
+	if env == nil || env.Kind != yaml.MappingNode {
+		return true // not nil here: the guard above returned; a nil is only a refusal, never a crash
 	}
 	for i := 0; i+1 < len(env.Content); i += 2 {
 		if startupVar(env.Content[i].Value) {
