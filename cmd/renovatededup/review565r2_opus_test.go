@@ -13,7 +13,7 @@ import (
 
 // Round-2 adversarial review of PR 565 (head fa31176).
 
-var r2OpusArgs =[]string{"--orgs", "acme", "--max", "5", "--review-from-comments"}
+var r2OpusArgs = []string{"--orgs", "acme", "--max", "5", "--review-from-comments"}
 
 // R2-1. ghmerge --review accepts `Verdict: MERGE`, `MERGE-OK`, `SOUND` and
 // `APPROVE` (ghmerge --help). Here every one but MERGE-OK is a NEGATIVE verdict

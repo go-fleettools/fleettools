@@ -71,23 +71,29 @@ too.
 Review: since gitsafe v0.81.0 ghmerge refuses a merge with neither --review <url>
 nor --no-review, and this command never adds --no-review. Without
 --review-from-comments it calls ghmerge with neither, so ghmerge refuses (UNREAD).
-With --review-from-comments, each green PR's comments are read. A comment NAMES
-the head when a line of it is exactly the PR's full 40-character head SHA (prose
-that merely mentions the SHA does not). Of the comments that name the head, the
-LATEST approving one -- with a "Reviewed-by: <who>" line and the line
-"Verdict: MERGE-OK" -- is passed as ghmerge --review <its html_url>, UNLESS any
-comment of the account on that head carries another verdict (DEFECT, CHANGES,
-...) or lacks a line: a negative verdict vetoes whatever the order (a defect is
-fixed by a new head). Any line that looks like a verdict (decorated, lower-case,
-homoglyph, zero-width, split by a lone CR) and is not exactly the approving line
-counts as negative, wherever it sits; the SHA, Reviewed-by and approving lines
-count only as visible text (not inside an HTML comment or a code fence). An
-approval whose body was edited after posting (updated_at differs from
-created_at) is ignored. Only comments written by the token's own account count
-(anyone else's is ignored). Comment text is untrusted, at most 64 KiB each;
-comments are paged up to 100000, past which the PR is UNREAD. No approval:
-NO-REVIEW <repo>#<n>, not merged, exit 2 after the rest, counted as "no review"
-in the summary.
+With --review-from-comments, each green PR's issue comments and pull request
+reviews are read. A comment is a verdict only if its FIRST line, byte for byte, is
+  Reviewer-agent: <type> — <WORD> on <sha>
+(" — " is an em dash; <type> is letters, digits, . _ -; <sha> is lower-case hex).
+Nothing after line 1 is read: no markdown, fence, HTML comment or look-alike
+character is interpreted. WORD is one ghmerge --review knows: MERGE, MERGE-OK,
+SOUND, APPROVE approve; DEFECT, BLOCK and any other word do not. The full 40-hex
+head SHA (read from the PR) with an approving word makes the comment an approval,
+passed as ghmerge --review <its html_url> (the LATEST one; ghmerge then reads its
+own "Verdict:" line and SHA in the body, and refuses what it cannot read). With
+any other word it VETOES the head whatever the order (a defect is fixed by a new
+head). An abbreviated SHA that is a prefix of the head, with a negative word,
+vetoes; with an approving word it is no approval. A line that starts with
+"Reviewer-agent:" and does not parse vetoes when it names the head (or names no
+commit at all): it fails closed, and the message names the comment's URL. A
+review body is read the same way and can only veto, as can a CHANGES_REQUESTED
+review of the account on the head. Prose, status comments and later "Verdict:"
+lines are never a verdict. Only the token's own account counts (anyone else's is
+ignored). An approval edited after posting, or whose created_at/updated_at were
+not both read, is ignored. A body over 262144 bytes (GitHub's limit is 65536
+characters) vetoes; pages are read up to 100000 items, past which the PR is
+UNREAD. No approval: NO-REVIEW <repo>#<n> with the reason (and the vetoing URL),
+not merged, exit 2 after the rest, counted as "no review" in the summary.
 
 Output: one line per pull request, MERGED <url>, WOULD-MERGE, PENDING,
 NO-CHECKS, NO-REVIEW, RED, CONFLICTING, UNREAD, SKIP or NOT-VISITED (past --max or after a
@@ -297,212 +303,213 @@ func (s *mergeState) verify(repo string, n int) (string, error) {
 	return "", nil
 }
 
-// Review comments (--review-from-comments). A comment is untrusted text: it is
-// read line by line, exactly, and only up to maxReviewBody bytes.
+// Review comments (--review-from-comments). A comment is untrusted text, and
+// only its FIRST line is read (see verdictOf): no markdown, fence, HTML comment
+// or look-alike character is interpreted.
 const (
-	maxReviewBody = 64 << 10
-	// 100 comments a page, the newest LAST: a cut would lose the newest, so the
-	// ceiling is high (maxReviewPages, 100000 comments, 1000 requests, itself
+	// GitHub bounds a comment body at 65536 CHARACTERS, up to 4 bytes each in
+	// UTF-8. A longer body cannot come from GitHub: it is a veto, never a skip.
+	maxReviewBody = 4 * 65536
+	// 100 items a page, the newest LAST: a cut would lose the newest, so the
+	// ceiling is high (maxReviewPages, 100000 items, 1000 requests, itself
 	// stopped earlier by the client's REST reserve) and past it the PR is UNREAD,
 	// never guessed. reviewPages is the size of a flood that used to be refused
 	// (10 pages); a page that repeats the previous one is an error, too.
-	reviewPages       = 10
-	maxReviewPages    = 1000
-	reviewApproveLine = "Verdict: MERGE-OK"
+	reviewPages    = 10
+	maxReviewPages = 1000
+	// reviewLineFormat is what the first line of a verdict comment looks like.
+	reviewLineFormat = "Reviewer-agent: <type> — MERGE-OK on <40-hex head sha>"
+	reviewerPrefix   = "Reviewer-agent:"
 )
 
-var reHexSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
+var (
+	reHexSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	// The whole first line, byte for byte: " — " is U+2014. The words are the ones
+	// ghmerge --review knows (gitsafe reviewgate): MERGE, MERGE-OK, SOUND and
+	// APPROVE approve; any other word, DEFECT and BLOCK included, does not.
+	reVerdictLine = regexp.MustCompile(`^Reviewer-agent: [A-Za-z0-9][A-Za-z0-9._-]* — ([A-Z][A-Z-]*) on ([0-9a-f]{4,40})$`)
+	reHexRun      = regexp.MustCompile(`(?i)[0-9a-f]{7,}`)
+	approvingWord = map[string]bool{"MERGE": true, "MERGE-OK": true, "SOUND": true, "APPROVE": true}
+)
 
 // reviewVerdict is what a comment says about the head.
 type reviewVerdict int
 
 const (
-	// notAboutHead: no line of the comment is exactly the head SHA (or it is
-	// over the size bound, or head is not a 40-hex SHA).
+	// notAboutHead: the comment is not a verdict, or one about another commit.
 	notAboutHead reviewVerdict = iota
-	// blocks: the comment names the head but does not approve it.
+	// blocks: the comment is a verdict on the head that does not approve it, or a
+	// verdict comment that cannot be read as anything else (fail closed).
 	blocks
-	// approves: the comment names the head, has a Reviewed-by value and
-	// exactly one verdict line, MERGE-OK.
+	// approves: the first line is exactly the format, names the full head SHA and
+	// says an approving word.
 	approves
 )
 
 // isApproval says whether body is an approving review summary of exactly head.
 func isApproval(body, head string) bool { return verdictOf(body, head) == approves }
 
-// verdictOf classifies body for head: it names the head when a line of it, once
-// trimmed, IS the full 40-character SHA (a line that merely mentions it does
-// not); it then approves with a "Reviewed-by:" line with a value and a
-// "Verdict:" line that is MERGE-OK (any other Verdict line, or none, blocks).
+// verdictOf classifies body for head. A body is a verdict only if its FIRST line,
+// raw (one trailing CR allowed), is exactly reviewLineFormat with a word ghmerge
+// knows; CommonMark leaves line 1 outside any fence or HTML block. Then:
+//   - the full head SHA with an approving word approves, with any other word blocks;
+//   - an abbreviation of the head (4 to 39 hex) with a negative word blocks, with an
+//     approving word is not an approval;
+//   - a line that starts with "Reviewer-agent:" and does not parse blocks when it
+//     names the head (a hex run of 7+ that is a prefix of it, or has it as prefix)
+//     or names nothing at all; one naming another commit is not about the head;
+//   - a body over maxReviewBody that starts so blocks: GitHub cannot have made it.
+//
+// Nothing after line 1 is read.
 func verdictOf(body, head string) reviewVerdict {
 	head = strings.ToLower(head)
-	if !reHexSHA.MatchString(head) || len(body) > maxReviewBody {
+	line, _, _ := strings.Cut(body, "\n")
+	line = strings.TrimSuffix(line, "\r")
+	if !reHexSHA.MatchString(head) || !strings.HasPrefix(line, reviewerPrefix) {
 		return notAboutHead
 	}
-	var sha, by, ok, bad, mention bool
-	for _, l := range splitLines(body) {
-		l = strings.TrimSpace(l)
-		// Any line that looks like a verdict, however decorated, and is not
-		// exactly the approving line is a negative one -- wherever it sits,
-		// rendered or not. When in doubt the comment does not approve.
-		switch {
-		case l == reviewApproveLine:
-			ok = true
-		case verdictLike(l):
-			bad = true
-		}
+	if len(body) > maxReviewBody {
+		return blocks
 	}
-	for _, l := range visibleLines(body) {
-		l = strings.TrimSpace(l)
-		switch {
-		case strings.HasPrefix(l, "Reviewed-by:"):
-			by = strings.TrimSpace(strings.TrimPrefix(l, "Reviewed-by:")) != ""
-		case strings.ToLower(l) == head:
-			sha = true
+	m := reVerdictLine.FindStringSubmatch(line)
+	if m == nil {
+		runs := reHexRun.FindAllString(line, -1)
+		if len(runs) == 0 {
+			return blocks
 		}
-	}
-	// A visible approving line is what counts: one inside an HTML comment or a
-	// code fence is not the comment's statement.
-	vis := false
-	for _, l := range visibleLines(body) {
-		if strings.TrimSpace(l) == reviewApproveLine {
-			vis = true
-		}
-	}
-	for _, l := range splitLines(body) {
-		for _, tok := range strings.FieldsFunc(strings.ToLower(l), func(r rune) bool {
-			return (r < '0' || r > '9') && (r < 'a' || r > 'f')
-		}) {
-			if tok == head {
-				mention = true
+		for _, r := range runs {
+			r = strings.ToLower(r)
+			if strings.HasPrefix(head, r) || strings.HasPrefix(r, head) {
+				return blocks
 			}
 		}
+		return notAboutHead
 	}
+	word, sha := m[1], m[2]
 	switch {
-	case sha && by && ok && vis && !bad:
+	case sha == head && approvingWord[word]:
 		return approves
-	case sha, mention && bad:
+	case sha == head, strings.HasPrefix(head, sha) && !approvingWord[word]:
 		return blocks
 	}
 	return notAboutHead
 }
 
-// splitLines splits on every line terminator, \r included (a lone CR hides a
-// line from a split on \n only).
-func splitLines(body string) []string {
-	return strings.FieldsFunc(body, func(r rune) bool { return r == '\n' || r == '\r' })
+type reviewAuthor struct {
+	Login string `json:"login"`
 }
 
-// visibleLines are the lines GitHub shows as the comment's own text: not inside
-// an HTML comment, not inside a fenced code block.
-func visibleLines(body string) []string {
-	for {
-		i := strings.Index(body, "<!--")
-		if i < 0 {
-			break
-		}
-		j := strings.Index(body[i:], "-->")
-		if j < 0 {
-			body = body[:i]
-			break
-		}
-		body = body[:i] + body[i+j+3:]
-	}
-	var out []string
-	fenced := false
-	for _, l := range splitLines(body) {
-		t := strings.TrimSpace(l)
-		if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
-			fenced = !fenced
-			continue
-		}
-		if !fenced {
-			out = append(out, l)
-		}
-	}
-	return out
+// issueComment and prReview are the fields read of GET issues/N/comments and
+// GET pulls/N/reviews; a null user (deleted account) decodes to nil.
+type issueComment struct {
+	Body      string        `json:"body"`
+	HTMLURL   string        `json:"html_url"`
+	CreatedAt string        `json:"created_at"`
+	UpdatedAt string        `json:"updated_at"`
+	User      *reviewAuthor `json:"user"`
 }
 
-// verdictLike says whether a line might state a verdict: it keeps only the
-// ASCII letters (dropping zero-width characters, homoglyphs, full-width forms,
-// markup) and looks for "rdict", so "Vеrdict", "**Verdict:**" and "- verdict :"
-// all qualify.
-func verdictLike(l string) bool {
-	var b strings.Builder
-	for _, r := range strings.ToLower(l) {
-		if r >= 'a' && r <= 'z' {
-			b.WriteRune(r)
-		}
-	}
-	return strings.Contains(b.String(), "rdict")
+type prReview struct {
+	Body     string        `json:"body"`
+	HTMLURL  string        `json:"html_url"`
+	State    string        `json:"state"`
+	CommitID string        `json:"commit_id"`
+	User     *reviewAuthor `json:"user"`
 }
 
-// reviewURL returns the html_url of the LATEST comment of the pull request that
-// names head (a line that is exactly the SHA) and was written by the token's
-// own account, provided that comment approves it; "" when it does not, or when
-// none names head. A later non-approving verdict cancels an earlier approval.
-func (s *mergeState) reviewURL(repo string, n int, head string) (string, error) {
-	var found string
-	var vetoed bool
-	done := func() string {
-		if vetoed {
-			return ""
-		}
-		return found
-	}
-	base := "repos/" + pathOf(strings.Split(repo, "/")...) + "/issues/" + strconv.Itoa(n) + "/comments?per_page=100&page="
+// reviewPageLoop reads GET base+page until a short page, calling each on every item.
+// A page that repeats the previous one is an error (a server ignoring `page`).
+func reviewPageLoop[T any](s *mergeState, base, what string, id func(T) string, each func(T)) error {
 	var prevFirst string
 	for page := 1; page <= maxReviewPages; page++ {
-		var cs []struct {
-			Body      string `json:"body"`
-			HTMLURL   string `json:"html_url"`
-			CreatedAt string `json:"created_at"`
-			UpdatedAt string `json:"updated_at"`
-			User      struct {
-				Login string `json:"login"`
-			} `json:"user"`
-		}
-		status, err := (&state{a: s.a}).get(base+strconv.Itoa(page), &cs)
+		var items []T
+		status, err := (&state{a: s.a}).get(base+strconv.Itoa(page), &items)
 		if err != nil {
-			return "", err
+			return err
 		}
 		if status != http.StatusOK {
-			return "", fmt.Errorf("GET comments: HTTP %d", status)
+			return fmt.Errorf("GET %s: HTTP %d", what, status)
 		}
-		if len(cs) > 0 {
-			if cs[0].HTMLURL != "" && cs[0].HTMLURL == prevFirst {
-				return "", fmt.Errorf("GET comments: page %d repeats page %d", page, page-1)
+		if len(items) > 0 {
+			if first := id(items[0]); first != "" && first == prevFirst {
+				return fmt.Errorf("GET %s: page %d repeats page %d", what, page, page-1)
 			}
-			prevFirst = cs[0].HTMLURL
+			prevFirst = id(items[0])
 		}
-		for _, c := range cs {
+		for _, it := range items {
+			each(it)
+		}
+		if len(items) < 100 {
+			return nil
+		}
+	}
+	return fmt.Errorf("more than %d %s: the newest were not read", maxReviewPages*100, what)
+}
+
+// reviewURL returns the html_url of the LATEST approving comment of the pull
+// request written by the token's own account (see verdictOf), and "" with a
+// reason in why when there is none. Any verdict of that account that blocks the
+// head vetoes whatever the order -- an issue comment, a pull request review body
+// or a CHANGES_REQUESTED review on the head -- and why names its URL. A comment
+// with no created_at/updated_at, or edited since it was posted, never approves.
+func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string, err error) {
+	var found, vetoURL, vetoKind string
+	veto := func(u, kind string) {
+		if vetoURL == "" {
+			if u == "" {
+				u = "(a comment without a url)"
+			}
+			vetoURL, vetoKind = u, kind
+		}
+	}
+	root := "repos/" + pathOf(strings.Split(repo, "/")...)
+	err = reviewPageLoop(s, root+"/issues/"+strconv.Itoa(n)+"/comments?per_page=100&page=", "comments",
+		func(c issueComment) string { return c.HTMLURL },
+		func(c issueComment) {
 			// Only the token's own account counts: the reviews are posted
 			// through ghissue with that token, and anyone else who can comment
-			// on a public repository could otherwise forge an approval.
-			if c.HTMLURL == "" || !strings.EqualFold(c.User.Login, s.me) {
-				continue
+			// on a public repository could otherwise forge an approval or a veto.
+			if c.User == nil || !strings.EqualFold(c.User.Login, s.me) {
+				return
 			}
-			// A negative verdict on the head vetoes it whatever the order (all
-			// reviewers post with the one token, and a DEFECT is fixed by a new
-			// head, not by a later comment).
 			switch verdictOf(c.Body, head) {
 			case approves:
 				// `user` names who CREATED the comment; whoever can write to the
-				// repository can edit the body afterwards. An edited approval is
-				// not evidence of what the account wrote: ignored (a negative
-				// verdict still counts, edited or not).
-				if c.UpdatedAt == c.CreatedAt {
+				// repository can edit the body afterwards. An edited approval, or
+				// one whose timestamps were not read, is not evidence of what the
+				// account wrote.
+				if c.HTMLURL != "" && c.CreatedAt != "" && c.CreatedAt == c.UpdatedAt {
 					found = c.HTMLURL
 				}
 			case blocks:
-				vetoed = true
+				veto(c.HTMLURL, "comment")
 			}
-		}
-		if len(cs) < 100 {
-			return done(), nil
-		}
+		})
+	if err != nil {
+		return "", "", err
 	}
-	return "", fmt.Errorf("more than %d comments: the newest were not read", maxReviewPages*100)
+	err = reviewPageLoop(s, root+"/pulls/"+strconv.Itoa(n)+"/reviews?per_page=100&page=", "reviews",
+		func(r prReview) string { return r.HTMLURL },
+		func(r prReview) {
+			if r.User == nil || !strings.EqualFold(r.User.Login, s.me) {
+				return
+			}
+			// A review body can be edited and carries no updated_at, so it never
+			// approves; it can only veto, by its text or by its state.
+			if verdictOf(r.Body, head) == blocks || (strings.EqualFold(r.State, "CHANGES_REQUESTED") && strings.EqualFold(r.CommitID, head)) {
+				veto(r.HTMLURL, "review")
+			}
+		})
+	if err != nil {
+		return "", "", err
+	}
+	switch {
+	case vetoURL != "":
+		return "", fmt.Sprintf("head %s is vetoed by the %s %s", head, vetoKind, vetoURL), nil
+	case found == "":
+		return "", fmt.Sprintf("no unedited comment of the account approves head %s (first line: %s)", head, reviewLineFormat), nil
+	}
+	return found, "", nil
 }
 
 // landed reads the pull request again and says whether GitHub has it merged.
@@ -612,7 +619,7 @@ func (s *mergeState) one(it searchItem, first bool) {
 	case vGreen:
 		margs := []string{"--delete-branch"}
 		if s.o.reviewFromComments {
-			url, err := s.reviewURL(repo, it.Number, head)
+			url, why, err := s.reviewURL(repo, it.Number, head)
 			if err != nil {
 				s.unread++
 				s.stop(err)
@@ -621,7 +628,7 @@ func (s *mergeState) one(it searchItem, first bool) {
 			}
 			if url == "" {
 				s.noReview++
-				s.line(ref, "NO-REVIEW", "%s: no comment approves head %s (needs its SHA, Reviewed-by: and %q)", ref, head, reviewApproveLine)
+				s.line(ref, "NO-REVIEW", "%s: %s", ref, why)
 				return
 			}
 			margs = append(margs, "--review", url)
