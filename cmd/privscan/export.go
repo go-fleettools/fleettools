@@ -279,7 +279,7 @@ var (
 
 // writeTemp writes b to a new 0o644 file in dst's directory and returns its name.
 func writeTemp(dst string, b []byte) (string, error) {
-	f, err := os.CreateTemp(filepath.Dir(dst), ".privscan-*.tmp")
+	f, err := createTemp(filepath.Dir(dst), ".privscan-*.tmp")
 	if err != nil {
 		return "", err
 	}
