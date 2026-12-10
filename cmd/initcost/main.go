@@ -336,31 +336,35 @@ func noDuplicateKeys(data []byte) error {
 		return errors.New("not one valid JSON value (malformed, or data after the baseline object)")
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
-	var walk func() error
-	walk = func() error {
+	var dup string // the first repeated key; the walk stops once found is set
+	found := false
+	var walk func()
+	walk = func() {
 		tok, _ := dec.Token()
 		d, ok := tok.(json.Delim)
 		if !ok {
-			return nil
+			return
 		}
 		seen := map[string]bool{}
-		for dec.More() {
+		for !found && dec.More() {
 			if d == '{' {
 				kt, _ := dec.Token()
 				k := kt.(string)
 				if seen[k] {
-					return fmt.Errorf("duplicate key %q", k)
+					dup, found = k, true
+					return
 				}
 				seen[k] = true
 			}
-			if err := walk(); err != nil {
-				return err
-			}
+			walk()
 		}
 		dec.Token() // the closing delimiter
-		return nil
 	}
-	return walk()
+	walk()
+	if found {
+		return fmt.Errorf("duplicate key %q", dup)
+	}
+	return nil
 }
 
 func readBaseline(path string) (baseline, error) {

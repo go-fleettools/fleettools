@@ -101,6 +101,9 @@ func TestSec564NoDuplicateKeysReadsSyntax(t *testing.T) {
 			t.Errorf("%q: %v", good, err)
 		}
 	}
+	if err := noDuplicateKeys([]byte(`{"":1,"":2}`)); err == nil {
+		t.Errorf("a repeated empty key: no error")
+	}
 	if err := noDuplicateKeys([]byte(`{"a":[{"k":1,"k":2}]}`)); err == nil || !strings.Contains(err.Error(), `"k"`) {
 		t.Errorf("a duplicate inside an array: %v", err)
 	}
