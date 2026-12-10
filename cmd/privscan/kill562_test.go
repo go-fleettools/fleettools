@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-fleettools/fleettools/internal/privpath"
 )
@@ -247,8 +248,23 @@ func TestForgeTextReportsUndecodableOutput(t *testing.T) {
 }
 
 func TestDecodeItemsRefusesGarbageAndNamesWhatItWasReading(t *testing.T) {
-	got, err := decodeItems([]byte(`[{"number":1,"body":"a"}] garbage`), "o/r", "comment")
-	if err == nil || !strings.Contains(err.Error(), "o/r comment") {
+	type result struct {
+		got []item
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		g, e := decodeItems([]byte(`[{"number":1,"body":"a"}] garbage`), "o/r", "comment")
+		done <- result{g, e}
+	}()
+	var res result
+	select {
+	case res = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("decodeItems did not return on undecodable input")
+	}
+	got, err := res.got, res.err
+	if err == nil || !strings.Contains(err.Error(), "o/r comment") || !strings.Contains(err.Error(), "invalid character") {
 		t.Errorf("err = %v", err)
 	}
 	if len(got) != 1 {

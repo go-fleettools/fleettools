@@ -286,6 +286,13 @@ func TestPublishReportsAFailedTemporaryRemoval(t *testing.T) {
 }
 
 func TestWriteTempFailsInAMissingDirectory(t *testing.T) {
+	// A recovered panic is reported as a plain failure, so an ignored creation
+	// error reads as an assertion and does not abort the whole run.
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("writeTemp went on after the creation error and panicked: %v", r)
+		}
+	}()
 	if _, err := writeTemp(filepath.Join(t.TempDir(), "no", "o"), []byte("x")); err == nil {
 		t.Error("no error")
 	}
