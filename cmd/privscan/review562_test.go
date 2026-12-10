@@ -13,10 +13,12 @@ import (
 // review562: a residual private name must never be followed by a success
 // verdict. Each test below is a false clean on head 375e933.
 
-// D1. The README's own motivating leak: an unpublished document's name under
-// ~/Documents. The original privscan (no --fix) refuses the bare document name
-// in prose; --fix keeps it in the path AND in the prose and reports success.
-func TestReview562FixLeavesTheDocumentNameTheScanRefuses(t *testing.T) {
+// D1, as decided by the user (F3, 2026-12-10): document and folder names are
+// KEPT; the account, the host and the share are private. The reviewer's original
+// test asserted that --fix must remove the document name; this one pins the
+// decision: --fix removes the account, keeps the names, and the final scan is
+// clean. A path that still exposes an account is refused.
+func TestReview562FixKeepsDocumentNamesAndRemovesTheAccount(t *testing.T) {
 	machine(t)
 	body := "measured on /Users/alicia/Documents/fairshare-b300/fairshare-b300.tex\n" +
 		"see fairshare-b300.tex for the table\n"
@@ -25,10 +27,27 @@ func TestReview562FixLeavesTheDocumentNameTheScanRefuses(t *testing.T) {
 	}
 	p := write(t, "report.md", body)
 	var out, errOut bytes.Buffer
-	code := run([]string{"--no-self", "--fix", p}, &out, &errOut)
+	if code := run([]string{"--no-self", "--fix", p}, &out, &errOut); code != 1 {
+		t.Fatalf("--fix exit %d, want 1 (replaced):\n%s%s", code, out.String(), errOut.String())
+	}
 	got, _ := os.ReadFile(p)
-	if strings.Contains(string(got), "fairshare-b300") && !strings.Contains(errOut.String(), "still holds") {
-		t.Errorf("exit %d: the private document name survives the fix with a success verdict:\n%s\nstdout:\n%s", code, got, out.String())
+	if strings.Contains(string(got), "alicia") {
+		t.Errorf("the account survived the fix:\n%s", got)
+	}
+	if !strings.Contains(string(got), "Documents/fairshare-b300/fairshare-b300.tex") {
+		t.Errorf("the document and folder names were not kept:\n%s", got)
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"--no-self", p}, &out, &errOut); code != 0 {
+		t.Errorf("the final scan exit %d, want 0:\n%s%s", code, out.String(), errOut.String())
+	}
+	// A path that still exposes the account is refused.
+	q := write(t, "again.md", "see /Users/alicia/Documents/fairshare-b300/x.tex\n")
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"--no-self", q}, &out, &errOut); code != 1 {
+		t.Errorf("a path with the account exit %d, want 1 (refused)", code)
 	}
 }
 
