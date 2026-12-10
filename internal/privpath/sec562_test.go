@@ -56,15 +56,31 @@ func TestSec562UNCHostSurvivesAroundAHomePath(t *testing.T) {
 	}
 }
 
-// F3. The rule this package states (privpath.go:16-22) is three things: the
-// account, the path AND the document name. Rewrite keeps the tail by design,
-// and the callers' re-scan holds Accounts, not Names, so the names the scanner
-// refused before the rewrite are certified clean after it.
-func TestSec562DocumentNamesTheScannerRefusedAreCertified(t *testing.T) {
+// F3, as decided by the user (2026-12-10): the account, the host and the share
+// are private; document and folder names are KEPT. The reviewer's original test
+// asserted the opposite rule (see the commit message); this one pins the decision.
+func TestSec562DocumentNamesAreKeptAndTheAccountIsNot(t *testing.T) {
 	const text = "measured on /Users/alicia/Documents/fairshare-b300/fairshare-b300.tex\n"
 	res := Rewrite(text, nil, Env{})
-	if rest := ScanKnown(res.Text, Names(text)); len(rest) > 0 && len(callersCheck(text, res.Text)) == 0 {
-		t.Errorf("%d name(s) the scanner hunts are left, and the callers' re-scan is clean:\n%s", len(rest), res.Text)
+	if strings.Contains(res.Text, "alicia") {
+		t.Errorf("the account survived:\n%s", res.Text)
+	}
+	if !strings.Contains(res.Text, "Documents/fairshare-b300/fairshare-b300.tex") {
+		t.Errorf("the document and folder names were not kept:\n%s", res.Text)
+	}
+	if rest := callersCheck(text, res.Text); len(rest) != 0 {
+		t.Errorf("the callers' re-scan refuses the kept names: %v", rest)
+	}
+	// The refusal side: a text that still exposes an account, a host or a share
+	// is not certified.
+	for _, still := range []string{
+		text,
+		"measured on /Users/alicia/Documents/x.tex\n",
+		`copied from \\FILESERVER\share\thesis\main.tex` + "\n",
+	} {
+		if len(ScanKnown(still, Identities(still))) == 0 {
+			t.Errorf("a text that exposes an account, host or share is accepted: %q", still)
+		}
 	}
 }
 
