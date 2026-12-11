@@ -100,7 +100,7 @@ func judgeAgainstBase(stderr io.Writer, dir string, f finding) finding {
 		fmt.Fprintf(stderr, "buildscan: findings kept: no place for the base tree: %s\n", oneLine(err))
 		return f
 	}
-	sweepStale(dir, parent, time.Now())
+	_ = sweepStale(dir, parent, time.Now()) // a sweep that could not look does not stop the judging
 	wt, err := os.MkdirTemp(parent, "base-")
 	if err != nil {
 		fmt.Fprintf(stderr, "buildscan: findings kept: no place for the base tree: %s\n", oneLine(err))
@@ -154,10 +154,12 @@ const staleAfter = time.Hour
 // sweepStale removes the base worktrees a killed run left under parent: those
 // this repository still has registered are removed through git, the rest are
 // deleted. Nothing younger than staleAfter is touched.
-func sweepStale(dir, parent string, now time.Time) {
+// It answers why it could not look, so that the caller (which carries on either
+// way) and the tests can tell "nothing to sweep" from "could not look".
+func sweepStale(dir, parent string, now time.Time) error {
 	ents, err := os.ReadDir(parent)
 	if err != nil {
-		return
+		return err
 	}
 	for _, e := range ents {
 		if !e.IsDir() || !strings.HasPrefix(e.Name(), "base-") {
@@ -171,6 +173,7 @@ func sweepStale(dir, parent string, now time.Time) {
 		gitIn(dir, "worktree", "remove", "--force", p)
 		os.RemoveAll(p)
 	}
+	return nil
 }
 
 func short(sha string) string {

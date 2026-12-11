@@ -1,6 +1,11 @@
 package main
 
 import (
+	"errors"
+	"go/ast"
+	"go/token"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -242,19 +247,23 @@ func TestAFailureWithoutAComplaintLineIsNeverInherited(t *testing.T) {
 
 func TestModulePath(t *testing.T) {
 	d := t.TempDir()
-	if modulePath(d) != "" {
-		t.Fatal("no go.mod")
+	if _, err := modulePath(d); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("no go.mod: %v", err)
 	}
 	write(t, d, "go.mod", "// c\nmodule \"quoted.test/m\"\n\ngo 1.27\n")
-	if got := modulePath(d); got != "quoted.test/m" {
-		t.Fatalf("%q", got)
+	if got, err := modulePath(d); got != "quoted.test/m" || err != nil {
+		t.Fatalf("%q %v", got, err)
 	}
 	write(t, d, "go.mod", "go 1.27\n")
-	if modulePath(d) != "" {
-		t.Fatal("no module line")
+	if _, err := modulePath(d); !errors.Is(err, errNoModuleLine) {
+		t.Fatalf("no module line: %v", err)
+	}
+	write(t, d, "go.mod", "module \"\"\n")
+	if _, err := modulePath(d); !errors.Is(err, errNoModuleLine) {
+		t.Fatalf("an empty module path: %v", err)
 	}
 	write(t, d, "go.mod", "module\nmodulex wrong.test\nmodule real.test\n")
-	if got := modulePath(d); got != "real.test" {
+	if got, _ := modulePath(d); got != "real.test" {
 		t.Fatalf("a bare or longer keyword was taken for the module line: %q", got)
 	}
 }
@@ -281,7 +290,72 @@ func TestSweepStaleRemovesOnlyOldBaseDirectories(t *testing.T) {
 			t.Errorf("%s present=%v, want %v", n, err == nil, want)
 		}
 	}
-	sweepStale(dir, filepath.Join(parent, "absent"), time.Now()) // no parent: nothing to do
+	if err := sweepStale(dir, parent, time.Now()); err != nil {
+		t.Fatalf("a readable parent: %v", err)
+	}
+	if err := sweepStale(dir, filepath.Join(parent, "absent"), time.Now()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a parent that cannot be listed said %v", err)
+	}
+}
+
+// The three calls that cannot fail on a source that parsed are replaced, to hold
+// the refusal that follows each.
+func TestTheRefusalsAfterCallsThatCannotFail(t *testing.T) {
+	boomErr := errors.New("boom")
+	a, b := []byte("package a\nvar V = 1\n"), []byte("package a\n\nvar  V  =  1\n")
+	if !sameSemantics(a, b) {
+		t.Fatal("control: same code, other layout")
+	}
+	old := printFile
+	printFile = func(io.Writer, *token.FileSet, *ast.File) error { return boomErr }
+	same := sameSemantics(a, b)
+	printFile = old
+	if same {
+		t.Fatal("a source that could not be printed was vouched for")
+	}
+
+	d := t.TempDir()
+	write(t, d, "go.mod", "module m.test\n")
+	write(t, d, "a/a.go", "package a\n\nimport \"m.test/b\"\n\nvar _ = b.X\n")
+	write(t, d, "b/b.go", "package b\n\nvar X = 1\n")
+	if _, ok := importersOf(d, map[string]bool{"b": true}); !ok {
+		t.Fatal("control: a readable module")
+	}
+	oldRel := relPath
+	relPath = func(string, string) (string, error) { return "", boomErr }
+	_, okRel := importersOf(d, nil)
+	relPath = oldRel
+	if okRel {
+		t.Fatal("a path that could not be made relative was skipped")
+	}
+	oldUnq := unquote
+	unquote = func(string) (string, error) { return "", boomErr }
+	_, okUnq := importersOf(d, nil)
+	unquote = oldUnq
+	if okUnq {
+		t.Fatal("an import that could not be unquoted was skipped")
+	}
+}
+
+// Without the refusals a line that is no complaint is read as one and the base
+// vouches for an empty complaint: both are asserted, none left to a crash.
+func TestParseComplaintLineAndTheUseUpGuard(t *testing.T) {
+	if c, ok := parseComplaintLine("not a complaint", "/d"); ok || c != (complaint{}) {
+		t.Fatalf("%+v %v", c, ok)
+	}
+	if c, ok := parseComplaintLine("vet: /d/sub/a.go:1:2: boom in /d", "/d"); !ok || c.file != "sub/a.go" || c.msg != "boom in <dir>" {
+		t.Fatalf("%+v %v", c, ok)
+	}
+	if cs, ok := parseComplaints("# p\nnot a complaint\n", "/d"); ok || cs != nil {
+		t.Fatalf("%+v %v", cs, ok)
+	}
+	if cs, ok := parseComplaints("a.go:1:2: before any header\n", "/d"); ok || cs != nil {
+		t.Fatalf("%+v %v", cs, ok)
+	}
+	// An exhausted count is refused without a crash on a nil map.
+	if takeAll(nil, vetFailure{out: "# p\na.go:1:2: m\n"}, "/d") {
+		t.Fatal("an empty base vouched")
+	}
 }
 
 func TestSweepStaleUnregistersAKilledRunsWorktree(t *testing.T) {
