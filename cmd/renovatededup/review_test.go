@@ -54,12 +54,12 @@ func TestAnyNegativeVerdictOnTheHeadVetoes(t *testing.T) {
 	if code, out, _ := w.drive(t, args...); code != 2 || w.merged() != 0 {
 		t.Fatalf("approval after defect: exit %d, merged %d\n%s", code, w.merged(), out)
 	}
-	// Only line 1 is the verdict (round 2: a free-text scan cannot satisfy both a
-	// prose-tolerant and a veto-everything reading). A "Verdict:" line further
-	// down is ghmerge's to read, and ghmerge refuses a body that contradicts itself.
+	// Round 5b: the veto reads a "Verdict:" line even inside an HTML comment (the
+	// approval never does): a verdict hidden in a comment is a refusal to cite,
+	// because GitHub's own rendering of "<!--" is not reviewgate's.
 	w = reviewWorld(summary(headSHA, "a", "MERGE-OK"), summary(headSHA, "b", "MERGE-OK")+"<!--\nVerdict: DEFECT\n-->\n")
-	if code, _, _ := w.drive(t, args...); code != 0 || reviewArg(w) != "https://x/c/1" {
-		t.Fatalf("a hidden later line was read as the verdict: exit %d, review %q", code, reviewArg(w))
+	if code, _, _ := w.drive(t, args...); code != 2 || w.merged() != 0 {
+		t.Fatalf("a verdict hidden in an HTML comment did not veto: exit %d, review %q", code, reviewArg(w))
 	}
 	// A comment that does not name the head neither approves nor vetoes.
 	other := "fedcba9876543210fedcba9876543210fedcba98"
@@ -302,12 +302,15 @@ func TestLine1WinsOverLaterVerdictLines(t *testing.T) {
 func TestProseAndStatusCommentsAreNeverVerdicts(t *testing.T) {
 	for _, body := range []string{
 		"Round-1 DEFECT verdicts fixed; new head " + headSHA + "\n",
-		"verdict: DEFECT on " + headSHA + "\n",
 		"",
 	} {
 		if got := verdictOf(body, headSHA); got != notAboutHead {
 			t.Errorf("%q: %d, want notAboutHead", body, got)
 		}
+	}
+	// Round 5b: a lower-case "verdict:" naming the head is a veto, not prose.
+	if got := verdictOf("verdict: DEFECT on "+headSHA+"\n", headSHA); got != blocks {
+		t.Errorf("lower-case verdict key: %d, want blocks", got)
 	}
 }
 
