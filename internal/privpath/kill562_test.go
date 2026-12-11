@@ -30,6 +30,22 @@ func TestRewriteKeepsAHomePathInsideAShareWhole(t *testing.T) {
 	}
 }
 
+// The document path after a share stays prose (its account elided as a name):
+// a home-path rewrite that ran on it as well would turn `\Users\alicia\notes`
+// into a second, independent path.
+func TestRewriteLeavesTheDocumentPathAfterAShareAsProse(t *testing.T) {
+	res := Rewrite(`see \\nas\share\Users\alicia\notes here`, nil, Env{})
+	want := `see ` + Placeholder + `\Users\` + NamePlaceholder + `\notes here`
+	if res.Text != want {
+		t.Errorf("text = %q, want %q", res.Text, want)
+	}
+	for _, r := range res.Replacements {
+		if strings.Contains(r.From, `Users`) {
+			t.Errorf("the path inside the share was rewritten as a home path: %+v", r)
+		}
+	}
+}
+
 func TestReadSmallNamesAMissingFile(t *testing.T) {
 	defer noPanic(t, "readSmall")
 	b, err := readSmall(filepath.Join(t.TempDir(), "gone"))
