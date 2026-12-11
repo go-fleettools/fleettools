@@ -241,11 +241,11 @@ func (l *lexer) expansion0() bool {
 		l.i += 2
 		return l.subst()
 	case '{':
-		j := strings.IndexByte(s[l.i:], '}')
-		if j < 0 || !braceBodyRE.MatchString(s[l.i+2:l.i+j]) {
+		body, rest, closed := strings.Cut(s[l.i+2:], "}")
+		if !closed || !braceBodyRE.MatchString(body) {
 			return false // ${!x}, ${x[..]}, ${{ }} and anything nested
 		}
-		l.i += j + 1
+		l.i = len(s) - len(rest)
 		return true
 	case '\'':
 		return false // $'..' hides escapes in a command word
