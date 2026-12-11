@@ -36,6 +36,8 @@ func TestSafeScript(t *testing.T) {
 		`local -rn r=x`, `x=1; env A=1 true`, `echo $k; "$cmd"`, `$cmd`, `echo | xargs sh`, `echo ${{ x }}`,
 		// a body that would be harmless as commands is still refused: a here-document is not read
 		"cat <<EOF\necho hi\nEOF\n", "cat <<-EOF\necho hi\nEOF\n",
+		// the delimiter is itself an allowed command, so only the refusal of `<<` stops it
+		"cat <<echo\necho hi\necho\n", "cat <<ls\nls\nls\n",
 		// process substitution is checked like a command substitution
 		`cat <(eval x)`, `cat >(eval x)`, `cat <(echo "x`,
 		// unterminated quotes, backquotes and a trailing escape
