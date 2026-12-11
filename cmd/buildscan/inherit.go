@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"go/ast"
 	"go/build"
 	"go/parser"
 	"go/printer"
@@ -56,15 +58,24 @@ func parseComplaints(out, dir string) (cs []complaint, ok bool) {
 		case strings.HasPrefix(line, "# "):
 			grouped = true
 		default:
-			m := complaintRE.FindStringSubmatch(line)
-			if m == nil || !grouped {
+			c, isComplaint := parseComplaintLine(line, dir)
+			if !isComplaint || !grouped {
 				return nil, false
 			}
-			file := path.Clean(filepath.ToSlash(strings.TrimPrefix(m[1], dir+"/")))
-			cs = append(cs, complaint{file: file, msg: strings.ReplaceAll(m[2], dir, "<dir>")})
+			cs = append(cs, c)
 		}
 	}
 	return cs, len(cs) > 0
+}
+
+// parseComplaintLine reads one `[vet: ]file.go:L:C: message` line.
+func parseComplaintLine(line, dir string) (complaint, bool) {
+	m := complaintRE.FindStringSubmatch(line)
+	if m == nil {
+		return complaint{}, false
+	}
+	file := path.Clean(filepath.ToSlash(strings.TrimPrefix(m[1], dir+"/")))
+	return complaint{file: file, msg: strings.ReplaceAll(m[2], dir, "<dir>")}, true
 }
 
 // splitInherited separates the findings the base also has from those the diff
@@ -103,7 +114,8 @@ func takeAll(m map[string]int, v vetFailure, dir string) bool {
 	if !ok {
 		return false
 	}
-	trial := maps.Clone(m)
+	trial := map[string]int{}
+	maps.Copy(trial, m)
 	for _, c := range cs {
 		if trial[c.key()] <= 0 {
 			return false
@@ -236,6 +248,14 @@ func sameSemantics(a, b []byte) bool {
 	return ok1 && ok2 && na == nb
 }
 
+// The three calls below cannot fail on input that parsed, so tests replace them to
+// hold the refusal that follows each.
+var (
+	printFile = func(w io.Writer, fset *token.FileSet, f *ast.File) error { return printer.Fprint(w, fset, f) }
+	relPath   = filepath.Rel
+	unquote   = strconv.Unquote
+)
+
 func normalized(src []byte) (string, bool) {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "x.go", src, parser.SkipObjectResolution)
@@ -243,7 +263,7 @@ func normalized(src []byte) (string, bool) {
 		return "", false
 	}
 	var buf bytes.Buffer
-	if err := printer.Fprint(&buf, fset, f); err != nil {
+	if err := printFile(&buf, fset, f); err != nil {
 		return "", false
 	}
 	return buf.String(), true
@@ -253,13 +273,13 @@ func normalized(src []byte) (string, bool) {
 // modDir) that are in from, or import one that is, directly or not. ok is false
 // when the module's sources cannot be read.
 func importersOf(modDir string, from map[string]bool) (map[string]bool, bool) {
-	modPath := modulePath(modDir)
-	if modPath == "" {
+	modPath, err := modulePath(modDir)
+	if err != nil {
 		return nil, false
 	}
 	imports := map[string][]string{}
 	fset := token.NewFileSet()
-	err := filepath.WalkDir(modDir, func(p string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(modDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -282,13 +302,13 @@ func importersOf(modDir string, from map[string]bool) (map[string]bool, bool) {
 		if err != nil {
 			return err
 		}
-		rel, err := filepath.Rel(modDir, filepath.Dir(p))
+		rel, err := relPath(modDir, filepath.Dir(p))
 		if err != nil {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
 		for _, im := range f.Imports {
-			ip, err := strconv.Unquote(im.Path.Value)
+			ip, err := unquote(im.Path.Value)
 			if err != nil {
 				return err
 			}
@@ -322,16 +342,22 @@ func importersOf(modDir string, from map[string]bool) (map[string]bool, bool) {
 	return reach, true
 }
 
-// modulePath is the module path go.mod in dir declares, or "".
-func modulePath(dir string) string {
+var errNoModuleLine = errors.New("go.mod declares no module path")
+
+// modulePath is the module path go.mod in dir declares. A go.mod that cannot be
+// read answers that error (fs.ErrNotExist and so on); one with no module line
+// answers errNoModuleLine.
+func modulePath(dir string) (string, error) {
 	b, err := os.ReadFile(filepath.Join(dir, "go.mod"))
 	if err != nil {
-		return ""
+		return "", err
 	}
 	for _, l := range strings.Split(string(b), "\n") {
 		if w := strings.Fields(l); len(w) >= 2 && w[0] == "module" {
-			return strings.Trim(w[1], `"`)
+			if p := strings.Trim(w[1], `"`); p != "" {
+				return p, nil
+			}
 		}
 	}
-	return ""
+	return "", errNoModuleLine
 }
