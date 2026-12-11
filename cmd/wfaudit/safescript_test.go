@@ -32,7 +32,7 @@ func TestSafeScript(t *testing.T) {
 		`echo ${!k}`, `echo "${!k}"`, `echo $((V=3))`, `((V=3))`, `[[ 1 -eq "${k}VER=3" ]]`, `[ -v "a[x]" ]`,
 		`cat <<EOF` + "\nGOVER=1\nEOF\n", `trap 'x' EXIT`, `exec foo`, `command . f`, `builtin eval x`,
 		`getopts a "${k}VER"`, `case x in a) echo;; esac`, `f() { echo; }`, `echo $(eval x)`, "echo `eval x`",
-		`echo "$(unset V)"`, `echo $'a'`, `echo ${x[0]}`, `echo "unterminated`, `echo $(echo`, `declare "-n" r=x`,
+		`echo "$(unset V)"`, `echo $'a'`, `echo ${x[0]}`, `echo ${x`, `echo "${x`, `echo $"a"`, `echo "$"a""`, `echo "a$'b'"`, "echo \"a\\", `echo "unterminated`, `echo $(echo`, `declare "-n" r=x`,
 		`local -rn r=x`, `x=1; env A=1 true`, `echo $k; "$cmd"`, `$cmd`, `echo | xargs sh`, `echo ${{ x }}`,
 		// a body that would be harmless as commands is still refused: a here-document is not read
 		"cat <<EOF\necho hi\nEOF\n", "cat <<-EOF\necho hi\nEOF\n",
