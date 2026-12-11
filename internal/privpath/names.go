@@ -98,6 +98,55 @@ func isWordRune(r rune) bool {
 	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r)
 }
 
+// unspacedScripts are the scripts written WITHOUT spaces between words.
+//
+// UAX #29 (Unicode Text Segmentation), Conformance: "reliable detection of word
+// boundaries in languages such as Thai, Lao, Chinese, or Japanese requires the
+// use of dictionary lookup". The default word-boundary rules (WB) cannot
+// separate a name from the words around it in these scripts, so a whole-word
+// test cannot find an account written in one: `田中太郎さんの報告` has no boundary
+// after the name. A name in such a script is therefore matched as a SUBSTRING.
+var unspacedScripts = []*unicode.RangeTable{
+	unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Thai, unicode.Lao,
+	unicode.Khmer, unicode.Myanmar, unicode.Tibetan,
+}
+
+func isUnspaced(r rune) bool { return unicode.IsOneOf(unspacedScripts, r) }
+
+// hasUnspaced reports whether s holds a rune of an unspaced script.
+func hasUnspaced(s string) bool {
+	for _, r := range s {
+		if isUnspaced(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// tokenBoundary reports whether a name may begin at q or end before it, p being
+// the rune before. p and q are the canonical (lower-cased, NFD) runes; po and qo
+// are the same two runes as written, which is where a capital is visible.
+// Boundaries, beyond a non-word character on either side: an underscore
+// (`id_rsa_alicia`), a digit/letter transition (`alicia2`), a lower-to-upper
+// camelCase step (`aliciaHome`), a change between an unspaced script and
+// another. A combining mark is never a boundary: a name does not cut a base
+// letter from its mark (UAX #15, UAX #29).
+func tokenBoundary(p, q, po, qo rune) bool {
+	if unicode.IsMark(q) {
+		return false
+	}
+	if !isWordRune(p) || !isWordRune(q) || p == '_' || q == '_' {
+		return true
+	}
+	if unicode.IsDigit(p) != unicode.IsDigit(q) {
+		return true
+	}
+	if unicode.IsLower(po) && unicode.IsUpper(qo) {
+		return true
+	}
+	return isUnspaced(p) != isUnspaced(q)
+}
+
 // nameSet finds every occurrence of a set of names in ONE pass over a text
 // (Aho-Corasick), ignoring letter case, and reports a non-overlapping,
 // leftmost-longest selection.
@@ -114,6 +163,9 @@ func isWordRune(r rune) bool {
 type nameSet struct {
 	names []string
 	clen  []int // length in bytes of each name in canonical form
+	// unsp[i]: name i is written in a script without spaces (see unspacedScripts).
+	unsp    []bool
+	anyUnsp bool
 	// trie nodes: first edge (index+1, 0 = none), failure link, pattern ending
 	// here (index+1, 0 = none), and the nearest proper-suffix node that ends one.
 	head []int32
@@ -147,6 +199,7 @@ func newNameSet(names []string) *nameSet {
 	s := &nameSet{
 		names: names,
 		clen:  make([]int, len(names)),
+		unsp:  make([]bool, len(names)),
 		head:  make([]int32, 1, total+1),
 		fail:  make([]int32, 1, total+1),
 		end:   make([]int32, 1, total+1),
@@ -160,6 +213,9 @@ func newNameSet(names []string) *nameSet {
 		}
 		n = canons[i]
 		s.clen[i] = len(n)
+		if s.unsp[i] = hasUnspaced(n); s.unsp[i] {
+			s.anyUnsp = true
+		}
 		cur := int32(0)
 		for j := len(n) - 1; j >= 0; j-- {
 			nx := s.child(cur, n[j])
@@ -225,16 +281,31 @@ type nameHit struct {
 // forward walk had to list every pattern ending at every byte to find the
 // longest per start, which is bytes x names when names are suffixes of one
 // another.
-func (s *nameSet) find(text string) []nameHit { return s.search(text, false) }
+func (s *nameSet) find(text string) []nameHit { return s.search(text, modeSubstring, false) }
 
 // findWords is find restricted to WHOLE TOKENS: a hit counts only when the
 // character before it and the character after it are not word characters
 // (letters, digits, underscore, combining marks). `ann` is an account, not
 // `Annual`; `git` is a word of `github.com/go-gitsafe/gitsafe`. Where the
 // longest name at a position is not a whole token a shorter one may be.
-func (s *nameSet) findWords(text string) []nameHit { return s.search(text, true) }
+func (s *nameSet) findWords(text string) []nameHit { return s.search(text, modeWord, false) }
 
-func (s *nameSet) search(orig string, words bool) []nameHit {
+// findTokens is what the FIX replaces: a name at a SUB-TOKEN boundary (see
+// tokenBoundary), a possessive `s` after it, or a name in a script written
+// without spaces anywhere. Overlapping hits are merged into one span, so that
+// two names sharing letters (`jean-marc-antoine` for `jean-marc` and
+// `marc-antoine`) leave no remainder of either.
+func (s *nameSet) findTokens(text string) []nameHit { return s.search(text, modeToken, true) }
+
+type matchMode int
+
+const (
+	modeSubstring matchMode = iota
+	modeWord
+	modeToken
+)
+
+func (s *nameSet) search(orig string, mode matchMode, merge bool) []nameHit {
 	text, seg := canon(orig)
 	src := func(i int) int {
 		if seg == nil {
@@ -251,6 +322,27 @@ func (s *nameSet) search(orig string, words bool) []nameHit {
 			}
 		}
 		return true
+	}
+	// boundary judges the position b between two runes of the canonical text for
+	// modeToken, reading capitals from the original text.
+	boundary := func(b int) bool {
+		if b <= 0 || b >= len(text) {
+			return true
+		}
+		p, _ := utf8.DecodeLastRuneInString(text[:b])
+		q, _ := utf8.DecodeRuneInString(text[b:])
+		j := src(b)
+		po, _ := utf8.DecodeLastRuneInString(orig[:j])
+		qo, _ := utf8.DecodeRuneInString(orig[j:])
+		return tokenBoundary(p, q, po, qo)
+	}
+	// tokenEnd is boundary, or a possessive `s` that is itself followed by a
+	// boundary: the default macOS host name is `Alicias-MacBook-Pro`.
+	tokenEnd := func(b int) bool {
+		if boundary(b) {
+			return true
+		}
+		return text[b] == 's' && (b+1 >= len(text) || boundary(b+1))
 	}
 	var rev []nameHit // descending start
 	cur := int32(0)
@@ -273,14 +365,25 @@ func (s *nameSet) search(orig string, words bool) []nameHit {
 		// A word start is a property of the position, not of the name: without
 		// it no name qualifies and the dictionary chain is not walked (that walk
 		// made the pass names x bytes inside a long word).
-		if words && i > 0 {
+		startOK := true
+		switch {
+		case mode == modeWord && i > 0:
 			if r, _ := utf8.DecodeLastRuneInString(text[:i]); isWordRune(r) {
+				continue
+			}
+		case mode == modeToken:
+			// A name in an unspaced script may start anywhere, so the chain is
+			// walked even at a position that is not a boundary.
+			if startOK = boundary(i); !startOK && !s.anyUnsp {
 				continue
 			}
 		}
 		for ; n != 0; n = s.dict[n] {
 			idx := int(s.end[n]) - 1
-			if words && !wordEnd(i+s.clen[idx]) {
+			switch {
+			case mode == modeWord && !wordEnd(i+s.clen[idx]):
+				continue
+			case mode == modeToken && !s.unsp[idx] && !(startOK && tokenEnd(i+s.clen[idx])):
 				continue
 			}
 			rev = append(rev, nameHit{src(i), src(i + s.clen[idx]), idx})
@@ -290,8 +393,12 @@ func (s *nameSet) search(orig string, words bool) []nameHit {
 	var out []nameHit
 	at := 0
 	for k := len(rev) - 1; k >= 0; k-- {
-		if h := rev[k]; h.start >= at {
+		h := rev[k]
+		if h.start >= at {
 			out = append(out, h)
+			at = h.end
+		} else if merge && h.end > at {
+			out[len(out)-1].end = h.end
 			at = h.end
 		}
 	}

@@ -12,7 +12,7 @@ import (
 // cannot read, so a rewrite built on it would stop at `toolchain` and leave
 // `@v0.0.1…` dangling in the prose. The account group is identical, so both
 // regexes agree on WHERE a home path starts and WHOSE it is.
-var rewritePath = regexp.MustCompile(`(?:/Users|/home|(?:[A-Za-z]:)?\\{1,2}(?i:Users))(?:\\{1,2}|/)([\p{L}\p{N}][\p{L}\p{N}._@-]*)((?:(?:\\{1,2}|/)[\p{L}\p{N}._@+!~-]+)*)`)
+var rewritePath = regexp.MustCompile(`(?:/Users|/home|(?:[A-Za-z]:)?\\{1,2}(?i:Users))(?:\\{1,2}|/)([\p{L}\p{N}][\p{L}\p{M}\p{N}._@-]*)((?:(?:\\{1,2}|/)[\p{L}\p{M}\p{N}._@+!~-]+)*)`)
 
 // Env is everything Rewrite needs to know about the machine, as data, so that a
 // test and a fuzz target can supply it without touching a file system.
@@ -95,10 +95,10 @@ func Rewrite(text string, known []string, env Env) Result {
 	// Only the host and the share are private: the document path after them is
 	// kept, as for a home path.
 	var uncSpans [][]int
-	for _, loc := range uncPath.FindAllStringSubmatchIndex(text, -1) {
-		uncSpans = append(uncSpans, []int{loc[0], loc[1]})
-		pieces = append(pieces, piece{loc[0], loc[5], Placeholder})
-		counts[[2]string{text[loc[0]:loc[5]], Placeholder}]++
+	for _, u := range uncAll(text) {
+		uncSpans = append(uncSpans, []int{u.start, u.end})
+		pieces = append(pieces, piece{u.start, u.shareE, Placeholder})
+		counts[[2]string{text[u.start:u.shareE], Placeholder}]++
 	}
 	overlapsUNC := func(a, b int) bool {
 		for _, u := range uncSpans {
@@ -157,7 +157,7 @@ func Rewrite(text string, known []string, env Env) Result {
 	set := newNameSet(ordered)
 	prose := func(seg string) {
 		at := 0
-		for _, h := range set.findWords(seg) {
+		for _, h := range set.findTokens(seg) {
 			b.WriteString(seg[at:h.start])
 			b.WriteString(NamePlaceholder)
 			counts[[2]string{ordered[h.name], NamePlaceholder}]++
