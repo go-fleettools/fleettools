@@ -265,7 +265,7 @@ func (l *lexer) expansion0() bool {
 // a verdict, and the tests assert that verdict.
 func (l *lexer) word() bool {
 	ok := l.word0()
-	if !ok || l.i > len(l.s) {
+	if !ok {
 		l.i = len(l.s)
 		return false
 	}
@@ -280,7 +280,11 @@ func (l *lexer) word0() bool {
 		case isBlank(c) || strings.IndexByte("\n;&|()<>", c) >= 0:
 			return true
 		case c == '\\':
-			l.i += 2 // an escape at the very end overshoots: word() reads it
+			last := l.i+1 >= len(s)
+			l.i = min(l.i+2, len(s))
+			if last {
+				return false // an escape with nothing to escape
+			}
 		case c == '\'':
 			_, rest, ok := strings.Cut(s[l.i+1:], "'")
 			if !ok {
@@ -296,7 +300,7 @@ func (l *lexer) word0() bool {
 					l.i++
 					closed = true
 				case '\\':
-					l.i += 2
+					l.i = min(l.i+2, len(s)) // the loop then ends unclosed
 				case '$':
 					if ok := l.expansion(); !ok {
 						return false
