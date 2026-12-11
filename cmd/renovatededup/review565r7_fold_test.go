@@ -36,6 +36,9 @@ func TestFoldedVerdictsReadEachFoldStep(t *testing.T) {
 		"in a comment":    {"<!-- Verdict: DEFECT -->", "DEFECT", "", false},
 		"indented":        {"    - Verdict: DEFECT", "DEFECT", "", false},
 		"tab":             {"- x\n\t- Verdict: DEFECT", "DEFECT", "", false},
+		"cr heading":      {"## Verdict\r\rDEFECT\r", "DEFECT", "", false},
+		"cr quote":        {"x\r> Verdict: DEFECT", "DEFECT", "", true},
+		"cr fence":        {"```\rVerdict: DEFECT\r```", "DEFECT", "", true},
 	} {
 		hits := foldedVerdicts(c.body)
 		if len(hits) != 1 || hits[0].word != c.word || hits[0].bound != c.bound || hits[0].soft != c.soft {
