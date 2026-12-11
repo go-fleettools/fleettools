@@ -66,3 +66,15 @@ func TestInlineCommentsArePaginatedAndTheirErrorsAreUnread(t *testing.T) {
 		}
 	}
 }
+
+// A body over the bound that starts as a verdict is a veto even when line 1 is
+// about another commit and the head is named nowhere: GitHub cannot have made it.
+func TestAnOversizeVerdictBodyAboutAnotherCommitVetoes(t *testing.T) {
+	body := "Reviewer-agent: a — MERGE-OK on " + secOldSHA + "\n" + strings.Repeat("x", maxReviewBody)
+	if got := verdictOf(body, headSHA); got != blocks {
+		t.Errorf("oversize body about another commit: %d, want blocks", got)
+	}
+	if got := verdictOf(body[:len(body)-maxReviewBody], headSHA); got != notAboutHead {
+		t.Errorf("the same line within the bound: %d, want notAboutHead", got)
+	}
+}
