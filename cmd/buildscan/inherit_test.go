@@ -229,6 +229,17 @@ func TestTakeAllNeedsEveryComplaintAndUsesUpNothingOtherwise(t *testing.T) {
 	}
 }
 
+// A failure with no complaint line in its output (the old allErrLines fell back to
+// the error's own text there, and two such failures compared equal) is never
+// inherited, even when the base has the very same one.
+func TestAFailureWithoutAComplaintLineIsNeverInherited(t *testing.T) {
+	silent := vetFailure{cfg: linuxAMD64, module: ".", err: "exit status 2", out: ""}
+	added, inherited := splitInherited([]vetFailure{silent}, []vetFailure{silent}, "/d", "/b")
+	if len(inherited) != 0 || len(added) != 1 {
+		t.Fatalf("added %v inherited %v", added, inherited)
+	}
+}
+
 func TestModulePath(t *testing.T) {
 	d := t.TempDir()
 	if modulePath(d) != "" {
