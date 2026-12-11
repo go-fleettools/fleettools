@@ -392,15 +392,15 @@ func TestCheckGatesEachRiseAndNamesIt(t *testing.T) {
 		t.Errorf("lower: %d %q", code, out)
 	}
 	// total only
-	if code, out := check(baseline{TotalAllocs: 12, Packages: map[string]uint64{"foo": 3, "bar": 10}}); code != 1 || !strings.Contains(out, "REFUSED total allocs 13 > baseline 12") {
+	if code, out := check(baseline{TotalAllocs: 12, Packages: map[string]uint64{"foo": 3, "bar": 10}}); code != 1 || !strings.Contains(out, "REFUSED total allocs 13 (minimum over 1 rounds) > baseline 12") {
 		t.Errorf("total: %d %q", code, out)
 	}
 	// one package
-	if code, out := check(baseline{TotalAllocs: 99, Packages: map[string]uint64{"foo": 2, "bar": 10}}); code != 1 || !strings.Contains(out, "REFUSED foo: allocs 3 > baseline 2") {
+	if code, out := check(baseline{TotalAllocs: 99, Packages: map[string]uint64{"foo": 2, "bar": 10}}); code != 1 || !strings.Contains(out, "REFUSED foo: allocs 3 (minimum over 1 rounds) > baseline 2") {
 		t.Errorf("package: %d %q", code, out)
 	}
 	// a package absent from the baseline that allocates is a rise
-	if code, out := check(baseline{TotalAllocs: 99, Packages: map[string]uint64{"foo": 3}}); code != 1 || !strings.Contains(out, "REFUSED bar: new init work, 10 allocs, not in the baseline") || !strings.Contains(out, "[not in baseline]") {
+	if code, out := check(baseline{TotalAllocs: 99, Packages: map[string]uint64{"foo": 3}}); code != 1 || !strings.Contains(out, "REFUSED bar: new init work, at least 10 allocs, not in the baseline") || !strings.Contains(out, "[not in baseline]") {
 		t.Errorf("new package: %d %q", code, out)
 	}
 }
@@ -414,14 +414,24 @@ func TestAnAbsentPackageWithoutAllocationsIsNotARefusal(t *testing.T) {
 	}
 }
 
-func TestAllocsThatVaryAreReportedAndTheMaxIsGated(t *testing.T) {
-	bin := script(t, `f="$0.n"; n=$(cat "$f" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$f"
+// Rounds give 1, 2, 3 allocs: the variation is said, and the MINIMUM (1) is
+// what is compared with the baseline (which records a maximum).
+func TestAllocsThatVaryAreReportedAndTheMinIsGated(t *testing.T) {
+	mk := func() string {
+		return script(t, `f="$0.n"; n=$(cat "$f" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$f"
 echo "init foo @1 ms, 0.5 ms clock, 10 bytes, $n allocs" >&2`)
+	}
 	p := filepath.Join(t.TempDir(), "b.json")
-	writeBaseline(p, baseline{TotalAllocs: 2, Packages: map[string]uint64{"foo": 2}})
-	code, out, _ := run(t, "check", "--baseline", p, "--rounds", "3", bin)
-	if code != 1 || !strings.Contains(out, "allocs vary 1..3 between rounds; max gated") || !strings.Contains(out, "REFUSED foo: allocs 3 > baseline 2") {
-		t.Errorf("exit %d out %q", code, out)
+	writeBaseline(p, baseline{TotalAllocs: 1, Packages: map[string]uint64{"foo": 1}})
+	code, out, _ := run(t, "check", "--baseline", p, "--rounds", "3", mk())
+	if code != 0 || !strings.Contains(out, "allocs vary 1..3 between rounds; check gates the minimum") {
+		t.Errorf("minimum at the baseline: exit %d out %q", code, out)
+	}
+	writeBaseline(p, baseline{TotalAllocs: 0, Packages: map[string]uint64{"foo": 0}})
+	code, out, _ = run(t, "check", "--baseline", p, "--rounds", "3", mk())
+	if code != 1 || !strings.Contains(out, "REFUSED foo: allocs 1 (minimum over 3 rounds) > baseline 0") ||
+		!strings.Contains(out, "REFUSED total allocs 1 (minimum over 3 rounds) > baseline 0") {
+		t.Errorf("minimum above the baseline: exit %d out %q", code, out)
 	}
 }
 

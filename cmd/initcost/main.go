@@ -24,6 +24,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -51,23 +52,41 @@ const longHelp = `Gates the start-up init cost of a Go binary, from GODEBUG=init
       so a linked package with none is found by 'go list -deps <pkg>' instead
       (run in --dir, default the current directory).
 
-Allocations are the gate: they are deterministic. Clock is reported only; wall
-time is a startbench measurement, and allocations are not a time proxy. A
-package absent from the baseline that now allocates counts as a rise; if a
-package's allocs vary between rounds the maximum is gated and the variation
-is said.
+Allocations are the gate. They are nearly deterministic, not exactly: a few
+init functions (crypto/tls, net/http, net/netip, crypto/internal/fips140)
+allocate 1 to 3 more in some runs of the SAME binary, with GC off and one
+thread too (measured; the counter counts only the init goroutine's mallocs,
+runtime/malloc.go inittrace, so it is not the collector). So --write-baseline
+records the MAXIMUM over at least 20 rounds, and check refuses on the MINIMUM
+over its rounds (default 5): noise raises some rounds, a real rise raises
+all of them. Limit: a rise smaller than that noise (a few allocs, in those
+packages) is not seen. Clock is reported only; wall time is a startbench
+measurement, and allocations are not a time proxy. A package absent from the
+baseline that now allocates counts as a rise.
 
 stdin of the binary is /dev/null and each run is bounded by --timeout. GODEBUG
-is merged with the environment's own. Exit status: 0 ok, 1 refused, 2 unreadable
-(no inittrace line, binary will not start, a non-Go binary, usage).
+is merged with the environment's own. Give a PATH to the binary (./name): a
+bare name is refused, because exec would look it up in PATH. Exit status: 0 ok,
+1 refused, 2 unreadable (no inittrace line, binary will not start, a non-Go
+binary, interrupted, usage).
 
-Example, a CI step:
+SIGINT and SIGTERM to initcost stop the measured binary and go list, then exit
+2. Each run is in a process group of its own, killed at the end of every run
+and on a timeout or signal; a child that makes its own session (setsid) or
+group escapes that, and on windows no group is made, so a timeout kills the
+binary only, never its children.
+
+--deny reads go list with the default build tags: pass --tags a,b when the
+binary was built with -tags a,b, or a package linked only under a tag is not
+seen.
+
+Example, a CI step (replystamp links regexp, so deny a package it does not):
 
   go build -o replystamp ./cmd/replystamp
-  initcost check --baseline cmd/replystamp/initcost.json \
-      --pkg ./cmd/replystamp --deny regexp,github.com/spf13/cobra/... \
-      ./replystamp -- --help
   initcost check --baseline cmd/replystamp/initcost.json --write-baseline \
+      ./replystamp -- --help
+  initcost check --baseline cmd/replystamp/initcost.json \
+      --pkg ./cmd/replystamp --deny html/template,github.com/spf13/cobra/... \
       ./replystamp -- --help
 
 The measured binary must exit 0 with the arguments given: a binary that exits
@@ -76,6 +95,7 @@ give it arguments that exit 0, after "--".`
 
 const (
 	defaultRounds  = 5
+	writeRounds    = 20 // --write-baseline measures at least this many rounds
 	maxRounds      = 100
 	maxBaseline    = 1 << 20
 	defaultTimeout = 30 * time.Second
@@ -95,6 +115,7 @@ type options struct {
 	baseline string
 	pkg      string
 	deny     string
+	tags     string
 	dir      string
 	write    bool
 }
@@ -121,6 +142,7 @@ func RootCmd() *cobra.Command {
 	addCommon(check, &co)
 	check.Flags().StringVar(&co.baseline, "baseline", "", "baseline `file` (JSON)")
 	check.Flags().StringVar(&co.pkg, "pkg", "", "import path whose `go list -deps` --deny reads")
+	check.Flags().StringVar(&co.tags, "tags", "", "build tags the binary was built with, for the --deny go list (comma-separated)")
 	check.Flags().StringVar(&co.deny, "deny", "", "comma-separated package paths that must not be linked (exact, or path/...)")
 	check.Flags().StringVar(&co.dir, "dir", ".", "directory `go list` runs in")
 	check.Flags().BoolVar(&co.write, "write-baseline", false, "write the baseline from this measurement and exit 0")
@@ -214,21 +236,39 @@ func (c *capped) Write(p []byte) (int, error) {
 
 // once runs the binary once and returns its inittrace lines.
 func once(ctx context.Context, bin string, args []string, timeout time.Duration) ([]Init, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	// exec would search PATH for a bare name, and measure a different binary
+	// than the file the caller built in the current directory.
+	if !strings.ContainsAny(bin, `/`+string(os.PathSeparator)) {
+		return nil, fmt.Errorf("%s: give a path to the binary (for example ./%s), not a bare name looked up in PATH", bin, bin)
+	}
+	// SIGINT and SIGTERM to the tool stop the measured binary too: it runs in a
+	// process group of its own, which a terminal's ^C no longer reaches.
+	sctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	tctx, cancel := context.WithTimeout(sctx, timeout)
 	defer cancel()
-	c := exec.CommandContext(ctx, bin, args...)
+	c := exec.CommandContext(tctx, bin, args...)
 	c.Env = withInittrace(os.Environ())
 	c.Stdin = nil // /dev/null
-	ownGroup(c)   // a timeout kills the binary's children too
+	// Own process group: a timeout, a signal or the end of the round kills the
+	// children the binary started. A child that makes its own session (setsid)
+	// or group escapes this; that limit is documented.
+	ownGroup(c)
 	c.WaitDelay = time.Second
 	c.Stdout = nil
 	errBuf := &capped{max: maxStderr + 1}
 	c.Stderr = errBuf
 	err := c.Run()
+	killGroup(c) // after EVERY round: background children do not outlive it
 	var ee *exec.ExitError
 	switch {
-	case ctx.Err() != nil:
+	case sctx.Err() != nil:
+		return nil, fmt.Errorf("%s: interrupted (%v): nothing was measured", bin, context.Cause(sctx))
+	case tctx.Err() != nil:
 		return nil, fmt.Errorf("%s: did not finish within %v", bin, timeout)
+	case errors.Is(err, exec.ErrWaitDelay):
+		// The binary exited, but a child it started still held stderr open.
+		return nil, fmt.Errorf("%s: left a child process holding stderr open after it exited (killed where supported): nothing was measured", bin)
 	case err != nil && !errors.As(err, &ee):
 		return nil, fmt.Errorf("%s: cannot start: %v", bin, err)
 	}
@@ -270,7 +310,7 @@ func printTable(w io.Writer, rows []Row, total Row, base *baseline) {
 	line := func(r Row, isTotal bool) {
 		fmt.Fprintf(w, "%9.3f ms  %7d allocs  %9d bytes  %s", r.Clock, r.Allocs, r.Bytes, r.Pkg)
 		if r.Varies() {
-			fmt.Fprintf(w, "  (allocs vary %d..%d between rounds; max gated)", r.AllocsMin, r.Allocs)
+			fmt.Fprintf(w, "  (allocs vary %d..%d between rounds; check gates the minimum, the baseline records the maximum)", r.AllocsMin, r.Allocs)
 		}
 		if base != nil {
 			if b, ok := base.Packages[r.Pkg]; isTotal {
@@ -375,8 +415,8 @@ type tokenReader interface {
 // walkKeys reads one JSON value from dec and refuses a repeated object key at
 // any depth, or any error the decoder reports.
 func walkKeys(dec tokenReader) (dup string, found bool, err error) {
-	var walk func() error
-	walk = func() error {
+	var walk func(depth int) error
+	walk = func(depth int) error {
 		tok, err := dec.Token()
 		if err != nil {
 			return err
@@ -393,23 +433,28 @@ func walkKeys(dec tokenReader) (dup string, found bool, err error) {
 					return err
 				}
 				k, _ := kt.(string) // an object key is always a string
-				// encoding/json matches fields case-insensitively, so two keys
-				// that differ in case are one field to it.
-				fk := foldKey(k)
+				// encoding/json matches the struct's FIELDS (the top-level keys)
+				// case-insensitively, so two top-level keys that differ in case
+				// are one field to it. Keys of the "packages" map are matched
+				// exactly: import paths that differ in case are distinct.
+				fk := k
+				if depth == 0 {
+					fk = foldKey(k)
+				}
 				if seen[fk] {
 					dup, found = k, true
 					return nil
 				}
 				seen[fk] = true
 			}
-			if err := walk(); err != nil || found {
+			if err := walk(depth + 1); err != nil || found {
 				return err
 			}
 		}
 		_, err = dec.Token() // the closing delimiter
 		return err
 	}
-	err = walk()
+	err = walk(0)
 	return dup, found, err
 }
 
@@ -463,6 +508,10 @@ func doCheck(ctx context.Context, out io.Writer, o options, args []string) error
 			return cli.Unanswerable("initcost: cannot read the baseline: %v", err)
 		}
 	}
+	if o.write {
+		// More rounds for the recorded maximum, so the noise is seen at its widest.
+		o.rounds = max(o.rounds, writeRounds)
+	}
 	rows, total, err := measure(ctx, bin, rest, o)
 	if err != nil {
 		return cli.Unanswerable("initcost: %v", err)
@@ -477,20 +526,22 @@ func doCheck(ctx context.Context, out io.Writer, o options, args []string) error
 	}
 	printTable(out, rows, total, &base)
 	var refusals []string
-	if total.Allocs > base.TotalAllocs {
-		refusals = append(refusals, fmt.Sprintf("total allocs %d > baseline %d", total.Allocs, base.TotalAllocs))
+	// The gate reads the MINIMUM over the rounds: noise only adds a few
+	// allocations to some rounds, so a rise the minimum shows is in every run.
+	if total.AllocsMin > base.TotalAllocs {
+		refusals = append(refusals, fmt.Sprintf("total allocs %d (minimum over %d rounds) > baseline %d", total.AllocsMin, o.rounds, base.TotalAllocs))
 	}
 	for _, r := range rows {
 		b, ok := base.Packages[r.Pkg]
 		switch {
-		case !ok && r.Allocs > 0:
-			refusals = append(refusals, fmt.Sprintf("%s: new init work, %d allocs, not in the baseline", r.Pkg, r.Allocs))
-		case ok && r.Allocs > b:
-			refusals = append(refusals, fmt.Sprintf("%s: allocs %d > baseline %d", r.Pkg, r.Allocs, b))
+		case !ok && r.AllocsMin > 0:
+			refusals = append(refusals, fmt.Sprintf("%s: new init work, at least %d allocs, not in the baseline", r.Pkg, r.AllocsMin))
+		case ok && r.AllocsMin > b:
+			refusals = append(refusals, fmt.Sprintf("%s: allocs %d (minimum over %d rounds) > baseline %d", r.Pkg, r.AllocsMin, o.rounds, b))
 		}
 	}
 	if len(denyList) > 0 {
-		deps, err := goList(ctx, o.dir, o.pkg)
+		deps, err := goList(ctx, o.dir, o.pkg, o.tags)
 		if err != nil {
 			return cli.Unanswerable("initcost: %v", err)
 		}
@@ -564,28 +615,49 @@ func denyHits(pkgs, deny []string) []string {
 
 // goList runs `go list -deps` with an argument vector, never through a shell,
 // and returns the import paths of pkg and everything it links.
-func goList(ctx context.Context, dir, pkg string) ([]string, error) {
+//
+// tags is the -tags list the measured binary was built with ("" for none):
+// without it go list reads the default build constraints, and a package linked
+// only under a tag is not seen.
+func goList(ctx context.Context, dir, pkg string, tags ...string) ([]string, error) {
 	if strings.HasPrefix(pkg, "-") {
 		return nil, fmt.Errorf("package %q looks like a flag", pkg)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	sctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(sctx, 2*time.Minute)
 	defer cancel()
-	c := exec.CommandContext(ctx, "go", "list", "-deps", "-f", "{{.ImportPath}}", pkg)
+	argv := []string{"list", "-deps", "-f", "{{.ImportPath}}"}
+	for _, t := range tags {
+		if strings.HasPrefix(t, "-") {
+			return nil, fmt.Errorf("--tags %q looks like a flag", t)
+		}
+		if t != "" {
+			argv = append(argv, "-tags="+t)
+		}
+	}
+	argv = append(argv, pkg)
+	c := exec.CommandContext(ctx, "go", argv...)
 	c.Dir = dir
 	c.Stdin = nil
 	ownGroup(c)
 	c.WaitDelay = time.Second
 	so, se := &capped{max: maxGoList}, &capped{max: 8192}
 	c.Stdout, c.Stderr = so, se
-	if err := c.Run(); err != nil {
-		return nil, fmt.Errorf("go list -deps %s: %v: %q", pkg, err, strings.TrimSpace(se.buf.String()))
+	err := c.Run()
+	killGroup(c)
+	if sctx.Err() != nil {
+		return nil, fmt.Errorf("go list -deps %q: interrupted", pkg)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("go list -deps %q: %v: %q", pkg, err, strings.TrimSpace(se.buf.String()))
 	}
 	if so.over {
-		return nil, fmt.Errorf("go list -deps %s: output larger than %d bytes", pkg, maxGoList)
+		return nil, fmt.Errorf("go list -deps %q: output larger than %d bytes", pkg, maxGoList)
 	}
 	deps := strings.Fields(so.buf.String())
 	if len(deps) == 0 {
-		return nil, fmt.Errorf("go list -deps %s: no package listed", pkg)
+		return nil, fmt.Errorf("go list -deps %q: no package listed", pkg)
 	}
 	return deps, nil
 }

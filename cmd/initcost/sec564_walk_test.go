@@ -105,14 +105,15 @@ func TestSec564FoldedKeysAreDuplicates(t *testing.T) {
 		`{"total_allocs":1,"TOTAL_ALLOCS":2}`,
 		`{"k":1,"K":2}`,
 		`{"s":1,"ſ":2}`,
-		`{"a":{"Ab":1,"aB":2}}`,
+		`{"a":{"b":1,"b":2}}`,
 	} {
 		err := noDuplicateKeys([]byte(doc))
 		if err == nil || !strings.Contains(err.Error(), "duplicate key") {
 			t.Errorf("%s: %v", doc, err)
 		}
 	}
-	for _, doc := range []string{`{"a":1,"b":2}`, `{"ab":1,"a":2,"b":3}`, `{"x":{"X":1},"y":{"X":1}}`} {
+	// Only the top-level keys fold: nested keys (import paths) are exact.
+	for _, doc := range []string{`{"a":{"Ab":1,"aB":2}}`, `{"a":1,"b":2}`, `{"ab":1,"a":2,"b":3}`, `{"x":{"X":1},"y":{"X":1}}`} {
 		if err := noDuplicateKeys([]byte(doc)); err != nil {
 			t.Errorf("%s: %v", doc, err)
 		}
