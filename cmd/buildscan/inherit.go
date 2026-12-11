@@ -359,10 +359,16 @@ func modulePath(dir string) (string, error) {
 	for _, l := range strings.Split(string(b), "\n") {
 		w := strings.Fields(l)
 		if len(w) >= 2 && w[0] == "module" {
-			if p := strings.Trim(w[1], `"`); p != "" {
-				return p, nil
-			}
+			return declared(w[1])
 		}
+	}
+	return "", errNoModuleLine
+}
+
+// declared is the module path a `module` line names; an empty one is no path.
+func declared(word string) (string, error) {
+	if p := strings.Trim(word, `"`); p != "" {
+		return p, nil
 	}
 	return "", errNoModuleLine
 }
