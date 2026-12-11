@@ -98,6 +98,33 @@ func TestSec564WalkKeysAcceptsAWellFormedScript(t *testing.T) {
 	}
 }
 
+// encoding/json matches a key to a field by simple case folding, so keys that
+// fold together are one field: the Kelvin sign and the long s included.
+func TestSec564FoldedKeysAreDuplicates(t *testing.T) {
+	for _, doc := range []string{
+		`{"total_allocs":1,"TOTAL_ALLOCS":2}`,
+		`{"k":1,"K":2}`,
+		`{"s":1,"ſ":2}`,
+		`{"a":{"Ab":1,"aB":2}}`,
+	} {
+		err := noDuplicateKeys([]byte(doc))
+		if err == nil || !strings.Contains(err.Error(), "duplicate key") {
+			t.Errorf("%s: %v", doc, err)
+		}
+	}
+	for _, doc := range []string{`{"a":1,"b":2}`, `{"ab":1,"a":2,"b":3}`, `{"x":{"X":1},"y":{"X":1}}`} {
+		if err := noDuplicateKeys([]byte(doc)); err != nil {
+			t.Errorf("%s: %v", doc, err)
+		}
+	}
+}
+
+func TestSec564HelpSaysTheBinaryMustExitZero(t *testing.T) {
+	if !strings.Contains(longHelp, "must exit 0") || strings.Contains(longHelp, "/tmp/") || !strings.Contains(longHelp, "./replystamp -- --help") {
+		t.Errorf("the example misleads:\n%s", longHelp)
+	}
+}
+
 // The two refusals noDuplicateKeys makes itself, each asserted on both sides:
 // json.Valid (malformed or trailing data refused, valid accepted) and found
 // (a repeated key refused, the FIRST one named, distinct keys accepted).

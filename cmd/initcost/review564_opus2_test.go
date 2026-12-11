@@ -21,7 +21,7 @@ func TestR564Opus2DocumentedExampleExitsZero(t *testing.T) {
 	base := filepath.Join(dir, "initcost.json")
 	var out bytes.Buffer
 	c := RootCmd()
-	c.SetArgs([]string{"check", "--baseline", base, "--write-baseline", "--rounds", "1", bin})
+	c.SetArgs([]string{"check", "--baseline", base, "--write-baseline", "--rounds", "1", bin, "--", "--help"})
 	c.SetOut(&out)
 	c.SetErr(&out)
 	err := c.Execute()

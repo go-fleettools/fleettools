@@ -29,6 +29,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/go-fleettools/fleettools/internal/fleet"
 	cli "github.com/go-fleettools/fleettools/internal/hcli"
@@ -62,11 +63,16 @@ is merged with the environment's own. Exit status: 0 ok, 1 refused, 2 unreadable
 
 Example, a CI step:
 
-  go build -o /tmp/replystamp ./cmd/replystamp   # any durable dir
+  go build -o replystamp ./cmd/replystamp
   initcost check --baseline cmd/replystamp/initcost.json \
       --pkg ./cmd/replystamp --deny regexp,github.com/spf13/cobra/... \
-      ./replystamp
-  initcost check --baseline cmd/replystamp/initcost.json --write-baseline ./replystamp`
+      ./replystamp -- --help
+  initcost check --baseline cmd/replystamp/initcost.json --write-baseline \
+      ./replystamp -- --help
+
+The measured binary must exit 0 with the arguments given: a binary that exits
+non-zero (replystamp without arguments exits 1) is refused as unreadable, so
+give it arguments that exit 0, after "--".`
 
 const (
 	defaultRounds  = 5
@@ -341,6 +347,23 @@ func noDuplicateKeys(data []byte) error {
 	return nil
 }
 
+// foldKey maps a key to the smallest rune of each rune's simple-folding orbit,
+// the equivalence encoding/json uses to match a key to a field (K, k and the
+// Kelvin sign are one letter; so are s, S and the long s).
+func foldKey(k string) string {
+	var sb strings.Builder
+	for _, r := range k {
+		m := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < m {
+				m = f
+			}
+		}
+		sb.WriteRune(m)
+	}
+	return sb.String()
+}
+
 // tokenReader is the part of *json.Decoder walkKeys reads; a test drives each
 // error path with a scripted one.
 type tokenReader interface {
@@ -369,11 +392,14 @@ func walkKeys(dec tokenReader) (dup string, found bool, err error) {
 					return err
 				}
 				k, _ := kt.(string) // an object key is always a string
-				if seen[k] {
+				// encoding/json matches fields case-insensitively, so two keys
+				// that differ in case are one field to it.
+				fk := foldKey(k)
+				if seen[fk] {
 					dup, found = k, true
 					return nil
 				}
-				seen[k] = true
+				seen[fk] = true
 			}
 			if err := walk(); err != nil || found {
 				return err
