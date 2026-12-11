@@ -1,6 +1,6 @@
 module github.com/go-fleettools/fleettools
 
-go 1.27.4
+go 1.27.5
 
 // ⛔ v0.1.0 CONTAINS TWO COMPILED EXECUTABLES, 8.4 MB of them: `gopin` and
 // `docscan`, tracked at the repository root because there was no .gitignore at
@@ -42,9 +42,9 @@ require (
 	github.com/spf13/pflag v1.1.0
 	github.com/ulikunitz/xz v0.5.17
 	go.yaml.in/yaml/v3 v3.0.6
-	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto v0.60.0
 	golang.org/x/mod v0.43.0
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 	golang.org/x/text v0.44.0
 	golang.org/x/tools v0.53.0
 	golang.org/x/vuln v1.10.0
