@@ -12,7 +12,7 @@ import (
 // cannot read, so a rewrite built on it would stop at `toolchain` and leave
 // `@v0.0.1…` dangling in the prose. The account group is identical, so both
 // regexes agree on WHERE a home path starts and WHOSE it is.
-var rewritePath = regexp.MustCompile(`(?:/Users|/home|(?:[A-Za-z]:)?\\(?i:Users))[/\\]([\p{L}\p{N}][\p{L}\p{N}._-]*)((?:[/\\][\p{L}\p{N}._@+!~-]+)*)`)
+var rewritePath = regexp.MustCompile(`(?:/Users|/home|(?:[A-Za-z]:)?\\{1,2}(?i:Users))(?:\\{1,2}|/)([\p{L}\p{N}][\p{L}\p{N}._@-]*)((?:(?:\\{1,2}|/)[\p{L}\p{N}._@+!~-]+)*)`)
 
 // Env is everything Rewrite needs to know about the machine, as data, so that a
 // test and a fuzz target can supply it without touching a file system.
@@ -92,10 +92,13 @@ func Rewrite(text string, known []string, env Env) Result {
 
 	// UNC paths are replaced whole, and found FIRST: a home-path match that
 	// overlaps one (`\\host\share\Users\x`) is part of that share, not a second path.
-	uncSpans := uncPath.FindAllStringIndex(text, -1)
-	for _, loc := range uncSpans {
-		pieces = append(pieces, piece{loc[0], loc[1], Placeholder})
-		counts[[2]string{text[loc[0]:loc[1]], Placeholder}]++
+	// Only the host and the share are private: the document path after them is
+	// kept, as for a home path.
+	var uncSpans [][]int
+	for _, loc := range uncPath.FindAllStringSubmatchIndex(text, -1) {
+		uncSpans = append(uncSpans, []int{loc[0], loc[1]})
+		pieces = append(pieces, piece{loc[0], loc[5], Placeholder})
+		counts[[2]string{text[loc[0]:loc[5]], Placeholder}]++
 	}
 	overlapsUNC := func(a, b int) bool {
 		for _, u := range uncSpans {
@@ -114,8 +117,10 @@ func Rewrite(text string, known []string, env Env) Result {
 		if account == "" || genericAccounts[account] {
 			continue
 		}
-		if len(account) >= minBareAccount {
-			names[account] = true
+		for _, p := range accountParts(account) {
+			if len(p) >= minBareAccount && !genericAccounts[p] {
+				names[p] = true
+			}
 		}
 		m := text[loc[0]:loc[1]]
 		head := m[:loc[3]-loc[0]]
@@ -152,7 +157,7 @@ func Rewrite(text string, known []string, env Env) Result {
 	set := newNameSet(ordered)
 	prose := func(seg string) {
 		at := 0
-		for _, h := range set.find(seg) {
+		for _, h := range set.findWords(seg) {
 			b.WriteString(seg[at:h.start])
 			b.WriteString(NamePlaceholder)
 			counts[[2]string{ordered[h.name], NamePlaceholder}]++
@@ -203,6 +208,9 @@ func rewriteOne(head, tail string, env Env) (out, from, to, privDir string) {
 		}
 	}
 	hn := strings.ReplaceAll(head, `\`, "/")
+	for strings.Contains(hn, "//") {
+		hn = strings.ReplaceAll(hn, "//", "/")
+	}
 	var comps []string
 	odd := false
 	for _, c := range strings.FieldsFunc(tail, func(r rune) bool { return r == '/' || r == '\\' }) {

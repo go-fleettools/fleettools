@@ -93,13 +93,18 @@ func (f Finding) Reveal() string {
 // Unix and `/Users` is capitalised on macOS; only the Windows spelling is
 // genuinely case-insensitive, so only it is folded. The loss is `/HOME/x` and
 // macOS's case-insensitive `/users/x`, which nobody writes.
-var homePath = regexp.MustCompile(`(?:/Users|/home|(?:[A-Za-z]:)?\\(?i:Users))[/\\]([\p{L}\p{N}][\p{L}\p{N}._-]*)((?:[/\\][\p{L}\p{N}._-]+)*)`)
+//
+// ⛔ A Windows separator may be DOUBLED (`C:\\Users\\alicia`): that is how a path
+// reads inside JSON and a Go string literal. The account alphabet holds `_` and
+// `@` (`alicia_dupont`, `alicia@corp.example`): the match used to stop at them
+// and publish the rest of the name.
+var homePath = regexp.MustCompile(`(?:/Users|/home|(?:[A-Za-z]:)?\\{1,2}(?i:Users))(?:\\{1,2}|/)([\p{L}\p{N}][\p{L}\p{N}._@-]*)((?:(?:\\{1,2}|/)[\p{L}\p{N}._-]+)*)`)
 
 // spacedAccount reads a Windows account of several words
 // (`C:\Users\Jean Dupont\…`): homePath stops at the first space, so every word
 // after the first is a name nothing else would find. A space is accepted only
 // when a separator follows the last word, so prose after a path is not eaten.
-var spacedAccount = regexp.MustCompile(`(?:[A-Za-z]:)?\\(?i:Users)\\([\p{L}\p{N}][\p{L}\p{N}._-]*(?: [\p{L}\p{N}._-]+)+)[/\\]`)
+var spacedAccount = regexp.MustCompile(`(?:[A-Za-z]:)?\\{1,2}(?i:Users)\\{1,2}([\p{L}\p{N}][\p{L}\p{N}._@-]*(?: [\p{L}\p{N}._-]+)+)(?:\\{1,2}|/)`)
 
 // uncPath matches a Windows share, which names a machine as well as a person.
 //
@@ -148,6 +153,9 @@ var genericAccounts = map[string]bool{
 	"<user>": true, "<name>": true, "example": true, "someone": true,
 	"user": true, "admin": true, "Administrator": true,
 	"test": true, "demo": true,
+	// Service accounts named after their role (a Gitea or GitLab host): they
+	// identify no one, and as a bare word they would erase `git` from prose.
+	"git": true, "gitlab": true, "gitea": true, "postgres": true, "www-data": true,
 	// Shared, not personal. Measured 2026-11-09: `/Users/Shared/axc/work`, in
 	// go-tex/engine#715, is macOS's directory for everyone on the machine.
 	"Shared": true, "Guest": true, "linuxbrew": true, "homebrew": true,
@@ -250,7 +258,9 @@ func Names(text string) []string {
 	}
 	for _, m := range uncPath.FindAllStringSubmatch(text, -1) {
 		keep(strings.TrimSuffix(m[1], "$"))
-		keep(strings.TrimSuffix(m[2], "$"))
+		if !genericShare(m[2]) {
+			keep(strings.TrimSuffix(m[2], "$"))
+		}
 		for _, c := range strings.Split(m[3], `\`) {
 			add(c)
 		}
@@ -323,6 +333,37 @@ func Accounts(text string) []string {
 // "alice." and the bare name "alice" was never hunted.
 func trimAccount(a string) string { return strings.TrimRight(a, ".") }
 
+// accountParts returns an account and, for a network account `name@realm`, its
+// two halves: the realm is as private as the name.
+func accountParts(a string) []string {
+	out := []string{a}
+	if i := strings.IndexByte(a, '@'); i > 0 {
+		out = append(out, a[:i])
+		if r := strings.Trim(a[i+1:], "."); r != "" {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// genericShares are share names that say nothing about a person: a system share
+// or a word every file server has. They are replaced inside their path but
+// never hunted through the prose, where `share` and `Users` are English and
+// directory names. Compared in lower case, without a trailing `$`.
+var genericShares = map[string]bool{
+	"share": true, "shares": true, "shared": true, "users": true, "user": true,
+	"home": true, "homes": true, "data": true, "public": true, "common": true,
+	"files": true, "docs": true, "documents": true, "backup": true, "backups": true,
+	"projects": true, "temp": true, "tmp": true, "admin": true, "ipc": true,
+	"print": true, "netlogon": true, "sysvol": true, "profiles": true,
+	"software": true, "apps": true, "media": true, "archive": true, "www": true,
+	"web": true, "src": true, "git": true,
+}
+
+func genericShare(s string) bool {
+	return genericShares[strings.ToLower(strings.TrimSuffix(s, "$"))]
+}
+
 // Identities returns every name a text discloses that a redaction must have
 // removed: accounts (without a sentence's trailing dot), UNC hosts and UNC
 // share names. Document names are not included: a kept document name is a
@@ -342,16 +383,22 @@ func Identities(text string) []string {
 		out = append(out, n)
 	}
 	for _, a := range Accounts(text) {
-		keep(a)
+		for _, p := range accountParts(a) {
+			keep(p)
+		}
 	}
 	for _, m := range spacedAccount.FindAllStringSubmatch(text, -1) {
 		for _, w := range strings.Fields(m[1]) {
-			keep(trimAccount(w))
+			for _, p := range accountParts(trimAccount(w)) {
+				keep(p)
+			}
 		}
 	}
 	for _, m := range uncPath.FindAllStringSubmatch(text, -1) {
 		keep(strings.TrimSuffix(m[1], "$"))
-		keep(strings.TrimSuffix(m[2], "$"))
+		if !genericShare(m[2]) {
+			keep(strings.TrimSuffix(m[2], "$"))
+		}
 	}
 	sort.Strings(out)
 	return out
@@ -419,44 +466,41 @@ func ScanKnown(text string, known []string) []Finding {
 	// Second pass: the bare names, now that the paths have said which they are.
 	// A name is only hunted once a path has shown it, so this never guesses at
 	// which words are people or projects.
+	// ONE automaton for every name, run once per line: the cost is the text's
+	// plus the hits', not names x lines. The hunt ignores letter case and Unicode
+	// normalisation (see canon), and matches whole tokens only, like Rewrite.
+	ordered := make([]string, 0, len(names))
+	for name := range names {
+		ordered = append(ordered, name)
+	}
+	sort.Strings(ordered)
+	set := newNameSet(ordered)
 	for i, line := range lines {
 		// No length or generic filter here: Names already applied it, and a name
 		// a caller supplied explicitly is one it means. One filter, one place —
 		// two copies of a predicate is how a gate and its fix drift apart.
-		var spans [][2]int
-		var reach []int
-		haveSpans := false
-		// The hunt ignores letter case (see fold): `Alicia` in a signature is the
-		// account `alicia`. fold keeps the length, so offsets are the line's own.
-		fline := fold(line)
-		for name, kind := range names {
-			fname := fold(name)
-			for idx := 0; ; {
-				j := strings.Index(fline[idx:], fname)
-				if j < 0 {
-					break
-				}
-				at := idx + j
-				idx = at + len(name)
-				// Skip occurrences that sit inside a path already reported on
-				// this line, so one disclosure is not counted twice.
-				if !haveSpans {
-					spans = pathSpans(line)
-					reach = spanReach(spans)
-					haveSpans = true
-				}
-				if inSpans(reach, spans, at) {
-					continue
-				}
-				f := Finding{
-					Line: i + 1, Col: at + 1, Match: name, Kind: kind,
-					Why: "a name from a path, standing on its own",
-				}
-				if kind == "account name" || kind == "name" {
-					f.Account = name
-				}
-				out = append(out, f)
+		hits := set.findWords(line)
+		if len(hits) == 0 {
+			continue
+		}
+		spans := pathSpans(line)
+		reach := spanReach(spans)
+		for _, h := range hits {
+			// Skip occurrences that sit inside a path already reported on
+			// this line, so one disclosure is not counted twice.
+			if inSpans(reach, spans, h.start) {
+				continue
 			}
+			name := ordered[h.name]
+			kind := names[name]
+			f := Finding{
+				Line: i + 1, Col: h.start + 1, Match: name, Kind: kind,
+				Why: "a name from a path, standing on its own",
+			}
+			if kind == "account name" || kind == "name" {
+				f.Account = name
+			}
+			out = append(out, f)
 		}
 	}
 
