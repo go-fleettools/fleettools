@@ -56,6 +56,7 @@ func TestTouchedBy(t *testing.T) {
 			write(t, d, "sub/s.go", "package sub\n\n// F is.\nfunc F() int { return 2 }\n")
 		}},
 		{"a new file in the broken package", true, func(d string) { write(t, d, "sub/n.go", "package sub\n") }},
+		{"a new empty file the build takes", true, func(d string) { write(t, d, "sub/n.go", "") }},
 		{"a new file the build leaves out", false, func(d string) { write(t, d, "sub/n_windows.go", "package sub\n") }},
 		{"code of an importer", true, func(d string) {
 			write(t, d, "imp/i.go", "package imp\n\nimport \"example.test/sub\"\n\nvar X = sub.F() + 1\n")
@@ -107,6 +108,43 @@ func TestTouchedByOtherModuleIgnoresChangesOutsideIt(t *testing.T) {
 	}
 }
 
+// No Go file changed: the module's sources are not even read, so a module with no
+// go.mod to read is not a reason to say "touched".
+func TestTouchedByNeedsNoImportGraphWhenNoGoFileChanged(t *testing.T) {
+	dir := newClone(t, false)
+	git(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+	base := git(t, dir, "rev-parse", "HEAD")
+	commit(t, dir, "mod/README.md", "x\n")
+	v := vetFailure{cfg: linuxAMD64, module: "mod"}
+	if touchedBy(dir, base, v, []complaint{{file: "m.go", msg: "m"}}) {
+		t.Fatal("a documentation change touched a module")
+	}
+}
+
+func TestImportersOfSkipsNestedModulesAndSaysNoToAnUnreadableDirectory(t *testing.T) {
+	d := t.TempDir()
+	write(t, d, "go.mod", "module m.test\n")
+	write(t, d, "b/b.go", "package b\n\nvar X = 1\n")
+	write(t, d, "nested/go.mod", "module m.test/nested\n")
+	write(t, d, "nested/n.go", "package n\n\nimport \"m.test/b\"\n\nvar _ = b.X\n")
+	reach, ok := importersOf(d, map[string]bool{"b": true})
+	if !ok || reach["nested"] {
+		t.Fatalf("another module's package counted as an importer: %v %v", reach, ok)
+	}
+	locked := filepath.Join(d, "locked")
+	write(t, d, "locked/l.go", "package l\n")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(locked, 0o755)
+	if _, err := os.ReadDir(locked); err == nil {
+		t.Skip("directory permissions are not enforced here (running as root?)")
+	}
+	if _, ok := importersOf(d, nil); ok {
+		t.Fatal("a directory that cannot be read was skipped")
+	}
+}
+
 func TestImportersOfNeedsAReadableModule(t *testing.T) {
 	if _, ok := importersOf(t.TempDir(), nil); ok {
 		t.Fatal("a directory with no go.mod answered")
@@ -134,6 +172,7 @@ func TestSameSemantics(t *testing.T) {
 		want       bool
 	}{
 		{"identical", "package a\n", "package a\n", true},
+		{"identical but unparseable", "garbage\n", "garbage\n", true},
 		{"comment", "package a\n// x\nvar V = 1\n", "package a\n// y\nvar V = 1\n", true},
 		{"layout", "package a\nvar V = 1\n", "package a\n\nvar  V  =  1\n", true},
 		{"code", "package a\nvar V = 1\n", "package a\nvar V = 2\n", false},
@@ -171,6 +210,25 @@ func TestInBuild(t *testing.T) {
 	}
 }
 
+func TestTakeAllNeedsEveryComplaintAndUsesUpNothingOtherwise(t *testing.T) {
+	two := vetFailure{out: "# p\na.go:1:2: m\na.go:5:6: m\n"}
+	key := complaint{file: "a.go", msg: "m"}.key()
+	if takeAll(nil, two, "/d") {
+		t.Fatal("an empty base vouched")
+	}
+	one := map[string]int{key: 1}
+	if takeAll(one, two, "/d") || one[key] != 1 {
+		t.Fatalf("one copy on the base vouched for two, or was used up: %v", one)
+	}
+	both := map[string]int{key: 2}
+	if !takeAll(both, two, "/d") || both[key] != 0 {
+		t.Fatalf("two copies did not vouch for two, or were not used up: %v", both)
+	}
+	if takeAll(map[string]int{key: 5}, vetFailure{out: "exec error\n"}, "/d") {
+		t.Fatal("an unparseable output was inherited")
+	}
+}
+
 func TestModulePath(t *testing.T) {
 	d := t.TempDir()
 	if modulePath(d) != "" {
@@ -183,6 +241,10 @@ func TestModulePath(t *testing.T) {
 	write(t, d, "go.mod", "go 1.27\n")
 	if modulePath(d) != "" {
 		t.Fatal("no module line")
+	}
+	write(t, d, "go.mod", "module\nmodulex wrong.test\nmodule real.test\n")
+	if got := modulePath(d); got != "real.test" {
+		t.Fatalf("a bare or longer keyword was taken for the module line: %q", got)
 	}
 }
 
@@ -250,17 +312,29 @@ func TestJudgingTheBaseDoesNotPruneOtherWorktrees(t *testing.T) {
 // declare none has nothing to inherit from.
 func TestABaseWhoseConfigurationsCannotBeReadKeepsTheFindings(t *testing.T) {
 	dir := newClone(t, false) // no workflow on the base
-	write(t, dir, ".github/workflows/ci.yml", ciYML)
+	// A workflow that is a dangling link cannot be read: scan of the base errors.
+	if err := os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("nowhere.yml", filepath.Join(dir, ".github", "workflows", "ci.yml")); err != nil {
+		t.Skip("symlinks unavailable: " + err.Error())
+	}
 	git(t, dir, "add", "-A")
 	git(t, dir, "commit", "-q", "-m", "ci")
-	write(t, dir, ".github/workflows/ci.yml", "jobs: [\n")
 	git(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+	if err := os.Remove(filepath.Join(dir, ".github", "workflows", "ci.yml")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir, ".github/workflows/ci.yml", ciYML)
 	git(t, dir, "add", "-A")
 	git(t, dir, "commit", "-q", "-m", "x")
 	homeAt(t, t.TempDir())
 	f, msg, _, _ := judged(t, dir, []vetFailure{boom})
 	if len(f.vetFail) != 1 || len(f.inherited) != 0 {
 		t.Fatalf("%+v %q", f, msg)
+	}
+	if !strings.Contains(msg, "configurations of the base tree cannot be read") {
+		t.Fatalf("no reason given: %q", msg)
 	}
 }
 
