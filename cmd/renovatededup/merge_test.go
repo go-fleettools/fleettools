@@ -60,6 +60,11 @@ type mergeWorld struct {
 	reviewsErr        error
 	reviewsStatus     int  // non-zero: GET reviews answers this status
 	reviewsIgnorePage bool // every page answers page 1
+
+	prInline         []map[string]any // GET pulls/N/comments (inline review comments), paged
+	inlineErr        error
+	inlineStatus     int  // non-zero: GET inline comments answers this status
+	inlineIgnorePage bool // every page answers page 1
 }
 
 func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) {
@@ -143,6 +148,22 @@ func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) 
 			}
 		}
 		return &ghclient.Response{Status: http.StatusNotFound, Body: []byte(`{}`)}, nil
+	case method == http.MethodGet && strings.Contains(u.Path, "/pulls/") && strings.HasSuffix(u.Path, "/comments"):
+		if w.inlineErr != nil {
+			return nil, w.inlineErr
+		}
+		if w.inlineStatus != 0 {
+			return &ghclient.Response{Status: w.inlineStatus, Body: []byte(`{}`)}, nil
+		}
+		page, per := 1, 100
+		fmt.Sscan(u.Query().Get("page"), &page)
+		fmt.Sscan(u.Query().Get("per_page"), &per)
+		if w.inlineIgnorePage {
+			page = 1
+		}
+		lo := min((page-1)*per, len(w.prInline))
+		hi := min(lo+per, len(w.prInline))
+		return reply(append([]map[string]any{}, w.prInline[lo:hi]...))
 	case method == http.MethodGet && strings.Contains(u.Path, "/pulls/") && strings.HasSuffix(u.Path, "/reviews"):
 		if w.reviewsErr != nil {
 			return nil, w.reviewsErr

@@ -83,7 +83,11 @@ and a "Verdict:" line (bold, list and heading markers, trailing blanks and
 "WORD at <sha>" accepted; fenced, indented and HTML-comment lines not) whose word
 does not approve, or that is bound to another commit, blocks the head; it never
 approves. A Reviewer-agent line behind a blank line, a space or a byte-order mark
-never approves either, but vetoes. WORD is one ghmerge --review knows: MERGE, MERGE-OK,
+never approves either, but vetoes. A line 1 that approves is still read with the rest of
+the body: a later non-approving or other-commit Verdict line, or approving words
+that disagree, refuse it as ghmerge does. gitsafe's per-agent line
+"Reviewer-agent: <id> (<model>)" names no commit and is read like any other body.
+Inline review comments of the account veto too, never approve. WORD is one ghmerge --review knows: MERGE, MERGE-OK,
 SOUND, APPROVE approve; DEFECT, BLOCK and any other word do not. The full 40-hex
 head SHA (read from the PR) with an approving word makes the comment an approval,
 passed as ghmerge --review <its html_url> (the LATEST one; ghmerge then reads its
@@ -387,6 +391,13 @@ func verdictOf(body, head string) reviewVerdict {
 			return blocks
 		}
 		if v := lineVerdict(line, head); v != notAboutHead {
+			// An approving line 1 is read by ghmerge together with the rest of the
+			// body (reviewgate.verdict): a Verdict line that does not approve, is
+			// bound to another commit or disagrees with another approving word
+			// refuses the whole body, so it must not be cited.
+			if v == approves && gateVeto(body, head) == blocks {
+				return blocks
+			}
 			return v
 		}
 	} else {
@@ -403,6 +414,11 @@ func verdictOf(body, head string) reviewVerdict {
 
 // lineVerdict classifies one line that starts with reviewerPrefix.
 func lineVerdict(line, head string) reviewVerdict {
+	if isAgentLine(line) {
+		// gitsafe's per-agent identity line (agents.go:54-56): it names no commit and
+		// carries no verdict; the "Verdict:" lines below it are read by gateVeto.
+		return notAboutHead
+	}
 	m := reVerdictLine.FindStringSubmatch(line)
 	if m == nil {
 		// A run of 4 or more hex digits that abbreviates the head, or extends it,
@@ -455,13 +471,31 @@ func gateVeto(body, head string) reviewVerdict {
 	if len(body) > maxReviewBody {
 		return blocks
 	}
+	first := ""
 	for _, raw := range verdictRests(body) {
 		word, bound := splitVerdict(raw)
 		if !approvingWord[word] || (bound != "" && bound != head) {
 			return blocks
 		}
+		// Approving lines must agree in word (reviewgate.go:470-472).
+		if first != "" && word != first {
+			return blocks
+		}
+		first = word
 	}
 	return notAboutHead
+}
+
+// Mirrors of gitsafe reviewgate agents.go:54-56 (db15231): the per-agent line
+// `Reviewer-agent: <id> (<model>)`, both parts of a closed alphabet.
+var (
+	reAgentLine  = regexp.MustCompile(`^Reviewer-agent:[ \t]+([^\s()]+)[ \t]+\(([^()]+)\)$`)
+	reAgentToken = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`)
+)
+
+func isAgentLine(line string) bool {
+	m := reAgentLine.FindStringSubmatch(line)
+	return m != nil && reAgentToken.MatchString(m[1]) && reAgentToken.MatchString(m[2])
 }
 
 // Mirrors of gitsafe reviewgate (db15231) :273-277, :320, :489, :525.
@@ -534,6 +568,13 @@ type issueComment struct {
 	CreatedAt string        `json:"created_at"`
 	UpdatedAt string        `json:"updated_at"`
 	User      *reviewAuthor `json:"user"`
+}
+
+// prComment is an inline review comment (GET pulls/N/comments).
+type prComment struct {
+	Body    string        `json:"body"`
+	HTMLURL string        `json:"html_url"`
+	User    *reviewAuthor `json:"user"`
 }
 
 type prReview struct {
@@ -625,6 +666,22 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string
 			// approves; it can only veto, by its text or by its state.
 			if verdictOf(r.Body, head) == blocks || (strings.EqualFold(r.State, "CHANGES_REQUESTED") && strings.EqualFold(r.CommitID, head)) {
 				veto(r.HTMLURL, "review")
+			}
+		})
+	if err != nil {
+		return "", "", err
+	}
+	// Inline review comments (GET pulls/N/comments, #discussion_r): ghmerge --review
+	// accepts them as evidence (reviewgate.go:353), so one that blocks vetoes. They
+	// are editable and never approve.
+	err = reviewPageLoop(s, root+"/pulls/"+strconv.Itoa(n)+"/comments?per_page=100&page=", "inline comments",
+		func(c prComment) string { return c.HTMLURL },
+		func(c prComment) {
+			if c.User == nil || !strings.EqualFold(c.User.Login, s.me) {
+				return
+			}
+			if verdictOf(c.Body, head) == blocks {
+				veto(c.HTMLURL, "inline comment")
 			}
 		})
 	if err != nil {
