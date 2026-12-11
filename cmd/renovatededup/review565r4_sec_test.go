@@ -120,10 +120,10 @@ func TestR4SecGateFormatVariantsOfADefectVeto(t *testing.T) {
 func TestR4SecABoundDefectAfterAnApprovalDoesNotMerge(t *testing.T) {
 	args := []string{"--orgs", "acme", "--max", "5", "--review-from-comments"}
 	for name, defect := range map[string]string{
-		"bound form":          "Verdict: DEFECT at " + headSHA + "\nReviewed-by: 1 agent, fable\n",
-		"stale line 1":        "Reviewer-agent: security — DEFECT on " + secOldSHA + "\n" + headSHA + "\nReviewed-by: 1 agent, fable\nVerdict: DEFECT\n",
-		"bold verdict":        headSHA + "\n**Verdict:** DEFECT\n",
-		"leading blank line":  "\nReviewer-agent: security — DEFECT on " + headSHA + "\n",
+		"bound form":         "Verdict: DEFECT at " + headSHA + "\nReviewed-by: 1 agent, fable\n",
+		"stale line 1":       "Reviewer-agent: security — DEFECT on " + secOldSHA + "\n" + headSHA + "\nReviewed-by: 1 agent, fable\nVerdict: DEFECT\n",
+		"bold verdict":       headSHA + "\n**Verdict:** DEFECT\n",
+		"leading blank line": "\nReviewer-agent: security — DEFECT on " + headSHA + "\n",
 	} {
 		w := reviewWorld(summary(headSHA, "a", "MERGE-OK"), defect)
 		if code, out, _ := w.drive(t, args...); code != 2 || w.merged() != 0 {
