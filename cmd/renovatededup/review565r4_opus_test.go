@@ -7,14 +7,14 @@ import "testing"
 // the SHA anywhere as a hex run) must veto here too.
 func TestR4AGateFormatSpellingsGitsafeReadsAsDefectVeto(t *testing.T) {
 	for name, body := range map[string]string{
-		"bold Verdict":               headSHA + "\n**Verdict:** DEFECT\n",
-		"list Verdict":               headSHA + "\n- Verdict: DEFECT\n",
-		"sha with trailing blanks":   headSHA + "  \nVerdict: DEFECT\n",
-		"sha in a code span":         "`" + headSHA + "`\nVerdict: DEFECT\n",
-		"leading blank line":         "\nReviewer-agent: reviewer — DEFECT on " + headSHA + "\n",
-		"leading space":              " Reviewer-agent: reviewer — DEFECT on " + headSHA + "\n",
-		"byte-order mark":            "\xef\xbb\xbfReviewer-agent: reviewer — DEFECT on " + headSHA + "\n",
-		"heading Verdict":            headSHA + "\n## Verdict: DEFECT\n",
+		"bold Verdict":             headSHA + "\n**Verdict:** DEFECT\n",
+		"list Verdict":             headSHA + "\n- Verdict: DEFECT\n",
+		"sha with trailing blanks": headSHA + "  \nVerdict: DEFECT\n",
+		"sha in a code span":       "`" + headSHA + "`\nVerdict: DEFECT\n",
+		"leading blank line":       "\nReviewer-agent: reviewer — DEFECT on " + headSHA + "\n",
+		"leading space":            " Reviewer-agent: reviewer — DEFECT on " + headSHA + "\n",
+		"byte-order mark":          "\xef\xbb\xbfReviewer-agent: reviewer — DEFECT on " + headSHA + "\n",
+		"heading Verdict":          headSHA + "\n## Verdict: DEFECT\n",
 	} {
 		if got := verdictOf(body, headSHA); got != blocks {
 			t.Errorf("%s: %d, want blocks (%d)", name, got, blocks)

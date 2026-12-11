@@ -76,10 +76,14 @@ reviews are read. A comment is a verdict only if its FIRST line, byte for byte, 
   Reviewer-agent: <type> — <WORD> on <sha>
 (" — " is an em dash; <type> is letters, digits, . _ -; <sha> is lower-case hex).
 Nothing after line 1 is read of such a comment: no markdown, fence, HTML comment
-or look-alike character is interpreted. A body whose first line is NOT that
-format is read only to veto: the merge gate's own format (the full head SHA alone
-on a line, then a "Verdict:" line whose word does not approve) blocks the head;
-it never approves. WORD is one ghmerge --review knows: MERGE, MERGE-OK,
+or look-alike character is interpreted. Every other body, and one whose first
+line is about another commit, is read only to veto, with ghmerge's own grammar
+(gitsafe reviewgate): a body that holds the full head SHA as a hex run anywhere
+and a "Verdict:" line (bold, list and heading markers, trailing blanks and
+"WORD at <sha>" accepted; fenced, indented and HTML-comment lines not) whose word
+does not approve, or that is bound to another commit, blocks the head; it never
+approves. A Reviewer-agent line behind a blank line, a space or a byte-order mark
+never approves either, but vetoes. WORD is one ghmerge --review knows: MERGE, MERGE-OK,
 SOUND, APPROVE approve; DEFECT, BLOCK and any other word do not. The full 40-hex
 head SHA (read from the PR) with an approving word makes the comment an approval,
 passed as ghmerge --review <its html_url> (the LATEST one; ghmerge then reads its
@@ -363,24 +367,42 @@ func isApproval(body, head string) bool { return verdictOf(body, head) == approv
 //     names the head (a hex run of 7+ that is a prefix of it, or has it as prefix)
 //     or names nothing at all; one naming another commit is not about the head;
 //   - a body over maxReviewBody that starts so blocks: GitHub cannot have made it;
-//   - a body whose line 1 is not a Reviewer-agent line is read by gateFormat for a
-//     veto only (the merge gate's own format, gitsafe#202): the head alone on a
-//     line plus a "Verdict:" line with a word that does not approve blocks.
+//   - a Reviewer-agent line behind a blank line, a space or a byte-order mark
+//     never approves, but blocks as above;
+//   - every other body, and a body whose line 1 is about another commit, is read
+//     by gateVeto for a veto only, with ghmerge's own grammar (gitsafe
+//     reviewgate): it names the head as a hex run and holds a "Verdict:" line
+//     whose word does not approve (or bound to another commit) blocks.
 //
-// Otherwise nothing after line 1 is read.
+// A body whose line 1 approves or blocks the head is decided by line 1.
 func verdictOf(body, head string) reviewVerdict {
 	head = strings.ToLower(head)
-	line, _, _ := strings.Cut(body, "\n")
-	line = strings.TrimSuffix(line, "\r")
 	if !reHexSHA.MatchString(head) {
 		return notAboutHead
 	}
-	if !strings.HasPrefix(line, reviewerPrefix) {
-		return gateFormat(body, head)
+	line, _, _ := strings.Cut(body, "\n")
+	line = strings.TrimSuffix(line, "\r")
+	if strings.HasPrefix(line, reviewerPrefix) {
+		if len(body) > maxReviewBody {
+			return blocks
+		}
+		if v := lineVerdict(line, head); v != notAboutHead {
+			return v
+		}
+	} else {
+		// A verdict line behind a blank line, a space or a byte-order mark is not
+		// the format (it never approves) but it is still a verdict attempt.
+		first, _, _ := strings.Cut(strings.TrimLeft(body, "\xef\xbb\xbf \t\r\n"), "\n")
+		first = strings.TrimSuffix(first, "\r")
+		if strings.HasPrefix(first, reviewerPrefix) && (len(body) > maxReviewBody || lineVerdict(first, head) == blocks) {
+			return blocks
+		}
 	}
-	if len(body) > maxReviewBody {
-		return blocks
-	}
+	return gateVeto(body, head)
+}
+
+// lineVerdict classifies one line that starts with reviewerPrefix.
+func lineVerdict(line, head string) reviewVerdict {
 	m := reVerdictLine.FindStringSubmatch(line)
 	if m == nil {
 		// A run of 4 or more hex digits that abbreviates the head, or extends it,
@@ -410,29 +432,94 @@ func verdictOf(body, head string) reviewVerdict {
 	return notAboutHead
 }
 
-// gateFormat reads a body that is not a Reviewer-agent line: the merge gate's
-// own comment format (gitsafe#202), the head SHA alone on a line (line 1 in
-// practice) and "Verdict: <WORD>" lines. It can only veto, never approve (the
-// approval is the Reviewer-agent line, which is what ghmerge --review cites): a
-// body with the head alone on a line and any "Verdict:" line whose word does not
-// approve blocks. Prose that merely mentions the head is not about it. A body
-// over maxReviewBody with the head on a line blocks.
-func gateFormat(body, head string) reviewVerdict {
-	lines := strings.Split(body, "\n")
-	named, negative := false, false
-	for _, l := range lines {
-		l = strings.TrimSuffix(l, "\r")
-		if strings.EqualFold(l, head) {
+// gateVeto reads any body the way ghmerge's merge gate does, to VETO and never to
+// approve (the approval is the Reviewer-agent line that ghmerge --review cites).
+// The grammar is gitsafe's reviewgate at db15231 (reviewgate/reviewgate.go; its
+// parser is unexported, so it is mirrored line for line below): a body names the
+// head when any hex run of it is the head (sha, :421) and its verdicts are the
+// "Verdict:" lines of verdictRests (:529). A body that names the head and holds a
+// verdict whose word does not approve, or that is bound to another commit,
+// blocks, whatever its first line says; one over maxReviewBody that names the
+// head blocks unread.
+func gateVeto(body, head string) reviewVerdict {
+	named := false
+	for _, run := range reHexRuns.FindAllString(strings.ToLower(body), -1) {
+		if run == head || (len(run) >= 7 && strings.HasPrefix(head, run)) {
 			named = true
-		}
-		if rest, ok := strings.CutPrefix(l, "Verdict:"); ok && !approvingWord[strings.TrimSpace(rest)] {
-			negative = true
+			break
 		}
 	}
-	if named && (negative || len(body) > maxReviewBody) {
+	if !named {
+		return notAboutHead
+	}
+	if len(body) > maxReviewBody {
 		return blocks
 	}
+	for _, raw := range verdictRests(body) {
+		word, bound := splitVerdict(raw)
+		if !approvingWord[word] || (bound != "" && bound != head) {
+			return blocks
+		}
+	}
 	return notAboutHead
+}
+
+// Mirrors of gitsafe reviewgate (db15231) :273-277, :320, :489, :525.
+var (
+	reHexRuns   = regexp.MustCompile(`[0-9a-f]+`)
+	reHTMLCmt   = regexp.MustCompile(`(?s)<!--.*?-->`)
+	reFenceOpen = regexp.MustCompile("^(`{3,}|~{3,})")
+	reBlock     = regexp.MustCompile(`^(?:#{1,6}[ \t]+|[-+*][ \t]+|[0-9]{1,9}[.)][ \t]+)+`)
+	reBoundSHA  = regexp.MustCompile(`^([A-Z-]+) at ([0-9a-fA-F]+)$`)
+	emphasis    = strings.NewReplacer("*", "", "_", "")
+)
+
+// splitVerdict is reviewgate.splitVerdict (:494): "WORD at HEX" into the word and
+// the lower-case hex, anything else whole with no SHA.
+func splitVerdict(raw string) (word, sha string) {
+	if m := reBoundSHA.FindStringSubmatch(raw); m != nil {
+		return m[1], strings.ToLower(m[2])
+	}
+	return raw, ""
+}
+
+// verdictRests is reviewgate.verdictRests (:529) for a body of at most
+// maxReviewBody bytes: the value of each "Verdict:" line that is the reviewer's
+// own (not fenced, indented or inside an HTML comment), after trailing blanks,
+// heading and list markers and emphasis are removed.
+func verdictRests(body string) []string {
+	var rests []string
+	var fence string // the opening fence run while inside a fenced code block
+	body = reHTMLCmt.ReplaceAllString(body, "")
+	if i := strings.Index(body, "<!--"); i >= 0 {
+		body = body[:i]
+	}
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimRight(line, " \t\r")
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		text := strings.TrimLeft(line, " ")
+		if fence != "" {
+			if indent <= 3 && strings.HasPrefix(text, fence) && strings.Trim(text, fence[:1]) == "" {
+				fence = ""
+			}
+			continue
+		}
+		if indent >= 4 || strings.HasPrefix(text, "\t") {
+			continue
+		}
+		if m := reFenceOpen.FindString(text); m != "" && !(m[0] == '`' && strings.Contains(text[len(m):], "`")) {
+			fence = m
+			continue
+		}
+		text = reBlock.ReplaceAllString(text, "")
+		text = emphasis.Replace(text)
+		rest, ok := strings.CutPrefix(strings.TrimSpace(text), "Verdict:")
+		if !ok {
+			continue
+		}
+		rests = append(rests, strings.Trim(rest, " \t"))
+	}
+	return rests
 }
 
 type reviewAuthor struct {
