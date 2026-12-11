@@ -111,6 +111,15 @@ func cleanModule(m string) string {
 	if len(m) > 256 || !modulePathOK.MatchString(m) || strings.Contains(m, "..") {
 		return ""
 	}
+	// The module path is published, so its first element must be a PUBLIC host,
+	// as for a remote: `alicia-nas.local/git/x`, `192.168.1.10/x` and a dotless
+	// `fileserver/x` name a private machine. (A dotless first element is legal
+	// for a module nobody fetches, go.dev/ref/mod#go-mod-file-module, which is
+	// exactly a module that has no public name to keep.)
+	host, _, _ := strings.Cut(m, "/")
+	if privateHost(host) {
+		return ""
+	}
 	return m
 }
 

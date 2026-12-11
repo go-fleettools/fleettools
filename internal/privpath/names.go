@@ -4,6 +4,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // fold lower-cases s WITHOUT changing its length in bytes, so an offset found in
@@ -44,6 +46,58 @@ func fold(s string) string {
 	return b.String()
 }
 
+// canon returns s in canonical decomposition (NFD, UAX #15), lower-cased, and
+// for each byte of the result the byte offset in s where the normalisation
+// segment holding it starts (plus a last entry, len(s)). A name read
+// precomposed in a path (NFC) and written decomposed in the prose (NFD, what
+// macOS file APIs return) is the same name: both sides are compared in this form.
+// For pure ASCII the offsets are the identity and the map is nil.
+func canon(s string) (string, []int32) {
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return strings.ToLower(s), nil
+	}
+	var b strings.Builder
+	b.Grow(len(s) + len(s)/2)
+	seg := make([]int32, 0, len(s)+len(s)/2+1)
+	var it norm.Iter
+	it.InitString(norm.NFD, s)
+	for start := 0; !it.Done(); {
+		chunk := it.Next()
+		end := it.Pos()
+		for i := 0; i < len(chunk); {
+			r, n := utf8.DecodeRune(chunk[i:])
+			if r == utf8.RuneError && n == 1 {
+				b.WriteByte(chunk[i])
+				seg = append(seg, int32(start))
+				i++
+				continue
+			}
+			l := b.Len()
+			b.WriteRune(unicode.ToLower(r))
+			for k := b.Len() - l; k > 0; k-- {
+				seg = append(seg, int32(start))
+			}
+			i += n
+		}
+		start = end
+	}
+	seg = append(seg, int32(len(s)))
+	return b.String(), seg
+}
+
+// isWordRune reports whether r continues a word: a letter, a digit, an
+// underscore or a combining mark.
+func isWordRune(r rune) bool {
+	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r)
+}
+
 // nameSet finds every occurrence of a set of names in ONE pass over a text
 // (Aho-Corasick), ignoring letter case, and reports a non-overlapping,
 // leftmost-longest selection.
@@ -59,6 +113,7 @@ func fold(s string) string {
 // node (the first version) cost 268x the input for one long account.
 type nameSet struct {
 	names []string
+	clen  []int // length in bytes of each name in canonical form
 	// trie nodes: first edge (index+1, 0 = none), failure link, pattern ending
 	// here (index+1, 0 = none), and the nearest proper-suffix node that ends one.
 	head []int32
@@ -84,11 +139,14 @@ func (s *nameSet) child(u int32, c byte) int32 {
 
 func newNameSet(names []string) *nameSet {
 	total := 0
-	for _, n := range names {
-		total += len(n)
+	canons := make([]string, len(names))
+	for i, n := range names {
+		canons[i], _ = canon(n)
+		total += len(canons[i])
 	}
 	s := &nameSet{
 		names: names,
+		clen:  make([]int, len(names)),
 		head:  make([]int32, 1, total+1),
 		fail:  make([]int32, 1, total+1),
 		end:   make([]int32, 1, total+1),
@@ -100,7 +158,8 @@ func newNameSet(names []string) *nameSet {
 		if n == "" {
 			continue
 		}
-		n = fold(n)
+		n = canons[i]
+		s.clen[i] = len(n)
 		cur := int32(0)
 		for j := len(n) - 1; j >= 0; j-- {
 			nx := s.child(cur, n[j])
@@ -166,8 +225,36 @@ type nameHit struct {
 // forward walk had to list every pattern ending at every byte to find the
 // longest per start, which is bytes x names when names are suffixes of one
 // another.
-func (s *nameSet) find(text string) []nameHit {
-	text = fold(text)
+func (s *nameSet) find(text string) []nameHit { return s.search(text, false) }
+
+// findWords is find restricted to WHOLE TOKENS: a hit counts only when the
+// character before it and the character after it are not word characters
+// (letters, digits, underscore, combining marks). `ann` is an account, not
+// `Annual`; `git` is a word of `github.com/go-gitsafe/gitsafe`. Where the
+// longest name at a position is not a whole token a shorter one may be.
+func (s *nameSet) findWords(text string) []nameHit { return s.search(text, true) }
+
+func (s *nameSet) search(orig string, words bool) []nameHit {
+	text, seg := canon(orig)
+	src := func(i int) int {
+		if seg == nil {
+			return i
+		}
+		return int(seg[i])
+	}
+	whole := func(a, b int) bool {
+		if a > 0 {
+			if r, _ := utf8.DecodeLastRuneInString(text[:a]); isWordRune(r) {
+				return false
+			}
+		}
+		if b < len(text) {
+			if r, _ := utf8.DecodeRuneInString(text[b:]); isWordRune(r) {
+				return false
+			}
+		}
+		return true
+	}
 	var rev []nameHit // descending start
 	cur := int32(0)
 	for i := len(text) - 1; i >= 0; i-- {
@@ -186,9 +273,13 @@ func (s *nameSet) find(text string) []nameHit {
 		if s.end[n] == 0 {
 			n = s.dict[n]
 		}
-		if n != 0 {
+		for ; n != 0; n = s.dict[n] {
 			idx := int(s.end[n]) - 1
-			rev = append(rev, nameHit{i, i + len(s.names[idx]), idx})
+			if words && !whole(i, i+s.clen[idx]) {
+				continue
+			}
+			rev = append(rev, nameHit{src(i), src(i + s.clen[idx]), idx})
+			break
 		}
 	}
 	var out []nameHit
