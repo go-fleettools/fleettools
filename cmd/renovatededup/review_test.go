@@ -303,7 +303,6 @@ func TestProseAndStatusCommentsAreNeverVerdicts(t *testing.T) {
 	for _, body := range []string{
 		"Round-1 DEFECT verdicts fixed; new head " + headSHA + "\n",
 		"verdict: DEFECT on " + headSHA + "\n",
-		"Verdict: DEFECT\n" + headSHA + "\n",
 		"",
 	} {
 		if got := verdictOf(body, headSHA); got != notAboutHead {

@@ -75,8 +75,11 @@ With --review-from-comments, each green PR's issue comments and pull request
 reviews are read. A comment is a verdict only if its FIRST line, byte for byte, is
   Reviewer-agent: <type> — <WORD> on <sha>
 (" — " is an em dash; <type> is letters, digits, . _ -; <sha> is lower-case hex).
-Nothing after line 1 is read: no markdown, fence, HTML comment or look-alike
-character is interpreted. WORD is one ghmerge --review knows: MERGE, MERGE-OK,
+Nothing after line 1 is read of such a comment: no markdown, fence, HTML comment
+or look-alike character is interpreted. A body whose first line is NOT that
+format is read only to veto: the merge gate's own format (the full head SHA alone
+on a line, then a "Verdict:" line whose word does not approve) blocks the head;
+it never approves. WORD is one ghmerge --review knows: MERGE, MERGE-OK,
 SOUND, APPROVE approve; DEFECT, BLOCK and any other word do not. The full 40-hex
 head SHA (read from the PR) with an approving word makes the comment an approval,
 passed as ghmerge --review <its html_url> (the LATEST one; ghmerge then reads its
@@ -84,8 +87,9 @@ own "Verdict:" line and SHA in the body, and refuses what it cannot read). With
 any other word it VETOES the head whatever the order (a defect is fixed by a new
 head). An abbreviated SHA that is a prefix of the head, with a negative word,
 vetoes; with an approving word it is no approval. A line that starts with
-"Reviewer-agent:" and does not parse vetoes when it names the head (or names no
-commit at all): it fails closed, and the message names the comment's URL. A
+"Reviewer-agent:" and does not parse vetoes when it names the head, however short
+the abbreviation and whatever else it mentions (or names no commit at all): it
+fails closed, and the message names the comment's URL. A
 review body is read the same way and can only veto, as can a CHANGES_REQUESTED
 review of the account on the head. Prose, status comments and later "Verdict:"
 lines are never a verdict. Only the token's own account counts (anyone else's is
@@ -328,7 +332,7 @@ var (
 	// ghmerge --review knows (gitsafe reviewgate): MERGE, MERGE-OK, SOUND and
 	// APPROVE approve; any other word, DEFECT and BLOCK included, does not.
 	reVerdictLine = regexp.MustCompile(`^Reviewer-agent: [A-Za-z0-9][A-Za-z0-9._-]* — ([A-Z][A-Z-]*) on ([0-9a-f]{4,40})$`)
-	reHexRun      = regexp.MustCompile(`(?i)[0-9a-f]{7,}`)
+	reAnyHexRun   = regexp.MustCompile(`(?i)[0-9a-f]{4,}`)
 	approvingWord = map[string]bool{"MERGE": true, "MERGE-OK": true, "SOUND": true, "APPROVE": true}
 )
 
@@ -358,30 +362,41 @@ func isApproval(body, head string) bool { return verdictOf(body, head) == approv
 //   - a line that starts with "Reviewer-agent:" and does not parse blocks when it
 //     names the head (a hex run of 7+ that is a prefix of it, or has it as prefix)
 //     or names nothing at all; one naming another commit is not about the head;
-//   - a body over maxReviewBody that starts so blocks: GitHub cannot have made it.
+//   - a body over maxReviewBody that starts so blocks: GitHub cannot have made it;
+//   - a body whose line 1 is not a Reviewer-agent line is read by gateFormat for a
+//     veto only (the merge gate's own format, gitsafe#202): the head alone on a
+//     line plus a "Verdict:" line with a word that does not approve blocks.
 //
-// Nothing after line 1 is read.
+// Otherwise nothing after line 1 is read.
 func verdictOf(body, head string) reviewVerdict {
 	head = strings.ToLower(head)
 	line, _, _ := strings.Cut(body, "\n")
 	line = strings.TrimSuffix(line, "\r")
-	if !reHexSHA.MatchString(head) || !strings.HasPrefix(line, reviewerPrefix) {
+	if !reHexSHA.MatchString(head) {
 		return notAboutHead
+	}
+	if !strings.HasPrefix(line, reviewerPrefix) {
+		return gateFormat(body, head)
 	}
 	if len(body) > maxReviewBody {
 		return blocks
 	}
 	m := reVerdictLine.FindStringSubmatch(line)
 	if m == nil {
-		runs := reHexRun.FindAllString(line, -1)
-		if len(runs) == 0 {
-			return blocks
-		}
-		for _, r := range runs {
+		// A run of 4 or more hex digits that abbreviates the head, or extends it,
+		// vetoes; so does a line with no run of 7 or more at all (it names no
+		// commit). Only a line whose every long run is another commit is not about
+		// the head.
+		long := false
+		for _, r := range reAnyHexRun.FindAllString(line, -1) {
+			long = long || len(r) >= 7
 			r = strings.ToLower(r)
 			if strings.HasPrefix(head, r) || strings.HasPrefix(r, head) {
 				return blocks
 			}
+		}
+		if !long {
+			return blocks
 		}
 		return notAboutHead
 	}
@@ -390,6 +405,31 @@ func verdictOf(body, head string) reviewVerdict {
 	case sha == head && approvingWord[word]:
 		return approves
 	case sha == head, strings.HasPrefix(head, sha) && !approvingWord[word]:
+		return blocks
+	}
+	return notAboutHead
+}
+
+// gateFormat reads a body that is not a Reviewer-agent line: the merge gate's
+// own comment format (gitsafe#202), the head SHA alone on a line (line 1 in
+// practice) and "Verdict: <WORD>" lines. It can only veto, never approve (the
+// approval is the Reviewer-agent line, which is what ghmerge --review cites): a
+// body with the head alone on a line and any "Verdict:" line whose word does not
+// approve blocks. Prose that merely mentions the head is not about it. A body
+// over maxReviewBody with the head on a line blocks.
+func gateFormat(body, head string) reviewVerdict {
+	lines := strings.Split(body, "\n")
+	named, negative := false, false
+	for _, l := range lines {
+		l = strings.TrimSuffix(l, "\r")
+		if strings.EqualFold(l, head) {
+			named = true
+		}
+		if rest, ok := strings.CutPrefix(l, "Verdict:"); ok && !approvingWord[strings.TrimSpace(rest)] {
+			negative = true
+		}
+	}
+	if named && (negative || len(body) > maxReviewBody) {
 		return blocks
 	}
 	return notAboutHead
