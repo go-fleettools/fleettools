@@ -242,12 +242,9 @@ func (s *nameSet) search(orig string, words bool) []nameHit {
 		}
 		return int(seg[i])
 	}
-	whole := func(a, b int) bool {
-		if a > 0 {
-			if r, _ := utf8.DecodeLastRuneInString(text[:a]); isWordRune(r) {
-				return false
-			}
-		}
+	// wordEnd judges only the END of a candidate: its start is judged once per
+	// position, below, before any name is tried there.
+	wordEnd := func(b int) bool {
 		if b < len(text) {
 			if r, _ := utf8.DecodeRuneInString(text[b:]); isWordRune(r) {
 				return false
@@ -283,7 +280,7 @@ func (s *nameSet) search(orig string, words bool) []nameHit {
 		}
 		for ; n != 0; n = s.dict[n] {
 			idx := int(s.end[n]) - 1
-			if words && !whole(i, i+s.clen[idx]) {
+			if words && !wordEnd(i+s.clen[idx]) {
 				continue
 			}
 			rev = append(rev, nameHit{src(i), src(i + s.clen[idx]), idx})
