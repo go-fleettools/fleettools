@@ -76,7 +76,7 @@ func TestSec564WalkKeysReturnsTheDecoderError(t *testing.T) {
 		"the closing, nested": {{arr, nil}, {arr, nil}, {json.Delim(']'), nil}},
 	}
 	for name, steps := range cases {
-		err := walkKeys(&scripted{steps: steps})
+		_, _, err := walkKeys(&scripted{steps: steps})
 		want := errBoom
 		if name == "the closing, nested" {
 			want = io.EOF // the script ends before the outer array closes
@@ -93,8 +93,33 @@ func TestSec564WalkKeysAcceptsAWellFormedScript(t *testing.T) {
 		{"b", nil}, {json.Delim('['), nil}, {json.Delim(']'), nil},
 		{json.Delim('}'), nil},
 	}
-	if err := walkKeys(&scripted{steps: steps}); err != nil {
-		t.Errorf("a well-formed script: %v", err)
+	if dup, found, err := walkKeys(&scripted{steps: steps}); err != nil || found || dup != "" {
+		t.Errorf("a well-formed script: %q %v %v", dup, found, err)
+	}
+}
+
+// The two refusals noDuplicateKeys makes itself, each asserted on both sides:
+// json.Valid (malformed or trailing data refused, valid accepted) and found
+// (a repeated key refused, the FIRST one named, distinct keys accepted).
+func TestSec564NoDuplicateKeysBothSidesOfEachRefusal(t *testing.T) {
+	for _, bad := range []string{`{"a":1`, `{"a":1} x`, `{"a":1}{"a":1}`, ``} {
+		err := noDuplicateKeys([]byte(bad))
+		if err == nil || !strings.Contains(err.Error(), "not one valid JSON value") {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+	if err := noDuplicateKeys([]byte(`{"a":1,"b":{"a":2}}`)); err != nil {
+		t.Errorf("distinct keys per object: %v", err)
+	}
+	err := noDuplicateKeys([]byte(`{"a":{"x":1,"x":2},"b":1,"b":2}`))
+	if err == nil || !strings.Contains(err.Error(), `duplicate key "x"`) {
+		t.Errorf("the first repeated key must be named: %v", err)
+	}
+	if dup, found, err := walkKeys(&scripted{steps: []scriptStep{
+		{json.Delim('{'), nil}, {"", nil}, {json.Number("1"), nil},
+		{"", nil}, {json.Number("2"), nil}, {json.Delim('}'), nil},
+	}}); err != nil || !found || dup != "" {
+		t.Errorf("repeated empty key: %q %v %v", dup, found, err)
 	}
 }
 

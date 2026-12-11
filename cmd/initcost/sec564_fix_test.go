@@ -97,7 +97,7 @@ func TestSec564NoDuplicateKeysReadsSyntax(t *testing.T) {
 		// A real decoder repeats its syntax error for ever, so a walk that
 		// ignores it never ends. The budget turns that into an assertion.
 		b := &budget{dec: json.NewDecoder(strings.NewReader(bad)), left: 1000}
-		if err := walkKeys(b); err == nil || errors.Is(err, errBudget) {
+		if _, _, err := walkKeys(b); err == nil || errors.Is(err, errBudget) {
 			t.Errorf("%q: the decoder's error was not returned: %v", bad, err)
 		}
 	}

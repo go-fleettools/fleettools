@@ -329,7 +329,16 @@ func writeBaseline(path string, b baseline) error {
 // noDuplicateKeys walks the JSON in data and refuses an object that repeats a
 // key: encoding/json would silently keep the last one.
 func noDuplicateKeys(data []byte) error {
-	return walkKeys(json.NewDecoder(bytes.NewReader(data)))
+	if !json.Valid(data) {
+		// json.Valid also refuses a second value or garbage after the first.
+		return errors.New("not one valid JSON value (malformed, or data after the baseline object)")
+	}
+	// Valid JSON: no Token call can fail, so walkKeys's error is always nil.
+	dup, found, _ := walkKeys(json.NewDecoder(bytes.NewReader(data)))
+	if found {
+		return fmt.Errorf("duplicate key %q", dup)
+	}
+	return nil
 }
 
 // tokenReader is the part of *json.Decoder walkKeys reads; a test drives each
@@ -341,7 +350,7 @@ type tokenReader interface {
 
 // walkKeys reads one JSON value from dec and refuses a repeated object key at
 // any depth, or any error the decoder reports.
-func walkKeys(dec tokenReader) error {
+func walkKeys(dec tokenReader) (dup string, found bool, err error) {
 	var walk func() error
 	walk = func() error {
 		tok, err := dec.Token()
@@ -361,18 +370,20 @@ func walkKeys(dec tokenReader) error {
 				}
 				k, _ := kt.(string) // an object key is always a string
 				if seen[k] {
-					return fmt.Errorf("duplicate key %q", k)
+					dup, found = k, true
+					return nil
 				}
 				seen[k] = true
 			}
-			if err := walk(); err != nil {
+			if err := walk(); err != nil || found {
 				return err
 			}
 		}
 		_, err = dec.Token() // the closing delimiter
 		return err
 	}
-	return walk()
+	err = walk()
+	return dup, found, err
 }
 
 func readBaseline(path string) (baseline, error) {
@@ -397,9 +408,6 @@ func readBaseline(path string) (baseline, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&b); err != nil {
 		return baseline{}, fmt.Errorf("%s: %v", path, err)
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return baseline{}, fmt.Errorf("%s: data after the baseline object", path)
 	}
 	if b.Packages == nil {
 		return baseline{}, fmt.Errorf("%s: no \"packages\" object", path)
