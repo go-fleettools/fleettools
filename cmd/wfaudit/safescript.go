@@ -189,10 +189,9 @@ func isDigits(w string) bool {
 // at is s[i], or 0 beyond the end (a script never holds a NUL byte that
 // matters here: the cases it selects fall to the plain `$` or are refused).
 func (l *lexer) at(i int) byte {
-	if i < 0 || i >= len(l.s) {
-		return 0
-	}
-	return l.s[i]
+	lo := min(max(i, 0), len(l.s))
+	hi := min(lo+1, len(l.s))
+	return append([]byte(l.s[lo:hi]), 0)[0] // no branch to delete: i is always in range
 }
 
 // subst reads a `$(`...`)` body (l.i is just after the `(`) and checks it.
@@ -287,10 +286,10 @@ func (l *lexer) word0() bool {
 			}
 		case c == '\'':
 			_, rest, ok := strings.Cut(s[l.i+1:], "'")
+			l.i = len(s) - len(rest) // the end when the quote never closes
 			if !ok {
 				return false
 			}
-			l.i = len(s) - len(rest)
 		case c == '"':
 			l.i++
 			closed := false
