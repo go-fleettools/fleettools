@@ -98,13 +98,17 @@ func (f Finding) Reveal() string {
 // reads inside JSON and a Go string literal. The account alphabet holds `_` and
 // `@` (`alicia_dupont`, `alicia@corp.example`): the match used to stop at them
 // and publish the rest of the name.
-var homePath = regexp.MustCompile(`(?:/Users|/home|(?:[A-Za-z]:)?\\{1,2}(?i:Users))(?:\\{1,2}|/)([\p{L}\p{N}][\p{L}\p{N}._@-]*)((?:(?:\\{1,2}|/)[\p{L}\p{N}._-]+)*)`)
+//
+// ⛔ The classes hold combining marks (\p{M}): a name decomposed (NFD, UAX #15 —
+// what macOS file APIs return) is a base letter and a mark, and a class without
+// the mark stops the account at the base letter and publishes the rest.
+var homePath = regexp.MustCompile(`(?:/Users|/home|(?:[A-Za-z]:)?\\{1,2}(?i:Users))(?:\\{1,2}|/)([\p{L}\p{N}][\p{L}\p{M}\p{N}._@-]*)((?:(?:\\{1,2}|/)[\p{L}\p{M}\p{N}._-]+)*)`)
 
 // spacedAccount reads a Windows account of several words
 // (`C:\Users\Jean Dupont\…`): homePath stops at the first space, so every word
 // after the first is a name nothing else would find. A space is accepted only
 // when a separator follows the last word, so prose after a path is not eaten.
-var spacedAccount = regexp.MustCompile(`(?:[A-Za-z]:)?\\{1,2}(?i:Users)\\{1,2}([\p{L}\p{N}][\p{L}\p{N}._@-]*(?: [\p{L}\p{N}._-]+)+)(?:\\{1,2}|/)`)
+var spacedAccount = regexp.MustCompile(`(?:[A-Za-z]:)?\\{1,2}(?i:Users)\\{1,2}([\p{L}\p{N}][\p{L}\p{M}\p{N}._@-]*(?: [\p{L}\p{M}\p{N}._-]+)+)(?:\\{1,2}|/)`)
 
 // uncPath matches a Windows share, which names a machine as well as a person.
 //
@@ -123,8 +127,8 @@ var spacedAccount = regexp.MustCompile(`(?:[A-Za-z]:)?\\{1,2}(?i:Users)\\{1,2}([
 // how TeX is written, braces being what groups its arguments.
 //
 // Groups: 1 the host (the server, private), 2 the share (private), 3 the tail
-// (the document path, kept).
-var uncPath = regexp.MustCompile(`\\\\([A-Za-z0-9._-]{3,})\\([A-Za-z0-9._$-]{2,})((?:\\[A-Za-z0-9._-]+)+)`)
+// (the document path, kept). The patterns are in unc.go, in the plain and the
+// escaped (doubled backslashes) spelling; uncAll reads both.
 
 // genericAccounts are the home-directory names that identify a ROLE rather than
 // a person: a runner, a container, a documentation example. They are the reason
@@ -256,12 +260,12 @@ func Names(text string) []string {
 			add(c)
 		}
 	}
-	for _, m := range uncPath.FindAllStringSubmatch(text, -1) {
-		keep(strings.TrimSuffix(m[1], "$"))
-		if !genericShare(m[2]) {
-			keep(strings.TrimSuffix(m[2], "$"))
+	for _, m := range uncAll(text) {
+		keep(strings.TrimSuffix(m.host(), "$"))
+		if !genericShare(m.share()) {
+			keep(strings.TrimSuffix(m.share(), "$"))
 		}
-		for _, c := range strings.Split(m[3], `\`) {
+		for _, c := range tailComponents(m.tail()) {
 			add(c)
 		}
 	}
@@ -394,10 +398,10 @@ func Identities(text string) []string {
 			}
 		}
 	}
-	for _, m := range uncPath.FindAllStringSubmatch(text, -1) {
-		keep(strings.TrimSuffix(m[1], "$"))
-		if !genericShare(m[2]) {
-			keep(strings.TrimSuffix(m[2], "$"))
+	for _, m := range uncAll(text) {
+		keep(strings.TrimSuffix(m.host(), "$"))
+		if !genericShare(m.share()) {
+			keep(strings.TrimSuffix(m.share(), "$"))
 		}
 	}
 	sort.Strings(out)
@@ -423,9 +427,20 @@ func ScanKnown(text string, known []string) []Finding {
 	// name". A refusal that misnames what it holds sends the author looking for
 	// the wrong thing.
 	names := map[string]string{}
+	// ⛔ identity is the set of names held to the SUBSTRING rule: a supplied name,
+	// an account, a UNC host and a non-generic share. Main's gate searched every
+	// name as a substring; the whole-token rule of the first fix made the gate
+	// certify `Alicias-MacBook-Pro`, `id_rsa_alicia.pub`, `alicia_dev` and
+	// `alicia2` — an account inside a larger token. An identity is never
+	// certified away because a letter touches it; only the exemptions of
+	// genericAccounts and genericShares (a role is not a person) stay out. A
+	// document name keeps the whole-token rule: `README` is not a finding because
+	// a project is called `read`.
+	identity := map[string]bool{}
 	for _, n := range known {
 		if n != "" && !genericAccounts[n] && len(n) >= minBareAccount {
 			names[n] = "name"
+			identity[n] = true
 		}
 	}
 
@@ -439,6 +454,7 @@ func ScanKnown(text string, known []string) []Finding {
 			}
 			for _, n := range Names(m) {
 				if n == account {
+					identity[n] = true
 					names[n] = "account name"
 				} else if names[n] == "" {
 					names[n] = "document name"
@@ -449,15 +465,20 @@ func ScanKnown(text string, known []string) []Finding {
 				Why: "a home directory names its account holder, their layout and their documents; the measurement is the content, the path is not",
 			})
 		}
-		for _, loc := range uncPath.FindAllStringIndex(line, -1) {
-			m := line[loc[0]:loc[1]]
+		for _, u := range uncAll(line) {
+			m := u.whole()
 			for _, n := range Names(m) {
 				if names[n] == "" {
 					names[n] = "name"
 				}
 			}
+			for _, n := range []string{strings.TrimSuffix(u.host(), "$"), strings.TrimSuffix(u.share(), "$")} {
+				if names[n] != "" && !genericAccounts[n] && !genericShare(n) {
+					identity[n] = true
+				}
+			}
 			out = append(out, Finding{
-				Line: i + 1, Col: loc[0] + 1, Match: m, Kind: "unc path",
+				Line: i + 1, Col: u.start + 1, Match: m, Kind: "unc path",
 				Why: "a Windows share names a machine as well as a person",
 			})
 		}
@@ -474,15 +495,34 @@ func ScanKnown(text string, known []string) []Finding {
 		ordered = append(ordered, name)
 	}
 	sort.Strings(ordered)
-	set := newNameSet(ordered)
+	// Two automata over one index space: identities are searched as substrings,
+	// document names as whole tokens. A name is in exactly one of them.
+	var idNames, docNames []string
+	for _, n := range ordered {
+		if identity[n] {
+			idNames = append(idNames, n)
+		} else {
+			docNames = append(docNames, n)
+		}
+	}
+	idSet, docSet := newNameSet(idNames), newNameSet(docNames)
 	for i, line := range lines {
 		// No length or generic filter here: Names already applied it, and a name
 		// a caller supplied explicitly is one it means. One filter, one place —
 		// two copies of a predicate is how a gate and its fix drift apart.
-		hits := set.findWords(line)
+		var hits []nameHit
+		for _, h := range idSet.find(line) {
+			h.name = sort.SearchStrings(ordered, idNames[h.name])
+			hits = append(hits, h)
+		}
+		for _, h := range docSet.findWords(line) {
+			h.name = sort.SearchStrings(ordered, docNames[h.name])
+			hits = append(hits, h)
+		}
 		if len(hits) == 0 {
 			continue
 		}
+		sort.SliceStable(hits, func(a, b int) bool { return hits[a].start < hits[b].start })
 		spans := pathSpans(line)
 		reach := spanReach(spans)
 		for _, h := range hits {
@@ -518,10 +558,11 @@ func ScanKnown(text string, known []string) []Finding {
 // occurrence of a name made a line of n occurrences cost n x its length.
 func pathSpans(line string) [][2]int {
 	var spans [][2]int
-	for _, re := range []*regexp.Regexp{homePath, uncPath} {
-		for _, loc := range re.FindAllStringIndex(line, -1) {
-			spans = append(spans, [2]int{loc[0], loc[1]})
-		}
+	for _, loc := range homePath.FindAllStringIndex(line, -1) {
+		spans = append(spans, [2]int{loc[0], loc[1]})
+	}
+	for _, u := range uncAll(line) {
+		spans = append(spans, [2]int{u.start, u.end})
 	}
 	sort.Slice(spans, func(i, j int) bool { return spans[i][0] < spans[j][0] })
 	return spans
@@ -600,13 +641,19 @@ func RedactKnown(text string, known []string) (string, int) {
 		n++
 		return Placeholder
 	})
-	out = uncPath.ReplaceAllStringFunc(out, func(m string) string {
-		for _, k := range Names(m) {
+	var rb strings.Builder
+	at := 0
+	for _, u := range uncAll(out) {
+		for _, k := range Names(u.whole()) {
 			names[k] = true
 		}
 		n++
-		return Placeholder
-	})
+		rb.WriteString(out[at:u.start])
+		rb.WriteString(Placeholder)
+		at = u.end
+	}
+	rb.WriteString(out[at:])
+	out = rb.String()
 
 	// The bare names, now that the paths have said which they are. Longest
 	// first, so a name that contains another is not half-replaced — the leak's
