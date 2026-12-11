@@ -62,6 +62,19 @@ func TestTheLooseReadingNeverApprovesAndNeverWidensTheApproval(t *testing.T) {
 	}
 }
 
+// The two readings are unioned: a verdict that only the comment-stripping one
+// sees (a comment glued before the key) still vetoes, bound or not.
+func TestTheStrictReadingStillVetoesWhatTheLooseOneMisses(t *testing.T) {
+	for name, body := range map[string]string{
+		"comment glued before the key": headSHA + "\n<!-- note -->Verdict: DEFECT\n",
+		"bound to another commit":      headSHA + "\n<!-- note -->Verdict: MERGE-OK at " + secOldSHA + "\n",
+	} {
+		if got := gateVeto(body, headSHA); got != blocks {
+			t.Errorf("%s: gateVeto = %d, want blocks", name, got)
+		}
+	}
+}
+
 // A fenced block still hides a quoted verdict from the veto, as it does on GitHub.
 func TestAFencedVerdictIsNoVetoEvenLoosely(t *testing.T) {
 	body := headSHA + "\n```\nverdict: DEFECT\n```\n"
