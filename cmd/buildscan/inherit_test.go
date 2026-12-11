@@ -218,18 +218,18 @@ func TestInBuild(t *testing.T) {
 func TestTakeAllNeedsEveryComplaintAndUsesUpNothingOtherwise(t *testing.T) {
 	two := vetFailure{out: "# p\na.go:1:2: m\na.go:5:6: m\n"}
 	key := complaint{file: "a.go", msg: "m"}.key()
-	if takeAll(nil, two, "/d") {
+	if _, ok := takeAll(nil, two, "/d"); ok {
 		t.Fatal("an empty base vouched")
 	}
 	one := map[string]int{key: 1}
-	if takeAll(one, two, "/d") || one[key] != 1 {
-		t.Fatalf("one copy on the base vouched for two, or was used up: %v", one)
+	if rest, ok := takeAll(one, two, "/d"); ok || one[key] != 1 || rest[key] != 1 {
+		t.Fatalf("one copy on the base vouched for two, or was used up: %v %v", one, rest)
 	}
 	both := map[string]int{key: 2}
-	if !takeAll(both, two, "/d") || both[key] != 0 {
-		t.Fatalf("two copies did not vouch for two, or were not used up: %v", both)
+	if rest, ok := takeAll(both, two, "/d"); !ok || rest[key] != 0 || both[key] != 2 {
+		t.Fatalf("two copies did not vouch for two, or were not used up: %v", rest)
 	}
-	if takeAll(map[string]int{key: 5}, vetFailure{out: "exec error\n"}, "/d") {
+	if _, ok := takeAll(map[string]int{key: 5}, vetFailure{out: "exec error\n"}, "/d"); ok {
 		t.Fatal("an unparseable output was inherited")
 	}
 }
@@ -353,7 +353,7 @@ func TestParseComplaintLineAndTheUseUpGuard(t *testing.T) {
 		t.Fatalf("%+v %v", cs, ok)
 	}
 	// An exhausted count is refused without a crash on a nil map.
-	if takeAll(nil, vetFailure{out: "# p\na.go:1:2: m\n"}, "/d") {
+	if _, ok := takeAll(nil, vetFailure{out: "# p\na.go:1:2: m\n"}, "/d"); ok {
 		t.Fatal("an empty base vouched")
 	}
 }

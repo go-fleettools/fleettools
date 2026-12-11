@@ -71,11 +71,13 @@ func parseComplaints(out, dir string) (cs []complaint, ok bool) {
 // parseComplaintLine reads one `[vet: ]file.go:L:C: message` line.
 func parseComplaintLine(line, dir string) (complaint, bool) {
 	m := complaintRE.FindStringSubmatch(line)
-	if m == nil {
-		return complaint{}, false
+	matched := len(m) == 3
+	var c complaint
+	if matched {
+		c.file = path.Clean(filepath.ToSlash(strings.TrimPrefix(m[1], dir+"/")))
+		c.msg = strings.ReplaceAll(m[2], dir, "<dir>")
 	}
-	file := path.Clean(filepath.ToSlash(strings.TrimPrefix(m[1], dir+"/")))
-	return complaint{file: file, msg: strings.ReplaceAll(m[2], dir, "<dir>")}, true
+	return c, matched
 }
 
 // splitInherited separates the findings the base also has from those the diff
@@ -98,7 +100,9 @@ func splitInherited(cur, base []vetFailure, curDir, baseDir string) (added, inhe
 		}
 	}
 	for _, c := range cur {
-		if takeAll(have[c.where()], c, curDir) {
+		rest, vouched := takeAll(have[c.where()], c, curDir)
+		if vouched {
+			have[c.where()] = rest
 			inherited = append(inherited, c)
 		} else {
 			added = append(added, c)
@@ -109,21 +113,20 @@ func splitInherited(cur, base []vetFailure, curDir, baseDir string) (added, inhe
 
 // takeAll uses up, from the base's complaints m, every complaint of v; it uses
 // nothing unless it finds them all.
-func takeAll(m map[string]int, v vetFailure, dir string) bool {
+func takeAll(m map[string]int, v vetFailure, dir string) (rest map[string]int, vouched bool) {
 	cs, ok := parseComplaints(v.out, dir)
 	if !ok {
-		return false
+		return m, false
 	}
 	trial := map[string]int{}
 	maps.Copy(trial, m)
 	for _, c := range cs {
 		if trial[c.key()] <= 0 {
-			return false
+			return m, false
 		}
 		trial[c.key()]--
 	}
-	maps.Copy(m, trial)
-	return true
+	return trial, true
 }
 
 // nativeExts are the files of a package that are not Go and still change what it
