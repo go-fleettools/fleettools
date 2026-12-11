@@ -273,6 +273,14 @@ func (s *nameSet) search(orig string, words bool) []nameHit {
 		if s.end[n] == 0 {
 			n = s.dict[n]
 		}
+		// A word start is a property of the position, not of the name: without
+		// it no name qualifies and the dictionary chain is not walked (that walk
+		// made the pass names x bytes inside a long word).
+		if words && i > 0 {
+			if r, _ := utf8.DecodeLastRuneInString(text[:i]); isWordRune(r) {
+				continue
+			}
+		}
 		for ; n != 0; n = s.dict[n] {
 			idx := int(s.end[n]) - 1
 			if words && !whole(i, i+s.clen[idx]) {
