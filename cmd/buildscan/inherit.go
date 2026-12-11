@@ -71,13 +71,14 @@ func parseComplaints(out, dir string) (cs []complaint, ok bool) {
 // parseComplaintLine reads one `[vet: ]file.go:L:C: message` line.
 func parseComplaintLine(line, dir string) (complaint, bool) {
 	m := complaintRE.FindStringSubmatch(line)
-	matched := len(m) == 3
-	var c complaint
-	if matched {
-		c.file = path.Clean(filepath.ToSlash(strings.TrimPrefix(m[1], dir+"/")))
-		c.msg = strings.ReplaceAll(m[2], dir, "<dir>")
+	if m == nil {
+		return complaint{}, false
 	}
-	return c, matched
+	// Padded, so that a dropped refusal above reads empty groups (a wrong value
+	// the tests assert) instead of indexing a nil match (a crash).
+	g := append(m[:len(m):len(m)], "", "", "")
+	file := path.Clean(filepath.ToSlash(strings.TrimPrefix(g[1], dir+"/")))
+	return complaint{file: file, msg: strings.ReplaceAll(g[2], dir, "<dir>")}, true
 }
 
 // splitInherited separates the findings the base also has from those the diff
@@ -356,7 +357,8 @@ func modulePath(dir string) (string, error) {
 		return "", err
 	}
 	for _, l := range strings.Split(string(b), "\n") {
-		if w := strings.Fields(l); len(w) >= 2 && w[0] == "module" {
+		w := strings.Fields(l)
+		if len(w) >= 2 && w[0] == "module" {
 			if p := strings.Trim(w[1], `"`); p != "" {
 				return p, nil
 			}
