@@ -186,6 +186,7 @@ func TestParseComplaints(t *testing.T) {
 	}
 	for _, out := range []string{
 		"",
+		"# p\n",
 		"a.go:1:2: no header\n",
 		"# p\nvet: a.go:1:2: boom\ngo: something else\n",
 		"# p\nexec: \"go\": executable file not found\n",
