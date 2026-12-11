@@ -47,6 +47,25 @@ func (s *scripted) More() bool {
 
 var errBoom = errors.New("boom")
 
+var errBudget = errors.New("token budget spent")
+
+// budget wraps a real decoder and gives up after left tokens, so a walk that
+// ignores the decoder's error fails an assertion instead of looping.
+type budget struct {
+	dec  tokenReader
+	left int
+}
+
+func (b *budget) Token() (json.Token, error) {
+	if b.left <= 0 {
+		return nil, errBudget
+	}
+	b.left--
+	return b.dec.Token()
+}
+
+func (b *budget) More() bool { return b.left > 0 && b.dec.More() }
+
 func TestSec564WalkKeysReturnsTheDecoderError(t *testing.T) {
 	obj, arr := json.Delim('{'), json.Delim('[')
 	cases := map[string][]scriptStep{

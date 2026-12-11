@@ -4,6 +4,8 @@ package main
 // reviewer's own tests in review564_sec_test.go: boundaries and error paths.
 
 import (
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -92,8 +94,11 @@ func TestSec564BaselineMalformedJSONShapes(t *testing.T) {
 // decoder that runs after it.
 func TestSec564NoDuplicateKeysReadsSyntax(t *testing.T) {
 	for _, bad := range []string{``, `{`, `{"a":`, `{"a":{`, `{1:2}`, `{"a":[1,`, `[`} {
-		if err := noDuplicateKeys([]byte(bad)); err == nil {
-			t.Errorf("%q: no error", bad)
+		// A real decoder repeats its syntax error for ever, so a walk that
+		// ignores it never ends. The budget turns that into an assertion.
+		b := &budget{dec: json.NewDecoder(strings.NewReader(bad)), left: 1000}
+		if err := walkKeys(b); err == nil || errors.Is(err, errBudget) {
+			t.Errorf("%q: the decoder's error was not returned: %v", bad, err)
 		}
 	}
 	for _, good := range []string{`{}`, `{"a":1,"b":{"a":2},"c":[{"a":1},{"a":2}]}`, `7`, `"s"`} {
