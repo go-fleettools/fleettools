@@ -186,6 +186,15 @@ func isDigits(w string) bool {
 	return true
 }
 
+// at is s[i], or 0 beyond the end (a script never holds a NUL byte that
+// matters here: the cases it selects fall to the plain `$` or are refused).
+func (l *lexer) at(i int) byte {
+	if i < 0 || i >= len(l.s) {
+		return 0
+	}
+	return l.s[i]
+}
+
 // subst reads a `$(`...`)` body (l.i is just after the `(`) and checks it.
 func (l *lexer) subst() bool {
 	if l.depth >= maxLexDepth {
@@ -202,15 +211,12 @@ func (l *lexer) subst() bool {
 
 // backtick checks a backquoted body (l.i is on the opening backtick).
 func (l *lexer) backtick() bool {
-	j := strings.IndexByte(l.s[l.i+1:], '`')
-	if j < 0 {
+	body, rest, closed := strings.Cut(l.s[l.i+1:], "`")
+	if !closed || strings.ContainsRune(body, '\\') || !safeAt(body, l.depth+1, l.v) {
+		l.i = len(l.s)
 		return false
 	}
-	body := l.s[l.i+1 : l.i+1+j]
-	if strings.ContainsRune(body, '\\') || !safeAt(body, l.depth+1, l.v) {
-		return false
-	}
-	l.i += j + 2
+	l.i = len(l.s) - len(rest)
 	return true
 }
 
@@ -218,14 +224,18 @@ var braceBodyRE = regexp.MustCompile(`^[#]?[A-Za-z_][A-Za-z0-9_]*([:]?[-+?=%#/^,
 
 // expansion reads what follows a `$` (l.i is on it).
 func (l *lexer) expansion() bool {
-	s := l.s
-	if l.i+1 >= len(s) {
-		l.i++
-		return true
+	ok := l.expansion0()
+	if !ok {
+		l.i = len(l.s)
 	}
-	switch s[l.i+1] {
+	return ok
+}
+
+func (l *lexer) expansion0() bool {
+	s := l.s
+	switch l.at(l.i + 1) {
 	case '(':
-		if l.i+2 < len(s) && s[l.i+2] == '(' {
+		if l.at(l.i+2) == '(' {
 			return false // $(( arithmetic assigns
 		}
 		l.i += 2
@@ -248,7 +258,20 @@ func (l *lexer) expansion() bool {
 
 // word reads one word: quotes, escapes and expansions up to an unquoted
 // blank or operator.
+//
+// A failure leaves the position at the end of the script, so that a caller
+// which ignored it could neither loop nor index past the end: it would read
+// a verdict, and the tests assert that verdict.
 func (l *lexer) word() bool {
+	ok := l.word0()
+	if !ok || l.i > len(l.s) {
+		l.i = len(l.s)
+		return false
+	}
+	return true
+}
+
+func (l *lexer) word0() bool {
 	s := l.s
 	for l.i < len(s) {
 		c := s[l.i]
@@ -256,43 +279,37 @@ func (l *lexer) word() bool {
 		case isBlank(c) || strings.IndexByte("\n;&|()<>", c) >= 0:
 			return true
 		case c == '\\':
-			if l.i+1 >= len(s) {
-				return false
-			}
-			l.i += 2
+			l.i += 2 // an escape at the very end overshoots: word() reads it
 		case c == '\'':
-			j := strings.IndexByte(s[l.i+1:], '\'')
-			if j < 0 {
+			_, rest, ok := strings.Cut(s[l.i+1:], "'")
+			if !ok {
 				return false
 			}
-			l.i += j + 2
+			l.i = len(s) - len(rest)
 		case c == '"':
 			l.i++
-			for {
-				if l.i >= len(s) {
-					return false
-				}
+			closed := false
+			for l.i < len(s) && !closed {
 				switch s[l.i] {
 				case '"':
 					l.i++
+					closed = true
 				case '\\':
 					l.i += 2
-					continue
 				case '$':
 					if !l.expansion() {
 						return false
 					}
-					continue
 				case '`':
 					if !l.backtick() {
 						return false
 					}
-					continue
 				default:
 					l.i++
-					continue
 				}
-				break
+			}
+			if !closed {
+				return false
 			}
 		case c == '$':
 			if !l.expansion() {
