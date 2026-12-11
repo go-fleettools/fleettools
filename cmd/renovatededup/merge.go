@@ -414,7 +414,7 @@ func verdictOf(body, head string) reviewVerdict {
 
 // lineVerdict classifies one line that starts with reviewerPrefix.
 func lineVerdict(line, head string) reviewVerdict {
-	if isAgentLine(line) {
+	if isAgentLine(line, head) {
 		// gitsafe's per-agent identity line (agents.go:54-56): it names no commit and
 		// carries no verdict; the "Verdict:" lines below it are read by gateVeto.
 		return notAboutHead
@@ -493,9 +493,28 @@ var (
 	reAgentToken = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`)
 )
 
-func isAgentLine(line string) bool {
+// reAgentVeto is a word that no identity belongs to: a line holding it is a
+// verdict attempt, not gitsafe's identity line, so it keeps vetoing.
+var reAgentVeto = regexp.MustCompile(`(?i)\b(defect|block|changes)\b`)
+
+// isAgentLine is narrower than gitsafe's shape on purpose (":" is in the
+// alphabet, so "(DEFECT:<head>)" would match): a line that holds a veto word, or
+// a hex run that abbreviates or extends the head, is not an identity line.
+func isAgentLine(line, head string) bool {
 	m := reAgentLine.FindStringSubmatch(line)
-	return m != nil && reAgentToken.MatchString(m[1]) && reAgentToken.MatchString(m[2])
+	if m == nil || !reAgentToken.MatchString(m[1]) || !reAgentToken.MatchString(m[2]) {
+		return false
+	}
+	if reAgentVeto.MatchString(line) {
+		return false
+	}
+	for _, r := range reAnyHexRun.FindAllString(line, -1) {
+		r = strings.ToLower(r)
+		if strings.HasPrefix(head, r) || strings.HasPrefix(r, head) {
+			return false
+		}
+	}
+	return true
 }
 
 // Mirrors of gitsafe reviewgate (db15231) :273-277, :320, :489, :525.
