@@ -164,7 +164,7 @@ func (l *lexer) lex(sub bool) ([]tok, bool) {
 			l.i = j
 		default:
 			start := l.i
-			if !l.word() {
+			if ok := l.word(); !ok {
 				return nil, false
 			}
 			toks = append(toks, tok{tWord, s[start:l.i]})
@@ -213,7 +213,7 @@ func (l *lexer) subst() bool {
 func (l *lexer) backtick() bool {
 	body, rest, closed := strings.Cut(l.s[l.i+1:], "`")
 	if !closed || strings.ContainsRune(body, '\\') || !safeAt(body, l.depth+1, l.v) {
-		l.i = len(l.s)
+		l.i++ // a refusal always moves on
 		return false
 	}
 	l.i = len(l.s) - len(rest)
@@ -224,9 +224,10 @@ var braceBodyRE = regexp.MustCompile(`^[#]?[A-Za-z_][A-Za-z0-9_]*([:]?[-+?=%#/^,
 
 // expansion reads what follows a `$` (l.i is on it).
 func (l *lexer) expansion() bool {
+	start := l.i
 	ok := l.expansion0()
-	if !ok {
-		l.i = len(l.s)
+	if !ok && l.i == start {
+		l.i++ // a refusal always moves on: a caller that ignored it would still end
 	}
 	return ok
 }
@@ -297,11 +298,11 @@ func (l *lexer) word0() bool {
 				case '\\':
 					l.i += 2
 				case '$':
-					if !l.expansion() {
+					if ok := l.expansion(); !ok {
 						return false
 					}
 				case '`':
-					if !l.backtick() {
+					if ok := l.backtick(); !ok {
 						return false
 					}
 				default:
@@ -312,11 +313,11 @@ func (l *lexer) word0() bool {
 				return false
 			}
 		case c == '$':
-			if !l.expansion() {
+			if ok := l.expansion(); !ok {
 				return false
 			}
 		case c == '`':
-			if !l.backtick() {
+			if ok := l.backtick(); !ok {
 				return false
 			}
 		default:
