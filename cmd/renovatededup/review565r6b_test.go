@@ -16,7 +16,6 @@ func TestTheVetoReadsEveryRenderedShapeOfAVerdictLine(t *testing.T) {
 		"block quote":           headSHA + "\n> Verdict: DEFECT\n",
 		"CR-only line break":    headSHA + "\rVerdict: DEFECT\r",
 		"CRLF line break":       headSHA + "\r\nVerdict: DEFECT\r\n",
-		"bound to another":      headSHA + "\nverdict: MERGE-OK at " + secOldSHA + "\n",
 		"lower-case word":       headSHA + "\nverdict: defect\n",
 		"inside a real comment": headSHA + "\n<!-- Verdict: DEFECT -->\n",
 		"marker in a code span": headSHA + "\nThe parser cuts at `<!--`.\n\nVerdict: DEFECT\n",
@@ -43,6 +42,9 @@ func TestTheLooseReadingNeverApprovesAndNeverWidensTheApproval(t *testing.T) {
 		"bound to the head":          headSHA + "\nverdict: merge-ok at " + headSHA + "\n",
 		"loose words that disagree":  headSHA + "\nverdict: MERGE\nverdict: SOUND\n",
 		"no verdict key":             headSHA + "\nVerdictive: DEFECT\n",
+		"a defect bound to another":  headSHA + "\nverdict: DEFECT at " + secOldSHA + "\n",
+		"bound to another":           headSHA + "\nverdict: MERGE-OK at " + secOldSHA + "\n",
+		"prose after the key":        headSHA + "\nverdict: the round-5 finding is gone\n",
 	} {
 		if got := gateVeto(body, headSHA); got != notAboutHead {
 			t.Errorf("%s: gateVeto = %d, want notAboutHead", name, got)
@@ -75,10 +77,21 @@ func TestTheStrictReadingStillVetoesWhatTheLooseOneMisses(t *testing.T) {
 	}
 }
 
-// A fenced block still hides a quoted verdict from the veto, as it does on GitHub.
-func TestAFencedVerdictIsNoVetoEvenLoosely(t *testing.T) {
+// The veto fails closed: a verdict in a closed fence vetoes a comment that does
+// not approve; an approving re-review may quote it (unless it is bound to the head).
+func TestAFencedVerdictVetoesUnlessTheCommentApproves(t *testing.T) {
 	body := headSHA + "\n```\nverdict: DEFECT\n```\n"
-	if got := gateVeto(body, headSHA); got != notAboutHead {
-		t.Errorf("fenced: %d, want notAboutHead", got)
+	if got := gateVeto(body, headSHA); got != blocks {
+		t.Errorf("fenced: %d, want blocks", got)
+	}
+	approving := summary(headSHA, "1 agent, opus", "MERGE-OK")
+	if got := verdictOf(approving+"\n```\nverdict: DEFECT\n```\n", headSHA); got != approves {
+		t.Errorf("fenced quote in an approval: %d, want approves", got)
+	}
+	if got := verdictOf(approving+"\n```\nverdict: DEFECT at "+headSHA+"\n```\n", headSHA); got != blocks {
+		t.Errorf("fenced verdict bound to the head: %d, want blocks", got)
+	}
+	if got := verdictOf(approving+"\n```\nverdict: DEFECT\n", headSHA); got != blocks {
+		t.Errorf("unclosed fence hides nothing: %d, want blocks", got)
 	}
 }

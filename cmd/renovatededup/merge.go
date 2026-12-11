@@ -82,7 +82,19 @@ line is about another commit, is read only to veto, with ghmerge's own grammar
 and a "Verdict:" line (bold, list and heading markers, trailing blanks and
 "WORD at <sha>" accepted; fenced, indented and HTML-comment lines not) whose word
 does not approve, or that is bound to another commit, blocks the head; it never
-approves. A Reviewer-agent line behind a blank line, a space or a byte-order mark
+approves. The veto also reads the body as GitHub RENDERS it, and fails closed:
+the text is folded first (entities and backslash escapes resolved, NFKC, zero-width
+and other format characters dropped, look-alike Cyrillic and Greek letters mapped,
+HTML tags and comment markers removed, code-span and tilde marks dropped), then any
+"verdict:" key in any case, behind a label word, in a table cell, a block quote, an
+indented or fenced line, or a "Verdict" heading with the word on the next line,
+followed by a negative word (DEFECT, BLOCK, FAIL... or any upper-case word) blocks
+the head. A verdict bound to ANOTHER commit (7 or more hex digits that are not the
+head) is no veto: it is a quoted older round. In a comment whose line 1 approves
+the head, a quoted verdict (block quote, table cell, closed fence) is no veto
+either, unless it is bound to the head. Still UNREAD: a verdict in an image or
+link text, in a language other than English, or spelled with a letter this
+folding does not map. A Reviewer-agent line behind a blank line, a space or a byte-order mark
 never approves either, but vetoes. A line 1 that approves is still read with the rest of
 the body: a later non-approving or other-commit Verdict line, or approving words
 that disagree, refuse it as ghmerge does. gitsafe's per-agent line
@@ -395,7 +407,7 @@ func verdictOf(body, head string) reviewVerdict {
 			// body (reviewgate.verdict): a Verdict line that does not approve, is
 			// bound to another commit or disagrees with another approving word
 			// refuses the whole body, so it must not be cited.
-			if v == approves && gateVeto(body, head) == blocks {
+			if v == approves && gateVetoWith(body, head, true) == blocks {
 				return blocks
 			}
 			return v
@@ -457,7 +469,11 @@ func lineVerdict(line, head string) reviewVerdict {
 // verdict whose word does not approve, or that is bound to another commit,
 // blocks, whatever its first line says; one over maxReviewBody that names the
 // head blocks unread.
-func gateVeto(body, head string) reviewVerdict {
+func gateVeto(body, head string) reviewVerdict { return gateVetoWith(body, head, false) }
+
+// gateVetoWith is gateVeto for a body whose line 1 approves the head when
+// approving is true: such a re-review may quote or tabulate earlier rounds.
+func gateVetoWith(body, head string, approving bool) reviewVerdict {
 	named := false
 	for _, run := range reHexRuns.FindAllString(strings.ToLower(body), -1) {
 		if run == head || (len(run) >= 7 && strings.HasPrefix(head, run)) {
@@ -483,18 +499,11 @@ func gateVeto(body, head string) reviewVerdict {
 		}
 		first = word
 	}
-	// The veto alone also reads the body as GitHub renders it (see
-	// looseVerdictRests): the words are compared in upper case, so an approving
-	// word in another case is no veto, and the approval is never widened.
-	for _, raw := range looseVerdictRests(body) {
-		word, bound := splitVerdict(raw)
-		if m := reLooseBound.FindStringSubmatch(raw); m != nil {
-			word, bound = m[1], strings.ToLower(m[2])
-		}
-		word = strings.ToUpper(word)
-		if !approvingWord[word] || (bound != "" && bound != head) {
-			return blocks
-		}
+	// The veto alone also reads the body as GitHub renders it (foldVeto, fold.go):
+	// folded text, nothing skipped for being indented or fenced, fail closed; the
+	// approval is never widened.
+	if foldVeto(body, head, approving) {
+		return blocks
 	}
 	return notAboutHead
 }
@@ -553,35 +562,14 @@ func splitVerdict(raw string) (word, sha string) {
 // maxReviewBody bytes: the value of each "Verdict:" line that is the reviewer's
 // own (not fenced, indented or inside an HTML comment), after trailing blanks,
 // heading and list markers and emphasis are removed.
-func verdictRests(body string) []string { return readVerdicts(body, false) }
-
-// reLooseKey is the VETO's reading of the verdict key: any case, blanks before
-// the colon. The approval keeps the exact key.
-var (
-	reLooseKey   = regexp.MustCompile(`(?i)^verdict[ \t]*:`)
-	reLooseBound = regexp.MustCompile(`(?i)^([a-z-]+) at ([0-9a-f]+)$`)
-)
-
-// looseVerdictRests reads what GitHub renders, to veto and never to approve: no
-// HTML-comment stripping (a "<!--" inside a code span or a paragraph is text),
-// the key in any case with blanks before the colon, a CR alone as a line break,
-// a block-quote marker, and every cell of a table row.
-func looseVerdictRests(body string) []string { return readVerdicts(body, true) }
-
-func readVerdicts(body string, loose bool) []string {
+func verdictRests(body string) []string {
 	var rests []string
 	var fence string // the opening fence run while inside a fenced code block
-	var lines []string
-	if loose {
-		lines = strings.FieldsFunc(body, func(r rune) bool { return r == '\n' || r == '\r' })
-	} else {
-		body = reHTMLCmt.ReplaceAllString(body, "")
-		if i := strings.Index(body, "<!--"); i >= 0 {
-			body = body[:i]
-		}
-		lines = strings.Split(body, "\n")
+	body = reHTMLCmt.ReplaceAllString(body, "")
+	if i := strings.Index(body, "<!--"); i >= 0 {
+		body = body[:i]
 	}
-	for _, line := range lines {
+	for _, line := range strings.Split(body, "\n") {
 		line = strings.TrimRight(line, " \t\r")
 		indent := len(line) - len(strings.TrimLeft(line, " "))
 		text := strings.TrimLeft(line, " ")
@@ -598,31 +586,10 @@ func readVerdicts(body string, loose bool) []string {
 			fence = m
 			continue
 		}
-		cells := []string{text}
-		if loose {
-			// The comment delimiters are dropped, not their content: a verdict
-			// written inside a comment is still a verdict attempt.
-			text = strings.NewReplacer("<!--", " ", "-->", " ").Replace(text)
-			cells = strings.Split(strings.TrimPrefix(strings.TrimSpace(text), ">"), "|")
-		}
-		for _, cell := range cells {
-			cell = strings.TrimSpace(cell)
-			cell = reBlock.ReplaceAllString(cell, "")
-			cell = emphasis.Replace(cell)
-			cell = strings.TrimSpace(cell)
-			var rest string
-			if loose {
-				loc := reLooseKey.FindStringIndex(cell)
-				if loc == nil {
-					continue
-				}
-				rest = cell[loc[1]:]
-			} else {
-				var ok bool
-				if rest, ok = strings.CutPrefix(cell, "Verdict:"); !ok {
-					continue
-				}
-			}
+		cell := strings.TrimSpace(text)
+		cell = reBlock.ReplaceAllString(cell, "")
+		cell = emphasis.Replace(cell)
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(cell), "Verdict:"); ok {
 			rests = append(rests, strings.Trim(rest, " \t"))
 		}
 	}
