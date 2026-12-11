@@ -414,20 +414,24 @@ func floating(ver string) bool {
 // the longest required module path that is pkg or a parent of it.
 func resolvedVersion(gomod []byte, pkg string) (string, error) {
 	f, err := modfile.ParseLax("go.mod", gomod, nil)
-	if err == nil {
-		best, ver := "", ""
-		for _, r := range f.Require {
-			p := r.Mod.Path
-			if (pkg == p || strings.HasPrefix(pkg, p+"/")) && len(p) > len(best) {
-				best, ver = p, r.Mod.Version
-			}
-		}
-		if best == "" {
-			return "", fmt.Errorf("go.mod requires no module that holds %s", pkg)
-		}
-		return ver, nil
+	if err != nil {
+		return "", err
 	}
-	return "", err
+	var reqs []*modfile.Require // nil-safe: a check removed above fails by value
+	if f != nil {
+		reqs = f.Require
+	}
+	best, ver := "", ""
+	for _, r := range reqs {
+		p := r.Mod.Path
+		if (pkg == p || strings.HasPrefix(pkg, p+"/")) && len(p) > len(best) {
+			best, ver = p, r.Mod.Version
+		}
+	}
+	if best == "" {
+		return "", fmt.Errorf("go.mod requires no module that holds %s", pkg)
+	}
+	return ver, nil
 }
 
 // fixRepo rewrites one repository. It returns the paths it wrote or changed,

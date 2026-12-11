@@ -194,8 +194,11 @@ func TestResolvedVersionRefusesAGoModItCannotParse(t *testing.T) {
 		_, err := resolvedVersion([]byte("require (\n"), "github.com/a/b")
 		return err
 	})
-	if err == nil {
-		t.Error("resolvedVersion on a broken go.mod returned no error")
+	if err == nil || strings.Contains(err.Error(), "requires no module") {
+		t.Errorf("resolvedVersion on a broken go.mod = %v, want the parse error", err)
+	}
+	if v, err := resolvedVersion([]byte("module m\n\nrequire github.com/a/b v1.2.3\n"), "github.com/a/b/c"); err != nil || v != "v1.2.3" {
+		t.Errorf("resolvedVersion on a good go.mod = %q, %v", v, err)
 	}
 }
 
