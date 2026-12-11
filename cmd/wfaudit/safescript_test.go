@@ -5,12 +5,21 @@ import (
 	"testing"
 )
 
+func TestIsDigits(t *testing.T) {
+	for w, want := range map[string]bool{"": false, "0": true, "9": true, "2": true, "09": true, "/": false, ":": false, "a": false, "1a": false, "a1": false, "-1": false} {
+		if got := isDigits(w); got != want {
+			t.Errorf("isDigits(%q) = %v, want %v", w, got, want)
+		}
+	}
+}
+
 func TestSafeScript(t *testing.T) {
 	safe := []string{
 		"echo hi", "echo $V ${V} \"${V:-x}\" >> out.txt 2>&1", "cd a && go install p@$V", "export A=1; read -r x",
 		"declare -r A=1", "local -a arr", "if [ -f x ]; then echo y; fi", "[[ $a == b* ]] && echo ok",
 		"for f in a b; do echo $f; done", "x=$(date +%s); echo $x", "echo `date`", "A=1 B=2 go test ./...",
 		"echo a \\\n  b", "# comment\ngo build", "cat <<< word", "(cd x; ls)", "echo \"$(git rev-parse HEAD)\"",
+		"declare -- x=1", "echo $", "cat <(echo hi)", "echo \"`date`\"",
 	}
 	for _, s := range safe {
 		if !safeScript(s) {
@@ -25,6 +34,14 @@ func TestSafeScript(t *testing.T) {
 		`getopts a "${k}VER"`, `case x in a) echo;; esac`, `f() { echo; }`, `echo $(eval x)`, "echo `eval x`",
 		`echo "$(unset V)"`, `echo $'a'`, `echo ${x[0]}`, `echo "unterminated`, `echo $(echo`, `declare "-n" r=x`,
 		`local -rn r=x`, `x=1; env A=1 true`, `echo $k; "$cmd"`, `$cmd`, `echo | xargs sh`, `echo ${{ x }}`,
+		// a body that would be harmless as commands is still refused: a here-document is not read
+		"cat <<EOF\necho hi\nEOF\n", "cat <<-EOF\necho hi\nEOF\n",
+		// process substitution is checked like a command substitution
+		`cat <(eval x)`, `cat >(eval x)`, `cat <(echo "x`,
+		// unterminated quotes, backquotes and a trailing escape
+		"echo `date", "echo \"`date", "echo 'abc", "echo abc\\", "echo \"$",
+		// a backquote inside double quotes is checked too
+		"echo \"`eval x`\"", "echo \"`unset V`\"",
 	}
 	// the nesting bound: a backquote under eight substitutions is one level too deep
 	deep := strings.Repeat("echo $(", 8) + "echo `date`" + strings.Repeat(")", 8)
