@@ -93,16 +93,52 @@ func TestR3DocumentedStepEndToEnd(t *testing.T) {
 	if out, err := run("check", "--baseline", base, "--write-baseline", bin, "--", "--help"); err != nil {
 		t.Fatalf("write-baseline: %v\n%s", err, out)
 	}
-	out, err := run("check", "--baseline", base, "--dir", "../..", "--pkg", "./cmd/replystamp",
-		"--deny", "regexp,github.com/spf13/cobra/...", bin, "--", "--help")
-	t.Logf("help example: err=%v\n%s", err, out)
-	if err != nil {
-		t.Errorf("documented help example refused: %v", err)
+	// Contract accepted in
+	// https://github.com/go-fleettools/fleettools/pull/564#issuecomment-7631496140:
+	// the lines are the documented ones, read from longHelp (--deny
+	// html/template), not a hard-coded regexp, which replystamp itself imports.
+	_, ex, ok := strings.Cut(longHelp, "Example")
+	if !ok {
+		t.Fatal("no example in longHelp")
 	}
-	out, err = run("check", "--baseline", base, "--dir", "../..", "--pkg", "./cmd/replystamp",
-		"--deny", "regexp", bin, "--", "--help")
+	ex, _, _ = strings.Cut(ex, "The measured binary")
+	ex = strings.ReplaceAll(ex, "\\\n", " ")
+	ran := 0
+	for _, line := range strings.Split(ex, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 || f[0] != "initcost" {
+			continue
+		}
+		for i := range f {
+			switch f[i] {
+			case "./replystamp":
+				f[i] = bin
+			case "cmd/replystamp/initcost.json":
+				f[i] = base
+			}
+		}
+		args := append([]string{}, f[1:]...)
+		for i, a := range args {
+			if a == "--pkg" {
+				args = append(args[:i+2:i+2], append([]string{"--dir", "../.."}, args[i+2:]...)...)
+				break
+			}
+		}
+		out, err := run(args...)
+		if err != nil {
+			t.Errorf("documented line %q refused: %v\n%s", line, err, out)
+		}
+		ran++
+	}
+	if ran != 2 {
+		t.Errorf("ran %d documented lines, want 2", ran)
+	}
+	readme, err := os.ReadFile("../../README.md")
 	if err != nil {
-		t.Errorf("documented README example refused: %v\n%s", err, out)
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(readme), "--deny html/template") || strings.Contains(string(readme), "--deny regexp") {
+		t.Errorf("README example is not the html/template one")
 	}
 	// The edited test would still pass if the help went back to no arguments:
 	// show that the no-argument form is refused.

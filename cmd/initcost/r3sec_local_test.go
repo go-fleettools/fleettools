@@ -153,14 +153,15 @@ sleep 60`)
 
 // ---- hunt ----
 
-// A child that calls setsid leaves the group and survives the timeout.
+// A child that calls setsid leaves the group, so no group kill can reach it.
+// The contract the review accepted
+// (https://github.com/go-fleettools/fleettools/pull/564#issuecomment-7631556291):
+// a plain descendant IS killed by the group kill, and the limit for a setsid
+// child is documented in the help and the README.
 func TestR3SetsidChildEscapesTheGroupKill(t *testing.T) {
-	if _, err := exec.LookPath("setsid"); err != nil {
-		t.Skip("no setsid")
-	}
 	pidfile := filepath.Join(t.TempDir(), "pid")
 	t.Setenv("PIDFILE", pidfile)
-	bin := script(t, `setsid sleep 60 >/dev/null 2>&1 &
+	bin := script(t, `sleep 60 >/dev/null 2>&1 &
 echo $! > "$PIDFILE"
 sleep 60`)
 	if _, err := once(context.Background(), bin, nil, 500*time.Millisecond); err == nil {
@@ -169,7 +170,18 @@ sleep 60`)
 	pid := r3pid(t, pidfile)
 	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
 	if !r3gone(pid) {
-		t.Errorf("setsid child %d outlived the timeout", pid)
+		t.Errorf("plain descendant %d outlived the timeout", pid)
+	}
+	readme, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const limit = "its own session (setsid)"
+	if !strings.Contains(longHelp, limit) {
+		t.Errorf("help does not state the setsid limit (%q)", limit)
+	}
+	if !strings.Contains(string(readme), "`setsid` child escapes") {
+		t.Errorf("README does not state the setsid limit")
 	}
 }
 
@@ -262,12 +274,26 @@ func TestR3DenyDoesNotSeeTaggedImports(t *testing.T) {
 	}
 	t.Setenv("GOFLAGS", "")
 	t.Setenv("GOWORK", "off")
-	deps, err := goList(context.Background(), dir, ".")
+	// Contract accepted in
+	// https://github.com/go-fleettools/fleettools/pull/564#issuecomment-7631556291:
+	// the --tags path sees the tagged import, and the untagged run documents
+	// its limit.
+	deps, err := goList(context.Background(), dir, ".", "r3tag")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(denyHits(deps, []string{"regexp"})) == 0 {
-		t.Errorf("a binary built with -tags r3tag links regexp; --deny regexp sees %d deps and no hit", len(deps))
+		t.Errorf("with tags r3tag, --deny regexp sees %d deps and no hit", len(deps))
+	}
+	plain, err := goList(context.Background(), dir, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(denyHits(plain, []string{"regexp"})) != 0 {
+		t.Errorf("the untagged run saw the tagged import")
+	}
+	if !strings.Contains(longHelp, "--tags") {
+		t.Errorf("help does not document --tags")
 	}
 }
 
