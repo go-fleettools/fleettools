@@ -219,6 +219,7 @@ func once(ctx context.Context, bin string, args []string, timeout time.Duration)
 	c := exec.CommandContext(ctx, bin, args...)
 	c.Env = withInittrace(os.Environ())
 	c.Stdin = nil // /dev/null
+	ownGroup(c)   // a timeout kills the binary's children too
 	c.WaitDelay = time.Second
 	c.Stdout = nil
 	errBuf := &capped{max: maxStderr + 1}
@@ -525,6 +526,13 @@ func parseDeny(s string) ([]string, error) {
 		if strings.Contains(root, "...") {
 			return nil, fmt.Errorf("--deny: %q can match nothing: \"...\" is only valid as a trailing \"/...\"", p)
 		}
+		// An import path has no empty, "." or ".." element: a pattern with
+		// one ("regexp/", "/regexp", "a//b", "./x") equals no import path.
+		for _, seg := range strings.Split(root, "/") {
+			if seg == "" || seg == "." || seg == ".." {
+				return nil, fmt.Errorf("--deny: %q can match nothing: an empty, \".\" or \"..\" path element", p)
+			}
+		}
 		out = append(out, p)
 	}
 	return out, nil
@@ -565,11 +573,12 @@ func goList(ctx context.Context, dir, pkg string) ([]string, error) {
 	c := exec.CommandContext(ctx, "go", "list", "-deps", "-f", "{{.ImportPath}}", pkg)
 	c.Dir = dir
 	c.Stdin = nil
+	ownGroup(c)
 	c.WaitDelay = time.Second
 	so, se := &capped{max: maxGoList}, &capped{max: 8192}
 	c.Stdout, c.Stderr = so, se
 	if err := c.Run(); err != nil {
-		return nil, fmt.Errorf("go list -deps %s: %v: %s", pkg, err, strings.TrimSpace(se.buf.String()))
+		return nil, fmt.Errorf("go list -deps %s: %v: %q", pkg, err, strings.TrimSpace(se.buf.String()))
 	}
 	if so.over {
 		return nil, fmt.Errorf("go list -deps %s: output larger than %d bytes", pkg, maxGoList)
