@@ -74,44 +74,9 @@ func scanScript(script string) (map[string]bool, bool) {
 		}
 		names[script[s:e]] = true
 	}
-	return names, dangerRE.MatchString(script) || strings.Contains(script, "${{") || dynamicTarget(script)
-}
-
-// A command that assigns variables (export, declare, typeset, readonly, local,
-// read, printf -v) is read only when every target is a plain literal name. A
-// name built from a variable, a quote or a substitution can be any variable,
-// so the script blocks every name.
-var (
-	assignCmdRE = regexp.MustCompile(`\b(export|declare|typeset|readonly|local|read|printf\s+-v)\b`)
-	flagsRE     = regexp.MustCompile(`^(\s*-[A-Za-z]+)*`)
-	targetRE    = regexp.MustCompile(`^\s*[A-Za-z_][A-Za-z0-9_]*(=("[^"]*"|'[^']*'|[^\s;&|"'])*)?`)
-	stopRE      = regexp.MustCompile(`^\s*($|[;&|)\n])`)
-)
-
-func dynamicTarget(script string) bool {
-	for _, m := range assignCmdRE.FindAllStringIndex(script, -1) {
-		rest := script[m[1]:]
-		rest = rest[len(flagsRE.FindString(rest)):]
-		// every pass consumes at least one byte, so len(rest)+1 passes are the bound
-		for n := len(rest) + 1; n > 0; n-- {
-			if stopRE.MatchString(rest) {
-				break
-			}
-			t := targetRE.FindString(rest)
-			if t == "" {
-				return true
-			}
-			rest = rest[len(t):]
-			// the name must end at the literal: `GO''VER=` or `A$b` is not one
-			if rest != "" && rest[0] != ' ' && rest[0] != '\t' && rest[0] != '\n' && rest[0] != ';' && rest[0] != '&' && rest[0] != '|' && rest[0] != ')' {
-				return true
-			}
-			if script[m[0]] == 'p' {
-				break // printf -v NAME: the rest is the format and its arguments
-			}
-		}
-	}
-	return false
+	// safeScript is the allowlist (safescript.go): any command word outside it,
+	// an indirect expansion, a nameref or a word it cannot read is danger.
+	return names, dangerRE.MatchString(script) || strings.Contains(script, "${{") || !safeScript(script)
 }
 
 // scriptSets reports whether a run: script may change name: it mentions it
@@ -126,6 +91,7 @@ func scriptSets(script, name string) bool {
 type jobScan struct {
 	uses    int            // first non-checkout uses: step
 	danger  int            // first step that can write any variable
+	exec    int            // first step that runs a program outside the pure allowlist
 	mention map[string]int // name -> first step whose script mentions it other than as a read
 }
 
@@ -186,7 +152,7 @@ func deref(n *yaml.Node) *yaml.Node {
 }
 
 func newJobScan(root, job *yaml.Node, steps []*yaml.Node) *jobScan {
-	js := &jobScan{uses: never, danger: never, mention: map[string]int{}}
+	js := &jobScan{uses: never, danger: never, exec: never, mention: map[string]int{}}
 	for _, scope := range []*yaml.Node{root, job} {
 		_, d := get(scope, "defaults")
 		_, r := get(d, "run")
@@ -228,6 +194,9 @@ func newJobScan(root, job *yaml.Node, steps []*yaml.Node) *jobScan {
 		if danger && i < js.danger {
 			js.danger = i
 		}
+		if runsProgram(run.Value) && i < js.exec {
+			js.exec = i // a program can append to $GITHUB_ENV without the word appearing
+		}
 		for n := range names {
 			if _, seen := js.mention[n]; !seen {
 				js.mention[n] = i
@@ -239,7 +208,7 @@ func newJobScan(root, job *yaml.Node, steps []*yaml.Node) *jobScan {
 
 // changes reports whether name may differ from its env: value at step si.
 func (js *jobScan) changes(name string, si int) bool {
-	if js.uses <= si || js.danger <= si {
+	if js.uses <= si || js.danger <= si || js.exec < si {
 		return true
 	}
 	i, ok := js.mention[name]

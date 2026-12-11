@@ -552,6 +552,13 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 		if err := insideRepo(dir, mdir); err != nil {
 			return nil, nil, err
 		}
+		// a link, even to a place inside the repository, would run go on
+		// another module (the root, for `..`): the directory must be real.
+		for _, d := range []string{filepath.Join(dir, "tools"), mdir} {
+			if fi, err := os.Lstat(d); err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+				return nil, nil, fmt.Errorf("refusing %s: it is a link or not a directory", d)
+			}
+		}
 		if err := sideModuleFiles(mdir); err != nil {
 			return nil, nil, err
 		}
