@@ -65,7 +65,7 @@ func foldText(body string) string {
 		if m, ok := confusables[r]; ok {
 			return m
 		}
-		if unicode.IsSpace(r) && r != '\n' && r != '\r' && r != '\t' {
+		if unicode.IsSpace(r) && r != '\n' && r != '\r' {
 			return ' '
 		}
 		return r
