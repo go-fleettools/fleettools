@@ -74,6 +74,28 @@ func (w *driftWorld) Do(method, path string, body any) (*ghclient.Response, erro
 	return resp, err
 }
 
+// Two passes with the same count but different ids do not agree (a deletion and an
+// insertion between two reads), and the same ids in another order do not either.
+func TestR11SameCountDifferentIDsDoNotAgree(t *testing.T) {
+	id := func(s string) string { return s }
+	for name, c := range map[string]struct {
+		a, b []string
+		want bool
+	}{
+		"identical":          {[]string{"1", "2", "3"}, []string{"1", "2", "3"}, true},
+		"empty":              {nil, nil, true},
+		"one id replaced":    {[]string{"1", "2", "3"}, []string{"1", "9", "3"}, false},
+		"the last replaced":  {[]string{"1", "2", "3"}, []string{"1", "2", "9"}, false},
+		"the first replaced": {[]string{"1", "2", "3"}, []string{"9", "2", "3"}, false},
+		"another order":      {[]string{"1", "2"}, []string{"2", "1"}, false},
+		"another count":      {[]string{"1", "2"}, []string{"1", "2", "3"}, false},
+	} {
+		if got := sameIDs(c.a, c.b, id); got != c.want {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+	}
+}
+
 // A comment of the account that was edited after posting vetoes; an untouched
 // one does not.
 func TestR11EditedHarmlessCommentVetoesButAnUntouchedOneDoesNot(t *testing.T) {
