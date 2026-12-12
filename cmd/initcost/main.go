@@ -77,6 +77,8 @@ then exit 2; the signal is caught for the whole run, between rounds too and
 after the last one, so a baseline is never half written. A signal that was
 ignored at start (SIGHUP under nohup) stays ignored. SIGQUIT keeps its Go
 default (a goroutine dump, exit 2) and does not stop the measured binary.
+A signal that arrives after the verdict is computed, or while the baseline is
+being written, can still end with the normal verdict: the write finishes whole.
 SIGKILL cannot be caught: it leaves the binary running. Each run is in a process group of its own, killed at the end of
 every run and on a timeout or signal; a child that makes
 its own session (setsid) or group escapes that, and on windows no group is made,
@@ -86,8 +88,9 @@ that instant; the window is the time between two system calls.
 
 --deny reads go list with the default build tags: pass --tags a,b when the
 binary was built with -tags a,b, or a package linked only under a tag is not
-seen. go list runs with GOFLAGS empty (an ambient GOFLAGS such as -mod=mod or
--tags is ignored) and GOPROXY=off: it reads the module cache and downloads
+seen. go list runs with GOFLAGS=-trimpath=false, its default (an ambient GOFLAGS
+such as -mod=mod or -tags, in the environment or in the go env file, is
+ignored), and GOPROXY=off: it reads the module cache and downloads
 nothing. A pattern also matches the copy the standard library vendors
 (golang.org/x/net/... matches vendor/golang.org/x/net/idna). The baseline file
 is created with the process umask.
@@ -236,6 +239,10 @@ func doRun(ctx context.Context, out io.Writer, o options, args []string) error {
 		return cli.Unanswerable("initcost: %v", err)
 	}
 	printTable(out, rows, total, nil)
+	// A signal after the last round ends run with exit 2 too, as the help says.
+	if ctx.Err() != nil {
+		return cli.Unanswerable("initcost: interrupted")
+	}
 	return nil
 }
 

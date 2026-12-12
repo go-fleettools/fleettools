@@ -86,3 +86,17 @@ func TestR6SignalAfterTheLastRoundDeny(t *testing.T) {
 		t.Errorf("with --deny a signal after the last round was not refused: %v", err)
 	}
 }
+
+// run has the same whole-run signal context: a signal after the last round
+// ends it with exit 2 too (review r7 of #564).
+func TestR7RunSignalAfterTheLastRound(t *testing.T) {
+	bin := script(t, lines(fooLine))
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		w := &sigWriter{sig: sig}
+		err := doRun(context.Background(), w, options{rounds: 3, timeout: 10 * time.Second}, []string{bin})
+		t.Logf("run, %v after the last round: err=%v out=%q", sig, err, w.buf.String())
+		if err == nil || !strings.Contains(err.Error(), "interrupted") {
+			t.Errorf("run: %v was caught after the last round and the run did not exit 2: %v", sig, err)
+		}
+	}
+}
