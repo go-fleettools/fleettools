@@ -12,7 +12,7 @@ import (
 // cannot read, so a rewrite built on it would stop at `toolchain` and leave
 // `@v0.0.1…` dangling in the prose. The account group is identical, so both
 // regexes agree on WHERE a home path starts and WHOSE it is.
-var rewritePath = regexp.MustCompile(`(?:/Users|/home|(?:[A-Za-z]:)?\\{1,2}(?i:Users))(?:\\{1,2}|/)([\p{L}\p{N}][\p{L}\p{M}\p{N}._@-]*)((?:(?:\\{1,2}|/)[\p{L}\p{M}\p{N}._@+!~-]+)*)`)
+var rewritePath = regexp.MustCompile(homePrefix + `(` + homeAcct + `)((?:[/\\]{1,8}[\p{L}\p{M}\p{N}._@+!~-]+)*)`)
 
 // Env is everything Rewrite needs to know about the machine, as data, so that a
 // test and a fuzz target can supply it without touching a file system.
@@ -56,6 +56,7 @@ func (r Result) Total() int {
 type piece struct {
 	start, end int
 	out        string
+	keep       int // the leading bytes of out that are a public literal, never hunted
 }
 
 // Rewrite removes the PRIVATE PREFIX of every home path in text and nothing
@@ -94,39 +95,40 @@ func Rewrite(text string, known []string, env Env) Result {
 	// overlaps one (`\\host\share\Users\x`) is part of that share, not a second path.
 	// Only the host and the share are private: the document path after them is
 	// kept, as for a home path.
-	var uncSpans [][]int
-	for _, u := range uncAll(text) {
-		uncSpans = append(uncSpans, []int{u.start, u.end})
-		pieces = append(pieces, piece{u.start, u.shareE, Placeholder})
+	uncs := uncAll(text)
+	var uncPieces, homePieces []piece
+	for _, u := range uncs {
+		uncPieces = append(uncPieces, piece{u.start, u.shareE, Placeholder, len(Placeholder)})
 		counts[[2]string{text[u.start:u.shareE], Placeholder}]++
 	}
+	// Both lists are sorted and hold no overlap, so one moving index answers every
+	// query in order: the cost is the two lists', not their product.
+	ui := 0
 	overlapsUNC := func(a, b int) bool {
-		for _, u := range uncSpans {
-			if a < u[1] && u[0] < b {
-				return true
-			}
+		for ui < len(uncs) && uncs[ui].end <= a {
+			ui++
 		}
-		return false
+		return ui < len(uncs) && uncs[ui].start < b
 	}
 
-	for _, loc := range rewritePath.FindAllStringSubmatchIndex(text, -1) {
-		if overlapsUNC(loc[0], loc[1]) {
+	for _, h := range homeScanRe(rewritePath, text) {
+		if overlapsUNC(h.start, h.end) {
 			continue
 		}
-		account := trimAccount(text[loc[2]:loc[3]])
-		if account == "" || genericAccounts[account] {
+		if genericAccounts[h.account] && len(h.escaped) == 0 {
 			continue
 		}
-		for _, p := range accountParts(account) {
+		for _, p := range h.ids() {
 			if len(p) >= minBareAccount && !genericAccounts[p] {
 				names[p] = true
 			}
 		}
-		m := text[loc[0]:loc[1]]
-		head := m[:loc[3]-loc[0]]
-		tail := m[loc[4]-loc[0]:]
-		out, from, to, dir := rewriteOne(head, tail, env)
-		pieces = append(pieces, piece{loc[0], loc[1], out})
+		out, from, to, dir := rewriteOne(h.head, h.tail, env)
+		keep := 0
+		if strings.HasPrefix(out, to) {
+			keep = len(to)
+		}
+		homePieces = append(homePieces, piece{h.start, h.end, out, keep})
 		counts[[2]string{from, to}]++
 		if dir != "" && !seenDir[dir] {
 			seenDir[dir] = true
@@ -151,7 +153,7 @@ func Rewrite(text string, known []string, env Env) Result {
 	// names only has to be deterministic.
 	sort.Strings(ordered)
 
-	sort.SliceStable(pieces, func(i, j int) bool { return pieces[i].start < pieces[j].start })
+	pieces = mergePieces(uncPieces, homePieces)
 
 	var b strings.Builder
 	set := newNameSet(ordered)
@@ -168,7 +170,11 @@ func Rewrite(text string, known []string, env Env) Result {
 	at := 0
 	for _, p := range pieces {
 		prose(text[at:p.start])
-		b.WriteString(p.out)
+		// ⛔ The kept tail is hunted too: `~/alicia-cv.pdf` holds the account. The
+		// literal prefix (`~/`, a module path) is not: a module path equal to a
+		// name stays public.
+		b.WriteString(p.out[:p.keep])
+		prose(p.out[p.keep:])
 		at = p.end
 	}
 	prose(text[at:])
@@ -188,6 +194,24 @@ func Rewrite(text string, known []string, env Env) Result {
 		return a.To < c.To
 	})
 	return res
+}
+
+// mergePieces merges two lists of pieces ordered by start into one, the first
+// list's piece first on a tie.
+func mergePieces(a, b []piece) []piece {
+	out := make([]piece, 0, len(a)+len(b))
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		if b[j].start < a[i].start {
+			out = append(out, b[j])
+			j++
+		} else {
+			out = append(out, a[i])
+			i++
+		}
+	}
+	out = append(out, a[i:]...)
+	return append(out, b[j:]...)
 }
 
 // rewriteOne rewrites one home path. head is `/Users/<account>`, tail the rest.

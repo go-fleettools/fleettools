@@ -107,8 +107,14 @@ func TestR4UnspacedScriptIsASubstring(t *testing.T) {
 			t.Errorf("%q is not unspaced", r)
 		}
 	}
-	if isUnspaced('a') || isUnspaced('한') {
+	if isUnspaced('a') {
 		t.Error("a spaced script is unspaced")
+	}
+	// Round 5: Hangul is spaced but agglutinative (`한글은` = 한글 + particle), and
+	// UAX #29 gives no word break inside a syllable run, so a name is matched
+	// inside a run like an unspaced script's.
+	if !isUnspaced('한') {
+		t.Error("a Hangul name glued to its particle must be found")
 	}
 	s := newNameSet([]string{"田中太郎"})
 	for _, text := range []string{"田中太郎さんの報告", "abc田中太郎", "さん田中太郎"} {
