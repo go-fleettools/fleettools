@@ -3,7 +3,7 @@ package main
 import (
 	"strings"
 
-	"go.yaml.in/yaml/v3"
+	"go.yaml.in/yaml/v4"
 )
 
 // Refusals of wfaudit --fix that depend on where and how a job runs. The
