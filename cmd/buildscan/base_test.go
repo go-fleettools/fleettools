@@ -20,7 +20,7 @@ func baseWithFinding(t *testing.T) string {
 
 func TestBaseFindingWithACleanDiffRecordsAPass(t *testing.T) {
 	dir := baseWithFinding(t)
-	commit(t, dir, "x_windows.go", "package a\n")
+	commit(t, dir, "NOTES.md", "x\n")
 	msg := vetRun(t, dir)
 	if !strings.Contains(msg, "inherited from base") || !strings.Contains(msg, "recorded a vet pass") {
 		t.Fatalf("inherited finding blocked the pass or was silent: %q", msg)
@@ -52,7 +52,7 @@ func TestADiffThatAddsAFindingIsRefused(t *testing.T) {
 
 func TestAnUnreadableBaseKeepsTheRefusal(t *testing.T) {
 	dir := baseWithFinding(t)
-	commit(t, dir, "x_windows.go", "package a\n")
+	commit(t, dir, "NOTES.md", "x\n")
 	git(t, dir, "update-ref", "-d", "refs/remotes/origin/main")
 	msg := vetRun(t, dir)
 	if strings.Contains(msg, "recorded a vet pass") || !strings.Contains(msg, "base tree cannot be judged") {
@@ -65,7 +65,7 @@ func TestABaseThatCannotBeVettedKeepsTheFinding(t *testing.T) {
 	defer func() { vetBase = old }()
 	vetBase = func(finding, string) []vetFailure { return nil }
 	dir := baseWithFinding(t)
-	commit(t, dir, "x_windows.go", "package a\n")
+	commit(t, dir, "NOTES.md", "x\n")
 	if msg := vetRun(t, dir); strings.Contains(msg, "recorded a vet pass") {
 		t.Fatalf("a base with no finding vouched for a finding: %q", msg)
 	}
@@ -86,7 +86,7 @@ func TestAPackageWithNoFileForTheConfigurationIsNotAFailure(t *testing.T) {
 	git(t, dir, "add", "-A")
 	git(t, dir, "commit", "-q", "-m", "ci")
 	git(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
-	commit(t, dir, "y_windows.go", "package a\n")
+	commit(t, dir, "NOTES.md", "x\n")
 	if msg := vetRun(t, dir); !strings.Contains(msg, "recorded a vet pass") {
 		t.Fatalf("NoGoError counted as a failure: %q", msg)
 	}
@@ -104,7 +104,7 @@ func TestNoGoErrorsDoNotHideARealOne(t *testing.T) {
 	git(t, dir, "add", "-A")
 	git(t, dir, "commit", "-q", "-m", "ci")
 	git(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
-	commit(t, dir, "y_windows.go", "package a\n")
+	commit(t, dir, "NOTES.md", "x\n")
 	// the base holds the same real error: it must be SEEN (and named inherited),
 	// not skipped along with the NoGo lines.
 	msg := vetRun(t, dir)
@@ -218,7 +218,7 @@ func judged(t *testing.T, dir string, fails []vetFailure) (f finding, stderr str
 func aDiffOnABase(t *testing.T) string {
 	t.Helper()
 	dir := newClone(t, true)
-	commit(t, dir, "x_windows.go", "package a\n")
+	commit(t, dir, "NOTES.md", "x\n")
 	return dir
 }
 

@@ -62,11 +62,22 @@ func TestTouchedBy(t *testing.T) {
 		}},
 		{"a new file in the broken package", true, func(d string) { write(t, d, "sub/n.go", "package sub\n") }},
 		{"a new empty file the build takes", true, func(d string) { write(t, d, "sub/n.go", "") }},
-		{"a new file the build leaves out", false, func(d string) { write(t, d, "sub/n_windows.go", "package sub\n") }},
+		// Fail closed (ruling on #566 round 1): no build constraint, no package
+		// boundary and no import path shelters a change of Go code.
+		{"a new file the build leaves out", true, func(d string) { write(t, d, "sub/n_windows.go", "package sub\n") }},
+		{"a new file under a tool tag", true, func(d string) {
+			write(t, d, "sub/n.go", "//go:build amd64.v1 || arm64.v8.0\n\npackage sub\n")
+		}},
 		{"code of an importer", true, func(d string) {
 			write(t, d, "imp/i.go", "package imp\n\nimport \"example.test/sub\"\n\nvar X = sub.F() + 1\n")
 		}},
-		{"an unrelated package", false, func(d string) { write(t, d, "other/o.go", "package other\n\nvar Y = 2\n") }},
+		{"an unrelated package", true, func(d string) { write(t, d, "other/o.go", "package other\n\nvar Y = 2\n") }},
+		{"a file embedded, or any file that is not prose", true, func(d string) { write(t, d, "sub/data.json", "{}\n") }},
+		{"a vendored file", true, func(d string) { write(t, d, "vendor/m/v.txt", "x\n") }},
+		{"a workflow", false, func(d string) { write(t, d, ".github/workflows/x.yml", "x: 1\n") }},
+		{"a line directive in a comment-only change", true, func(d string) {
+			write(t, d, "sub/s.go", "package sub\n\n// F is.\nfunc F() int { return /*line other.go:9:1*/ 1 }\n")
+		}},
 		{"a build constraint added", true, func(d string) {
 			write(t, d, "sub/s.go", "//go:build ignore\n\npackage sub\n\n// F is.\nfunc F() int { return 1 }\n")
 		}},
@@ -92,82 +103,48 @@ func TestTouchedByAnUnreadableDiffSaysYes(t *testing.T) {
 	}
 }
 
-func TestTouchedByOtherModuleIgnoresChangesOutsideIt(t *testing.T) {
+// A change anywhere in the repository counts, in or out of the module the finding
+// is in (a `replace` may point out of it): only prose is exempt.
+func TestTouchedByCountsAChangeOutsideTheModule(t *testing.T) {
 	dir := newClone(t, false)
-	git(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
-	base := git(t, dir, "rev-parse", "HEAD")
-	commit(t, dir, "elsewhere/x.go", "package x\n\nvar Z = 1\n")
 	write(t, dir, "mod/go.mod", "module example.test/mod\n\ngo 1.27\n")
 	write(t, dir, "mod/m.go", "package m\n")
 	git(t, dir, "add", "-A")
 	git(t, dir, "commit", "-q", "-m", "mod")
-	v := vetFailure{cfg: linuxAMD64, module: "mod"}
-	// mod/go.mod is the module's own: touched.
-	if !touchedBy(dir, base, v, []complaint{{file: "m.go", msg: "m"}}) {
-		t.Fatal("the module's own go.mod changed and nothing was said")
-	}
-	base2 := git(t, dir, "rev-parse", "HEAD")
-	commit(t, dir, "elsewhere/y.go", "package x\n\nvar W = 1\n")
-	if touchedBy(dir, base2, v, []complaint{{file: "m.go", msg: "m"}}) {
-		t.Fatal("a change outside the module touched it")
-	}
-}
-
-// No Go file changed: the module's sources are not even read, so a module with no
-// go.mod to read is not a reason to say "touched".
-func TestTouchedByNeedsNoImportGraphWhenNoGoFileChanged(t *testing.T) {
-	dir := newClone(t, false)
 	git(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
 	base := git(t, dir, "rev-parse", "HEAD")
-	commit(t, dir, "mod/README.md", "x\n")
 	v := vetFailure{cfg: linuxAMD64, module: "mod"}
-	if touchedBy(dir, base, v, []complaint{{file: "m.go", msg: "m"}}) {
+	cs := []complaint{{file: "m.go", msg: "m"}}
+	commit(t, dir, "mod/README.md", "x\n")
+	if touchedBy(dir, base, v, cs) {
 		t.Fatal("a documentation change touched a module")
 	}
-}
-
-func TestImportersOfSkipsNestedModulesAndSaysNoToAnUnreadableDirectory(t *testing.T) {
-	d := t.TempDir()
-	write(t, d, "go.mod", "module m.test\n")
-	write(t, d, "b/b.go", "package b\n\nvar X = 1\n")
-	write(t, d, "nested/go.mod", "module m.test/nested\n")
-	write(t, d, "nested/n.go", "package n\n\nimport \"m.test/b\"\n\nvar _ = b.X\n")
-	reach, ok := importersOf(d, map[string]bool{"b": true})
-	if !ok || reach["nested"] {
-		t.Fatalf("another module's package counted as an importer: %v %v", reach, ok)
-	}
-	locked := filepath.Join(d, "locked")
-	write(t, d, "locked/l.go", "package l\n")
-	if err := os.Chmod(locked, 0); err != nil {
-		t.Fatal(err)
-	}
-	defer os.Chmod(locked, 0o755)
-	if _, err := os.ReadDir(locked); err == nil {
-		t.Skip("directory permissions are not enforced here (running as root?)")
-	}
-	if _, ok := importersOf(d, nil); ok {
-		t.Fatal("a directory that cannot be read was skipped")
+	commit(t, dir, "elsewhere/x.go", "package x\n\nvar Z = 1\n")
+	if !touchedBy(dir, base, v, cs) {
+		t.Fatal("Go code outside the module changed and nothing was said")
 	}
 }
 
-func TestImportersOfNeedsAReadableModule(t *testing.T) {
-	if _, ok := importersOf(t.TempDir(), nil); ok {
-		t.Fatal("a directory with no go.mod answered")
+// A complaint that is not about a file of the module, or about one of a module
+// nested in it, is never vouched for (opus D1; security S5).
+func TestTouchedByRefusesAComplaintOfAFileThatIsNotTheModules(t *testing.T) {
+	dir := newClone(t, false)
+	write(t, dir, "third/go.mod", "module example.test/dep\n\ngo 1.27\n")
+	write(t, dir, "third/d.go", "package dep\n")
+	write(t, dir, "m.go", "package m\n")
+	git(t, dir, "add", "-A")
+	git(t, dir, "commit", "-q", "-m", "tree")
+	git(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+	base := git(t, dir, "rev-parse", "HEAD")
+	commit(t, dir, "README.md", "x\n")
+	v := vetFailure{cfg: linuxAMD64, module: "."}
+	for name, f := range map[string]string{"nested module": "third/d.go", "absent": "gone.go", "a directory": "third"} {
+		if !touchedBy(dir, base, v, []complaint{{file: f, msg: "m"}}) {
+			t.Errorf("%s: vouched for", name)
+		}
 	}
-	d := t.TempDir()
-	write(t, d, "go.mod", "module m.test\n")
-	write(t, d, "a.go", "package a\n\nimport \"m.test/b\"\n\nvar _ = b.X\n")
-	write(t, d, "b/b.go", "package b\n\nvar X = 1\n")
-	write(t, d, "c/c.go", "package c\n\nimport \"m.test\"\n\nvar _ = a.X\n")
-	write(t, d, "vendor/v/v.go", "package v\n\nimport \"m.test/b\"\n")
-	write(t, d, "d/d.go", "package d\n")
-	reach, ok := importersOf(d, map[string]bool{"b": true})
-	if !ok || !reach["b"] || !reach["."] || !reach["c"] || reach["d"] || reach["vendor/v"] {
-		t.Fatalf("%v %v", reach, ok)
-	}
-	write(t, d, "d/bad.go", "not go\n")
-	if _, ok := importersOf(d, nil); ok {
-		t.Fatal("a file that cannot be parsed was skipped")
+	if touchedBy(dir, base, v, []complaint{{file: "m.go", msg: "m"}}) {
+		t.Fatal("control: the module's own file is refused")
 	}
 }
 
@@ -189,35 +166,35 @@ func TestSameSemantics(t *testing.T) {
 			t.Errorf("%s: %v", c.name, got)
 		}
 	}
-	if got := directives([]byte("a\n\t//go:x\n// plain\n//line a.go:1\n//export F\n// +build x\n/*line b.go:1*/\n")); len(got) != 5 {
+	if got := directives([]byte("a\n\t//go:x\n// plain\n//export F\n// +build x\n")); len(got) != 3 {
 		t.Errorf("directives = %q", got)
 	}
 }
 
-func TestInBuild(t *testing.T) {
-	for _, c := range []struct {
-		name, file, src string
-		cfg             config
-		want            bool
-	}{
-		{"plain", "a.go", "package a\n", linuxAMD64, true},
-		{"other os suffix", "a_windows.go", "package a\n", linuxAMD64, false},
-		{"own os suffix", "a_linux.go", "package a\n", linuxAMD64, true},
-		{"constraint out", "a.go", "//go:build windows\n\npackage a\n", linuxAMD64, false},
-		{"constraint in", "a.go", "//go:build linux\n\npackage a\n", linuxAMD64, true},
-		{"tag", "a.go", "//go:build foo\n\npackage a\n", config{goos: "linux", goarch: "amd64", tags: []string{"foo"}}, true},
-		{"tag absent", "a.go", "//go:build foo\n\npackage a\n", linuxAMD64, false},
-		{"cgo only", "a.go", "//go:build cgo\n\npackage a\n", linuxAMD64, true},
-	} {
-		if got := inBuild(c.cfg, c.file, []byte(c.src)); got != c.want {
-			t.Errorf("%s: %v", c.name, got)
+// A line directive, whole-line or in the middle of one, changes the file name vet
+// prints: a source holding one is never "the same code" as another (security S8).
+func TestALineDirectiveIsNeverTheSameCode(t *testing.T) {
+	for _, d := range []string{"//line x.go:5:1", "/*line x.go:5:1*/", "/*line :9*/", "//line"} {
+		a := "package a\n\nvar V = 1\n"
+		b := "package a\n\nvar V = 1 " + d + "\n\n"
+		if strings.HasPrefix(d, "//") {
+			b = "package a\n\n" + d + "\nvar V = 1\n"
 		}
+		if sameSemantics([]byte(a), []byte(b)) || sameSemantics([]byte(b), []byte(a)) {
+			t.Errorf("%q: a source holding it was vouched for", d)
+		}
+		if !lineDirective([]byte(b)) {
+			t.Errorf("%q: not seen", d)
+		}
+	}
+	if lineDirective([]byte("package a\n// a line\nvar V = 1\n")) {
+		t.Error("prose about a line is no directive")
 	}
 }
 
 func TestTakeAllNeedsEveryComplaintAndUsesUpNothingOtherwise(t *testing.T) {
 	two := vetFailure{out: "# p\na.go:1:2: m\na.go:5:6: m\n"}
-	key := complaint{file: "a.go", msg: "m"}.key()
+	key := complaint{pkg: "# p", file: "a.go", msg: "m"}.key()
 	if _, ok := takeAll(nil, two, "/d"); ok {
 		t.Fatal("an empty base vouched")
 	}
@@ -245,26 +222,37 @@ func TestAFailureWithoutAComplaintLineIsNeverInherited(t *testing.T) {
 	}
 }
 
-func TestModulePath(t *testing.T) {
-	d := t.TempDir()
-	if _, err := modulePath(d); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("no go.mod: %v", err)
+// The identity holds the package of the header (security S5), and a finding with no
+// header at all is never inherited (S7), the base's copy included.
+func TestTheIdentityHoldsThePackageAndNoHeaderMeansNoInheritance(t *testing.T) {
+	mk := func(out string) vetFailure { return vetFailure{cfg: linuxAMD64, module: ".", err: "e", out: out} }
+	base := []vetFailure{mk("# example.test/a\nbad.go:5:13: boom\n")}
+	for name, cur := range map[string]string{
+		"another package, the same file and message": "# example.test/dep\nbad.go:5:13: boom\n",
+		"no header": "bad.go:5:13: boom\n",
+	} {
+		added, inherited := splitInherited([]vetFailure{mk(cur)}, base, "/d", "/b")
+		if len(inherited) != 0 || len(added) != 1 {
+			t.Errorf("%s: added %v inherited %v", name, added, inherited)
+		}
 	}
-	write(t, d, "go.mod", "// c\nmodule \"quoted.test/m\"\n\ngo 1.27\n")
-	if got, err := modulePath(d); got != "quoted.test/m" || err != nil {
-		t.Fatalf("%q %v", got, err)
+	headerless := []vetFailure{mk("bad.go:5:13: boom\n")}
+	added, inherited := splitInherited([]vetFailure{mk("# example.test/a\nbad.go:5:13: boom\n")}, headerless, "/d", "/b")
+	if len(inherited) != 0 || len(added) != 1 {
+		t.Errorf("a headerless base finding vouched: added %v inherited %v", added, inherited)
 	}
-	write(t, d, "go.mod", "go 1.27\n")
-	if _, err := modulePath(d); !errors.Is(err, errNoModuleLine) {
-		t.Fatalf("no module line: %v", err)
+	added, inherited = splitInherited([]vetFailure{mk("# example.test/a\nbad.go:7:1: boom\n")}, base, "/d", "/b")
+	if len(inherited) != 1 || len(added) != 0 {
+		t.Errorf("control: added %v inherited %v", added, inherited)
 	}
-	write(t, d, "go.mod", "module \"\"\n")
-	if _, err := modulePath(d); !errors.Is(err, errNoModuleLine) {
-		t.Fatalf("an empty module path: %v", err)
-	}
-	write(t, d, "go.mod", "module\nmodulex wrong.test\nmodule real.test\n")
-	if got, _ := modulePath(d); got != "real.test" {
-		t.Fatalf("a bare or longer keyword was taken for the module line: %q", got)
+}
+
+// A file outside the directory vet ran in, or climbing out of it, is no complaint.
+func TestAComplaintOutsideTheDirectoryIsNotOne(t *testing.T) {
+	for _, line := range []string{"/elsewhere/x.go:1:2: boom", "../x.go:1:2: boom", "/d/../x.go:1:2: boom"} {
+		if c, ok := parseComplaintLine(line, "/d"); ok {
+			t.Errorf("%q read as %+v", line, c)
+		}
 	}
 }
 
@@ -312,28 +300,6 @@ func TestTheRefusalsAfterCallsThatCannotFail(t *testing.T) {
 	printFile = old
 	if same {
 		t.Fatal("a source that could not be printed was vouched for")
-	}
-
-	d := t.TempDir()
-	write(t, d, "go.mod", "module m.test\n")
-	write(t, d, "a/a.go", "package a\n\nimport \"m.test/b\"\n\nvar _ = b.X\n")
-	write(t, d, "b/b.go", "package b\n\nvar X = 1\n")
-	if _, ok := importersOf(d, map[string]bool{"b": true}); !ok {
-		t.Fatal("control: a readable module")
-	}
-	oldRel := relPath
-	relPath = func(string, string) (string, error) { return "", boomErr }
-	_, okRel := importersOf(d, nil)
-	relPath = oldRel
-	if okRel {
-		t.Fatal("a path that could not be made relative was skipped")
-	}
-	oldUnq := unquote
-	unquote = func(string) (string, error) { return "", boomErr }
-	_, okUnq := importersOf(d, nil)
-	unquote = oldUnq
-	if okUnq {
-		t.Fatal("an import that could not be unquoted was skipped")
 	}
 }
 
@@ -425,7 +391,7 @@ func TestABaseWhoseConfigurationsCannotBeReadKeepsTheFindings(t *testing.T) {
 
 func TestAnInheritedConfigurationIsNotFiledAsPassed(t *testing.T) {
 	dir := baseWithFinding(t)
-	commit(t, dir, "x_windows.go", "package a\n")
+	commit(t, dir, "NOTES.md", "x\n")
 	vetRun(t, dir)
 	tree := git(t, dir, "rev-parse", "HEAD^{tree}")
 	r, ok, err := lookupRecord(tree)
@@ -451,7 +417,7 @@ func TestAnInheritedConfigurationIsNotFiledAsPassed(t *testing.T) {
 
 func TestAMessageWithInheritedFindingsSaysNotJudged(t *testing.T) {
 	dir := baseWithFinding(t)
-	commit(t, dir, "x_windows.go", "package a\n")
+	commit(t, dir, "NOTES.md", "x\n")
 	if msg := vetRun(t, dir); !strings.Contains(msg, "INHERITED, not judged") {
 		t.Fatalf("%q", msg)
 	}
