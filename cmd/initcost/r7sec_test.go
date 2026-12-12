@@ -5,6 +5,7 @@ package main
 // Witnesses of the security review, round 7 of #564.
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -129,5 +130,21 @@ func TestR7GodebugNameFoldsWhereTheOSDoes(t *testing.T) {
 	got = strings.Join(withInittrace(in), " ")
 	if got != "godebug=gctrace=1,inittrace=0 A=b GODEBUG=inittrace=1" {
 		t.Errorf("unfolded: %q", got)
+	}
+}
+
+// With every stop signal ignored at start, signalCtx subscribes to nothing: a
+// signal does not cancel it, and stop does.
+func TestR7SignalCtxAllIgnoredIsPlainCancel(t *testing.T) {
+	old := sigIgnored
+	defer func() { sigIgnored = old }()
+	sigIgnored = func(os.Signal) bool { return true }
+	ctx, stop := signalCtx(context.Background())
+	if ctx.Err() != nil {
+		t.Fatal("cancelled at birth")
+	}
+	stop()
+	if ctx.Err() == nil {
+		t.Errorf("stop did not cancel")
 	}
 }

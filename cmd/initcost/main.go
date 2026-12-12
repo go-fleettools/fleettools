@@ -151,13 +151,16 @@ type options struct {
 // SIGQUIT is not among them: it keeps the Go default (goroutine dump, exit 2).
 var stopSignals = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}
 
+// sigIgnored is replaceable by a test: signal.Ignore cannot be undone in-process.
+var sigIgnored = signal.Ignored
+
 // signalCtx is ctx cancelled by one of stopSignals; the caller calls stop. A
 // signal that was ignored when the process started (SIGHUP under nohup) stays
 // ignored: subscribing to it would take that protection away.
 func signalCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 	var sigs []os.Signal
 	for _, s := range stopSignals {
-		if !signal.Ignored(s) {
+		if !sigIgnored(s) {
 			sigs = append(sigs, s)
 		}
 	}
