@@ -69,3 +69,23 @@ func TestR5SpacedWordsNoneFound(t *testing.T) {
 		t.Errorf("spacedWords = %q, %d; want nil, %d", words, end, l[3])
 	}
 }
+
+// The err branches that decodeEscapes no longer carries refused exactly what
+// decodeRune refuses: ParseUint hands back its largest value (above 0x10FFFF)
+// with the error, and a four-digit \u escape never errors. Each input that
+// made the old branch return the text unchanged still does.
+func TestR5DecodeEscapesOutOfRangeStaysAsWritten(t *testing.T) {
+	for _, in := range []string{
+		"&#9999999999;", "&#4294967296;", "&#xFFFFFFFF;", "&#x110000;",
+		"&#1114112;", `\uD800`, `\uDFFF`, `\uDBFF`,
+	} {
+		for _, v := range []string{in, "x" + in + "y"} {
+			if got := decodeEscapes(v); got != v {
+				t.Errorf("decodeEscapes(%q) = %q, want it unchanged", v, got)
+			}
+		}
+	}
+	if got := decodeRune(0xFFFFFFFF, "orig"); got != "orig" {
+		t.Errorf("decodeRune(max) = %q, want orig", got)
+	}
+}
