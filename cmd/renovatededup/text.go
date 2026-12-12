@@ -24,8 +24,8 @@ func prText(org string, in renovatecfg.Inherited, path string, kind renovatecfg.
 	what := "Only the duplicate entry is removed from `extends`; every other setting in the file is unchanged."
 	if kind == renovatecfg.Stub {
 		what = "That entry was the only setting in the file, so the file now holds no preset of its own. " +
-			"The file itself is kept on purpose: Renovate's `requireConfig` defaults to `required`, " +
-			"and a repository without a configuration file is skipped."
+			"The file itself is kept on purpose: this change only removes the duplicate entry " +
+			"and never deletes a configuration file."
 	}
 	body = fmt.Sprintf(`The self-hosted Renovate configuration of %[1]s sets `+"`inheritConfig`"+`, so Renovate merges `+"`%[2]s`"+` (`+"`%[3]s`"+`) into every repository of the organisation before it reads the repository's own configuration.
 

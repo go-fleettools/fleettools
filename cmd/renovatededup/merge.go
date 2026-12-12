@@ -68,12 +68,63 @@ open path, which stops, saying how many it merged, when the hourly budget
 reaches the fleet's reserve; prwait's own quota stop (exit 3) stops the run
 too.
 
+Review: since gitsafe v0.81.0 ghmerge refuses a merge with neither --review <url>
+nor --no-review, and this command never adds --no-review. Without
+--review-from-comments it calls ghmerge with neither, so ghmerge refuses (UNREAD).
+With --review-from-comments, each green PR's issue comments and pull request
+reviews are read. A comment is a verdict only if its FIRST line, byte for byte, is
+  Reviewer-agent: <type> — <WORD> on <sha>
+(" — " is an em dash; <type> is letters, digits, . _ -; <sha> is lower-case hex).
+Nothing after line 1 is read of such a comment: no markdown, fence, HTML comment
+or look-alike character is interpreted. Every other body, and one whose first
+line is about another commit, is read only to veto, with ghmerge's own grammar
+(gitsafe reviewgate): a body that holds the full head SHA as a hex run anywhere
+and a "Verdict:" line (bold, list and heading markers, trailing blanks and
+"WORD at <sha>" accepted; fenced, indented and HTML-comment lines not) whose word
+does not approve, or that is bound to another commit, blocks the head; it never
+approves. The veto also reads the body as GitHub RENDERS it, and fails closed:
+the text is folded first (entities and backslash escapes resolved, NFKC, zero-width
+and other format characters dropped, look-alike Cyrillic and Greek letters mapped,
+HTML tags and comment markers removed, code-span and tilde marks dropped), then any
+"verdict:" key in any case, behind a label word, in a table cell, a block quote, an
+indented or fenced line, or a "Verdict" heading with the word on the next line,
+followed by a negative word (DEFECT, BLOCK, FAIL... or any upper-case word) blocks
+the head. A verdict bound to ANOTHER commit (7 or more hex digits that are not the
+head) is no veto: it is a quoted older round. In a comment whose line 1 approves
+the head, a quoted verdict (block quote, table cell, closed fence) is no veto
+either, unless it is bound to the head. Still UNREAD: a verdict in an image or
+link text, in a language other than English, or spelled with a letter this
+folding does not map. A Reviewer-agent line behind a blank line, a space or a byte-order mark
+never approves either, but vetoes. A line 1 that approves is still read with the rest of
+the body: a later non-approving or other-commit Verdict line, or approving words
+that disagree, refuse it as ghmerge does. gitsafe's per-agent line
+"Reviewer-agent: <id> (<model>)" names no commit and is read like any other body.
+Inline review comments of the account veto too, never approve. WORD is one ghmerge --review knows: MERGE, MERGE-OK,
+SOUND, APPROVE approve; DEFECT, BLOCK and any other word do not. The full 40-hex
+head SHA (read from the PR) with an approving word makes the comment an approval,
+passed as ghmerge --review <its html_url> (the LATEST one; ghmerge then reads its
+own "Verdict:" line and SHA in the body, and refuses what it cannot read). With
+any other word it VETOES the head whatever the order (a defect is fixed by a new
+head). An abbreviated SHA that is a prefix of the head, with a negative word,
+vetoes; with an approving word it is no approval. A line that starts with
+"Reviewer-agent:" and does not parse vetoes when it names the head, however short
+the abbreviation and whatever else it mentions (or names no commit at all): it
+fails closed, and the message names the comment's URL. A
+review body is read the same way and can only veto, as can a CHANGES_REQUESTED
+review of the account on the head. Prose, status comments and later "Verdict:"
+lines are never a verdict. Only the token's own account counts (anyone else's is
+ignored). An approval edited after posting, or whose created_at/updated_at were
+not both read, is ignored. A body over 262144 bytes (GitHub's limit is 65536
+characters) vetoes; pages are read up to 100000 items, past which the PR is
+UNREAD. No approval: NO-REVIEW <repo>#<n> with the reason (and the vetoing URL),
+not merged, exit 2 after the rest, counted as "no review" in the summary.
+
 Output: one line per pull request, MERGED <url>, WOULD-MERGE, PENDING,
-NO-CHECKS, RED, CONFLICTING, UNREAD, SKIP or NOT-VISITED (past --max or after a
+NO-CHECKS, NO-REVIEW, RED, CONFLICTING, UNREAD, SKIP or NOT-VISITED (past --max or after a
 stop), then a summary line.
 
 Exit status: 0 every pull request found was merged, 1 some are left to wait for
-(pending, no checks, past --max), 2 any is red, conflicting or unread, or the run
+(pending, no checks, past --max), 2 any is red, conflicting, unread or NO-REVIEW, or the run
 was stopped -- 2 outranks 1.`
 
 // mergePause is the time between two pull requests: ghmerge is a write, and the
@@ -100,15 +151,18 @@ type mergeOptions struct {
 	orgs   string
 	max    int
 	dryRun bool
+
+	reviewFromComments bool
 }
 
 func mergeCmd(newAPI func() (api, error)) *cobra.Command {
 	var o mergeOptions
-	c := cli.New("merge --orgs ORG[,ORG...] --max N [--dry-run]", "Merge the pull requests renovatededup opened, once prwait says green", mergeLongHelp)
+	c := cli.New("merge --orgs ORG[,ORG...] --max N [--dry-run] [--review-from-comments]", "Merge the pull requests renovatededup opened, once prwait says green", mergeLongHelp)
 	f := c.Flags()
 	f.StringVar(&o.orgs, "orgs", "", "comma-separated organisations (REQUIRED, no default)")
 	f.IntVar(&o.max, "max", 0, "number of pull requests to merge this run (REQUIRED, no default)")
 	f.BoolVar(&o.dryRun, "dry-run", false, "judge each pull request, merge nothing")
+	f.BoolVar(&o.reviewFromComments, "review-from-comments", false, "pass the latest approving review comment of each green PR to ghmerge --review (none: NO-REVIEW, not merged)")
 	c.RunE = func(cmd *cobra.Command, args []string) error {
 		if len(args) > 0 {
 			return cli.Unanswerable("usage: %s", mergeUsageLine)
@@ -160,6 +214,8 @@ type mergeState struct {
 	red      int
 	conflict int
 	unread   int
+	noReview int
+	head     string // full head SHA of the pull request last verified
 	skipped  int
 	notVisit int
 	orgsLeft int
@@ -228,7 +284,10 @@ const apiRepos = "https://api.github.com/repos/"
 // verify reads the pull request itself and keeps only what is ours: open, its
 // head the dedup branch of THIS repository, its author the token's account.
 // It returns "" when it is, or the reason it is not.
+// It also keeps the full head SHA as the pull request itself states it
+// (never rebuilt from a prefix) in s.head.
 func (s *mergeState) verify(repo string, n int) (string, error) {
+	s.head = ""
 	var p struct {
 		State string `json:"state"`
 		User  struct {
@@ -236,6 +295,7 @@ func (s *mergeState) verify(repo string, n int) (string, error) {
 		} `json:"user"`
 		Head struct {
 			Ref  string `json:"ref"`
+			SHA  string `json:"sha"`
 			Repo *struct {
 				FullName string `json:"full_name"`
 			} `json:"repo"`
@@ -263,7 +323,462 @@ func (s *mergeState) verify(repo string, n int) (string, error) {
 	case p.Head.Repo == nil || !strings.EqualFold(p.Head.Repo.FullName, p.Base.Repo.FullName):
 		return "its head is not in this repository (a fork)", nil
 	}
+	s.head = p.Head.SHA
 	return "", nil
+}
+
+// Review comments (--review-from-comments). A comment is untrusted text, and
+// only its FIRST line is read (see verdictOf): no markdown, fence, HTML comment
+// or look-alike character is interpreted.
+const (
+	// GitHub bounds a comment body at 65536 CHARACTERS, up to 4 bytes each in
+	// UTF-8. A longer body cannot come from GitHub: it is a veto, never a skip.
+	maxReviewBody = 4 * 65536
+	// 100 items a page, the newest LAST: a cut would lose the newest, so the
+	// ceiling is high (maxReviewPages, 100000 items, 1000 requests, itself
+	// stopped earlier by the client's REST reserve) and past it the PR is UNREAD,
+	// never guessed. reviewPages is the size of a flood that used to be refused
+	// (10 pages); a page that repeats the previous one is an error, too.
+	reviewPages    = 10
+	maxReviewPages = 1000
+	// reviewLineFormat is what the first line of a verdict comment looks like.
+	reviewLineFormat = "Reviewer-agent: <type> — MERGE-OK on <40-hex head sha>"
+	reviewerPrefix   = "Reviewer-agent:"
+)
+
+var (
+	reHexSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	// The whole first line, byte for byte: " — " is U+2014. The words are the ones
+	// ghmerge --review knows (gitsafe reviewgate): MERGE, MERGE-OK, SOUND and
+	// APPROVE approve; any other word, DEFECT and BLOCK included, does not.
+	reVerdictLine = regexp.MustCompile(`^Reviewer-agent: [A-Za-z0-9][A-Za-z0-9._-]* — ([A-Z][A-Z-]*) on ([0-9a-f]{4,40})$`)
+	reAnyHexRun   = regexp.MustCompile(`(?i)[0-9a-f]{4,}`)
+	approvingWord = map[string]bool{"MERGE": true, "MERGE-OK": true, "SOUND": true, "APPROVE": true}
+)
+
+// reviewVerdict is what a comment says about the head.
+type reviewVerdict int
+
+const (
+	// notAboutHead: the comment is not a verdict, or one about another commit.
+	notAboutHead reviewVerdict = iota
+	// blocks: the comment is a verdict on the head that does not approve it, or a
+	// verdict comment that cannot be read as anything else (fail closed).
+	blocks
+	// approves: the first line is exactly the format, names the full head SHA and
+	// says an approving word.
+	approves
+)
+
+// isApproval says whether body is an approving review summary of exactly head.
+func isApproval(body, head string) bool { return verdictOf(body, head) == approves }
+
+// verdictOf classifies body for head. A body is a verdict only if its FIRST line,
+// raw (one trailing CR allowed), is exactly reviewLineFormat with a word ghmerge
+// knows; CommonMark leaves line 1 outside any fence or HTML block. Then:
+//   - the full head SHA with an approving word approves, with any other word blocks;
+//   - an abbreviation of the head (4 to 39 hex) with a negative word blocks, with an
+//     approving word is not an approval;
+//   - a line that starts with "Reviewer-agent:" and does not parse blocks when it
+//     names the head (a hex run of 7+ that is a prefix of it, or has it as prefix)
+//     or names nothing at all; one naming another commit is not about the head;
+//   - a body over maxReviewBody that starts so blocks: GitHub cannot have made it;
+//   - a Reviewer-agent line behind a blank line, a space or a byte-order mark
+//     never approves, but blocks as above;
+//   - every other body, and a body whose line 1 is about another commit, is read
+//     by gateVeto for a veto only, with ghmerge's own grammar (gitsafe
+//     reviewgate): it names the head as a hex run and holds a "Verdict:" line
+//     whose word does not approve (or bound to another commit) blocks.
+//
+// A body whose line 1 approves or blocks the head is decided by line 1.
+func verdictOf(body, head string) reviewVerdict {
+	head = strings.ToLower(head)
+	if !reHexSHA.MatchString(head) {
+		return notAboutHead
+	}
+	line, _, _ := strings.Cut(body, "\n")
+	line = strings.TrimSuffix(line, "\r")
+	if strings.HasPrefix(line, reviewerPrefix) {
+		if len(body) > maxReviewBody {
+			return blocks
+		}
+		if v := lineVerdict(line, head); v != notAboutHead {
+			// An approving line 1 is read by ghmerge together with the rest of the
+			// body (reviewgate.verdict): a Verdict line that does not approve, is
+			// bound to another commit or disagrees with another approving word
+			// refuses the whole body, so it must not be cited.
+			if v == approves && (gateVetoWith(body, head, true) == blocks || agentLineBlocks(body, head)) {
+				return blocks
+			}
+			return v
+		}
+	} else {
+		// A verdict line behind a blank line, a space or a byte-order mark is not
+		// the format (it never approves) but it is still a verdict attempt.
+		first, _, _ := strings.Cut(strings.TrimLeft(body, "\xef\xbb\xbf \t\r\n"), "\n")
+		first = strings.TrimSuffix(first, "\r")
+		if strings.HasPrefix(first, reviewerPrefix) && (len(body) > maxReviewBody || lineVerdict(first, head) == blocks) {
+			return blocks
+		}
+	}
+	if agentLineBlocks(body, head) {
+		return blocks
+	}
+	return gateVeto(body, head)
+}
+
+// agentLineBlocks reads every line of the folded body whose decoration (quote
+// marker, heading, list marker, bold, code span, zero-width characters) removed
+// starts with "Reviewer-agent:", and blocks when lineVerdict does: a negative
+// verdict line is a verdict wherever GitHub renders it.
+func agentLineBlocks(body, head string) bool {
+	if len(body) > maxReviewBody {
+		return false // gateVeto blocks it when it names the head
+	}
+	for _, l := range splitLines(foldText(body)) {
+		t, _ := unquote(l)
+		t = cleanCell(t)
+		if len(t) >= len(reviewerPrefix) && strings.EqualFold(t[:len(reviewerPrefix)], reviewerPrefix) &&
+			lineVerdict(reviewerPrefix+t[len(reviewerPrefix):], head) == blocks {
+			return true
+		}
+	}
+	return false
+}
+
+// lineVerdict classifies one line that starts with reviewerPrefix.
+func lineVerdict(line, head string) reviewVerdict {
+	if isAgentLine(line, head) {
+		// gitsafe's per-agent identity line (agents.go:54-56): it names no commit and
+		// carries no verdict; the "Verdict:" lines below it are read by gateVeto.
+		return notAboutHead
+	}
+	m := reVerdictLine.FindStringSubmatch(line)
+	if m == nil {
+		// A run of 4 or more hex digits that abbreviates the head, or extends it,
+		// vetoes; so does a line with no run of 7 or more at all (it names no
+		// commit). Only a line whose every long run is another commit is not about
+		// the head.
+		long := false
+		for _, r := range reAnyHexRun.FindAllString(line, -1) {
+			long = long || len(r) >= 7
+			r = strings.ToLower(r)
+			if strings.HasPrefix(head, r) || strings.HasPrefix(r, head) {
+				return blocks
+			}
+		}
+		if !long {
+			return blocks
+		}
+		return notAboutHead
+	}
+	word, sha := m[1], m[2]
+	switch {
+	case sha == head && approvingWord[word]:
+		return approves
+	case sha == head, strings.HasPrefix(head, sha) && !approvingWord[word]:
+		return blocks
+	}
+	return notAboutHead
+}
+
+// gateVeto reads any body the way ghmerge's merge gate does, to VETO and never to
+// approve (the approval is the Reviewer-agent line that ghmerge --review cites).
+// The grammar is gitsafe's reviewgate at db15231 (reviewgate/reviewgate.go; its
+// parser is unexported, so it is mirrored line for line below): a body names the
+// head when any hex run of it is the head (sha, :421) and its verdicts are the
+// "Verdict:" lines of verdictRests (:529). A body that names the head and holds a
+// verdict whose word does not approve, or that is bound to another commit,
+// blocks, whatever its first line says; one over maxReviewBody that names the
+// head blocks unread.
+func gateVeto(body, head string) reviewVerdict { return gateVetoWith(body, head, false) }
+
+// gateVetoWith is gateVeto for a body whose line 1 approves the head when
+// approving is true: such a re-review may quote or tabulate earlier rounds.
+func gateVetoWith(body, head string, approving bool) reviewVerdict {
+	// A body over the bound cannot come from GitHub: a veto, unread (and the
+	// fold below is therefore linear in at most maxReviewBody bytes).
+	if len(body) > maxReviewBody {
+		// Unread, so only the head as a raw hex run names it: an oversize body that
+		// names no commit is not claimed (GitHub cannot have made it).
+		for _, run := range reHexRuns.FindAllString(strings.ToLower(body), -1) {
+			if run == head || (len(run) >= 7 && strings.HasPrefix(head, run)) {
+				return blocks
+			}
+		}
+		return notAboutHead
+	}
+	// The head is looked for in the FOLDED text (zero-width characters and
+	// entities removed, as GitHub renders it), and a body that names no commit at
+	// all, or only an abbreviation of 4 to 6 digits of the head, is read as being
+	// about the head (fail closed): only a body that names ANOTHER commit is not.
+	if !namesHeadFolded(strings.ToLower(foldText(body)), head) {
+		return notAboutHead
+	}
+	first := ""
+	for _, raw := range verdictRests(body) {
+		word, bound := splitVerdict(raw)
+		if !approvingWord[word] || (bound != "" && bound != head) {
+			return blocks
+		}
+		// Approving lines must agree in word (reviewgate.go:470-472).
+		if first != "" && word != first {
+			return blocks
+		}
+		first = word
+	}
+	// The veto alone also reads the body as GitHub renders it (foldVeto, fold.go):
+	// folded text, nothing skipped for being indented or fenced, fail closed; the
+	// approval is never widened.
+	if foldVeto(body, head, approving) {
+		return blocks
+	}
+	return notAboutHead
+}
+
+// namesHeadFolded reports whether the folded, lower-case text is about head: a
+// hex run is the head, extends it, or is a prefix of 4 or more digits of it; or
+// the text holds no run that could be another commit (7 or more hex digits with
+// at least one digit: "defaced" is a word, not a commit).
+func namesHeadFolded(folded, head string) bool {
+	other := false
+	for _, run := range reHexRuns.FindAllString(folded, -1) {
+		if run == head || (len(run) >= 4 && (strings.HasPrefix(head, run) || strings.HasPrefix(run, head))) {
+			return true
+		}
+		if len(run) >= 7 && strings.ContainsAny(run, "0123456789") {
+			other = true
+		}
+	}
+	return !other
+}
+
+// Mirrors of gitsafe reviewgate agents.go:54-56 (db15231): the per-agent line
+// `Reviewer-agent: <id> (<model>)`, both parts of a closed alphabet.
+var (
+	reAgentLine  = regexp.MustCompile(`^Reviewer-agent:[ \t]+([^\s()]+)[ \t]+\(([^()]+)\)$`)
+	reAgentToken = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`)
+)
+
+// reAgentVeto is a word that no identity belongs to: a line holding it is a
+// verdict attempt, not gitsafe's identity line, so it keeps vetoing.
+var reAgentVeto = regexp.MustCompile(`(?i)\b(defect|block|changes)\b`)
+
+// isAgentLine is narrower than gitsafe's shape on purpose (":" is in the
+// alphabet, so "(DEFECT:<head>)" would match): a line that holds a veto word, or
+// a hex run that abbreviates or extends the head, is not an identity line.
+func isAgentLine(line, head string) bool {
+	m := reAgentLine.FindStringSubmatch(line)
+	if m == nil || !reAgentToken.MatchString(m[1]) || !reAgentToken.MatchString(m[2]) {
+		return false
+	}
+	if reAgentVeto.MatchString(line) {
+		return false
+	}
+	for _, r := range reAnyHexRun.FindAllString(line, -1) {
+		r = strings.ToLower(r)
+		if strings.HasPrefix(head, r) || strings.HasPrefix(r, head) {
+			return false
+		}
+	}
+	return true
+}
+
+// Mirrors of gitsafe reviewgate (db15231) :273-277, :320, :489, :525.
+var (
+	reHexRuns   = regexp.MustCompile(`[0-9a-f]+`)
+	reHTMLCmt   = regexp.MustCompile(`(?s)<!--.*?-->`)
+	reFenceOpen = regexp.MustCompile("^(`{3,}|~{3,})")
+	reBlock     = regexp.MustCompile(`^(?:#{1,6}[ \t]+|[-+*][ \t]+|[0-9]{1,9}[.)][ \t]+)+`)
+	reBoundSHA  = regexp.MustCompile(`^([A-Z-]+) at ([0-9a-fA-F]+)$`)
+	emphasis    = strings.NewReplacer("*", "", "_", "")
+)
+
+// splitVerdict is reviewgate.splitVerdict (:494): "WORD at HEX" into the word and
+// the lower-case hex, anything else whole with no SHA.
+func splitVerdict(raw string) (word, sha string) {
+	if m := reBoundSHA.FindStringSubmatch(raw); m != nil {
+		return m[1], strings.ToLower(m[2])
+	}
+	return raw, ""
+}
+
+// verdictRests is reviewgate.verdictRests (:529) for a body of at most
+// maxReviewBody bytes: the value of each "Verdict:" line that is the reviewer's
+// own (not fenced, indented or inside an HTML comment), after trailing blanks,
+// heading and list markers and emphasis are removed.
+func verdictRests(body string) []string {
+	var rests []string
+	var fence string // the opening fence run while inside a fenced code block
+	body = reHTMLCmt.ReplaceAllString(body, "")
+	if i := strings.Index(body, "<!--"); i >= 0 {
+		body = body[:i]
+	}
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimRight(line, " \t\r")
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		text := strings.TrimLeft(line, " ")
+		if fence != "" {
+			if indent <= 3 && strings.HasPrefix(text, fence) && strings.Trim(text, fence[:1]) == "" {
+				fence = ""
+			}
+			continue
+		}
+		if indent >= 4 || strings.HasPrefix(text, "\t") {
+			continue
+		}
+		if m := reFenceOpen.FindString(text); m != "" && !(m[0] == '`' && strings.Contains(text[len(m):], "`")) {
+			fence = m
+			continue
+		}
+		cell := strings.TrimSpace(text)
+		cell = reBlock.ReplaceAllString(cell, "")
+		cell = emphasis.Replace(cell)
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(cell), "Verdict:"); ok {
+			rests = append(rests, strings.Trim(rest, " \t"))
+		}
+	}
+	return rests
+}
+
+type reviewAuthor struct {
+	Login string `json:"login"`
+}
+
+// issueComment and prReview are the fields read of GET issues/N/comments and
+// GET pulls/N/reviews; a null user (deleted account) decodes to nil.
+type issueComment struct {
+	Body      string        `json:"body"`
+	HTMLURL   string        `json:"html_url"`
+	CreatedAt string        `json:"created_at"`
+	UpdatedAt string        `json:"updated_at"`
+	User      *reviewAuthor `json:"user"`
+}
+
+// prComment is an inline review comment (GET pulls/N/comments).
+type prComment struct {
+	Body    string        `json:"body"`
+	HTMLURL string        `json:"html_url"`
+	User    *reviewAuthor `json:"user"`
+}
+
+type prReview struct {
+	Body     string        `json:"body"`
+	HTMLURL  string        `json:"html_url"`
+	State    string        `json:"state"`
+	CommitID string        `json:"commit_id"`
+	User     *reviewAuthor `json:"user"`
+}
+
+// reviewPageLoop reads GET base+page until a short page, calling each on every item.
+// A page that repeats the previous one is an error (a server ignoring `page`).
+func reviewPageLoop[T any](s *mergeState, base, what string, id func(T) string, each func(T)) error {
+	var prevFirst string
+	for page := 1; page <= maxReviewPages; page++ {
+		var items []T
+		status, err := (&state{a: s.a}).get(base+strconv.Itoa(page), &items)
+		if err != nil {
+			return err
+		}
+		if status != http.StatusOK {
+			return fmt.Errorf("GET %s: HTTP %d", what, status)
+		}
+		if len(items) > 0 {
+			if first := id(items[0]); first != "" && first == prevFirst {
+				return fmt.Errorf("GET %s: page %d repeats page %d", what, page, page-1)
+			}
+			prevFirst = id(items[0])
+		}
+		for _, it := range items {
+			each(it)
+		}
+		if len(items) < 100 {
+			return nil
+		}
+	}
+	return fmt.Errorf("more than %d %s: the newest were not read", maxReviewPages*100, what)
+}
+
+// reviewURL returns the html_url of the LATEST approving comment of the pull
+// request written by the token's own account (see verdictOf), and "" with a
+// reason in why when there is none. Any verdict of that account that blocks the
+// head vetoes whatever the order -- an issue comment, a pull request review body
+// or a CHANGES_REQUESTED review on the head -- and why names its URL. A comment
+// with no created_at/updated_at, or edited since it was posted, never approves.
+func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string, err error) {
+	var found, vetoURL, vetoKind string
+	veto := func(u, kind string) {
+		if vetoURL == "" {
+			if u == "" {
+				u = "(a comment without a url)"
+			}
+			vetoURL, vetoKind = u, kind
+		}
+	}
+	root := "repos/" + pathOf(strings.Split(repo, "/")...)
+	err = reviewPageLoop(s, root+"/issues/"+strconv.Itoa(n)+"/comments?per_page=100&page=", "comments",
+		func(c issueComment) string { return c.HTMLURL },
+		func(c issueComment) {
+			// Only the token's own account counts: the reviews are posted
+			// through ghissue with that token, and anyone else who can comment
+			// on a public repository could otherwise forge an approval or a veto.
+			if c.User == nil || !strings.EqualFold(c.User.Login, s.me) {
+				return
+			}
+			switch verdictOf(c.Body, head) {
+			case approves:
+				// `user` names who CREATED the comment; whoever can write to the
+				// repository can edit the body afterwards. An edited approval, or
+				// one whose timestamps were not read, is not evidence of what the
+				// account wrote.
+				if c.HTMLURL != "" && c.CreatedAt != "" && c.CreatedAt == c.UpdatedAt {
+					found = c.HTMLURL
+				}
+			case blocks:
+				veto(c.HTMLURL, "comment")
+			}
+		})
+	if err != nil {
+		return "", "", err
+	}
+	err = reviewPageLoop(s, root+"/pulls/"+strconv.Itoa(n)+"/reviews?per_page=100&page=", "reviews",
+		func(r prReview) string { return r.HTMLURL },
+		func(r prReview) {
+			if r.User == nil || !strings.EqualFold(r.User.Login, s.me) {
+				return
+			}
+			// A review body can be edited and carries no updated_at, so it never
+			// approves; it can only veto, by its text or by its state.
+			if verdictOf(r.Body, head) == blocks || (strings.EqualFold(r.State, "CHANGES_REQUESTED") && strings.EqualFold(r.CommitID, head)) {
+				veto(r.HTMLURL, "review")
+			}
+		})
+	if err != nil {
+		return "", "", err
+	}
+	// Inline review comments (GET pulls/N/comments, #discussion_r): ghmerge --review
+	// accepts them as evidence (reviewgate.go:353), so one that blocks vetoes. They
+	// are editable and never approve.
+	err = reviewPageLoop(s, root+"/pulls/"+strconv.Itoa(n)+"/comments?per_page=100&page=", "inline comments",
+		func(c prComment) string { return c.HTMLURL },
+		func(c prComment) {
+			if c.User == nil || !strings.EqualFold(c.User.Login, s.me) {
+				return
+			}
+			if verdictOf(c.Body, head) == blocks {
+				veto(c.HTMLURL, "inline comment")
+			}
+		})
+	if err != nil {
+		return "", "", err
+	}
+	switch {
+	case vetoURL != "":
+		return "", fmt.Sprintf("head %s is vetoed by the %s %s", head, vetoKind, vetoURL), nil
+	case found == "":
+		return "", fmt.Sprintf("no unedited comment of the account approves head %s (first line: %s)", head, reviewLineFormat), nil
+	}
+	return found, "", nil
 }
 
 // landed reads the pull request again and says whether GitHub has it merged.
@@ -354,6 +869,7 @@ func (s *mergeState) one(it searchItem, first bool) {
 		time.Sleep(mergePause)
 	}
 	why, err := s.verify(repo, it.Number)
+	head := s.head
 	if err != nil {
 		s.unread++
 		s.stop(err)
@@ -370,12 +886,28 @@ func (s *mergeState) one(it searchItem, first bool) {
 	v, detail := classify(wout, wst, werr)
 	switch v {
 	case vGreen:
+		margs := []string{"--delete-branch"}
+		if s.o.reviewFromComments {
+			url, why, err := s.reviewURL(repo, it.Number, head)
+			if err != nil {
+				s.unread++
+				s.stop(err)
+				s.line(ref, "UNREAD", "review comments: %v", err)
+				return
+			}
+			if url == "" {
+				s.noReview++
+				s.line(ref, "NO-REVIEW", "%s: %s", ref, why)
+				return
+			}
+			margs = append(margs, "--review", url)
+		}
 		if s.o.dryRun {
 			s.merged++
 			s.line(ref, "WOULD-MERGE", "%s", it.HTMLURL)
 			return
 		}
-		mout, mst, merr := runTool("ghmerge", "--delete-branch", repo, num)
+		mout, mst, merr := runTool("ghmerge", append(margs, repo, num)...)
 		if merr != nil || mst != 0 {
 			// ghmerge can fail AFTER it merged (a retarget that fails, an issue
 			// left open): ask GitHub, not the exit status, whether it landed.
@@ -460,13 +992,13 @@ func runMerge(a api, me string, orgs []string, o mergeOptions, out, errw io.Writ
 	if o.dryRun {
 		verb = "would be merged"
 	}
-	fmt.Fprintf(out, "\n%d %s, %d pending, %d no checks, %d red, %d conflicting, %d unread, %d skipped, %d not visited\n",
-		s.merged, verb, s.pending, s.noChecks, s.red, s.conflict, s.unread, s.skipped, s.notVisit+s.orgsLeft)
+	fmt.Fprintf(out, "\n%d %s, %d pending, %d no checks, %d red, %d conflicting, %d unread, %d no review, %d skipped, %d not visited\n",
+		s.merged, verb, s.pending, s.noChecks, s.red, s.conflict, s.unread, s.noReview, s.skipped, s.notVisit+s.orgsLeft)
 	switch {
 	case s.stopped != nil:
 		fmt.Fprintf(errw, "renovatededup merge: stopped after %d %s: %v\n", s.merged, verb, s.stopped)
 		return 2
-	case s.red > 0 || s.conflict > 0 || s.unread > 0:
+	case s.red > 0 || s.conflict > 0 || s.unread > 0 || s.noReview > 0:
 		return 2
 	case s.pending > 0 || s.noChecks > 0 || s.notVisit > 0 || s.orgsLeft > 0:
 		fmt.Fprintf(out, "work left: wait for the checks, or run again (cap of %d)\n", o.max)
