@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -19,8 +20,13 @@ import (
 
 func TestR5SignalCtxCatchesEachStopSignal(t *testing.T) {
 	for name, sig := range map[string]syscall.Signal{
-		"INT": syscall.SIGINT, "TERM": syscall.SIGTERM, "HUP": syscall.SIGHUP, "QUIT": syscall.SIGQUIT,
+		"INT": syscall.SIGINT, "TERM": syscall.SIGTERM, "HUP": syscall.SIGHUP,
 	} {
+		if signal.Ignored(sig) {
+			// A runner under nohup: the tool leaves an ignored signal ignored.
+			t.Logf("SIG%s is ignored in this process: skipped", name)
+			continue
+		}
 		ctx, stop := signalCtx(context.Background())
 		if err := syscall.Kill(os.Getpid(), sig); err != nil {
 			t.Fatal(err)
@@ -84,7 +90,7 @@ func TestR5GoListRunsWithNoAmbientFlagsAndNoProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(seen)
-	if err != nil || strings.TrimSpace(string(got)) != "flags=[] proxy=[off]" {
+	if err != nil || strings.TrimSpace(string(got)) != "flags=[-trimpath=false] proxy=[off]" {
 		t.Errorf("go list saw %q (err %v)", got, err)
 	}
 }
@@ -150,7 +156,7 @@ func TestR5RefusesATraceWithoutInitMain(t *testing.T) {
 
 func TestR5HelpStatesTheRoundFiveContract(t *testing.T) {
 	out := strings.Join(strings.Fields(longHelp), " ")
-	for _, want := range []string{"SIGHUP", "SIGQUIT", "SIGKILL", "umask", "GOFLAGS", "GOPROXY=off", "vendor/golang.org/x/net/idna", "--no-main-init", "at least 3 rounds"} {
+	for _, want := range []string{"SIGHUP", "SIGQUIT keeps", "SIGKILL", "umask", "GOFLAGS", "GOPROXY=off", "vendor/golang.org/x/net/idna", "--no-main-init", "at least 3 rounds"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("help lacks %q", want)
 		}

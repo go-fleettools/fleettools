@@ -72,10 +72,12 @@ bare name is refused, because exec would look it up in PATH. Exit status: 0 ok,
 1 refused, 2 unreadable (no inittrace line, binary will not start, a non-Go
 binary, interrupted, usage).
 
-SIGINT, SIGTERM, SIGHUP and SIGQUIT to initcost stop the measured binary and go
-list, then exit 2; the signal is caught for the whole run, between rounds too,
-so a baseline is never half written. SIGKILL cannot be caught: it leaves the
-binary running. Each run is in a process group of its own, killed at the end of
+SIGINT, SIGTERM and SIGHUP to initcost stop the measured binary and go list,
+then exit 2; the signal is caught for the whole run, between rounds too and
+after the last one, so a baseline is never half written. A signal that was
+ignored at start (SIGHUP under nohup) stays ignored. SIGQUIT keeps its Go
+default (a goroutine dump, exit 2) and does not stop the measured binary.
+SIGKILL cannot be caught: it leaves the binary running. Each run is in a process group of its own, killed at the end of
 every run and on a timeout or signal; a child that makes
 its own session (setsid) or group escapes that, and on windows no group is made,
 so a timeout kills the binary only, never its children. The group is killed after the binary
@@ -140,11 +142,23 @@ type options struct {
 
 // stopSignals end the tool; each must stop the measured binary too, which sits
 // in a process group of its own that a terminal or a supervisor does not reach.
-var stopSignals = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT}
+// SIGQUIT is not among them: it keeps the Go default (goroutine dump, exit 2).
+var stopSignals = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}
 
-// signalCtx is ctx cancelled by one of stopSignals; the caller calls stop.
+// signalCtx is ctx cancelled by one of stopSignals; the caller calls stop. A
+// signal that was ignored when the process started (SIGHUP under nohup) stays
+// ignored: subscribing to it would take that protection away.
 func signalCtx(ctx context.Context) (context.Context, context.CancelFunc) {
-	return signal.NotifyContext(ctx, stopSignals...)
+	var sigs []os.Signal
+	for _, s := range stopSignals {
+		if !signal.Ignored(s) {
+			sigs = append(sigs, s)
+		}
+	}
+	if len(sigs) == 0 { // NotifyContext with no signal would catch every one
+		return context.WithCancel(ctx)
+	}
+	return signal.NotifyContext(ctx, sigs...)
 }
 
 // RootCmd is the command, driven by tests through SetArgs/SetOut/SetErr.
@@ -567,6 +581,17 @@ func doCheck(ctx context.Context, out io.Writer, o options, args []string) error
 	if err != nil {
 		return cli.Unanswerable("initcost: %v", err)
 	}
+	// A signal after the last round ends every mode with exit 2 and writes
+	// nothing; checked again where the run would answer (printing is slow).
+	interrupted := func() error {
+		if ctx.Err() != nil {
+			return cli.Unanswerable("initcost: interrupted")
+		}
+		return nil
+	}
+	if err := interrupted(); err != nil {
+		return err
+	}
 	if !o.noMain && !hasMainInit(rows) && isGoBinary(bin) {
 		const why = "no \"init main\" line in the trace: the binary may have exited inside an init (a --help handled by flag.Parse in an init), which hides a rise of main's init; give arguments that let every init finish, or pass --no-main-init when main has no init work"
 		if !o.write {
@@ -576,10 +601,13 @@ func doCheck(ctx context.Context, out io.Writer, o options, args []string) error
 		fmt.Fprintf(out, "warning: %s: %s (check will refuse this baseline's binary)\n", bin, why)
 	}
 	if o.write {
-		// A signal in any round, or between two, fails that round (once reads the
-		// context) before this point; one after the last round lets the write
-		// finish, because the signal context is still installed: the file is
-		// whole or absent, never torn, and no temp file stays.
+		// A signal in any round, between two, or after the last, ended the run
+		// above, before this point: the file is whole or absent, never torn,
+		// and no temp file stays. One that lands during the write lets it
+		// finish, because the signal context is still installed.
+		if err := interrupted(); err != nil {
+			return err
+		}
 		if err := writeBaseline(o.baseline, newBaseline(rows, total)); err != nil {
 			return cli.Unanswerable("initcost: cannot write the baseline: %v", err)
 		}
@@ -612,6 +640,9 @@ func doCheck(ctx context.Context, out io.Writer, o options, args []string) error
 			deps = append(deps, r.Pkg)
 		}
 		refusals = append(refusals, denyHits(deps, denyList)...)
+	}
+	if err := interrupted(); err != nil {
+		return err
 	}
 	fmt.Fprintln(out, "note: clock is reported, never gated: wall time is a startbench measurement (allocations are not a time proxy)")
 	if len(refusals) == 0 {
@@ -712,8 +743,11 @@ func goList(ctx context.Context, dir, pkg string, tags ...string) ([]string, err
 	c := exec.CommandContext(ctx, "go", argv...)
 	c.Dir = dir
 	// No ambient GOFLAGS (-mod=mod would let go list edit go.mod) and no network:
-	// the later entry of a variable wins in exec.
-	c.Env = append(os.Environ(), "GOFLAGS=", "GOPROXY=off")
+	// the later entry of a variable wins in exec. An EMPTY GOFLAGS counts as
+	// unset, so cmd/go then reads the go env file (`go env -w GOFLAGS=...`);
+	// a non-empty one overrides the file, and -trimpath=false is the default
+	// of go list, so it changes nothing else.
+	c.Env = append(os.Environ(), "GOFLAGS=-trimpath=false", "GOPROXY=off")
 	c.Stdin = nil
 	ownGroup(c)
 	c.WaitDelay = time.Second

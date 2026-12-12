@@ -53,7 +53,6 @@ func TestR5SignalThatEndsTheToolStopsTheBinary(t *testing.T) {
 		{"SIGINT", syscall.SIGINT},
 		{"SIGTERM", syscall.SIGTERM},
 		{"SIGHUP", syscall.SIGHUP},
-		{"SIGQUIT", syscall.SIGQUIT},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tool, binPid, childPid := r5tool(t)
