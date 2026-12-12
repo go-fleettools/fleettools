@@ -12,8 +12,6 @@ func TestR7OpusAReReviewQuotingAnOlderDefectIsNoVeto(t *testing.T) {
 			"\nRound 5 said:\n> Verdict: DEFECT at " + secOldSHA + "\nThat is fixed.\n",
 		"table row": summary(headSHA, "1 agent, opus", "MERGE-OK") +
 			"\n| round | verdict |\n|---|---|\n| 5 | Verdict: DEFECT |\n",
-		"prose key": summary(headSHA, "1 agent, opus", "MERGE-OK") +
-			"\nverdict: the round-5 finding is gone\n",
 	} {
 		if got := verdictOf(body, headSHA); got != approves {
 			t.Errorf("%s: verdictOf = %d, want approves (%d)", name, got, approves)

@@ -407,7 +407,7 @@ func verdictOf(body, head string) reviewVerdict {
 			// body (reviewgate.verdict): a Verdict line that does not approve, is
 			// bound to another commit or disagrees with another approving word
 			// refuses the whole body, so it must not be cited.
-			if v == approves && gateVetoWith(body, head, true) == blocks {
+			if v == approves && (gateVetoWith(body, head, true) == blocks || agentLineBlocks(body, head)) {
 				return blocks
 			}
 			return v
@@ -421,7 +421,29 @@ func verdictOf(body, head string) reviewVerdict {
 			return blocks
 		}
 	}
+	if agentLineBlocks(body, head) {
+		return blocks
+	}
 	return gateVeto(body, head)
+}
+
+// agentLineBlocks reads every line of the folded body whose decoration (quote
+// marker, heading, list marker, bold, code span, zero-width characters) removed
+// starts with "Reviewer-agent:", and blocks when lineVerdict does: a negative
+// verdict line is a verdict wherever GitHub renders it.
+func agentLineBlocks(body, head string) bool {
+	if len(body) > maxReviewBody {
+		return false // gateVeto blocks it when it names the head
+	}
+	for _, l := range splitLines(foldText(body)) {
+		t, _ := unquote(l)
+		t = cleanCell(t)
+		if len(t) >= len(reviewerPrefix) && strings.EqualFold(t[:len(reviewerPrefix)], reviewerPrefix) &&
+			lineVerdict(reviewerPrefix+t[len(reviewerPrefix):], head) == blocks {
+			return true
+		}
+	}
+	return false
 }
 
 // lineVerdict classifies one line that starts with reviewerPrefix.
@@ -474,18 +496,24 @@ func gateVeto(body, head string) reviewVerdict { return gateVetoWith(body, head,
 // gateVetoWith is gateVeto for a body whose line 1 approves the head when
 // approving is true: such a re-review may quote or tabulate earlier rounds.
 func gateVetoWith(body, head string, approving bool) reviewVerdict {
-	named := false
-	for _, run := range reHexRuns.FindAllString(strings.ToLower(body), -1) {
-		if run == head || (len(run) >= 7 && strings.HasPrefix(head, run)) {
-			named = true
-			break
+	// A body over the bound cannot come from GitHub: a veto, unread (and the
+	// fold below is therefore linear in at most maxReviewBody bytes).
+	if len(body) > maxReviewBody {
+		// Unread, so only the head as a raw hex run names it: an oversize body that
+		// names no commit is not claimed (GitHub cannot have made it).
+		for _, run := range reHexRuns.FindAllString(strings.ToLower(body), -1) {
+			if run == head || (len(run) >= 7 && strings.HasPrefix(head, run)) {
+				return blocks
+			}
 		}
-	}
-	if !named {
 		return notAboutHead
 	}
-	if len(body) > maxReviewBody {
-		return blocks
+	// The head is looked for in the FOLDED text (zero-width characters and
+	// entities removed, as GitHub renders it), and a body that names no commit at
+	// all, or only an abbreviation of 4 to 6 digits of the head, is read as being
+	// about the head (fail closed): only a body that names ANOTHER commit is not.
+	if !namesHeadFolded(strings.ToLower(foldText(body)), head) {
+		return notAboutHead
 	}
 	first := ""
 	for _, raw := range verdictRests(body) {
@@ -506,6 +534,23 @@ func gateVetoWith(body, head string, approving bool) reviewVerdict {
 		return blocks
 	}
 	return notAboutHead
+}
+
+// namesHeadFolded reports whether the folded, lower-case text is about head: a
+// hex run is the head, extends it, or is a prefix of 4 or more digits of it; or
+// the text holds no run that could be another commit (7 or more hex digits with
+// at least one digit: "defaced" is a word, not a commit).
+func namesHeadFolded(folded, head string) bool {
+	other := false
+	for _, run := range reHexRuns.FindAllString(folded, -1) {
+		if run == head || (len(run) >= 4 && (strings.HasPrefix(head, run) || strings.HasPrefix(run, head))) {
+			return true
+		}
+		if len(run) >= 7 && strings.ContainsAny(run, "0123456789") {
+			other = true
+		}
+	}
+	return !other
 }
 
 // Mirrors of gitsafe reviewgate agents.go:54-56 (db15231): the per-agent line

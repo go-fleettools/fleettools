@@ -12,18 +12,20 @@ func TestTheMergeGateFormatCanOnlyVeto(t *testing.T) {
 		body string
 		want reviewVerdict
 	}{
-		"DEFECT after the sha on line 1":       {headSHA + "\nVerdict: DEFECT\nReviewed-by: a\n", blocks},
-		"DEFECT, the sha on line 2":            {"Verdict: DEFECT\n" + headSHA + "\n", blocks},
-		"DEFECT with CRLF endings":             {headSHA + "\r\nVerdict: DEFECT\r\n", blocks},
-		"any word that does not approve":       {headSHA + "\nVerdict: CHANGES\n", blocks},
-		"an empty word":                        {headSHA + "\nVerdict:\n", blocks},
-		"one negative among approving lines":   {headSHA + "\nVerdict: MERGE-OK\nVerdict: DEFECT\n", blocks},
-		"an upper-case sha":                    {strings.ToUpper(headSHA) + "\nVerdict: DEFECT\n", blocks},
-		"approving never approves":             {headSHA + "\nVerdict: MERGE-OK\nReviewed-by: a\n", notAboutHead},
-		"another commit":                       {secOldSHA + "\nVerdict: DEFECT\n", notAboutHead},
-		"the sha in prose, as ghmerge reads":   {"head " + headSHA + "\nVerdict: DEFECT\n", blocks},
-		"no verdict line":                      {headSHA + "\nReviewed-by: a\n", notAboutHead},
-		"a Verdict line without the sha":       {"Verdict: DEFECT\n", notAboutHead},
+		"DEFECT after the sha on line 1":     {headSHA + "\nVerdict: DEFECT\nReviewed-by: a\n", blocks},
+		"DEFECT, the sha on line 2":          {"Verdict: DEFECT\n" + headSHA + "\n", blocks},
+		"DEFECT with CRLF endings":           {headSHA + "\r\nVerdict: DEFECT\r\n", blocks},
+		"any word that does not approve":     {headSHA + "\nVerdict: CHANGES\n", blocks},
+		"an empty word":                      {headSHA + "\nVerdict:\n", blocks},
+		"one negative among approving lines": {headSHA + "\nVerdict: MERGE-OK\nVerdict: DEFECT\n", blocks},
+		"an upper-case sha":                  {strings.ToUpper(headSHA) + "\nVerdict: DEFECT\n", blocks},
+		"approving never approves":           {headSHA + "\nVerdict: MERGE-OK\nReviewed-by: a\n", notAboutHead},
+		"another commit":                     {secOldSHA + "\nVerdict: DEFECT\n", notAboutHead},
+		"the sha in prose, as ghmerge reads": {"head " + headSHA + "\nVerdict: DEFECT\n", blocks},
+		"no verdict line":                    {headSHA + "\nReviewed-by: a\n", notAboutHead},
+		// Round 8 decision: a verdict that names no commit at all (or only an
+		// abbreviation of fewer than 7 digits of the head) is read as about the head.
+		"a Verdict line without the sha":       {"Verdict: DEFECT\n", blocks},
 		"an approving first line, then DEFECT": {"Reviewer-agent: r — MERGE-OK on " + headSHA + "\nVerdict: DEFECT\n", blocks},
 		"an approving first line, clean gate":  {"Reviewer-agent: r — MERGE-OK on " + headSHA + "\n" + headSHA + "\nVerdict: MERGE-OK\n", approves},
 		"approving words that disagree":        {"Reviewer-agent: r — MERGE-OK on " + headSHA + "\nVerdict: MERGE\nVerdict: SOUND\n", blocks},

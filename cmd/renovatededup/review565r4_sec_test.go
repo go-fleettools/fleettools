@@ -71,7 +71,7 @@ func TestR4SecTheFixOnlyAddsVetoes(t *testing.T) {
 		case was == is:
 		case was == notAboutHead && is == blocks:
 			widened++
-		case was == approves && is == blocks && gateVeto(body, headSHA) == blocks:
+		case was == approves && is == blocks && (gateVeto(body, headSHA) == blocks || agentLineBlocks(body, headSHA)):
 			// Round 5: an approving line 1 whose body the gate reads as a refusal
 			// (reviewgate.verdict) is a veto now; the only way an approval is lost.
 			widened++

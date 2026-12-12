@@ -7,42 +7,43 @@ func TestFoldedVerdictsReadEachFoldStep(t *testing.T) {
 		body, word, bound string
 		soft              bool
 	}{
-		"plain":           {"Verdict: DEFECT", "DEFECT", "", false},
-		"label word":      {"Final verdict: BLOCK", "BLOCK", "", false},
-		"bound":           {"Verdict: DEFECT at ABCDEF1", "DEFECT", "abcdef1", false},
-		"lower-case word": {"verdict: defect", "DEFECT", "", false},
-		"upper-case word": {"verdict: WEIRD", "WEIRD", "", false},
-		"approving word":  {"verdict: merge-ok", "MERGE-OK", "", false},
-		"heading":         {"## Verdict\n\nDEFECT\n", "DEFECT", "", false},
-		"heading, bold":   {"**Verdict**\nBLOCKED", "BLOCKED", "", false},
-		"quote":           {"> Verdict: DEFECT", "DEFECT", "", true},
-		"nested quote":    {"> > Verdict: DEFECT", "DEFECT", "", true},
-		"table":           {"| a | Verdict: DEFECT |", "DEFECT", "", true},
-		"closed fence":    {"```\nVerdict: DEFECT\n```", "DEFECT", "", true},
-		"tilde fence":     {"~~~\nVerdict: DEFECT\n~~~", "DEFECT", "", true},
-		"unclosed fence":  {"```\nVerdict: DEFECT", "DEFECT", "", false},
-		"entity colon":    {"Verdict&#58; DEFECT", "DEFECT", "", false},
-		"escaped colon":   {"Verdict\\: DEFECT", "DEFECT", "", false},
-		"zero width":      {"Ver​dict: DEFECT", "DEFECT", "", false},
-		"soft hyphen":     {"Ver­dict: DEFECT", "DEFECT", "", false},
-		"full-width":      {"Verdict： DEFECT", "DEFECT", "", false},
-		"nbsp":            {"Verdict : DEFECT", "DEFECT", "", false},
-		"cyrillic":        {"Vеrdict: DEFECT", "DEFECT", "", false},
-		"greek":           {"Vεrdιct: DΕFΕCT", "DEFECT", "", false},
-		"html key":        {"<b>Verdict</b>: DEFECT", "DEFECT", "", false},
-		"code span":       {"`Verdict`: DEFECT", "DEFECT", "", false},
-		"tildes":          {"~Verdict~: DEFECT", "DEFECT", "", false},
-		"summary":         {"<details><summary>Verdict: DEFECT</summary>", "DEFECT", "", false},
-		"in a comment":    {"<!-- Verdict: DEFECT -->", "DEFECT", "", false},
-		"indented":        {"    - Verdict: DEFECT", "DEFECT", "", false},
-		"tab":             {"- x\n\t- Verdict: DEFECT", "DEFECT", "", false},
-		"form feed":       {"Verdict\f: DEFECT", "DEFECT", "", false},
-		"vertical tab":    {"Verdict:\vDEFECT", "DEFECT", "", false},
-		"next line":       {"Verdict\u0085: DEFECT", "DEFECT", "", false},
-		"ogham space":     {"Verdict : DEFECT", "DEFECT", "", false},
-		"cr heading":      {"## Verdict\r\rDEFECT\r", "DEFECT", "", false},
-		"cr quote":        {"x\r> Verdict: DEFECT", "DEFECT", "", true},
-		"cr fence":        {"```\rVerdict: DEFECT\r```", "DEFECT", "", true},
+		"plain":            {"Verdict: DEFECT", "DEFECT", "", false},
+		"label word":       {"Final verdict: BLOCK", "BLOCK", "", false},
+		"bound":            {"Verdict: DEFECT at ABCDEF1", "DEFECT", "abcdef1", false},
+		"lower-case word":  {"verdict: defect", "DEFECT", "", false},
+		"upper-case word":  {"verdict: WEIRD", "WEIRD", "", false},
+		"approving word":   {"verdict: merge-ok", "MERGE-OK", "", false},
+		"heading":          {"## Verdict\n\nDEFECT\n", "DEFECT", "", false},
+		"heading, bold":    {"**Verdict**\nBLOCKED", "BLOCKED", "", false},
+		"quote":            {"> Verdict: DEFECT", "DEFECT", "", true},
+		"nested quote":     {"> > Verdict: DEFECT", "DEFECT", "", true},
+		"table":            {"| a | b |\n|---|---|\n| a | Verdict: DEFECT |", "DEFECT", "", true},
+		"no delimiter row": {"| a | Verdict: DEFECT |", "DEFECT", "", false},
+		"closed fence":     {"```\nVerdict: DEFECT\n```", "DEFECT", "", true},
+		"tilde fence":      {"~~~\nVerdict: DEFECT\n~~~", "DEFECT", "", true},
+		"unclosed fence":   {"```\nVerdict: DEFECT", "DEFECT", "", false},
+		"entity colon":     {"Verdict&#58; DEFECT", "DEFECT", "", false},
+		"escaped colon":    {"Verdict\\: DEFECT", "DEFECT", "", false},
+		"zero width":       {"Ver​dict: DEFECT", "DEFECT", "", false},
+		"soft hyphen":      {"Ver­dict: DEFECT", "DEFECT", "", false},
+		"full-width":       {"Verdict： DEFECT", "DEFECT", "", false},
+		"nbsp":             {"Verdict : DEFECT", "DEFECT", "", false},
+		"cyrillic":         {"Vеrdict: DEFECT", "DEFECT", "", false},
+		"greek":            {"Vεrdιct: DΕFΕCT", "DEFECT", "", false},
+		"html key":         {"<b>Verdict</b>: DEFECT", "DEFECT", "", false},
+		"code span":        {"`Verdict`: DEFECT", "DEFECT", "", false},
+		"tildes":           {"~Verdict~: DEFECT", "DEFECT", "", false},
+		"summary":          {"<details><summary>Verdict: DEFECT</summary>", "DEFECT", "", false},
+		"in a comment":     {"<!-- Verdict: DEFECT -->", "DEFECT", "", false},
+		"indented":         {"    - Verdict: DEFECT", "DEFECT", "", false},
+		"tab":              {"- x\n\t- Verdict: DEFECT", "DEFECT", "", false},
+		"form feed":        {"Verdict\f: DEFECT", "DEFECT", "", false},
+		"vertical tab":     {"Verdict:\vDEFECT", "DEFECT", "", false},
+		"next line":        {"Verdict\u0085: DEFECT", "DEFECT", "", false},
+		"ogham space":      {"Verdict : DEFECT", "DEFECT", "", false},
+		"cr heading":       {"## Verdict\r\rDEFECT\r", "DEFECT", "", false},
+		"cr quote":         {"x\r> Verdict: DEFECT", "DEFECT", "", true},
+		"cr fence":         {"```\rVerdict: DEFECT\r```", "DEFECT", "", true},
 	} {
 		hits := foldedVerdicts(c.body)
 		if len(hits) != 1 || hits[0].word != c.word || hits[0].bound != c.bound || hits[0].soft != c.soft {
@@ -50,14 +51,22 @@ func TestFoldedVerdictsReadEachFoldStep(t *testing.T) {
 		}
 	}
 	for name, body := range map[string]string{
-		"prose":          "verdict: the round-5 finding is gone",
-		"no key":         "Verdictive: DEFECT",
-		"short word":     "verdict: ok",
-		"heading, prose": "## Verdict\n\nthe round-5 finding is gone",
-		"bare heading":   "## Verdict",
+		"no key":       "Verdictive: DEFECT",
+		"bare heading": "## Verdict",
 	} {
 		if hits := foldedVerdicts(body); len(hits) != 0 {
 			t.Errorf("%s: read %+v", name, hits)
+		}
+	}
+	// Round 8: a value that is not an approving word is a hit whatever it
+	// says; foldVeto then vetoes it, because only an approving word is let go.
+	for name, body := range map[string]string{
+		"prose":          "verdict: the round-5 finding is gone",
+		"short word":     "verdict: ok",
+		"heading, prose": "## Verdict\n\nthe round-5 finding is gone",
+	} {
+		if hits := foldedVerdicts(body); len(hits) != 1 || hits[0].soft {
+			t.Errorf("%s: read %+v, want one hard hit", name, hits)
 		}
 	}
 }
@@ -82,8 +91,9 @@ func TestFoldVetoOlderRoundsAndFailClosed(t *testing.T) {
 		"quote bound to head":         {"> Verdict: DEFECT at " + headSHA, true, true},
 		"quote bound to older":        {"> Verdict: DEFECT at " + secOldSHA, false, false},
 		"plain line, approving":       {"Verdict: DEFECT", true, true},
-		"table, approving":            {"| 5 | Verdict: DEFECT |", true, false},
-		"table, plain":                {"| 5 | Verdict: DEFECT |", false, true},
+		"table, approving":            {"| r | v |\n|---|---|\n| 5 | Verdict: DEFECT |", true, false},
+		"table, plain":                {"| r | v |\n|---|---|\n| 5 | Verdict: DEFECT |", false, true},
+		"pipes, no table, approving":  {"| 5 | Verdict: DEFECT |", true, true},
 		"a soft then a plain defect":  {"> Verdict: DEFECT\nVerdict: DEFECT", true, true},
 		"a plain approval, then soft": {"Verdict: MERGE-OK\n> Verdict: DEFECT", true, false},
 	} {
