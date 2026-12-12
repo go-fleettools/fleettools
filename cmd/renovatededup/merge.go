@@ -634,11 +634,58 @@ type reviewAuthor struct {
 // issueComment and prReview are the fields read of GET issues/N/comments and
 // GET pulls/N/reviews; a null user (deleted account) decodes to nil.
 type issueComment struct {
+	NodeID    string        `json:"node_id"`
 	Body      string        `json:"body"`
 	HTMLURL   string        `json:"html_url"`
 	CreatedAt string        `json:"created_at"`
 	UpdatedAt string        `json:"updated_at"`
 	User      *reviewAuthor `json:"user"`
+}
+
+// approvalCandidate is an approving comment of the account whose REST
+// timestamps agree; node is its GraphQL node id.
+type approvalCandidate struct{ url, node string }
+
+// maxEditChecks bounds the GraphQL queries (a separate rate budget) one pull
+// request costs: only the newest approvals are asked about.
+const maxEditChecks = 5
+
+const editQuery = `query($id: ID!) { node(id: $id) { __typename ... on IssueComment { lastEditedAt } } }`
+
+// commentEdited asks GraphQL (IssueComment.lastEditedAt, DateTime, null until
+// the body is edited: https://docs.github.com/en/graphql/reference/issues) whether
+// the comment was ever edited. REST updated_at has a one-second resolution, so
+// an edit in the second of the posting cannot be told from no edit there. It
+// fails closed: no node id, an error, a node that is no IssueComment, an absent
+// lastEditedAt or an unparsable answer is an error, never "not edited".
+func (s *mergeState) commentEdited(node string) (bool, error) {
+	if node == "" {
+		return false, errors.New("an approving comment has no node_id: cannot tell whether it was edited")
+	}
+	raw, err := s.a.GraphQL(editQuery, map[string]any{"id": node})
+	if err != nil {
+		return false, fmt.Errorf("GraphQL lastEditedAt of %s: %w", node, err)
+	}
+	var ans struct {
+		Errors []json.RawMessage `json:"errors"`
+		Data   struct {
+			Node *struct {
+				Typename     string          `json:"__typename"`
+				LastEditedAt json.RawMessage `json:"lastEditedAt"`
+			} `json:"node"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &ans); err != nil {
+		return false, fmt.Errorf("GraphQL lastEditedAt of %s: answer is not what was asked for: %v", node, err)
+	}
+	n := ans.Data.Node
+	switch {
+	case len(ans.Errors) > 0:
+		return false, fmt.Errorf("GraphQL lastEditedAt of %s: the answer holds errors", node)
+	case n == nil || n.Typename != "IssueComment" || n.LastEditedAt == nil:
+		return false, fmt.Errorf("GraphQL lastEditedAt of %s: the answer does not hold the field", node)
+	}
+	return string(n.LastEditedAt) != "null", nil
 }
 
 // prComment is an inline review comment (GET pulls/N/comments).
@@ -693,6 +740,7 @@ func reviewPageLoop[T any](s *mergeState, base, what string, id func(T) string, 
 // with no created_at/updated_at, or edited since it was posted, never approves.
 func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string, err error) {
 	var found, vetoURL, vetoKind string
+	var candidates []approvalCandidate
 	veto := func(u, kind string) {
 		if vetoURL == "" {
 			if u == "" {
@@ -717,8 +765,11 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string
 				// repository can edit the body afterwards. An edited approval, or
 				// one whose timestamps were not read, is not evidence of what the
 				// account wrote.
+				// REST timestamps stop at the second, so an edit made in the
+				// second of the posting is invisible to them: the candidate is
+				// settled below against GraphQL's lastEditedAt.
 				if c.HTMLURL != "" && c.CreatedAt != "" && c.CreatedAt == c.UpdatedAt {
-					found = c.HTMLURL
+					candidates = append(candidates, approvalCandidate{url: c.HTMLURL, node: c.NodeID})
 				}
 			case blocks:
 				veto(c.HTMLURL, "comment")
@@ -757,6 +808,19 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string
 		})
 	if err != nil {
 		return "", "", err
+	}
+	if vetoURL == "" {
+		// Newest first: the latest approval that was never edited is the one.
+		for i := len(candidates) - 1; i >= 0 && i >= len(candidates)-maxEditChecks; i-- {
+			edited, err := s.commentEdited(candidates[i].node)
+			if err != nil {
+				return "", "", err
+			}
+			if !edited {
+				found = candidates[i].url
+				break
+			}
+		}
 	}
 	switch {
 	case vetoURL != "":

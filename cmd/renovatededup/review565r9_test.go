@@ -3,8 +3,19 @@ package main
 import (
 	"strings"
 	"testing"
-	"time"
 )
+
+// linearFactor bounds the bytes (and lines) the veto passes read per byte of a
+// comment: the raw and the folded text, a few passes each, the fold expanding at
+// most 18-fold (U+FDFA). Counted by scanWork, so it holds under any load.
+const linearFactor = 64
+
+// workOf returns what f made the veto passes read.
+func workOf(f func()) int64 {
+	before := scanWork.Load()
+	f()
+	return scanWork.Load() - before
+}
 
 // Round 9 (security review of the round-8 head). Every body here names the head
 // and renders a negative verdict; none may leave a merge standing.
@@ -156,10 +167,8 @@ func TestR9BodiesAtTheCapStayFast(t *testing.T) {
 		if len(body) > maxReviewBody {
 			t.Fatalf("%s: %d bytes is over the bound", name, len(body))
 		}
-		start := time.Now()
-		verdictOf(body, headSHA)
-		if d := time.Since(start); d > 15*time.Second {
-			t.Errorf("%s: one comment of %d bytes took %v", name, len(body), d)
+		if w := workOf(func() { verdictOf(body, headSHA) }); w > linearFactor*int64(len(body)) {
+			t.Errorf("%s: one comment of %d bytes made the passes read %d", name, len(body), w)
 		}
 	}
 }

@@ -55,6 +55,12 @@ type mergeWorld struct {
 	commentsStatus     int  // non-zero: GET comments answers this status
 	mergedAfter        bool // GET pull request says it is merged (ghmerge failed after merging)
 
+	commentNodes map[int]string    // comment index -> node_id ("" = the field is empty; default "N<index>")
+	gqlEdited    map[string]string // node id -> lastEditedAt (absent = null)
+	gqlErr       error
+	gqlRaw       string   // non-empty: GraphQL answers this body
+	gqlCalls     []string // the node ids asked about, in order
+
 	commentCreated    map[int]string   // comment index -> created_at ("" = the field is empty)
 	prReviews         []map[string]any // GET pulls/N/reviews answers these (every PR), paged
 	reviewsErr        error
@@ -141,7 +147,11 @@ func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) 
 					if e, ok := w.commentEdits[i]; ok {
 						updated = e
 					}
-					cs = append(cs, map[string]any{"body": b, "html_url": fmt.Sprintf("https://x/c/%d", i), "user": map[string]string{"login": who},
+					node := fmt.Sprintf("N%d", i)
+					if n, ok := w.commentNodes[i]; ok {
+						node = n
+					}
+					cs = append(cs, map[string]any{"body": b, "html_url": fmt.Sprintf("https://x/c/%d", i), "user": map[string]string{"login": who}, "node_id": node,
 						"created_at": created, "updated_at": updated})
 				}
 				return reply(cs)
@@ -216,8 +226,25 @@ func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) 
 	return nil, fmt.Errorf("fake: unexpected %s %s", method, path)
 }
 
-func (w *mergeWorld) GraphQL(string, map[string]any) ([]byte, error) {
-	return nil, errors.New("fake: the merge path never asks GraphQL")
+// GraphQL answers the one question the merge path asks: IssueComment.lastEditedAt
+// of a node id "N<index>". gqlEdited gives a node its edit time, gqlErr and
+// gqlRaw break the answer.
+func (w *mergeWorld) GraphQL(q string, vars map[string]any) ([]byte, error) {
+	w.gqlCalls = append(w.gqlCalls, fmt.Sprint(vars["id"]))
+	if w.gqlErr != nil {
+		return nil, w.gqlErr
+	}
+	if w.gqlRaw != "" {
+		return []byte(w.gqlRaw), nil
+	}
+	if !strings.Contains(q, "lastEditedAt") {
+		return nil, errors.New("fake: the merge path asks GraphQL only for lastEditedAt")
+	}
+	last := "null"
+	if e, ok := w.gqlEdited[fmt.Sprint(vars["id"])]; ok {
+		last = `"` + e + `"`
+	}
+	return []byte(`{"data":{"node":{"__typename":"IssueComment","lastEditedAt":` + last + `}}}`), nil
 }
 
 // tool is the fake prwait / ghmerge.

@@ -136,7 +136,8 @@ func (w *secWorld) drive(t *testing.T, args ...string) (int, string) {
 
 func secComment(i int, who, body, created, updated string) map[string]any {
 	return map[string]any{"body": body, "html_url": fmt.Sprintf("https://x/c/%d", i),
-		"user": map[string]string{"login": who}, "created_at": created, "updated_at": updated}
+		"user": map[string]string{"login": who}, "created_at": created, "updated_at": updated,
+		"node_id": fmt.Sprintf("N%d", i)}
 }
 
 // F5. "Written by the token's account" is read from `user`, which names who

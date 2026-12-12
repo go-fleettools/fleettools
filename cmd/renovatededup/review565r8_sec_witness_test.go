@@ -3,7 +3,6 @@ package main
 import (
 	"strings"
 	"testing"
-	"time"
 )
 
 // Security review of 557a4ff: witnesses that FAIL while the behaviour is present.
@@ -106,13 +105,12 @@ func TestR8W4ManyVerdictCellsTimesALongNextLineIsQuadratic(t *testing.T) {
 	if len(body) > maxReviewBody {
 		t.Fatalf("body of %d bytes is over the bound", len(body))
 	}
-	start := time.Now()
-	got := verdictOf(body, headSHA)
-	d := time.Since(start)
-	t.Logf("verdictOf=%d on %d bytes in %v", got, len(body), d)
-	// The quadratic table-cell pass is gone (round 9); the bound only catches a
-	// return of it (minutes), so it is loose enough for a loaded or race runner.
-	if d > 15*time.Second {
-		t.Errorf("one comment of %d bytes took %v", len(body), d)
+	var got reviewVerdict
+	work := workOf(func() { got = verdictOf(body, headSHA) })
+	t.Logf("verdictOf=%d on %d bytes, %d bytes and lines read", got, len(body), work)
+	// The quadratic table-cell pass is gone (round 9); the veto passes read each
+	// byte a constant number of times, counted, not timed.
+	if work > linearFactor*int64(len(body)) {
+		t.Errorf("one comment of %d bytes made the passes read %d", len(body), work)
 	}
 }

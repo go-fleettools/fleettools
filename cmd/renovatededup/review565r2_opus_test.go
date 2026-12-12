@@ -36,7 +36,7 @@ func TestR2ProseInAnApprovalIsNotANegativeVerdict(t *testing.T) {
 		// (round 8: the word "verdict" itself vetoes anywhere but on the exact
 		// approval line; see TestR2ProseWithTheWordVerdictVetoes.)
 		"order dict": "The fake keeps comments in an order dictionary.\n",
-		"per dictum":       "Paging is per dictum of the REST docs.\n",
+		"per dictum": "Paging is per dictum of the REST docs.\n",
 	} {
 		w := reviewWorld(summary(headSHA, "a", "MERGE-OK") + extra)
 		code, out, _ := w.drive(t, r2OpusArgs...)

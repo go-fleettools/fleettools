@@ -3,7 +3,6 @@ package main
 import (
 	"strings"
 	"testing"
-	"time"
 )
 
 // Round 8 regressions (PR #565). The approval is one strict machine line; the
@@ -194,22 +193,27 @@ func TestR8DigitRunsNameNoCommit(t *testing.T) {
 // The folding is linear and the body is bounded.
 func TestR8FoldIsLinear(t *testing.T) {
 	cell := "| a b c d e f g h "
+	var works []int64
 	for _, n := range []int{1000, 20000} {
 		body := headSHA + "\n" + strings.Repeat(cell, n) + "|\n"
-		start := time.Now()
-		_ = gateVeto(body, headSHA)
-		_ = verdictOf(body, headSHA)
-		if d := time.Since(start); d > 15*time.Second {
-			t.Errorf("%d cells took %v", n, d)
+		w := workOf(func() { _ = gateVeto(body, headSHA); _ = verdictOf(body, headSHA) })
+		works = append(works, w)
+		if w > linearFactor*int64(len(body)) {
+			t.Errorf("%d cells made the passes read %d bytes for %d", n, w, len(body))
 		}
 	}
+	// 20 times the input reads at most 25 times the bytes: linear, not quadratic.
+	if works[1] > 25*works[0] {
+		t.Errorf("20x the cells read %dx the bytes (%d -> %d)", works[1]/works[0], works[0], works[1])
+	}
 	long := headSHA + "\n" + strings.Repeat("\n", maxReviewBody/2) + "Verdict: DEFECT\n"
-	start := time.Now()
-	if got := gateVeto(long, headSHA); got != blocks {
+	var got reviewVerdict
+	w := workOf(func() { got = gateVeto(long, headSHA) })
+	if got != blocks {
 		t.Errorf("many blank lines: %d, want blocks", got)
 	}
-	if d := time.Since(start); d > 15*time.Second {
-		t.Errorf("blank lines took %v", d)
+	if w > linearFactor*int64(len(long)) {
+		t.Errorf("blank lines made the passes read %d bytes for %d", w, len(long))
 	}
 }
 

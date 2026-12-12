@@ -30,6 +30,7 @@ import (
 	"html"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"unicode"
 
 	"golang.org/x/text/unicode/norm"
@@ -87,11 +88,18 @@ var (
 	reApprovalLine = regexp.MustCompile(`^Verdict: (?:MERGE-OK|MERGE|SOUND|APPROVE)(?: at [0-9a-fA-F]{4,40})?$`)
 )
 
+// scanWork counts the bytes (and lines, one each) the veto passes read. The
+// regexps are RE2 (linear), so the count, not the clock, is what a test bounds:
+// it is exact under any load and a quadratic pass shows in it at once.
+var scanWork atomic.Int64
+
 // foldText makes a comment read the way it renders: entities and escapes
 // resolved, NFKC applied, format and invisible characters dropped, look-alike letters mapped, comment delimiters and raw HTML tags
 // removed (their content stays: a verdict written inside one is an attempt).
 func foldText(body string) string {
+	scanWork.Add(int64(len(body)))
 	s := norm.NFKC.String(html.UnescapeString(body))
+	scanWork.Add(int64(len(s)))
 	s = strings.Map(func(r rune) rune {
 		if invisible(r) {
 			return -1
@@ -139,6 +147,7 @@ func cleanCell(cell string) string {
 // without being exactly an approving machine line.
 func negativeWord(text string) bool {
 	for _, l := range splitLines(text) {
+		scanWork.Add(int64(len(l)) + 1)
 		if reApprovalLine.MatchString(l) {
 			continue
 		}
@@ -162,6 +171,7 @@ func negativeVeto(body string) bool {
 func aboutAnotherCommit(body, head string) bool {
 	other := false
 	for _, text := range []string{strings.ToLower(body), strings.ToLower(foldText(body))} {
+		scanWork.Add(int64(len(text)))
 		for _, run := range reHexRuns.FindAllString(text, -1) {
 			if run == head || (len(run) >= 4 && (strings.HasPrefix(head, run) || strings.HasPrefix(run, head))) {
 				return false
