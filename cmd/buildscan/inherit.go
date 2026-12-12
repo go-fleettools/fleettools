@@ -2,21 +2,17 @@ package main
 
 import (
 	"bytes"
-	"errors"
 	"go/ast"
-	"go/build"
 	"go/parser"
 	"go/printer"
 	"go/token"
 	"io"
-	"io/fs"
 	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 )
 
@@ -24,51 +20,59 @@ import (
 //
 // Only a finding that vet printed as `file:line:col: message`, under a `# package`
 // header, is a statement about code. Anything else -- an exec error, "go: ..."
-// load errors, a missing toolchain, a failed download -- is the same on both
-// sides by construction and says nothing about either tree, so it is never
-// inherited (security review of #566, S1; opus D3).
+// load errors, a missing toolchain, a failed download, a finding printed with no
+// header -- is the same on both sides by construction (or by forgery) and says
+// nothing about either tree, so it is never inherited (security review of #566,
+// S1, S7; opus D3).
 //
-// Two such findings are the same when file and message agree: the line and the
-// column move whenever a diff inserts a line above (D4). They are compared as a
-// MULTISET, so a second copy of an inherited message is one new finding.
+// Two such findings are the same when package, file and message agree: the line
+// and the column move whenever a diff inserts a line above (D4). They are compared
+// as a MULTISET, so a second copy of an inherited message is one new finding.
 //
 // And vet prints a package's FIRST type error only and runs no analyser on a
-// package that does not type-check, nor compiles a package that imports it: a
-// finding the diff adds to such a package, or to one importing it, would print
-// the base's output. So an inherited finding stays inherited only while the diff
-// changes no source (comments and layout aside) of its package or of a package
-// that imports it (S3, D1, D2).
+// package that does not type-check, nor compiles a package that imports it, nor
+// one that depends on a package that does not: a finding the diff adds anywhere
+// downstream of a broken package would print the base's output. The importers of a
+// broken package cannot be told from the import paths vet prints (a `replace`, a
+// module-cache dependency, a dependency of an importer: opus D1, D2), so this is
+// FAIL CLOSED: a finding stays inherited only while the diff changes nothing Go
+// can read -- no code (comments and layout aside), no go.mod, go.sum, go.work,
+// vendor, native, embedded or other file that is not documentation -- ANYWHERE in
+// the repository, whatever its build constraints (S6). The complaint's file must
+// also be a file of the module, in no nested module and under no line directive.
 
 // complaint is one `file:line:col: message` line of vet's output, without the
-// position and without the directory.
-type complaint struct{ file, msg string }
+// position and without the directory, with the package of the header above it.
+type complaint struct{ pkg, file, msg string }
 
-func (c complaint) key() string { return c.file + "\x00" + c.msg }
+func (c complaint) key() string { return c.pkg + "\x00" + c.file + "\x00" + c.msg }
 
 var complaintRE = regexp.MustCompile(`^(?:vet: )?(\S+\.go):\d+:\d+: (.+)$`)
 
 // parseComplaints reads vet's raw output. ok is false when it holds anything but
 // "# package" headers and complaints that follow one, or no complaint at all.
 func parseComplaints(out, dir string) (cs []complaint, ok bool) {
-	grouped := false
+	pkg := ""
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
 		switch {
 		case line == "":
 		case strings.HasPrefix(line, "# "):
-			grouped = true
+			pkg = line
 		default:
 			c, isComplaint := parseComplaintLine(line, dir)
-			if !isComplaint || !grouped {
+			if !isComplaint || pkg == "" {
 				return nil, false
 			}
+			c.pkg = pkg
 			cs = append(cs, c)
 		}
 	}
 	return cs, len(cs) > 0
 }
 
-// parseComplaintLine reads one `[vet: ]file.go:L:C: message` line.
+// parseComplaintLine reads one `[vet: ]file.go:L:C: message` line. A file that is
+// not under dir (an absolute path, or one climbing out of it) is not the module's.
 func parseComplaintLine(line, dir string) (complaint, bool) {
 	m := complaintRE.FindStringSubmatch(line)
 	if m == nil {
@@ -78,6 +82,9 @@ func parseComplaintLine(line, dir string) (complaint, bool) {
 	// the tests assert) instead of indexing a nil match (a crash).
 	g := append(m[:len(m):len(m)], "", "", "")
 	file := path.Clean(filepath.ToSlash(strings.TrimPrefix(g[1], dir+"/")))
+	if path.IsAbs(file) || file == ".." || strings.HasPrefix(file, "../") {
+		return complaint{}, false
+	}
 	return complaint{file: file, msg: strings.ReplaceAll(g[2], dir, "<dir>")}, true
 }
 
@@ -130,95 +137,70 @@ func takeAll(m map[string]int, v vetFailure, dir string) (rest map[string]int, v
 	return trial, true
 }
 
-// nativeExts are the files of a package that are not Go and still change what it
-// compiles to.
-var nativeExts = map[string]bool{".s": true, ".S": true, ".c": true, ".h": true, ".cc": true, ".cpp": true, ".cxx": true, ".m": true, ".syso": true, ".f": true}
+// docExts are the files that no Go build reads (a file `//go:embed` names is not
+// one of them in general, so only prose is exempt).
+var docExts = map[string]bool{".md": true, ".txt": true, ".rst": true}
 
 // touchedBy reports whether the diff base..HEAD changes anything that could hide a
-// finding of v behind the inherited one. It answers true whenever it cannot tell.
+// finding of v behind the inherited one, or whether a complaint is not one of the
+// module's own files. It answers true whenever it cannot tell.
 func touchedBy(dir, base string, v vetFailure, cs []complaint) bool {
 	list, err := gitIn(dir, "diff", "--name-only", "--no-renames", "-z", base, "HEAD")
 	if err != nil {
 		return true
 	}
-	broken := map[string]bool{}
 	for _, c := range cs {
-		broken[path.Dir(c.file)] = true
+		if !ownFile(filepath.Join(dir, v.module), c.file) {
+			return true
+		}
 	}
-	var changed []string
 	for _, p := range strings.Split(list, "\x00") {
 		if p == "" {
 			continue
 		}
-		rel := p
-		if v.module != "." {
-			r, ok := strings.CutPrefix(p, v.module+"/")
-			if !ok {
-				continue
+		switch ext := path.Ext(p); {
+		case strings.Contains("/"+p, "/vendor/"):
+			return true // whatever it is: a vendored tree is compiled in place of the module cache
+		case ext == ".go":
+			if goFileChanged(dir, base, p) {
+				return true
 			}
-			rel = r
-		}
-		switch name := path.Base(rel); {
-		case name == "go.mod" || name == "go.sum" || name == "go.work" || name == "go.work.sum":
-			return true
-		case nativeExts[path.Ext(name)]:
-			return true
-		case path.Ext(name) == ".go":
-			if goFileChanged(dir, base, p, v.cfg) {
-				changed = append(changed, path.Dir(rel))
-			}
-		}
-	}
-	if len(changed) == 0 {
-		return false
-	}
-	reach, ok := importersOf(filepath.Join(dir, v.module), broken)
-	if !ok {
-		return true
-	}
-	for _, d := range changed {
-		if reach[d] {
-			return true
+		case docExts[ext] || strings.HasPrefix(p, ".github/"):
+		default:
+			return true // go.mod, go.sum, go.work, vendor, native, embedded, ...
 		}
 	}
 	return false
 }
 
-// goFileChanged reports whether file p, as the diff leaves it, compiles
-// differently under c: it is in the build on either side and its code is not the
-// same once comments and layout are set aside.
-func goFileChanged(dir, base, p string, c config) bool {
-	oldSrc, oerr := gitIn(dir, "show", base+":"+p)
-	newSrc, nerr := os.ReadFile(filepath.Join(dir, p))
-	oi := oerr == nil && inBuild(c, p, []byte(oldSrc))
-	ni := nerr == nil && inBuild(c, p, newSrc)
-	if !oi && !ni {
+// ownFile reports whether rel, a path vet printed, is a file of the module at
+// modDir and of no module nested in it.
+func ownFile(modDir, rel string) bool {
+	if fi, err := os.Stat(filepath.Join(modDir, rel)); err != nil || !fi.Mode().IsRegular() {
 		return false
 	}
-	if oi != ni {
-		return true
+	for d := path.Dir(rel); d != "."; d = path.Dir(d) {
+		if _, err := os.Stat(filepath.Join(modDir, d, "go.mod")); err == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// goFileChanged reports whether file p, as the diff leaves it, is not the same
+// code as it was: whatever its build constraints (a constraint is itself a
+// directive, and a file that is in no build today is in one tomorrow).
+func goFileChanged(dir, base, p string) bool {
+	oldSrc, oerr := gitIn(dir, "show", base+":"+p)
+	newSrc, nerr := os.ReadFile(filepath.Join(dir, p))
+	if oerr != nil || nerr != nil {
+		return true // added or deleted
 	}
 	return !sameSemantics([]byte(oldSrc), newSrc)
 }
 
-// inBuild reports whether the file is part of a build under c, whether or not cgo
-// is on (an over-approximation: more files count as in the build).
-func inBuild(c config, name string, src []byte) bool {
-	for _, cgo := range []bool{true, false} {
-		ctx := build.Context{
-			GOOS: c.goos, GOARCH: c.goarch, Compiler: "gc", CgoEnabled: cgo,
-			BuildTags: c.tags, ReleaseTags: build.Default.ReleaseTags,
-			OpenFile: func(string) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(src)), nil },
-		}
-		if ok, err := ctx.MatchFile("", path.Base(name)); err != nil || ok {
-			return true
-		}
-	}
-	return false
-}
-
 // directivePrefixes are the comments that are not comments to the compiler.
-var directivePrefixes = []string{"//go:", "//line ", "/*line ", "// +build", "//export "}
+var directivePrefixes = []string{"//go:", "// +build", "//export "}
 
 func directives(src []byte) []string {
 	var out []string
@@ -234,14 +216,25 @@ func directives(src []byte) []string {
 	return out
 }
 
+// lineDirective reports whether src holds the text of a line directive anywhere,
+// whole-line or in the middle of one (`/*line x.go:1*/`): it rewrites the file
+// name vet prints, so a source that holds one is never the same code as another.
+func lineDirective(src []byte) bool {
+	return bytes.Contains(src, []byte("//line")) || bytes.Contains(src, []byte("/*line"))
+}
+
 // sameSemantics reports whether two sources of a file are the same code: equal once
 // comments and layout are left out. A file that imports "C" is compared byte for
-// byte, its preamble being a comment cgo reads.
+// byte, its preamble being a comment cgo reads, and so is one that holds a line
+// directive.
 func sameSemantics(a, b []byte) bool {
 	if bytes.Equal(a, b) {
 		return true
 	}
 	if bytes.Contains(a, []byte(`"C"`)) || bytes.Contains(b, []byte(`"C"`)) {
+		return false
+	}
+	if lineDirective(a) || lineDirective(b) {
 		return false
 	}
 	if !slices.Equal(directives(a), directives(b)) {
@@ -252,13 +245,9 @@ func sameSemantics(a, b []byte) bool {
 	return ok1 && ok2 && na == nb
 }
 
-// The three calls below cannot fail on input that parsed, so tests replace them to
-// hold the refusal that follows each.
-var (
-	printFile = func(w io.Writer, fset *token.FileSet, f *ast.File) error { return printer.Fprint(w, fset, f) }
-	relPath   = filepath.Rel
-	unquote   = strconv.Unquote
-)
+// The call below cannot fail on input that parsed, so tests replace it to hold the
+// refusal that follows it.
+var printFile = func(w io.Writer, fset *token.FileSet, f *ast.File) error { return printer.Fprint(w, fset, f) }
 
 func normalized(src []byte) (string, bool) {
 	fset := token.NewFileSet()
@@ -271,104 +260,4 @@ func normalized(src []byte) (string, bool) {
 		return "", false
 	}
 	return buf.String(), true
-}
-
-// importersOf is the set of the module's package directories (relative to
-// modDir) that are in from, or import one that is, directly or not. ok is false
-// when the module's sources cannot be read.
-func importersOf(modDir string, from map[string]bool) (map[string]bool, bool) {
-	modPath, err := modulePath(modDir)
-	if err != nil {
-		return nil, false
-	}
-	imports := map[string][]string{}
-	fset := token.NewFileSet()
-	err = filepath.WalkDir(modDir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			if p == modDir {
-				return nil
-			}
-			if n := d.Name(); n == "vendor" || n == "testdata" || strings.HasPrefix(n, ".") || strings.HasPrefix(n, "_") {
-				return filepath.SkipDir
-			}
-			if _, e := os.Stat(filepath.Join(p, "go.mod")); e == nil {
-				return filepath.SkipDir // another module
-			}
-			return nil
-		}
-		if !strings.HasSuffix(d.Name(), ".go") {
-			return nil
-		}
-		f, err := parser.ParseFile(fset, p, nil, parser.ImportsOnly)
-		if err != nil {
-			return err
-		}
-		rel, err := relPath(modDir, filepath.Dir(p))
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		for _, im := range f.Imports {
-			ip, err := unquote(im.Path.Value)
-			if err != nil {
-				return err
-			}
-			if ip == modPath {
-				imports[rel] = append(imports[rel], ".")
-			} else if r, ok := strings.CutPrefix(ip, modPath+"/"); ok {
-				imports[rel] = append(imports[rel], r)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, false
-	}
-	reach := maps.Clone(from)
-	for grew := true; grew; {
-		grew = false
-		for d, ims := range imports {
-			if reach[d] {
-				continue
-			}
-			for _, im := range ims {
-				if reach[im] {
-					reach[d] = true
-					grew = true
-					break
-				}
-			}
-		}
-	}
-	return reach, true
-}
-
-var errNoModuleLine = errors.New("go.mod declares no module path")
-
-// modulePath is the module path go.mod in dir declares. A go.mod that cannot be
-// read answers that error (fs.ErrNotExist and so on); one with no module line
-// answers errNoModuleLine.
-func modulePath(dir string) (string, error) {
-	b, err := os.ReadFile(filepath.Join(dir, "go.mod"))
-	if err != nil {
-		return "", err
-	}
-	for _, l := range strings.Split(string(b), "\n") {
-		w := strings.Fields(l)
-		if len(w) >= 2 && w[0] == "module" {
-			return declared(w[1])
-		}
-	}
-	return "", errNoModuleLine
-}
-
-// declared is the module path a `module` line names; an empty one is no path.
-func declared(word string) (string, error) {
-	if p := strings.Trim(word, `"`); p != "" {
-		return p, nil
-	}
-	return "", errNoModuleLine
 }

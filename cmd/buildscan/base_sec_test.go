@@ -77,7 +77,7 @@ func TestSecARecordOfInheritedFindingsDoesNotVouchOnAnotherBase(t *testing.T) {
 	dir := newClone(t, true)
 	commit(t, dir, "badc.go", badPlatform)
 	git(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
-	commit(t, dir, "x_windows.go", "package a\n")
+	commit(t, dir, "NOTES.md", "x\n")
 	if msg := vetRun(t, dir); !strings.Contains(msg, "recorded a vet pass") {
 		t.Fatalf("setup: no inherited pass: %q", msg)
 	}

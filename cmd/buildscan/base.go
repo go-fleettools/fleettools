@@ -131,8 +131,8 @@ func judgeAgainstBase(stderr io.Writer, dir string, f finding) finding {
 	for _, v := range inherited {
 		cs, _ := parseComplaints(v.out, dir)
 		if touchedBy(dir, base, v, cs) {
-			fmt.Fprintf(stderr, "buildscan: not inherited: %s in %s: the diff changes code of the package, or of one importing it, "+
-				"so vet's output there is no longer the base's to vouch for: %s\n", v.cfg.goos+"/"+v.cfg.goarch, v.module, v.err)
+			fmt.Fprintf(stderr, "buildscan: not inherited: %s in %s: the diff changes Go code, go.mod, vendor or a file a build may read, "+
+				"or the finding is not in a file of the module, so vet's output there is no longer the base's to vouch for: %s\n", v.cfg.goos+"/"+v.cfg.goarch, v.module, v.err)
 			added = append(added, v)
 			continue
 		}
