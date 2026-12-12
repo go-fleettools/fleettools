@@ -24,6 +24,7 @@ type vaFake struct {
 	getsLeft int // GETs of a new volume that still answer "creating"
 	attached map[string]string
 	bodies   []string
+	answerID string // when set, a server GET answers with this id
 	f        *fakeCloud
 }
 
@@ -55,6 +56,9 @@ func newVAFake(t *testing.T) *vaFake {
 			if !ok {
 				reply(404, `{"itemNotFound":{"message":"no","code":404}}`)
 				return
+			}
+			if v.answerID != "" {
+				id = v.answerID
 			}
 			reply(200, `{"server":{"id":"`+id+`","name":"`+s[0]+`","status":"`+s[1]+`"}}`)
 		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, bv+"os-quota-sets/"):
@@ -260,5 +264,116 @@ func TestVolumeAttachKeepsTheVolumeWhenTheAttachFails(t *testing.T) {
 	}
 	if m := v.mutations(); len(m) != 1 || m[0] != "POST /volume/v3/p1/volumes" {
 		t.Fatalf("mutations %v (nothing may be deleted)", m)
+	}
+}
+
+// failWhen answers 500 to every request the predicate selects.
+func (v *vaFake) failWhen(pred func(r *http.Request) bool) {
+	next := v.f.srv.Config.Handler
+	v.f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if pred(r) {
+			http.Error(w, `{"error":"boom"}`, 500)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (v *vaFake) created() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return len(v.order) > 0
+}
+
+func (v *vaFake) isAttached() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return len(v.attached) > 0
+}
+
+func TestVolumeAttachRefusesBadFlagsBeforeAnyCall(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"id with a slash", []string{"--id=s1/x", "--server=vm-4", "--name=d", "--size-gb=1"}, `is not an id`},
+		{"wildcard in the name", []string{"--id=s1", "--server=vm-4", "--name=d*", "--size-gb=1"}, "--name is exact"},
+		{"line break in the name", []string{"--id=s1", "--server=vm-4", "--name=d\nx", "--size-gb=1"}, "--name is exact"},
+		{"line break in the type", []string{"--id=s1", "--server=vm-4", "--name=d", "--size-gb=1", "--type=a\nb"}, "--type has a line break"},
+		{"zero timeout", []string{"--id=s1", "--server=vm-4", "--name=d", "--size-gb=1", "--timeout=0s"}, "--timeout must be positive"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			v := newVAFake(t)
+			_, err := run(append([]string{cloudArg, "volume-attach", "--confirm"}, c.args...)...)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want %q", err, c.want)
+			}
+			if m := v.mutations(); len(m) != 0 {
+				t.Fatalf("a refusal sent %v", m)
+			}
+		})
+	}
+}
+
+func TestVolumeAttachFailures(t *testing.T) {
+	const bv = "/volume/v3/p1/"
+	args := []string{cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=5", "--confirm"}
+	cases := []struct {
+		name  string
+		setup func(v *vaFake)
+		want  string
+		muts  int // mutations that may have happened
+	}{
+		{"sign-in fails", func(v *vaFake) {
+			v.failWhen(func(r *http.Request) bool { return r.URL.Path == "/v3/auth/tokens" })
+		}, "", 0},
+		{"server read fails", func(v *vaFake) {
+			v.failWhen(func(r *http.Request) bool { return r.Method == "GET" && r.URL.Path == "/compute/v2.1/servers/s1" })
+		}, "server s1", 0},
+		{"server answers another id", func(v *vaFake) { v.answerID = "s2" }, `the answer is for server "s2"`, 0},
+		{"quota read fails", func(v *vaFake) {
+			v.failWhen(func(r *http.Request) bool {
+				return r.Method == "GET" && strings.HasPrefix(r.URL.Path, bv+"os-quota-sets/")
+			})
+		}, "volume quota", 0},
+		{"create fails", func(v *vaFake) {
+			v.failWhen(func(r *http.Request) bool { return r.Method == "POST" && r.URL.Path == bv+"volumes" })
+		}, `create volume "data-4"`, 0},
+		{"duplicate check fails after the create", func(v *vaFake) {
+			v.failWhen(func(r *http.Request) bool {
+				return r.Method == "GET" && (r.URL.Path == bv+"volumes/detail" || r.URL.Path == bv+"volumes") && v.created()
+			})
+		}, "created volume vol1", 1},
+		{"wait for available fails", func(v *vaFake) {
+			v.failWhen(func(r *http.Request) bool { return r.Method == "GET" && r.URL.Path == bv+"volumes/vol1" })
+		}, "volume vol1", 1},
+		{"wait for in-use fails", func(v *vaFake) {
+			v.failWhen(func(r *http.Request) bool {
+				return r.Method == "GET" && r.URL.Path == bv+"volumes/vol1" && v.isAttached()
+			})
+		}, "volume vol1", 2},
+		{"device read fails", func(v *vaFake) {
+			v.failWhen(func(r *http.Request) bool {
+				return r.Method == "GET" && r.URL.Path == "/compute/v2.1/servers/s1/os-volume_attachments"
+			})
+		}, "list the volume attachments of server s1", 2},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			v := newVAFake(t)
+			c.setup(v)
+			out, err := run(args...)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want %q\n%s", err, c.want, out)
+			}
+			if strings.Contains(out, "attached: volume=") {
+				t.Fatalf("a failure reported success:\n%s", out)
+			}
+			if m := v.mutations(); len(m) != c.muts {
+				t.Fatalf("mutations %v, want %d (nothing may be deleted)", m, c.muts)
+			}
+		})
 	}
 }
