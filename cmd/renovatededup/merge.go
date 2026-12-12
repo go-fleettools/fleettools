@@ -72,51 +72,55 @@ Review: since gitsafe v0.81.0 ghmerge refuses a merge with neither --review <url
 nor --no-review, and this command never adds --no-review. Without
 --review-from-comments it calls ghmerge with neither, so ghmerge refuses (UNREAD).
 With --review-from-comments, each green PR's issue comments and pull request
-reviews are read. A comment is a verdict only if its FIRST line, byte for byte, is
+reviews are read. The rule is asymmetric: STRICT to approve, WIDE to veto.
+
+APPROVAL comes from one line only: the FIRST line of a comment, byte for byte,
   Reviewer-agent: <type> — <WORD> on <sha>
 (" — " is an em dash; <type> is letters, digits, . _ -; <sha> is lower-case hex).
-Nothing after line 1 is read of such a comment: no markdown, fence, HTML comment
-or look-alike character is interpreted. Every other body, and one whose first
-line is about another commit, is read only to veto, with ghmerge's own grammar
-(gitsafe reviewgate): a body that holds the full head SHA as a hex run anywhere
-and a "Verdict:" line (bold, list and heading markers, trailing blanks and
-"WORD at <sha>" accepted; fenced, indented and HTML-comment lines not) whose word
-does not approve, or that is bound to another commit, blocks the head; it never
-approves. The veto also reads the body as GitHub RENDERS it, and fails closed:
-the text is folded first (entities and backslash escapes resolved, NFKC, zero-width
-and other format characters dropped, look-alike Cyrillic and Greek letters mapped,
-HTML tags and comment markers removed, code-span and tilde marks dropped), then any
-"verdict:" key in any case, behind a label word, in a table cell, a block quote, an
-indented or fenced line, or a "Verdict" heading with the word on the next line,
-followed by a negative word (DEFECT, BLOCK, FAIL... or any upper-case word) blocks
-the head. A verdict bound to ANOTHER commit (7 or more hex digits that are not the
-head) is no veto: it is a quoted older round. In a comment whose line 1 approves
-the head, a quoted verdict (block quote, table cell, closed fence) is no veto
-either, unless it is bound to the head. Still UNREAD: a verdict in an image or
-link text, in a language other than English, or spelled with a letter this
-folding does not map. A Reviewer-agent line behind a blank line, a space or a byte-order mark
-never approves either, but vetoes. A line 1 that approves is still read with the rest of
-the body: a later non-approving or other-commit Verdict line, or approving words
-that disagree, refuse it as ghmerge does. gitsafe's per-agent line
-"Reviewer-agent: <id> (<model>)" names no commit and is read like any other body.
-Inline review comments of the account veto too, never approve. WORD is one ghmerge --review knows: MERGE, MERGE-OK,
-SOUND, APPROVE approve; DEFECT, BLOCK and any other word do not. The full 40-hex
-head SHA (read from the PR) with an approving word makes the comment an approval,
-passed as ghmerge --review <its html_url> (the LATEST one; ghmerge then reads its
-own "Verdict:" line and SHA in the body, and refuses what it cannot read). With
-any other word it VETOES the head whatever the order (a defect is fixed by a new
-head). An abbreviated SHA that is a prefix of the head, with a negative word,
-vetoes; with an approving word it is no approval. A line that starts with
-"Reviewer-agent:" and does not parse vetoes when it names the head, however short
-the abbreviation and whatever else it mentions (or names no commit at all): it
-fails closed, and the message names the comment's URL. A
-review body is read the same way and can only veto, as can a CHANGES_REQUESTED
-review of the account on the head. Prose, status comments and later "Verdict:"
-lines are never a verdict. Only the token's own account counts (anyone else's is
-ignored). An approval edited after posting, or whose created_at/updated_at were
-not both read, is ignored. A body over 262144 bytes (GitHub's limit is 65536
-characters) vetoes; pages are read up to 100000 items, past which the PR is
-UNREAD. No approval: NO-REVIEW <repo>#<n> with the reason (and the vetoing URL),
+WORD must be MERGE, MERGE-OK, SOUND or APPROVE, and <sha> the full 40-hex head SHA
+(read from the PR); an abbreviated SHA, another word or any other shape never
+approves, and neither does prose, a status comment, a quote, a fence, a table, a
+later "Verdict:" line or a review body. The LATEST such approval that no veto
+overrules is passed as ghmerge --review <its html_url> (ghmerge then reads its
+own "Verdict:" line and SHA in the body, and refuses what it cannot read).
+
+An approving comment is still read WHOLE, and so is every other body, to VETO,
+whatever the order and whatever the layout: nothing is forgiven for being quoted,
+fenced, tabulated or about an older round. A veto comes from three readings.
+1. A negative word FROM THIS LIST (closed, not "any"; case-insensitive):
+   ` + negativeListText + `
+   on any line of the raw body, or of the folded body, that is not exactly an
+   approving machine line "Verdict: <MERGE|MERGE-OK|SOUND|APPROVE>[ at <hex>]".
+   The fold makes the text read as GitHub renders it: entities and backslash
+   escapes resolved, NFKC, typographic apostrophes and quotes mapped to ASCII,
+   zero-width, format and invisible characters dropped, look-alike Cyrillic and
+   Greek letters mapped, emphasis, strike-through and code marks (* _ ~ and the
+   backtick) removed, HTML tags and comment markers removed. A word that is not on
+   the list, in another language, or in image or link text is NOT read.
+2. ghmerge's own grammar (gitsafe reviewgate, mirrored because its parser is
+   unexported): a "Verdict:" line (bold, list and heading markers, trailing
+   blanks and "WORD at <sha>" accepted; fenced, indented and HTML-comment lines
+   not) whose word does not approve, or that is bound to another commit, or approving
+   words that disagree, blocks the head.
+3. A line that starts with "Reviewer-agent:" and does not parse (also behind a
+   blank line, a space, a byte-order mark, a heading, a quote or bold) blocks when
+   it names the head (a hex run of 4 or more digits that is a prefix of it or extends
+   it) or names no commit of 7 or more digits; gitsafe's per-agent line
+   "Reviewer-agent: <id> (<model>)" is an identity, not a verdict.
+A body is about ANOTHER commit, and escapes readings 1 and 2, only when it names a
+full 40-hex SHA that is not the head and names the head in no form (a run of digits
+such as a comment id names nothing). A body over 262144 bytes (GitHub's limit is 65536
+characters) is not read: it vetoes when it starts with "Reviewer-agent:" or names
+the head. Inline review comments of the account and a CHANGES_REQUESTED review on the
+head veto too; a review body is read for a veto only and never approves.
+
+Only the token's own account counts (anyone else's is ignored). An approval counts
+only if REST created_at equals updated_at and GraphQL IssueComment.lastEditedAt is
+null (REST stops at the second; at most 5 GraphQL queries per pull request, newest
+first, none when a veto stands): an edited approval is ignored, and an unreadable
+answer is an error (UNREAD), never an approval. An edited DEFECT still vetoes.
+Pages are read up to 100000 items, past which the PR is UNREAD.
+No approval: NO-REVIEW <repo>#<n> with the reason (and the vetoing URL),
 not merged, exit 2 after the rest, counted as "no review" in the summary.
 
 Output: one line per pull request, MERGED <url>, WOULD-MERGE, PENDING,

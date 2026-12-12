@@ -80,13 +80,19 @@ var (
 	// wide (a substring, case-insensitive): a false veto costs one human click, a
 	// missed one a merge. "verdict" itself is in it: only the exact approval line
 	// may hold the word.
-	reNegative = regexp.MustCompile(`(?i)verdict|defect|block|reject|refus|do not merge|don'?t merge|not (?:yet )?(?:approved|sound|ready|ok)|unsound|needs? (?:a )?(?:change|work|fix)|changes? requested|request(?:ed)? changes|no[ -]?go\b|\bnogo\b|\bfail|\bbroken\b|\bunsafe\b`)
+	reNegative = regexp.MustCompile(`(?i)verdict|defect|block|reject|refus|do not merge|don'?t merge|hold(?:ing)? off|\bnack\b|not (?:yet )?(?:approved|sound|ready|ok)|unsound|needs? (?:a )?(?:change|work|fix)|changes? requested|request(?:ed)? changes|no[ -]?go\b|\bnogo\b|\bfail|\bbroken\b|\bunsafe\b`)
 	// reApprovalLine is the one machine line that may hold the word "verdict": the
 	// whole line, byte for byte, "Verdict: <approving word>", optionally bound to a
 	// hex run (gitsafe reviewgate splits "WORD at HEX"; the bound is checked by
 	// verdictRests).
 	reApprovalLine = regexp.MustCompile(`^Verdict: (?:MERGE-OK|MERGE|SOUND|APPROVE)(?: at [0-9a-fA-F]{4,40})?$`)
 )
+
+// negativeListText names reNegative in words, for --help and the README. A test
+// pins both to it and probes every item against the code.
+const negativeListText = "verdict, defect, block, reject, refus-, do not merge, don't merge, hold off (holding off), NACK, " +
+	"not (yet) approved/sound/ready/ok, unsound, need(s) change/work/fix, change(s) requested, " +
+	"request(ed) changes, no-go, nogo, fail-, broken, unsafe"
 
 // scanWork counts the bytes (and lines, one each) the veto passes read. The
 // regexps are RE2 (linear), so the count, not the clock, is what a test bounds:
@@ -109,6 +115,14 @@ func foldText(body string) string {
 		}
 		if r == 0x2800 { // BRAILLE PATTERN BLANK renders as a blank
 			return ' '
+		}
+		switch r {
+		case '‘', '’', '‛', 'ʼ', '′': // typographic apostrophes (NFKC leaves them)
+			return '\''
+		case '“', '”', '„', '‟', '″': // typographic double quotes
+			return '"'
+		case '*', '_', '~', '`': // emphasis, strike-through and code marks render as nothing
+			return -1
 		}
 		if unicode.IsSpace(r) && r != '\n' && r != '\r' {
 			return ' '
