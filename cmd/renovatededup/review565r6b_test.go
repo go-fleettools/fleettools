@@ -44,11 +44,14 @@ func TestTheLooseReadingNeverApprovesAndNeverWidensTheApproval(t *testing.T) {
 		"no verdict key":             headSHA + "\nVerdictive: DEFECT\n",
 		"a defect bound to another":  headSHA + "\nverdict: DEFECT at " + secOldSHA + "\n",
 		"bound to another":           headSHA + "\nverdict: MERGE-OK at " + secOldSHA + "\n",
-		"prose after the key":        headSHA + "\nverdict: the round-5 finding is gone\n",
 	} {
 		if got := gateVeto(body, headSHA); got != notAboutHead {
 			t.Errorf("%s: gateVeto = %d, want notAboutHead", name, got)
 		}
+	}
+	// Round 8: a value that is not exactly an approving word is a veto, prose included.
+	if got := gateVeto(headSHA+"\nverdict: the round-5 finding is gone\n", headSHA); got != blocks {
+		t.Errorf("prose after the key: %d, want blocks", got)
 	}
 	if got := gateVeto(headSHA+"\nVerdict: MERGE\nVerdict: SOUND\n", headSHA); got != blocks {
 		t.Errorf("strict disagreement: %d, want blocks", got)
