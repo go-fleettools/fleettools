@@ -155,7 +155,16 @@ func TestR5ConfusableCapitalKeepsItsCase(t *testing.T) {
 // spacedWords answers (nil, end of the account) when no word follows, and the
 // words with the new end when one does.
 func TestR5SpacedWordsBothSidesOfTheMatch(t *testing.T) {
-	w, end := spacedWords(`/Users/Jean dupont/x`, []int{0, 11, 7, 11})
+	var w []string
+	var end int
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("unmatched: spacedWords panicked: %v", r)
+			}
+		}()
+		w, end = spacedWords(`/Users/Jean dupont/x`, []int{0, 11, 7, 11})
+	}()
 	if w != nil || end != 11 {
 		t.Errorf("unmatched: words %v end %d, want nil 11", w, end)
 	}
