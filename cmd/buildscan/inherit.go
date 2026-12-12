@@ -1,0 +1,263 @@
+package main
+
+import (
+	"bytes"
+	"go/ast"
+	"go/parser"
+	"go/printer"
+	"go/token"
+	"io"
+	"maps"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+// ⛔ What may be INHERITED, and when it still may not.
+//
+// Only a finding that vet printed as `file:line:col: message`, under a `# package`
+// header, is a statement about code. Anything else -- an exec error, "go: ..."
+// load errors, a missing toolchain, a failed download, a finding printed with no
+// header -- is the same on both sides by construction (or by forgery) and says
+// nothing about either tree, so it is never inherited (security review of #566,
+// S1, S7; opus D3).
+//
+// Two such findings are the same when package, file and message agree: the line
+// and the column move whenever a diff inserts a line above (D4). They are compared
+// as a MULTISET, so a second copy of an inherited message is one new finding.
+//
+// And vet prints a package's FIRST type error only and runs no analyser on a
+// package that does not type-check, nor compiles a package that imports it, nor
+// one that depends on a package that does not: a finding the diff adds anywhere
+// downstream of a broken package would print the base's output. The importers of a
+// broken package cannot be told from the import paths vet prints (a `replace`, a
+// module-cache dependency, a dependency of an importer: opus D1, D2), so this is
+// FAIL CLOSED: a finding stays inherited only while the diff changes nothing Go
+// can read -- no code (comments and layout aside), no go.mod, go.sum, go.work,
+// vendor, native, embedded or other file that is not documentation -- ANYWHERE in
+// the repository, whatever its build constraints (S6). The complaint's file must
+// also be a file of the module, in no nested module and under no line directive.
+
+// complaint is one `file:line:col: message` line of vet's output, without the
+// position and without the directory, with the package of the header above it.
+type complaint struct{ pkg, file, msg string }
+
+func (c complaint) key() string { return c.pkg + "\x00" + c.file + "\x00" + c.msg }
+
+var complaintRE = regexp.MustCompile(`^(?:vet: )?(\S+\.go):\d+:\d+: (.+)$`)
+
+// parseComplaints reads vet's raw output. ok is false when it holds anything but
+// "# package" headers and complaints that follow one, or no complaint at all.
+func parseComplaints(out, dir string) (cs []complaint, ok bool) {
+	pkg := ""
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case line == "":
+		case strings.HasPrefix(line, "# "):
+			pkg = line
+		default:
+			c, isComplaint := parseComplaintLine(line, dir)
+			if !isComplaint || pkg == "" {
+				return nil, false
+			}
+			c.pkg = pkg
+			cs = append(cs, c)
+		}
+	}
+	return cs, len(cs) > 0
+}
+
+// parseComplaintLine reads one `[vet: ]file.go:L:C: message` line. A file that is
+// not under dir (an absolute path, or one climbing out of it) is not the module's.
+func parseComplaintLine(line, dir string) (complaint, bool) {
+	m := complaintRE.FindStringSubmatch(line)
+	if m == nil {
+		return complaint{}, false
+	}
+	// Padded, so that a dropped refusal above reads empty groups (a wrong value
+	// the tests assert) instead of indexing a nil match (a crash).
+	g := append(m[:len(m):len(m)], "", "", "")
+	file := path.Clean(filepath.ToSlash(strings.TrimPrefix(g[1], dir+"/")))
+	if path.IsAbs(file) || file == ".." || strings.HasPrefix(file, "../") {
+		return complaint{}, false
+	}
+	return complaint{file: file, msg: strings.ReplaceAll(g[2], dir, "<dir>")}, true
+}
+
+// splitInherited separates the findings the base also has from those the diff
+// adds: same configuration, same module, and every complaint present on the base
+// in at least the same number.
+func splitInherited(cur, base []vetFailure, curDir, baseDir string) (added, inherited []vetFailure) {
+	have := map[string]map[string]int{}
+	for _, b := range base {
+		cs, ok := parseComplaints(b.out, baseDir)
+		if !ok {
+			continue
+		}
+		m := have[b.where()]
+		if m == nil {
+			m = map[string]int{}
+			have[b.where()] = m
+		}
+		for _, c := range cs {
+			m[c.key()]++
+		}
+	}
+	for _, c := range cur {
+		rest, vouched := takeAll(have[c.where()], c, curDir)
+		if vouched {
+			have[c.where()] = rest
+			inherited = append(inherited, c)
+		} else {
+			added = append(added, c)
+		}
+	}
+	return added, inherited
+}
+
+// takeAll uses up, from the base's complaints m, every complaint of v; it uses
+// nothing unless it finds them all.
+func takeAll(m map[string]int, v vetFailure, dir string) (rest map[string]int, vouched bool) {
+	cs, ok := parseComplaints(v.out, dir)
+	if !ok {
+		return m, false
+	}
+	trial := map[string]int{}
+	maps.Copy(trial, m)
+	for _, c := range cs {
+		if trial[c.key()] <= 0 {
+			return m, false
+		}
+		trial[c.key()]--
+	}
+	return trial, true
+}
+
+// docExts are the files that no Go build reads (a file `//go:embed` names is not
+// one of them in general, so only prose is exempt).
+var docExts = map[string]bool{".md": true, ".txt": true, ".rst": true}
+
+// touchedBy reports whether the diff base..HEAD changes anything that could hide a
+// finding of v behind the inherited one, or whether a complaint is not one of the
+// module's own files. It answers true whenever it cannot tell.
+func touchedBy(dir, base string, v vetFailure, cs []complaint) bool {
+	list, err := gitIn(dir, "diff", "--name-only", "--no-renames", "-z", base, "HEAD")
+	if err != nil {
+		return true
+	}
+	for _, c := range cs {
+		if !ownFile(filepath.Join(dir, v.module), c.file) {
+			return true
+		}
+	}
+	for _, p := range strings.Split(list, "\x00") {
+		if p == "" {
+			continue
+		}
+		switch ext := path.Ext(p); {
+		case strings.Contains("/"+p, "/vendor/"):
+			return true // whatever it is: a vendored tree is compiled in place of the module cache
+		case ext == ".go":
+			if goFileChanged(dir, base, p) {
+				return true
+			}
+		case docExts[ext] || strings.HasPrefix(p, ".github/"):
+		default:
+			return true // go.mod, go.sum, go.work, vendor, native, embedded, ...
+		}
+	}
+	return false
+}
+
+// ownFile reports whether rel, a path vet printed, is a file of the module at
+// modDir and of no module nested in it.
+func ownFile(modDir, rel string) bool {
+	if fi, err := os.Stat(filepath.Join(modDir, rel)); err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	for d := path.Dir(rel); d != "."; d = path.Dir(d) {
+		if _, err := os.Stat(filepath.Join(modDir, d, "go.mod")); err == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// goFileChanged reports whether file p, as the diff leaves it, is not the same
+// code as it was: whatever its build constraints (a constraint is itself a
+// directive, and a file that is in no build today is in one tomorrow).
+func goFileChanged(dir, base, p string) bool {
+	oldSrc, oerr := gitIn(dir, "show", base+":"+p)
+	newSrc, nerr := os.ReadFile(filepath.Join(dir, p))
+	if oerr != nil || nerr != nil {
+		return true // added or deleted
+	}
+	return !sameSemantics([]byte(oldSrc), newSrc)
+}
+
+// directivePrefixes are the comments that are not comments to the compiler.
+var directivePrefixes = []string{"//go:", "// +build", "//export "}
+
+func directives(src []byte) []string {
+	var out []string
+	for _, l := range strings.Split(string(src), "\n") {
+		l = strings.TrimSpace(l)
+		for _, p := range directivePrefixes {
+			if strings.HasPrefix(l, p) {
+				out = append(out, l)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// lineDirective reports whether src holds the text of a line directive anywhere,
+// whole-line or in the middle of one (`/*line x.go:1*/`): it rewrites the file
+// name vet prints, so a source that holds one is never the same code as another.
+func lineDirective(src []byte) bool {
+	return bytes.Contains(src, []byte("//line")) || bytes.Contains(src, []byte("/*line"))
+}
+
+// sameSemantics reports whether two sources of a file are the same code: equal once
+// comments and layout are left out. A file that imports "C" is compared byte for
+// byte, its preamble being a comment cgo reads, and so is one that holds a line
+// directive.
+func sameSemantics(a, b []byte) bool {
+	if bytes.Equal(a, b) {
+		return true
+	}
+	if bytes.Contains(a, []byte(`"C"`)) || bytes.Contains(b, []byte(`"C"`)) {
+		return false
+	}
+	if lineDirective(a) || lineDirective(b) {
+		return false
+	}
+	if !slices.Equal(directives(a), directives(b)) {
+		return false
+	}
+	na, ok1 := normalized(a)
+	nb, ok2 := normalized(b)
+	return ok1 && ok2 && na == nb
+}
+
+// The call below cannot fail on input that parsed, so tests replace it to hold the
+// refusal that follows it.
+var printFile = func(w io.Writer, fset *token.FileSet, f *ast.File) error { return printer.Fprint(w, fset, f) }
+
+func normalized(src []byte) (string, bool) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "x.go", src, parser.SkipObjectResolution)
+	if err != nil {
+		return "", false
+	}
+	var buf bytes.Buffer
+	if err := printFile(&buf, fset, f); err != nil {
+		return "", false
+	}
+	return buf.String(), true
+}

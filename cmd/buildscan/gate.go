@@ -95,8 +95,13 @@ type passRecord struct {
 	Configs []string `json:"configs"`
 	// Unjudged are the pairs nobody could judge on the host that vetted: they are
 	// not among the passed ones, and the push gate says so, loudly, for each.
-	Unjudged []string  `json:"unjudged,omitempty"`
-	At       time.Time `json:"at"`
+	Unjudged []string `json:"unjudged,omitempty"`
+	// Inherited are findings the merge-base tree has too, which the pass does not judge.
+	Inherited []string `json:"inherited,omitempty"`
+	// Base is the merge-base the Inherited findings were compared against: a record
+	// with inherited findings vouches only for a push whose merge-base is this one.
+	Base string    `json:"base,omitempty"`
+	At   time.Time `json:"at"`
 }
 
 func recordDir() (string, error) {
@@ -229,14 +234,24 @@ func recordVet(stderr io.Writer, dir string, f finding) {
 	sort.Strings(un)
 	var passed []string
 	for _, c := range f.configs {
-		if !slices.Contains(un, c.goos+"/"+c.goarch) {
+		// A configuration whose vet failed only on findings the base has is not
+		// passed: it is reported as inherited, never as judged.
+		if !slices.Contains(un, c.goos+"/"+c.goarch) && !slices.Contains(f.inheritedCfg, c.key()) {
 			passed = append(passed, c.key())
 		}
 	}
 	sort.Strings(passed)
-	if err := storeRecord(passRecord{Tree: tree, Dir: abs, Configs: passed, Unjudged: un, At: time.Now().UTC()}); err != nil {
+	rec := passRecord{Tree: tree, Dir: abs, Configs: passed, Unjudged: un, Inherited: f.inherited, At: time.Now().UTC()}
+	if len(f.inherited) > 0 {
+		rec.Base = f.base
+	}
+	if err := storeRecord(rec); err != nil {
 		fmt.Fprintf(stderr, "buildscan: no record: %v\n", oneLine(err))
 		return
+	}
+	if len(f.inherited) > 0 {
+		fmt.Fprintf(stderr, "buildscan: recorded a vet pass for tree %s under %d of %d; INHERITED, not judged: %s\n",
+			tree[:12], len(passed), len(f.configs), strings.Join(f.inherited, "; "))
 	}
 	if len(un) > 0 {
 		fmt.Fprintf(stderr, "buildscan: recorded a vet pass for tree %s under %d of %d; NOT JUDGED: %s (GOOSPKG)\n", tree[:12], len(passed), len(f.configs), strings.Join(un, ", "))
@@ -539,6 +554,18 @@ func judgePush(ps push) (refusal, notice string) {
 	}
 	// A record vouches only for what it judged: a pair it lists as unjudged is
 	// the existing NOT JUDGED path, allowed and said, never a silent pass.
+	// Inherited findings were compared against one merge-base: on any other base
+	// the record says nothing about them, so the push has no vet.
+	if ok && len(rec.Inherited) > 0 {
+		if rec.Base != base {
+			said = append(said, "buildscan gate: the vet recorded for tree "+tree[:12]+" inherited findings from base "+short(rec.Base)+
+				", not this push's base "+short(base)+"; it does not vouch here")
+			ok = false
+		} else {
+			said = append(said, "buildscan gate: NOT JUDGED in "+top+" (inherited findings of base "+short(base)+": "+
+				strings.Join(rec.Inherited, "; ")+"); allowed, not counted as vetted for them")
+		}
+	}
 	if ok && len(rec.Unjudged) > 0 {
 		said = append(said, "buildscan gate: NOT JUDGED in "+top+" ("+strings.Join(rec.Unjudged, ", ")+
 			": the vet recorded for tree "+tree[:12]+" could not judge them on its host); allowed, not counted as vetted for them")
