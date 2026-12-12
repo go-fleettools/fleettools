@@ -582,15 +582,12 @@ func doCheck(ctx context.Context, out io.Writer, o options, args []string) error
 		return cli.Unanswerable("initcost: %v", err)
 	}
 	// A signal after the last round ends every mode with exit 2 and writes
-	// nothing; checked again where the run would answer (printing is slow).
+	// nothing: checked before the write and before the verdict.
 	interrupted := func() error {
 		if ctx.Err() != nil {
 			return cli.Unanswerable("initcost: interrupted")
 		}
 		return nil
-	}
-	if err := interrupted(); err != nil {
-		return err
 	}
 	if !o.noMain && !hasMainInit(rows) && isGoBinary(bin) {
 		const why = "no \"init main\" line in the trace: the binary may have exited inside an init (a --help handled by flag.Parse in an init), which hides a rise of main's init; give arguments that let every init finish, or pass --no-main-init when main has no init work"
