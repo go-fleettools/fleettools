@@ -241,6 +241,7 @@ func RootCmd() *cobra.Command {
 	f.BoolVar(&o.DryRun, "dry-run", false, "resolve everything, create nothing")
 	root.AddCommand(create)
 	root.AddCommand(imageCmd(&cloud), quotaCmd(&cloud), hostKeysCmd(&cloud), groupCmd(&cloud), imageBuildCmd(&cloud), resizeCmd(&cloud), deleteCmd(&cloud), rebootCmd(&cloud), imageBuildWindowsCmd(&cloud), volumeDeleteCmd(&cloud), imageDeleteCmd(&cloud), imageDownloadCmd(&cloud), imageBuildWindowsKVMCmd(&cloud), volumeFromImageCmd(&cloud), volumeSnapshotCmd(&cloud), serverVolumesCmd(&cloud))
+	root.AddCommand(screenTimelineCmd(&cloud))
 	return root
 }
 
