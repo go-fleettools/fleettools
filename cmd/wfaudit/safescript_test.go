@@ -81,7 +81,7 @@ func TestSafeScript(t *testing.T) {
 		`echo | sh`,
 		// survivors of the mutation sweep: each shape is refused for its own reason
 		"[[ a\nb ]]", `printf ''`, `printf ""`, `[ -f x`, `[`, `echo >`, `echo > ;`, `>/etc/passwd echo x`, `>/etc/passwd`,
-		`if a; then echo; fi >/etc/passwd`, `for x in a b`, `for a-b in c; do echo; done`, `set -o`, `set -o badopt`,
+		`if echo; then echo; fi >/etc/passwd`, `{ echo; } >/etc/passwd`, `for x in a; do echo; done >/etc/passwd`, `if echo; then echo; fi > ../x`, `for x in a b`, `for a-b in c; do echo; done`, `set -o`, `set -o badopt`,
 		`echo() { ls; }; echo hi`, `x=(a b)`, "cp `a` b",
 	}
 	// the nesting bound: a backquote under eight substitutions is one level too deep
