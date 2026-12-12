@@ -23,36 +23,36 @@ retract v0.1.0 // tracked 8.4 MB of compiled executables; use v0.1.1 or later
 retract v0.207.0 // module zip invalid: reserved file name "nul"; use v0.207.1 or later
 
 require (
-	github.com/diskfs/go-diskfs v1.9.4
+	github.com/diskfs/go-diskfs v1.9.5
 	github.com/go-compressions/xz v0.3.1
-	github.com/go-gitsafe/gitsafe v0.79.0
-	github.com/go-hamadryad/hamadryad v0.5.1
+	github.com/go-gitsafe/gitsafe v0.92.0
+	github.com/go-hamadryad/hamadryad v0.16.3
 	github.com/go-kramdown/kramdown v0.3.1
-	github.com/go-ooxml/ooxml v0.8.0
+	github.com/go-ooxml/ooxml v0.9.1
 	github.com/go-ooxml/opc v0.2.1
-	github.com/go-pdfkit/extract v0.11.0
+	github.com/go-pdfkit/extract v0.11.1
 	github.com/go-pdfkit/html2pdf v0.4.1
-	github.com/go-pdfkit/reader v0.20.0
+	github.com/go-pdfkit/reader v0.22.0
 	github.com/go-richdoc/markdown v0.13.0
 	github.com/go-richdoc/richdoc v0.10.0
 	github.com/gophercloud/gophercloud/v2 v2.16.0
-	github.com/gophercloud/utils/v2 v2.0.0-20260922174841-b4759ea0529b
+	github.com/gophercloud/utils/v2 v2.0.0-20261130144151-10bef8345b5d
 	github.com/mxschmitt/playwright-go v0.6401.0
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
-	github.com/ulikunitz/xz v0.5.17
+	github.com/ulikunitz/xz v0.5.18
 	go.yaml.in/yaml/v3 v3.0.6
-	golang.org/x/crypto v0.60.0
-	golang.org/x/mod v0.43.0
-	golang.org/x/net v0.64.0
-	golang.org/x/text v0.44.0
-	golang.org/x/tools v0.53.0
-	golang.org/x/vuln v1.10.0
+	golang.org/x/crypto v0.61.0
+	golang.org/x/mod v0.44.0
+	golang.org/x/net v0.65.0
+	golang.org/x/text v0.45.0
+	golang.org/x/tools v0.54.0
+	golang.org/x/vuln v1.11.0
 )
 
 require (
 	github.com/anchore/go-lzo v0.1.0 // indirect
-	github.com/andybalholm/brotli v1.2.7 // indirect
+	github.com/andybalholm/brotli v1.3.0 // indirect
 	github.com/breml/rootcerts v0.3.7 // indirect
 	github.com/deckarep/golang-set/v2 v2.8.0 // indirect
 	github.com/djherbis/times v1.6.0 // indirect
@@ -70,7 +70,7 @@ require (
 	github.com/go-images/jpeg2000 v0.14.0 // indirect
 	github.com/go-images/png v0.2.0 // indirect
 	github.com/go-opentype/fonts v0.14.0 // indirect
-	github.com/go-opentype/opentype v0.17.0 // indirect
+	github.com/go-opentype/opentype v0.22.0 // indirect
 	github.com/go-pdfkit/pdffont v0.4.0 // indirect
 	github.com/go-pdfkit/pdfkit v0.20.0 // indirect
 	github.com/go-regexp/engine v0.3.2 // indirect
@@ -86,7 +86,7 @@ require (
 	github.com/google/pprof v0.0.0-20240727154555-813a5fbdbec8 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
-	github.com/klauspost/compress v1.20.2 // indirect
+	github.com/klauspost/compress v1.20.3 // indirect
 	github.com/kr/text v0.2.0 // indirect
 	github.com/pierrec/lz4/v4 v4.1.34 // indirect
 	github.com/pkg/xattr v0.4.12 // indirect
@@ -97,7 +97,7 @@ require (
 	github.com/yuin/goldmark v1.8.7 // indirect
 	golang.org/x/image v0.47.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
-	golang.org/x/sys v0.50.0 // indirect
-	golang.org/x/telemetry v0.0.0-20261116191925-e77a43154acb // indirect
+	golang.org/x/sys v0.51.0 // indirect
+	golang.org/x/telemetry v0.0.0-20261209163622-71384a4e5764 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
