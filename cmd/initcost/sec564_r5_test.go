@@ -146,7 +146,8 @@ func TestR5RefusesATraceWithoutInitMain(t *testing.T) {
 	}
 	// A script is not a Go binary: nothing to look for.
 	fake := script(t, lines(fooLine))
-	if isGoBinary(fake) || isGoBinary(filepath.Join(t.TempDir(), "absent")) || !isGoBinary(bin) {
+	isGo := func(p string) bool { ok, _ := isGoBinary(p); return ok }
+	if isGo(fake) || isGo(filepath.Join(t.TempDir(), "absent")) || !isGo(bin) {
 		t.Error("isGoBinary misjudged a script, an absent file or a Go binary")
 	}
 	if hasMainInit([]Row{{Pkg: "foo"}}) || !hasMainInit([]Row{{Pkg: "foo"}, {Pkg: "main"}}) {

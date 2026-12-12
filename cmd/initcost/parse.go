@@ -41,14 +41,36 @@ type Init struct {
 // "# clock" the wall time of the initialization, "# bytes" the heap memory
 // allocated and "# allocs" the number of heap allocations.
 //
-// A line that does not look like one (no "init " prefix, no " allocs" suffix)
+// The record may follow an unterminated write of the init functions on the same
+// line. A line that does not look like one (no " allocs" suffix, or neither the
+// "init " prefix nor the " ms clock, " marker)
 // is somebody else's output and is ignored: ok is false and err nil. A line
 // that DOES look like one and cannot be read -- wrong shape, a negative, NaN
 // or overflowing number -- is an error, because a package silently dropped
 // from the gate is a rise nobody sees.
 func parseLine(line string) (in Init, ok bool, err error) {
-	if !strings.HasPrefix(line, "init ") || !strings.HasSuffix(line, " allocs") {
+	if !strings.HasSuffix(line, " allocs") {
 		return Init{}, false, nil
+	}
+	if !strings.HasPrefix(line, "init ") {
+		// The runtime writes a package's trace line right after its init
+		// functions return, so an unterminated write of theirs on stderr is glued
+		// in front of it. A line with the trace's own marker is searched for the
+		// record; one with a marker and no record is refused, never dropped.
+		if !strings.Contains(line, " ms clock, ") {
+			return Init{}, false, nil
+		}
+		for i := 0; ; {
+			j := strings.Index(line[i:], "init ")
+			if j < 0 {
+				return Init{}, false, fmt.Errorf("inittrace marker without a readable record in %q", clip(line))
+			}
+			i += j
+			if in, ok, err := parseLine(line[i:]); ok && err == nil {
+				return in, true, nil
+			}
+			i++
+		}
 	}
 	f := strings.Fields(line)
 	if len(f) != 11 || f[3] != "ms," || f[5] != "ms" || f[6] != "clock," || f[8] != "bytes," || f[10] != "allocs" || !strings.HasPrefix(f[2], "@") {

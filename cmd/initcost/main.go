@@ -28,6 +28,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -91,7 +92,9 @@ binary was built with -tags a,b, or a package linked only under a tag is not
 seen. go list runs with GOFLAGS=-trimpath=false, its default (an ambient GOFLAGS
 such as -mod=mod or -tags, in the environment or in the go env file, is
 ignored), and GOPROXY=off: it reads the module cache and downloads
-nothing. A pattern also matches the copy the standard library vendors
+nothing. GOOS, GOARCH and CGO_ENABLED are NOT cleared: they choose the target
+whose packages are listed, so set them as for the build of the measured binary.
+A pattern also matches the copy the standard library vendors
 (golang.org/x/net/... matches vendor/golang.org/x/net/idna). The baseline file
 is created with the process umask.
 
@@ -246,13 +249,25 @@ func doRun(ctx context.Context, out io.Writer, o options, args []string) error {
 	return nil
 }
 
+// envFold: environment names are case-insensitive on Windows.
+var envFold = runtime.GOOS == "windows"
+
+// cutEnvName is strings.CutPrefix for an environment entry "NAME=", folding the
+// case of the name where the platform does.
+func cutEnvName(e, prefix string) (string, bool) {
+	if envFold && len(e) >= len(prefix) && strings.EqualFold(e[:len(prefix)], prefix) {
+		return e[len(prefix):], true
+	}
+	return strings.CutPrefix(e, prefix)
+}
+
 // withInittrace returns env with inittrace=1 added to GODEBUG, keeping the
 // other settings and replacing any inittrace the environment already had.
 func withInittrace(env []string) []string {
 	out := make([]string, 0, len(env)+1)
 	var godebug []string
 	for _, e := range env {
-		v, ok := strings.CutPrefix(e, "GODEBUG=")
+		v, ok := cutEnvName(e, "GODEBUG=")
 		if !ok {
 			out = append(out, e)
 			continue
@@ -366,10 +381,17 @@ func hasMainInit(rows []Row) bool {
 }
 
 // isGoBinary says whether bin carries Go build information; a shell script or
-// another program does not, and has no "init main" to look for.
-func isGoBinary(bin string) bool {
-	_, err := buildinfo.ReadFile(bin)
-	return err == nil
+// another program does not, and has no "init main" to look for. A binary that
+// cannot be OPENED (an execute-only mode) is an error, not an answer: "not Go"
+// would switch the "init main" refusal off.
+func isGoBinary(bin string) (bool, error) {
+	f, err := os.Open(bin)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	_, err = buildinfo.Read(f)
+	return err == nil, nil
 }
 
 // printTable prints the rows, the total, and the baseline beside each when one
@@ -546,7 +568,8 @@ func readBaseline(path string) (baseline, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&b); err != nil {
-		return baseline{}, fmt.Errorf("%s: %v", path, err)
+		// %q: the decoder's type error carries a key of the file verbatim.
+		return baseline{}, fmt.Errorf("%s: %q", path, err.Error())
 	}
 	if b.Packages == nil {
 		return baseline{}, fmt.Errorf("%s: no \"packages\" object", path)
@@ -596,7 +619,14 @@ func doCheck(ctx context.Context, out io.Writer, o options, args []string) error
 		}
 		return nil
 	}
-	if !o.noMain && !hasMainInit(rows) && isGoBinary(bin) {
+	isGo := false
+	if !o.noMain && !hasMainInit(rows) {
+		var gerr error
+		if isGo, gerr = isGoBinary(bin); gerr != nil {
+			return cli.Unanswerable("initcost: cannot read %q to tell whether it is a Go binary: %q", bin, gerr.Error())
+		}
+	}
+	if isGo {
 		const why = "no \"init main\" line in the trace: the binary may have exited inside an init (a --help handled by flag.Parse in an init), which hides a rise of main's init; give arguments that let every init finish, or pass --no-main-init when main has no init work"
 		if !o.write {
 			return cli.Unanswerable("initcost: %s: %s", bin, why)

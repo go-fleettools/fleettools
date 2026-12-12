@@ -564,7 +564,7 @@ func TestParseLine(t *testing.T) {
 			t.Errorf("%q: %+v %v %v, want %+v", line, got, ok, err, want)
 		}
 	}
-	for _, line := range []string{"", "hello", "init: failed", "init x @1 ms, 1 ms clock, 1 bytes, 1 allocs extra", "  init x @1 ms, 1 ms clock, 1 bytes, 1 allocs"} {
+	for _, line := range []string{"", "hello", "init: failed", "init x @1 ms, 1 ms clock, 1 bytes, 1 allocs extra"} {
 		if _, ok, err := parseLine(line); ok || err != nil {
 			t.Errorf("%q: ok %v err %v, want ignored", line, ok, err)
 		}
