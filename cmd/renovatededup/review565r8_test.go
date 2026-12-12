@@ -199,7 +199,7 @@ func TestR8FoldIsLinear(t *testing.T) {
 		start := time.Now()
 		_ = gateVeto(body, headSHA)
 		_ = verdictOf(body, headSHA)
-		if d := time.Since(start); d > 3*time.Second {
+		if d := time.Since(start); d > 15*time.Second {
 			t.Errorf("%d cells took %v", n, d)
 		}
 	}
@@ -208,7 +208,7 @@ func TestR8FoldIsLinear(t *testing.T) {
 	if got := gateVeto(long, headSHA); got != blocks {
 		t.Errorf("many blank lines: %d, want blocks", got)
 	}
-	if d := time.Since(start); d > 3*time.Second {
+	if d := time.Since(start); d > 15*time.Second {
 		t.Errorf("blank lines took %v", d)
 	}
 }

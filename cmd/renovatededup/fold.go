@@ -14,7 +14,7 @@ package main
 //
 // The fold is therefore only a second place to look for a negative word: entities
 // resolved, NFKC applied, invisible characters dropped, look-alike letters and
-// colons mapped, comment delimiters and raw HTML tags removed. The union of the
+// confusables mapped, comment delimiters and raw HTML tags removed. The union of the
 // two readings can only add vetoes.
 //
 // Cost: the text is folded once and scanned once per reading, O(len) for a body
@@ -45,16 +45,6 @@ var confusables = map[rune]rune{
 	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M', 'Ν': 'N',
 	'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Υ': 'Y', 'Χ': 'X',
 	'ı': 'i', 'ɩ': 'i', 'ԁ': 'd', 'ɡ': 'g', 'ӏ': 'l', 'ɑ': 'a', 'г': 'r', 'ѵ': 'v', 'Ѵ': 'V',
-}
-
-// colons are the characters that render as a colon and that NFKC leaves alone.
-var colons = map[rune]bool{
-	'∶': true, // U+2236 RATIO
-	'꞉': true, // U+A789 MODIFIER LETTER COLON
-	'ː': true, // U+02D0 MODIFIER LETTER TRIANGULAR COLON
-	'։': true, // U+0589 ARMENIAN FULL STOP
-	'׃': true, // U+05C3 HEBREW PUNCTUATION SOF PASUQ
-	'⁚': true, // U+205A TWO DOT PUNCTUATION
 }
 
 // invisible are the characters that render as nothing and are not category Cf.
@@ -98,17 +88,13 @@ var (
 )
 
 // foldText makes a comment read the way it renders: entities and escapes
-// resolved, NFKC applied, format and invisible characters dropped, other colons
-// mapped to ":", look-alike letters mapped, comment delimiters and raw HTML tags
+// resolved, NFKC applied, format and invisible characters dropped, look-alike letters mapped, comment delimiters and raw HTML tags
 // removed (their content stays: a verdict written inside one is an attempt).
 func foldText(body string) string {
 	s := norm.NFKC.String(html.UnescapeString(body))
 	s = strings.Map(func(r rune) rune {
 		if invisible(r) {
 			return -1
-		}
-		if colons[r] {
-			return ':'
 		}
 		if m, ok := confusables[r]; ok {
 			return m

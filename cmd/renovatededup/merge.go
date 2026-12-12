@@ -499,15 +499,10 @@ func gateVeto(body, head string) reviewVerdict {
 	// A body over the bound cannot come from GitHub: a veto, unread (and the
 	// scans below are therefore linear in at most maxReviewBody bytes).
 	if len(body) > maxReviewBody {
-		// Unread, so only the head as a raw hex run names it: an oversize body that
-		// names no commit is not claimed (GitHub cannot have made it).
-		for _, run := range reHexRuns.FindAllString(strings.ToLower(body), -1) {
-			if run == head || (len(run) >= 7 && strings.HasPrefix(head, run)) {
-				return blocks
-			}
-		}
-		// The head written so that it is whole only once folded: the fold is
-		// bounded to the first maxReviewBody bytes, so its cost stays linear.
+		// Unread, so only the head as a hex run (after the fold, which removes what
+		// renders as nothing) names it: an oversize body that names no commit is not
+		// claimed (GitHub cannot have made it). The fold is bounded to the first
+		// maxReviewBody bytes, so its cost stays linear.
 		for _, run := range reHexRuns.FindAllString(strings.ToLower(foldText(body[:maxReviewBody])), -1) {
 			if run == head || (len(run) >= 7 && strings.HasPrefix(head, run)) {
 				return blocks

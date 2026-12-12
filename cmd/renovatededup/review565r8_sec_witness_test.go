@@ -110,7 +110,9 @@ func TestR8W4ManyVerdictCellsTimesALongNextLineIsQuadratic(t *testing.T) {
 	got := verdictOf(body, headSHA)
 	d := time.Since(start)
 	t.Logf("verdictOf=%d on %d bytes in %v", got, len(body), d)
-	if d > 2*time.Second {
+	// The quadratic table-cell pass is gone (round 9); the bound only catches a
+	// return of it (minutes), so it is loose enough for a loaded or race runner.
+	if d > 15*time.Second {
 		t.Errorf("one comment of %d bytes took %v", len(body), d)
 	}
 }

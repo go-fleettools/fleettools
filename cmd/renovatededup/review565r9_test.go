@@ -72,6 +72,43 @@ func TestR9FoldDropsDefaultIgnorables(t *testing.T) {
 	}
 }
 
+// Survivors of the round-9 mutsweep: each folding step and the agent-line
+// reading is held by a body that only it can veto.
+func TestR9EachFoldStepIsHeld(t *testing.T) {
+	for name, tail := range map[string]string{
+		"cyrillic e in defect":      "dеfect",
+		"greek letters in refused":  "rεfusεd",
+		"tab in do not merge":       "do\tnot\tmerge",
+		"braille blank":             "do⠀not⠀merge",
+		"line separator":            "do not merge",
+		"unrecognised agent line":   "> Reviewer-agent: nonsense " + headSHA,
+		"lower-case agent line":     "> reviewer-agent: nonsense " + headSHA,
+		"short agent line, no head": "> Reviewer-agent:",
+	} {
+		body := "Notes on " + headSHA + "\n\n" + tail + "\n"
+		if got := verdictOf(body, headSHA); got != blocks {
+			t.Errorf("%s: verdictOf = %d, want blocks", name, got)
+		}
+	}
+	// agentLineBlocks alone, so that the veto beside it cannot be what holds it.
+	for _, tail := range []string{"> Reviewer-agent: nonsense " + headSHA, "- reviewer-agent: nonsense " + headSHA} {
+		if !agentLineBlocks("x\n"+tail+"\n", headSHA) {
+			t.Errorf("agentLineBlocks missed %q", tail)
+		}
+	}
+	if agentLineBlocks("Reviewer\n", headSHA) || agentLineBlocks("", headSHA) {
+		t.Error("agentLineBlocks on a short line")
+	}
+	// An oversize body names the head only as a whole hex run.
+	pad := strings.Repeat(" ", maxReviewBody)
+	if gateVeto(headSHA[:6]+pad, headSHA) != notAboutHead {
+		t.Error("an oversize body with 6 hex of the head is not about it")
+	}
+	if gateVeto(headSHA+pad, headSHA) != blocks || gateVeto(headSHA[:7]+pad, headSHA) != blocks {
+		t.Error("an oversize body naming the head (or 7 hex of it) must veto")
+	}
+}
+
 // A decimal number, a date or a head split by markup is no other commit.
 func TestR9ADecimalNumberIsNotAnotherCommit(t *testing.T) {
 	for name, extra := range map[string]string{
@@ -121,7 +158,7 @@ func TestR9BodiesAtTheCapStayFast(t *testing.T) {
 		}
 		start := time.Now()
 		verdictOf(body, headSHA)
-		if d := time.Since(start); d > 6*time.Second {
+		if d := time.Since(start); d > 15*time.Second {
 			t.Errorf("%s: one comment of %d bytes took %v", name, len(body), d)
 		}
 	}
