@@ -50,6 +50,13 @@ func TestR10AnUnreadableAnswerNeverApproves(t *testing.T) {
 		"errors member": func(w *mergeWorld) {
 			w.gqlRaw = `{"errors":[{"message":"x"}],"data":{"node":{"__typename":"IssueComment","lastEditedAt":null}}}`
 		},
+		"error beside a clean body": func(w *mergeWorld) {
+			w.gqlErr = errors.New("boom")
+			w.gqlRaw = `{"data":{"node":{"__typename":"IssueComment","lastEditedAt":null}}}`
+		},
+		"errors of the wrong type": func(w *mergeWorld) {
+			w.gqlRaw = `{"errors":"x","data":{"node":{"__typename":"IssueComment","lastEditedAt":null}}}`
+		},
 		"null node":            func(w *mergeWorld) { w.gqlRaw = `{"data":{"node":null}}` },
 		"no data":              func(w *mergeWorld) { w.gqlRaw = `{}` },
 		"another type":         func(w *mergeWorld) { w.gqlRaw = `{"data":{"node":{"__typename":"Issue","lastEditedAt":null}}}` },

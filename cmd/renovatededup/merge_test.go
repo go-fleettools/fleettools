@@ -231,11 +231,12 @@ func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) 
 // gqlRaw break the answer.
 func (w *mergeWorld) GraphQL(q string, vars map[string]any) ([]byte, error) {
 	w.gqlCalls = append(w.gqlCalls, fmt.Sprint(vars["id"]))
+	if w.gqlRaw != "" {
+		// an error beside a body that reads as "not edited" must still refuse
+		return []byte(w.gqlRaw), w.gqlErr
+	}
 	if w.gqlErr != nil {
 		return nil, w.gqlErr
-	}
-	if w.gqlRaw != "" {
-		return []byte(w.gqlRaw), nil
 	}
 	if !strings.Contains(q, "lastEditedAt") {
 		return nil, errors.New("fake: the merge path asks GraphQL only for lastEditedAt")
