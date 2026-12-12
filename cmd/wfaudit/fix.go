@@ -62,7 +62,11 @@ type pin struct {
 	start, end int    // 0-based file lines of the command
 	refuse     string // why the step cannot be rewritten; empty when it can
 	dropped    string // output-only go run flags the rewrite drops
+	raw        string // the version as written after the @ (a variable name, when ver was resolved from env)
 }
+
+// text is the pin's argument as the workflow spells it.
+func (p pin) text() string { return p.pkg + "@" + p.raw }
 
 // treeRefusal says why ${{ github.workspace }}/tools/<name> may not exist when
 // step si runs, or "" when it provably does. The side module is committed on the
@@ -71,32 +75,60 @@ type pin struct {
 // Refusing is the default: a rewritten path that does not exist breaks only the
 // jobs a pull request does not run (go-vcs/docs, a deploy job whose checkout had
 // `path:` and then switched to gh-pages).
-func treeRefusal(steps []*yaml.Node, si int, run string, line int) string {
-	checkouts := 0
-	for i := 0; i <= si; i++ {
-		_, uses := get(steps[i], "uses")
+//
+// A treeScan is built once per job and reads each step once: the state before
+// step i (the first refusal, the checkouts seen) is kept, so asking about a
+// pin costs the pin's own step only.
+type treeScan struct {
+	steps     []*yaml.Node
+	why       []string // first refusal among the steps before i
+	checkouts []int    // checkouts among the steps before i
+	gitAt     map[int]int
+}
+
+func newTreeScan(steps []*yaml.Node) *treeScan {
+	ts := &treeScan{steps: steps, why: make([]string, len(steps)+1), checkouts: make([]int, len(steps)+1), gitAt: map[int]int{}}
+	for i, st := range steps {
+		ts.why[i+1], ts.checkouts[i+1] = ts.why[i], ts.checkouts[i]
+		if ts.why[i] != "" {
+			continue
+		}
+		_, uses := get(st, "uses")
 		if uses != nil && strings.HasPrefix(uses.Value, "actions/checkout@") {
-			checkouts++
-			if why := checkoutRefusal(steps[i]); why != "" {
-				return why
-			}
+			ts.checkouts[i+1]++
+			ts.why[i+1] = checkoutRefusal(st)
 			continue
 		}
-		if checkouts == 0 {
+		if ts.checkouts[i] == 0 {
 			continue
 		}
-		_, r := get(steps[i], "run")
-		if r == nil || r.Kind != yaml.ScalarNode {
-			continue
+		if _, r := get(st, "run"); r != nil && r.Kind == yaml.ScalarNode && gitMoves(r.Value) {
+			ts.why[i+1] = "a step before it runs git checkout or git switch (or worktree, or reset --hard)"
+		} else if _, sh := get(st, "shell"); sh != nil && !bashShell(sh.Value) && r != nil && r.Kind == yaml.ScalarNode {
+			ts.why[i+1] = "a step before it, or the step itself, sets shell: " + sh.Value + ", and the rewritten command is bash-only"
 		}
-		text := r.Value
-		if i == si {
-			text = strings.Join(strings.Split(run, "\n")[:line], "\n")
+	}
+	return ts
+}
+
+// refusal is the answer for the pin at line `line` (0-based) of step si's
+// script run.
+func (ts *treeScan) refusal(si int, run string, line int) string {
+	if ts.why[si] != "" {
+		return ts.why[si]
+	}
+	st := ts.steps[si]
+	checkouts := ts.checkouts[si]
+	if _, uses := get(st, "uses"); uses != nil && strings.HasPrefix(uses.Value, "actions/checkout@") {
+		checkouts++
+		if why := checkoutRefusal(st); why != "" {
+			return why
 		}
-		if gitMoves(text) {
+	} else if checkouts > 0 {
+		if ts.gitBefore(si, run, line) {
 			return "a step before it runs git checkout or git switch (or worktree, or reset --hard)"
 		}
-		if _, sh := get(steps[i], "shell"); sh != nil && !bashShell(sh.Value) {
+		if _, sh := get(st, "shell"); sh != nil && !bashShell(sh.Value) {
 			return "a step before it, or the step itself, sets shell: " + sh.Value + ", and the rewritten command is bash-only"
 		}
 	}
@@ -104,6 +136,31 @@ func treeRefusal(steps []*yaml.Node, si int, run string, line int) string {
 		return "its job has no actions/checkout, so tools/ is not in the workspace"
 	}
 	return ""
+}
+
+// gitBefore reports whether the first `line` lines of run move the tree. A
+// script that does not move it anywhere does not in any prefix; otherwise the
+// first line that does is found once, by bisection, and kept.
+func (ts *treeScan) gitBefore(si int, run string, line int) bool {
+	at, ok := ts.gitAt[si]
+	if !ok {
+		lines := strings.Split(run, "\n")
+		at = -1
+		if gitMoves(run) {
+			lo, hi := 0, len(lines) // smallest n with gitMoves(first n lines)
+			for lo < hi {
+				mid := (lo + hi) / 2
+				if gitMoves(strings.Join(lines[:mid], "\n")) {
+					hi = mid
+				} else {
+					lo = mid + 1
+				}
+			}
+			at = lo
+		}
+		ts.gitAt[si] = at
+	}
+	return at >= 0 && at <= line
 }
 
 // sideModule is the module that will hold one version's tools.
@@ -130,11 +187,12 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 	var out []pin
 	srcs := map[string][]byte{}
 	for _, f := range files {
-		src, err := os.ReadFile(f)
+		src, err := readBounded(f)
 		if err != nil {
 			return nil, nil, err
 		}
 		srcs[f] = src
+		flines := strings.Split(string(src), "\n") // once per file
 		var doc yaml.Node
 		if err := yaml.Unmarshal(src, &doc); err != nil {
 			return nil, nil, fmt.Errorf("%s: %w", f, err)
@@ -152,17 +210,21 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 			if steps == nil || steps.Kind != yaml.SequenceNode {
 				continue
 			}
+			var js *jobScan // built once per job, on the first variable pin
+			var ts *treeScan
 			for si, st := range steps.Content {
 				_, run := get(st, "run")
 				if run == nil || run.Kind != yaml.ScalarNode {
 					continue
 				}
 				base := runBase(run) - 1 // 0-based
-				flines := strings.Split(string(src), "\n")
 				for _, p := range goPinnedSteps(run.Value) {
 					why := jobWhy
 					if why == "" {
-						why = treeRefusal(steps.Content, si, run.Value, p.Start)
+						if ts == nil {
+							ts = newTreeScan(steps.Content)
+						}
+						why = ts.refusal(si, run.Value, p.Start)
 					}
 					dropped := ""
 					if why == "" && p.Verb == "run" {
@@ -178,12 +240,34 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 							why = spanRefusal(block, p.Verb, p.Args, strings.Fields(dropped))
 						}
 					}
+					first := len(out)
+					cmdWhy := ""
 					for _, a := range p.Args {
 						pkg, ver, ok := splitPin(a)
 						if !ok {
 							continue
 						}
-						out = append(out, pin{f, p.Verb, pkg, ver, base + p.Start, base + p.End, why, dropped})
+						raw, pwhy := ver, why
+						if dynamicVersion(ver) {
+							pwhy = varLeftAlone
+							if name, isVar := versionVar(ver); isVar {
+								if js == nil {
+									js = newJobScan(doc.Content[0], jobs.Content[i], steps.Content)
+								}
+								if lit, w := resolveVar(name, doc.Content[0], jobs.Content[i], st, js, si); w == "" {
+									ver, pwhy = lit, why
+								}
+							}
+						}
+						if pwhy != "" && cmdWhy == "" {
+							cmdWhy = pwhy
+						}
+						out = append(out, pin{f, p.Verb, pkg, ver, base + p.Start, base + p.End, pwhy, dropped, raw})
+					}
+					// One command is rewritten whole or not at all: a refused
+					// pin leaves its sibling pins alone too.
+					for k := first; k < len(out) && cmdWhy != ""; k++ {
+						out[k].refuse = cmdWhy
 					}
 				}
 			}
@@ -234,7 +318,11 @@ func planModules(pins []pin) (mods []sideModule, use map[string]string, skipped 
 		sort.Strings(pkgs)
 		name := sanitizeName(path.Base(pkgs[0]))
 		if taken[name] {
-			name += "-" + sanitizeName(v)
+			base := name + "-" + sanitizeName(v)
+			name = base
+			for n := 2; taken[name]; n++ {
+				name = fmt.Sprintf("%s-%d", base, n)
+			}
 		}
 		taken[name] = true
 		use[v] = name
@@ -270,7 +358,7 @@ func rewriteLines(src []byte, pins []pin, use map[string]string, skip map[pin]bo
 		done[k] = true
 		dir := `"${{ github.workspace }}/tools/` + use[p.ver] + `"`
 		block := strings.Join(lines[p.start:p.end+1], "\n")
-		at := strings.Index(block, p.pkg+"@"+p.ver)
+		at := strings.Index(block, p.text())
 		if at < 0 {
 			continue
 		}
@@ -282,7 +370,7 @@ func rewriteLines(src []byte, pins []pin, use map[string]string, skip map[pin]bo
 		head, verb, tail := block[:v[0]], block[v[0]:v[1]], block[v[1]:]
 		for _, q := range pins {
 			if q.start == p.start && q.end == p.end && !skip[q] {
-				tail = strings.Replace(tail, q.pkg+"@"+q.ver, q.pkg, 1)
+				tail = strings.Replace(tail, q.text(), q.pkg, 1)
 			}
 		}
 		if p.verb == "install" {
@@ -329,8 +417,12 @@ func resolvedVersion(gomod []byte, pkg string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	var reqs []*modfile.Require // nil-safe: a check removed above fails by value
+	if f != nil {
+		reqs = f.Require
+	}
 	best, ver := "", ""
-	for _, r := range f.Require {
+	for _, r := range reqs {
 		p := r.Mod.Path
 		if (pkg == p || strings.HasPrefix(pkg, p+"/")) && len(p) > len(best) {
 			best, ver = p, r.Mod.Version
@@ -350,6 +442,16 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 	sort.Strings(wfs)
 	if len(wfs) == 0 {
 		return nil, nil, fmt.Errorf("no .github/workflows under %s", dir)
+	}
+	// A workflow or tools/ that is a symlink would be read and written outside
+	// the repository, and `--commit` would stage the unchanged link.
+	for _, f := range wfs {
+		if err := insideRepo(dir, f); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := insideRepo(dir, filepath.Join(dir, "tools")); err != nil {
+		return nil, nil, err
 	}
 	pins, srcs, err := findPins(wfs)
 	if err != nil {
@@ -447,6 +549,19 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 		if err := os.MkdirAll(mdir, 0o755); err != nil {
 			return nil, nil, err
 		}
+		if err := insideRepo(dir, mdir); err != nil {
+			return nil, nil, err
+		}
+		// a link, even to a place inside the repository, would run go on
+		// another module (the root, for `..`): the directory must be real.
+		for _, d := range []string{filepath.Join(dir, "tools"), mdir} {
+			if fi, err := os.Lstat(d); err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+				return nil, nil, fmt.Errorf("refusing %s: it is a link or not a directory", d)
+			}
+		}
+		if err := sideModuleFiles(mdir); err != nil {
+			return nil, nil, err
+		}
 		if _, err := os.Stat(filepath.Join(mdir, "go.mod")); err != nil {
 			if err := goRun(mdir, "mod", "init", module+"/"+rel); err != nil {
 				return nil, nil, err
@@ -458,7 +573,14 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 			}
 		}
 		for _, p := range m.pkgs {
-			if err := goRun(mdir, "get", "-tool", p+"@"+m.ver); err != nil {
+			arg, err := goGetArg(p, m.ver)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := goRun(mdir, "get", "-tool", arg); err != nil {
+				return nil, nil, err
+			}
+			if err := sideModuleFiles(mdir); err != nil {
 				return nil, nil, err
 			}
 			if !floating(m.ver) {
@@ -476,11 +598,33 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 			fmt.Fprintln(out, line)
 			pinned = append(pinned, line)
 		}
+		// no sideModuleFiles here: every `go get` above is followed by one, and
+		// nothing between the last of them and tidy touches the directory
 		if err := goRun(mdir, "mod", "tidy"); err != nil {
 			return nil, nil, err
 		}
 		changed = append(changed, path.Join(rel, "go.mod"), path.Join(rel, "go.sum"))
 		fmt.Fprintf(out, "side module %s pins %s at %s\n", rel, strings.Join(m.pkgs, ", "), m.ver)
+	}
+	// `go get` ran for seconds: a workflow edited meanwhile must not be
+	// overwritten from the old read. Check every file before writing any.
+	for _, f := range order {
+		if _, ok := nexts[f]; !ok {
+			continue
+		}
+		if err := plainFile(f); err != nil {
+			return nil, nil, err
+		}
+		if err := insideRepo(dir, f); err != nil {
+			return nil, nil, err
+		}
+		cur, err := os.ReadFile(f)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !bytes.Equal(cur, srcs[f]) {
+			return nil, nil, fmt.Errorf("refusing to write %s: it changed while the side modules were built; run wfaudit --fix again", f)
+		}
 	}
 	for _, f := range order {
 		next, ok := nexts[f]
@@ -488,7 +632,7 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 			continue
 		}
 		n := counts[f]
-		if err := os.WriteFile(f, next, 0o644); err != nil {
+		if err := writeAtomic(f, next); err != nil {
 			return nil, nil, err
 		}
 		rel, _ := filepath.Rel(dir, f)
@@ -496,6 +640,87 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 		fmt.Fprintf(out, "rewrote %d step(s) in %s\n", n, rel)
 	}
 	return changed, pinned, nil
+}
+
+// maxWorkflowBytes bounds a workflow file the fixer reads: real ones are a few
+// tens of KiB, and the scans cost time in proportion to the size.
+const maxWorkflowBytes = 1 << 20
+
+func readBounded(f string) ([]byte, error) {
+	fh, err := os.Open(f)
+	if err != nil {
+		return nil, err
+	}
+	defer fh.Close()
+	b, err := io.ReadAll(io.LimitReader(fh, maxWorkflowBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxWorkflowBytes {
+		return nil, fmt.Errorf("refusing %s: larger than %d bytes", f, maxWorkflowBytes)
+	}
+	return b, nil
+}
+
+// writeAtomic replaces the regular file f with data: a temporary file in the
+// same directory, then a rename, which replaces a link rather than following
+// it. A link found at f is refused first.
+func writeAtomic(f string, data []byte) error {
+	if err := plainFile(f); err != nil {
+		return err
+	}
+	st, err := os.Stat(f)
+	if err != nil {
+		return err
+	}
+	if st.Mode().Perm()&0o200 == 0 {
+		// a rename would replace it though the owner marked it read-only
+		return fmt.Errorf("refusing %s: it is not writable", f)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(f), ".wfaudit-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	_, werr := tmp.Write(data)
+	if cerr := tmp.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Chmod(name, st.Mode().Perm())
+	}
+	if werr == nil {
+		werr = os.Rename(name, f)
+	}
+	if werr != nil {
+		os.Remove(name)
+	}
+	return werr
+}
+
+// insideRepo refuses a path that exists and whose real location (symlinks
+// resolved) is not under the real repository directory. A path that does not
+// exist yet is fine: it will be created under dir.
+func insideRepo(dir, p string) error {
+	if _, err := os.Lstat(p); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	root, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return err
+	}
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(root, real)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("refusing %s: it resolves to %s, outside the repository", p, real)
+	}
+	return nil
 }
 
 // commitFiles stages the paths and commits them with msg on the current branch.
@@ -574,4 +799,37 @@ func runFixWith(out, errw io.Writer, opt fixOpts, dirs []string, goRun goRunner)
 		fmt.Fprintln(out, "committed", len(changed), "file(s)")
 	}
 	return 0
+}
+
+// plainFile refuses p when it is a symlink: go mod reads and writes go.mod and
+// go.sum of a side module, and through a link it would write anywhere. A path
+// that does not exist yet is fine.
+func plainFile(p string) error {
+	fi, err := os.Lstat(p)
+	if err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing %s: it is a symlink", p)
+		}
+		return nil
+	}
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}
+
+// sideModuleFiles refuses a side module directory that is not a directory and
+// a go.mod or go.sum that is a symlink.
+func sideModuleFiles(mdir string) error {
+	if fi, err := os.Stat(mdir); err != nil {
+		return err
+	} else if !fi.IsDir() {
+		return fmt.Errorf("refusing %s: not a directory", mdir)
+	}
+	for _, n := range []string{"go.mod", "go.sum"} {
+		if err := plainFile(filepath.Join(mdir, n)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
