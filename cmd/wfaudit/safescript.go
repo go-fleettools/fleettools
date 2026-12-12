@@ -38,7 +38,7 @@ var pureCommands = map[string]bool{
 // inertCommands read their words as data whatever the words are: no flag of
 // theirs starts a program or writes a file the scan cares about.
 var inertCommands = map[string]bool{
-	"echo": true, "cd": true, "pwd": true, "true": true, "false": true, ":": true, "exit": true, "return": true,
+	"echo": true, "pwd": true, "true": true, "false": true, ":": true, "exit": true, "return": true,
 	"shift": true, "ls": true, "cat": true, "chmod": true, "rm": true, "grep": true, "head": true, "tail": true,
 	"wc": true, "diff": true, "date": true, "uname": true, "sleep": true, "basename": true, "dirname": true,
 }
@@ -410,7 +410,10 @@ func okPath(raw string) bool {
 		return false
 	}
 	for _, c := range strings.Split(p, "/") {
-		if c == ".." {
+		// `..` leaves the workspace; any other dot-name (.git/config,
+		// .gitconfig, .config/go/env) is configuration that git or go read and
+		// that can name a program to run.
+		if strings.HasPrefix(c, ".") && c != "." {
 			return false
 		}
 	}
@@ -786,6 +789,13 @@ func (p *parser) check(name string, args []tok) bool {
 			return false
 		}
 		return testShape(args[:len(args)-1])
+	case name == "cd":
+		// cd with no argument, `-`, or a path outside the workspace reaches
+		// $HOME or the config directories git and go read.
+		if len(args) != 1 || !okPath(args[0].raw) {
+			p.v.impure = true
+		}
+		return true
 	case name == "go" || name == "git":
 		p.subcommand(name, args)
 		return true
@@ -800,7 +810,9 @@ func (p *parser) check(name string, args []tok) bool {
 	if name == "tar" && len(args) > 0 && tarModeRE.MatchString(args[0].raw) {
 		args = append([]tok{{tWord, "-" + args[0].raw}}, args[1:]...)
 	}
-	if !shapeOK(sp, args) {
+	// An archive can hold .git/config or any file git and go read: extraction
+	// is never pure.
+	if !shapeOK(sp, args) || name == "tar" || name == "unzip" {
 		p.v.impure = true
 	}
 	return true

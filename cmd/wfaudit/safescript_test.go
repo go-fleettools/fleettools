@@ -14,13 +14,31 @@ func TestIsDigits(t *testing.T) {
 }
 
 func TestOkPathRefusals(t *testing.T) {
-	for _, s := range []string{"$x", "", "a b", "../x", "a/../b", "/etc/x"} {
+	for _, s := range []string{"$x", "", "a b", "../x", "a/../b", "/etc/x", ".git/config", "a/.git/config", ".gitconfig", "a/.hidden", ".config/go/env", ".."} {
 		if okPath(s) {
 			t.Errorf("okPath accepted %q", s)
 		}
 	}
-	if !okPath("out/x.txt") {
-		t.Error("okPath refused a plain relative path")
+	for _, s := range []string{"out/x.txt", ".", "./x", "a/./b"} {
+		if !okPath(s) {
+			t.Errorf("okPath refused %q", s)
+		}
+	}
+	// cd reaches $HOME, and a tool config there, unless it names a workspace path
+	for _, s := range []string{"cd", "cd -", "cd /", "cd ..", "cd ~", "cd $HOME", "cd a b", "cd .git", "tar -xf a.tar", "unzip a.zip", "tar xf a.tar -C out"} {
+		if !safeScript(s) || !runsProgram(s) {
+			t.Errorf("%q must be safe but not pure", s)
+		}
+	}
+	for _, s := range []string{"cd a", "cd .", "cd out/x", "cd a && go install p@$V"} {
+		if !safeScript(s) || runsProgram(s) {
+			t.Errorf("%q must be safe and pure", s)
+		}
+	}
+	for _, s := range []string{"printf x > .git/config", "echo x >> .gitconfig", "echo x > a/.b", "cp a .git/config", "mv a .gitconfig", "touch .gitconfig"} {
+		if safeScript(s) && !runsProgram(s) {
+			t.Errorf("%q must not be safe and pure", s)
+		}
 	}
 }
 
