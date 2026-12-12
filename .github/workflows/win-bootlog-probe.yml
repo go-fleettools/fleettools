@@ -1,0 +1,61 @@
+# Temporary probe: reads the boot timeline of a fresh GARM Windows runner.
+# Lives on branch win-bootlog-probe only; never merged; the branch is deleted
+# after use. It uploads no artifact and prints only filtered lines: the
+# cloudbase-init logs may hold GARM user data (JIT config, callback token).
+name: win-bootlog-probe
+
+on:
+  push:
+    branches: [win-bootlog-probe]
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: [self-hosted, windows, openstack]
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Boot times (Win32_OperatingSystem)
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Format-List LastBootUpTime,InstallDate,Version,BuildNumber
+
+      - name: Boot performance (Diagnostics-Performance 100-110)
+        run: |
+          Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Diagnostics-Performance/Operational'; Id=100..110} -ErrorAction SilentlyContinue |
+            Sort-Object TimeCreated | Format-List TimeCreated,Id,Message
+
+      - name: System log - boots, shutdowns, who asked for a restart
+        run: |
+          $f = @{LogName='System'; Id=12,13,20,27,41,1074,6005,6006,6008,6009}
+          Get-WinEvent -FilterHashtable $f -ErrorAction SilentlyContinue |
+            Sort-Object TimeCreated |
+            Format-Table -AutoSize -Wrap TimeCreated,Id,ProviderName,Message
+
+      - name: Setup log
+        run: |
+          Get-WinEvent -LogName Setup -ErrorAction SilentlyContinue |
+            Sort-Object TimeCreated | Select-Object -First 200 |
+            Format-Table -AutoSize -Wrap TimeCreated,Id,ProviderName,Message
+
+      - name: Panther setupact (filtered, bounded)
+        run: |
+          foreach ($p in 'C:\Windows\Panther\setupact.log','C:\Windows\Panther\UnattendGC\setupact.log') {
+            Write-Output "=== $p"
+            if (Test-Path $p) {
+              Get-Content $p | Select-String -Pattern 'pass|Specialize|oobeSystem|reboot|Sysprep|OOBE|Error' |
+                Select-Object -First 200 | ForEach-Object { $_.Line }
+            } else { Write-Output 'absent' }
+          }
+
+      - name: cloudbase-init (plugin and reboot lines only)
+        run: |
+          $dir = 'C:\Program Files\Cloudbase Solutions\Cloudbase-Init\log'
+          Get-ChildItem $dir -Filter *.log -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Output "=== $($_.Name)"
+            Get-Content $_.FullName |
+              Select-String -Pattern 'Executing plugin|stage|reboot|Plugins execution done|Cloudbase-Init version' |
+              Select-Object -First 200 | ForEach-Object { $_.Line }
+          }
