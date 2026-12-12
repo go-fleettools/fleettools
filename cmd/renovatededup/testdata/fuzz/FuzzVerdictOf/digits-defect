@@ -1,0 +1,2 @@
+go test fuzz v1
+string("Verdict: DEFECT\n\nsee https://github.com/o/r/pull/565#issuecomment-7646511121\n")

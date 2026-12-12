@@ -66,6 +66,14 @@ func invisible(r rune) bool {
 		0x3164, 0xFFA0: // HANGUL FILLER, HALFWIDTH HANGUL FILLER
 		return true
 	}
+	switch {
+	case r == 0x2065, // unassigned, default ignorable
+		r >= 0xFFF0 && r <= 0xFFF8,        // unassigned, default ignorable
+		r >= 0xE0000 && r <= 0xE0FFF,      // tags and unassigned, default ignorable
+		r == 0x7F, r >= 0x80 && r <= 0x9F, // DEL and C1 controls
+		r < 0x20 && r != '\n' && r != '\r' && r != '\t': // C0 controls
+		return true
+	}
 	return unicode.Is(unicode.Variation_Selector, r) || unicode.Is(unicode.Cf, r)
 }
 

@@ -506,6 +506,13 @@ func gateVeto(body, head string) reviewVerdict {
 				return blocks
 			}
 		}
+		// The head written so that it is whole only once folded: the fold is
+		// bounded to the first maxReviewBody bytes, so its cost stays linear.
+		for _, run := range reHexRuns.FindAllString(strings.ToLower(foldText(body[:maxReviewBody])), -1) {
+			if run == head || (len(run) >= 7 && strings.HasPrefix(head, run)) {
+				return blocks
+			}
+		}
 		return notAboutHead
 	}
 	// Only a body that names a full 40-hex SHA other than the head, and the head in
