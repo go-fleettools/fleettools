@@ -13,6 +13,17 @@ func TestIsDigits(t *testing.T) {
 	}
 }
 
+func TestOkPathRefusals(t *testing.T) {
+	for _, s := range []string{"$x", "", "a b", "../x", "a/../b", "/etc/x"} {
+		if okPath(s) {
+			t.Errorf("okPath accepted %q", s)
+		}
+	}
+	if !okPath("out/x.txt") {
+		t.Error("okPath refused a plain relative path")
+	}
+}
+
 func TestSafeScript(t *testing.T) {
 	safe := []string{
 		"echo hi", "echo $V ${V} \"${V:-x}\" >> out.txt 2>&1", "cd a && go install p@$V", "go install p@${V}",
@@ -25,7 +36,9 @@ func TestSafeScript(t *testing.T) {
 	}
 	// safe to read, but they can run a program or write a file the scan cannot see
 	runs := []string{"PATH=$PWD:$PATH; ls", "make", "go test ./...", "sort --compress-program=x f", "tar --to-command=x -xf a",
-		"go install -toolexec x ./...", "git diff --output=f", "cp a \"$x\""}
+		"go install -toolexec x ./...", "git diff --output=f", "cp a \"$x\"",
+		"curl -oL x u", "tar -fx a", "curl -o", "unzip -d", "curl -o ../x u", "curl -o /etc/x u", "touch ../x", "mkdir a/../../b",
+		"cp $a b", "cp a* b", "sort $x", "sort {a,b}", "touch $f", `unzip "-q"`, "curl -o $x u", "cp ~/a b"}
 	for _, s := range runs {
 		if !safeScript(s) {
 			t.Errorf("safeScript refused %q", s)
@@ -66,6 +79,10 @@ func TestSafeScript(t *testing.T) {
 		`echo {fd}> x`, `f() { echo; }`, `echo x >/etc/passwd`, `echo x > ../y`, `cat <<< x > "${y}"`,
 		`for x in $(a); do ls; done`, `[[ a; anyprogram ]]`, `[[ a | anyprogram ]]`, `[[ a`,
 		`echo | sh`,
+		// survivors of the mutation sweep: each shape is refused for its own reason
+		"[[ a\nb ]]", `printf ''`, `printf ""`, `[ -f x`, `[`, `echo >`, `echo > ;`, `>/etc/passwd echo x`, `>/etc/passwd`,
+		`if a; then echo; fi >/etc/passwd`, `for x in a b`, `for a-b in c; do echo; done`, `set -o`, `set -o badopt`,
+		`echo() { ls; }; echo hi`, `x=(a b)`, "cp `a` b",
 	}
 	// the nesting bound: a backquote under eight substitutions is one level too deep
 	deep := strings.Repeat("echo $(", 8) + "echo `date`" + strings.Repeat(")", 8)

@@ -180,21 +180,19 @@ func (l *lexer) lex(sub bool) ([]tok, bool) {
 				toks = append(toks, tok{tWord, "<()"})
 				break
 			}
-			if strings.HasPrefix(s[l.i:], "<<") && !strings.HasPrefix(s[l.i:], "<<<") {
-				return nil, false // here-document: its body is not commands
-			}
-			op := c
-			for _, o := range redirOps {
-				if strings.HasPrefix(s[l.i:], o) {
-					op = 0
-					toks = append(toks, tok{tRedir, o})
-					l.i += len(o)
+			// A here-document (`<<`, `<<-`) lexes as `<` then `<`: the second
+			// is a redirection where the first needs a word, so the parser
+			// refuses it. The default is the one-byte operator, so the loop
+			// always advances.
+			o := string(c)
+			for _, cand := range redirOps {
+				if strings.HasPrefix(s[l.i:], cand) {
+					o = cand
 					break
 				}
 			}
-			if op != 0 {
-				return nil, false // unreachable: every `<` and `>` starts an operator
-			}
+			toks = append(toks, tok{tRedir, o})
+			l.i += len(o)
 		default:
 			start := l.i
 			if ok := l.word(); !ok {
@@ -668,11 +666,10 @@ func setShape(a []tok) bool {
 // write a file: a literal flag matching flags, the flags that take a value, and
 // where its files go. A shape it does not recognise is impure, not unsafe.
 type spec struct {
-	flags    *regexp.Regexp
-	val      map[string]bool // flag -> its value must be a literal path (false: any word)
-	dest     int             // 1: the last word is a literal path; 2: every word is
-	dash     bool            // a path value may be `-`
-	positive *regexp.Regexp  // when set, the first word must match it
+	flags *regexp.Regexp
+	val   map[string]bool // flag -> its value must be a literal path (false: any word)
+	dest  int             // 1: the last word is a literal path; 2: every word is
+	dash  bool            // a path value may be `-`
 }
 
 var specs = map[string]spec{
