@@ -138,6 +138,33 @@ func TestR5ScanKnownOrdersByLineThenColumn(t *testing.T) {
 	}
 }
 
+// A capital look-alike folds to the CAPITAL Latin letter: the spaced-name
+// rule keys on a capital first letter, so a lower-cased fold would hide it.
+func TestR5ConfusableCapitalKeepsItsCase(t *testing.T) {
+	for in, want := range map[string]string{
+		"Аlice": "Alice", // Cyrillic capital A
+		"аlice": "alice", // Cyrillic small a
+		"Еmma":  "Emma",  // Cyrillic capital Ie
+	} {
+		if got := normView(in); got != want {
+			t.Errorf("normView(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// spacedWords answers (nil, end of the account) when no word follows, and the
+// words with the new end when one does.
+func TestR5SpacedWordsBothSidesOfTheMatch(t *testing.T) {
+	w, end := spacedWords(`/Users/Jean dupont/x`, []int{0, 11, 7, 11})
+	if w != nil || end != 11 {
+		t.Errorf("unmatched: words %v end %d, want nil 11", w, end)
+	}
+	w, end = spacedWords(`C:\Users\Jean Dupont\x`, []int{0, 13, 9, 13})
+	if len(w) != 1 || w[0] != "Dupont" || end != 20 {
+		t.Errorf("matched: words %v end %d, want [Dupont] 20", w, end)
+	}
+}
+
 func TestR5Occurrences(t *testing.T) {
 	got := occurrences("aXXXXb", "XX")
 	if len(got) != 2 || got[0] != [2]int{1, 3} || got[1] != [2]int{3, 5} {
