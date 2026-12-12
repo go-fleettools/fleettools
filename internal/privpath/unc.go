@@ -2,6 +2,7 @@ package privpath
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -41,7 +42,19 @@ const (
 	uncSep   = `[/\\]{1,8}`
 )
 
-var uncRe = regexp.MustCompile(`(^|[\s\S])(\\\\\?\\UNC\\|[/\\]{2,16})(` + uncHost + `)` + uncSep + `(` + uncShare + `)((?:` + uncSep + uncComp + `)+)`)
+// uncServer is a host name, or an IPv6 literal (`\\[fe80::1]\share`), with the
+// WebDAV suffixes `@SSL`, `@SSL@443`, `@8080` (not part of the name).
+const (
+	uncServer = `(` + uncHost + `|\[[0-9A-Fa-f:.]{2,45}\])(?:@(?i:ssl)(?:@[0-9]+)?|@[0-9]+)?`
+)
+
+// The tail is optional: `net use Z: \\host\acct$` names a share root. uncAll
+// refuses a root that is not unmistakably a share (TeX: `\\par\noindent`).
+var uncRe = regexp.MustCompile(`(^|[\s\S])(\\\\\?\\UNC\\|[/\\]{2,16})` + uncServer + uncSep + `(` + uncShare + `)((?:` + uncSep + uncComp + `)*)`)
+
+// uncSchemeRe is a share written as a URL: `file://host/share/x`,
+// `smb://host/share`, RFC 8089 section 3 (the host of a file URI).
+var uncSchemeRe = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}])(?:file|smb|cifs|afp|dav|davs)://` + uncServer + `/(` + `[\p{L}\p{M}\p{N}._$-]{2,}` + `)((?:/` + uncComp + `)*)`)
 
 // uncDirs are the top-level directories of a Unix system: `//usr/lib/x` is a
 // path with a doubled slash, not a server called `usr`.
@@ -72,12 +85,64 @@ func uncAll(text string) []uncMatch {
 	var all []uncMatch
 	for _, l := range uncRe.FindAllStringSubmatchIndex(text, -1) {
 		lead := text[l[4]:l[5]]
+		start := l[4]
+		if !strings.Contains(lead, "/") && len(lead)%2 == 1 && len(lead) >= 3 {
+			// An odd run: a stray backslash (an escape or a line break) glued
+			// to a UNC lead. Judge the even run that starts one byte later, never
+			// drop the share (round 5: `\\\host\acct$\x` leaked the account).
+			start++
+			lead = lead[1:]
+		}
 		if !uncLeadOK(text, l, lead) {
 			continue
 		}
-		all = append(all, uncMatch{l[4], l[1], l[6], l[7], l[8], l[9], l[10], l[11], text})
+		m := uncMatch{start, l[1], l[6], l[7], l[8], l[9], l[10], l[11], text}
+		if m.tailS == m.tailE && !shareRoot(&m) {
+			continue
+		}
+		all = append(all, m)
+	}
+	for _, l := range uncSchemeRe.FindAllStringSubmatchIndex(text, -1) {
+		host := strings.ToLower(text[l[2]:l[3]])
+		if host == "localhost" || uncDirs[host] {
+			continue
+		}
+		m := uncMatch{l[2], l[1], l[2], l[3], l[4], l[5], l[6], l[7], text}
+		if m.tailS == m.tailE && strings.HasSuffix(strings.ToLower(text[l[0]:l[2]]), "file://") {
+			continue // `file://host/dir` with no document: a plain host
+		}
+		all = append(all, m)
+	}
+	if len(all) > 1 {
+		sort.Slice(all, func(i, j int) bool { return all[i].start < all[j].start })
+		kept := all[:1]
+		for _, m := range all[1:] {
+			if m.start >= kept[len(kept)-1].end {
+				kept = append(kept, m)
+			}
+		}
+		all = kept
 	}
 	return all
+}
+
+// shareRoot judges a share written with no document path: only a share name
+// ending in `$` (an administrative or hidden share) or one the text quotes is a
+// share; `\\par\noindent` is TeX. The share is cut at its first word.
+func shareRoot(m *uncMatch) bool {
+	s := m.share()
+	if i := strings.IndexByte(s, ' '); i >= 0 {
+		s = s[:i]
+		m.shareE = m.shareS + i
+		m.end = m.shareE
+		m.tailS, m.tailE = m.shareE, m.shareE
+	}
+	if strings.HasSuffix(s, "$") {
+		return true
+	}
+	t := m.text
+	q := m.start > 0 && (t[m.start-1] == '"' || t[m.start-1] == '\'')
+	return q && m.end < len(t) && (t[m.end] == '"' || t[m.end] == '\'')
 }
 
 // uncLeadOK judges the lead and the character before it (group 1).

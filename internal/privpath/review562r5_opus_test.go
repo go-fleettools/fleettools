@@ -163,7 +163,8 @@ func TestR5SpacedWordsBothSidesOfTheMatch(t *testing.T) {
 				t.Errorf("unmatched: spacedWords panicked: %v", r)
 			}
 		}()
-		w, end = spacedWords(`/Users/Jean dupont/x`, []int{0, 11, 7, 11})
+		// A lower-case word that is a plain word of prose is not a surname.
+		w, end = spacedWords(`/Users/Jean and/x`, []int{0, 11, 7, 11})
 	}()
 	if w != nil || end != 11 {
 		t.Errorf("unmatched: words %v end %d, want nil 11", w, end)
@@ -221,9 +222,10 @@ func TestR5MergeFindingsShortcutsDoNotAllocate(t *testing.T) {
 
 func TestR5UNCLeadIsJudged(t *testing.T) {
 	const path = "fileserver/share/dir/file.txt"
-	// An odd run of backslashes is a TeX line break glued to a control sequence.
-	if got := uncAll(`x\\\fileserver\share\dir\file.txt`); len(got) != 0 {
-		t.Errorf("an odd backslash run is not a share: %v", got)
+	// An odd run of backslashes is judged one byte later (round 5, O1): the
+	// share is still found, the first backslash is the lead's own.
+	if got := uncAll(`x\\\fileserver\share\dir\file.txt`); len(got) != 1 || got[0].host() != "fileserver" {
+		t.Errorf("an odd backslash run still holds the share: %v", got)
 	}
 	if got := uncAll(`x\\fileserver\share\dir\file.txt`); len(got) != 0 && got[0].start != 1 {
 		t.Errorf("unexpected start %v", got)
@@ -249,8 +251,8 @@ func TestR5UNCLeadIsJudged(t *testing.T) {
 }
 
 func TestR5OddBackslashRunBeforeAShareIsRefused(t *testing.T) {
-	if got := uncAll(` \\\fileserver\share\dir\file.txt`); len(got) != 0 {
-		t.Errorf("an odd backslash run is not a share: %v", got)
+	if got := uncAll(` \\\fileserver\share\dir\file.txt`); len(got) != 1 || got[0].host() != "fileserver" {
+		t.Errorf("an odd backslash run holds the share one byte later: %v", got)
 	}
 	if got := uncAll(` \\fileserver\share\dir\file.txt`); len(got) != 1 {
 		t.Errorf("an even run is a share: %v", got)

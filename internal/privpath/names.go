@@ -115,9 +115,19 @@ func canon(s string) (string, []int32) {
 
 // ignorable reports whether r is invisible in a name: a soft hyphen, a zero-width
 // space or joiner, a word joiner, a byte-order mark, a combining grapheme joiner.
+//
+// ⛔ Also every other default-ignorable format character (UTS #39 section 4,
+// Unicode DerivedCoreProperties Default_Ignorable_Code_Point): direction marks
+// (LRM, RLM, ALM, the embeddings and isolates), the invisible operators
+// U+2061..U+2064, the variation selectors and the tag characters. All render as
+// nothing, so `a<U+200E>licia` is `alicia` to a reader.
 func ignorable(r rune) bool {
-	switch r {
-	case 0xAD, 0x34F, 0x180E, 0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF:
+	switch {
+	case r == 0xAD, r == 0x34F, r == 0x61C, r == 0x115F, r == 0x1160,
+		r >= 0x180B && r <= 0x180F, r >= 0x200B && r <= 0x200F,
+		r >= 0x202A && r <= 0x202E, r >= 0x2060 && r <= 0x206F,
+		r == 0x3164, r >= 0xFE00 && r <= 0xFE0F, r == 0xFEFF, r == 0xFFA0,
+		r >= 0xFFF0 && r <= 0xFFF8, r >= 0xE0000 && r <= 0xE0FFF:
 		return true
 	}
 	return false
@@ -131,6 +141,9 @@ var confusables = map[rune]rune{
 	'а': 'a', 'с': 'c', 'е': 'e', 'о': 'o', 'р': 'p', 'х': 'x', 'у': 'y',
 	'і': 'i', 'ј': 'j', 'ѕ': 's', 'ԁ': 'd', 'һ': 'h', 'ԛ': 'q', 'ԝ': 'w',
 	'ѵ': 'v', 'ӏ': 'l', 'ı': 'i',
+	// Greek (the capitals are lower-cased first) and the Latin alpha.
+	'α': 'a', 'ο': 'o', 'ι': 'i', 'ν': 'v', 'ρ': 'p', 'υ': 'u', 'κ': 'k',
+	'χ': 'x', 'ε': 'e', 'ɑ': 'a', 'ɡ': 'g',
 }
 
 // isWordRune reports whether r continues a word: a letter, a digit, an

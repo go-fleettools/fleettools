@@ -5,14 +5,20 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
+
+// invisibleEnt is a soft hyphen spelled as an HTML reference: it renders as
+// nothing, so it is removed before the names are hunted (`ali&shy;cia`).
+var invisibleEnt = regexp.MustCompile(`(?i)&shy;|&#(?:173|x0*ad);`)
 
 // rewritePath is homePath with a wider TAIL alphabet. The tail of a module
 // cache path holds `@` (`toolchain@v0.0.1-go1.27.4.darwin-arm64`), which homePath
 // cannot read, so a rewrite built on it would stop at `toolchain` and leave
 // `@v0.0.1…` dangling in the prose. The account group is identical, so both
 // regexes agree on WHERE a home path starts and WHOSE it is.
-var rewritePath = regexp.MustCompile(homePrefix + `(` + homeAcct + `)((?:[/\\]{1,8}[\p{L}\p{M}\p{N}._@+!~-]+)*)`)
+var rewritePath = regexp.MustCompile(homePrefix + `(` + homeAcct + `)((?:[/\\]{1,8}[\p{L}\p{M}\p{N}._@+!~` + invisible + `-]+)*)`)
 
 // Env is everything Rewrite needs to know about the machine, as data, so that a
 // test and a fuzz target can supply it without touching a file system.
@@ -74,6 +80,9 @@ type piece struct {
 // $GOMODCACHE/…; a path in a local clone → the clone's module path + the path
 // relative to the clone; anything else under home → ~/….
 func Rewrite(text string, known []string, env Env) Result {
+	if strings.ContainsAny(text, "&") {
+		text = invisibleEnt.ReplaceAllString(text, "")
+	}
 	names := map[string]bool{}
 	for _, k := range known {
 		if k != "" && !genericAccounts[k] && len(k) >= minBareAccount {
@@ -111,6 +120,7 @@ func Rewrite(text string, known []string, env Env) Result {
 		return ui < len(uncs) && uncs[ui].start < b
 	}
 
+	acctNames := map[string]bool{}
 	for _, h := range homeScanRe(rewritePath, text) {
 		if overlapsUNC(h.start, h.end) {
 			continue
@@ -119,6 +129,7 @@ func Rewrite(text string, known []string, env Env) Result {
 			continue
 		}
 		for _, p := range h.ids() {
+			acctNames[p] = true
 			if len(p) >= minBareAccount && !genericAccounts[p] {
 				names[p] = true
 			}
@@ -136,6 +147,47 @@ func Rewrite(text string, known []string, env Env) Result {
 		}
 	}
 	sort.Strings(dirs)
+
+	// A name that is only the host of a share (not an account, not a share, not
+	// a known name) is hunted as a whole word: a substring of « macOS » is not a
+	// machine.
+	hostOnly := map[string]bool{}
+	if len(uncs) > 0 {
+		other := map[string]bool{}
+		for _, k := range known {
+			other[k] = true
+		}
+		for p := range acctNames {
+			other[p] = true
+		}
+		for _, u := range uncs {
+			h := strings.TrimSuffix(u.host(), "$")
+			if !hostOnly[h] && shortHost(h) {
+				hostOnly[h] = true
+				for _, p := range namePieces(h) {
+					if shortHost(p) {
+						hostOnly[p] = true
+					}
+				}
+			}
+			if s := strings.TrimSuffix(u.share(), "$"); !genericShare(s) && !other[s] {
+				other[s] = true
+				for _, p := range namePieces(s) {
+					other[p] = true
+				}
+			}
+		}
+		for p := range other {
+			delete(hostOnly, p)
+		}
+		for p := range hostOnly {
+			if len(p) >= minBareAccount && !genericAccounts[p] {
+				names[p] = true
+			} else {
+				delete(hostOnly, p)
+			}
+		}
+	}
 
 	var hunted []string
 	for _, d := range dirs {
@@ -160,6 +212,9 @@ func Rewrite(text string, known []string, env Env) Result {
 	prose := func(seg string) {
 		at := 0
 		for _, h := range set.findTokens(seg) {
+			if hostOnly[ordered[h.name]] && !wholeWord(seg, h.start, h.end) {
+				continue
+			}
 			b.WriteString(seg[at:h.start])
 			b.WriteString(NamePlaceholder)
 			counts[[2]string{ordered[h.name], NamePlaceholder}]++
@@ -194,6 +249,24 @@ func Rewrite(text string, known []string, env Env) Result {
 		return a.To < c.To
 	})
 	return res
+}
+
+// wholeWord reports whether seg[a:b] has no letter or digit right before or
+// right after it.
+func wholeWord(seg string, a, b int) bool {
+	if a > 0 {
+		r, _ := utf8.DecodeLastRuneInString(seg[:a])
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return false
+		}
+	}
+	if b < len(seg) {
+		r, _ := utf8.DecodeRuneInString(seg[b:])
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
 }
 
 // mergePieces merges two lists of pieces ordered by start into one, the first

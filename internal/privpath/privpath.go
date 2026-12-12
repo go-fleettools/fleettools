@@ -276,11 +276,27 @@ func namesOf(text string, keep, add func(string)) {
 	}
 }
 
+// shortHost reports whether a host name is short enough to occur inside an
+// ordinary word by chance (`mac` in « macOS »). A longer host inside a word
+// stays a substring finding: `fileserverfoo` still names `fileserver`.
+func shortHost(n string) bool { return len([]rune(n)) < 5 }
+
 // uncIDs are the private names of a share: the host, and the share unless it is
-// a role, each with the words it is made of.
+// a role, each with the words it is made of. A SHORT host is not an identity
+// (a substring rule on `\\Mac\Home\…` turned « macOS » into « <name elided>OS »
+// in round 5): Rewrite hunts it as a whole word, and the gate reads it as a
+// document name, a whole token.
 func uncIDs(m uncMatch) []string {
 	h := strings.TrimSuffix(m.host(), "$")
-	out := append([]string{h}, namePieces(h)...)
+	var out []string
+	if !shortHost(h) {
+		out = append(out, h)
+	}
+	for _, p := range namePieces(h) {
+		if !shortHost(p) {
+			out = append(out, p)
+		}
+	}
 	if s := strings.TrimSuffix(m.share(), "$"); !genericShare(s) {
 		out = append(out, s)
 		out = append(out, namePieces(s)...)
@@ -551,7 +567,33 @@ func ScanKnown(text string, known []string) []Finding {
 	}
 	idSet, docSet := newNameSet(idNames), newNameSet(docNames)
 	var bare []Finding
+	// ⛔ A name spelled in an escaped or look-alike form (`**`, `&shy;`, a Greek
+	// omicron) is invisible to the raw hunt below: the READER's view of each line
+	// is hunted too, and a name the raw line did not already give is a finding
+	// (round 5). The column is the line's first: the view has other offsets.
+	var vlines []string
+	if v := normView(text); v != text {
+		vlines = strings.Split(v, "\n")
+	}
 	for i, line := range lines {
+		if i < len(vlines) && vlines[i] != line {
+			rawHit := map[int]bool{}
+			for _, h := range idSet.find(line) {
+				rawHit[h.name] = true
+			}
+			vspans := pathSpans(vlines[i])
+			vreach := spanReach(vspans)
+			for _, h := range idSet.find(vlines[i]) {
+				if rawHit[h.name] || inSpans(vreach, vspans, h.start) {
+					continue
+				}
+				name := idNames[h.name]
+				bare = append(bare, Finding{
+					Line: i + 1, Col: 1, Match: name, Kind: names[name], Account: name,
+					Why: "a name from a path, standing on its own, in an escaped or look-alike spelling",
+				})
+			}
+		}
 		// No length or generic filter here: Names already applied it, and a name
 		// a caller supplied explicitly is one it means. One filter, one place —
 		// two copies of a predicate is how a gate and its fix drift apart.
@@ -662,6 +704,12 @@ func mergeSpans(a, b [][2]int) [][2]int {
 func pathSpans(line string) [][2]int {
 	var home, unc, ph [][2]int
 	for _, h := range homeScan(line) {
+		// ⛔ A generic-account path (`/home/runner/work/…`) is reported by nobody,
+		// so it hides nothing: an account glued to a word in its tail
+		// (`/home/runner/work/xalicia-notes`) was passed by --fix (round 5).
+		if genericAccounts[h.account] && len(h.escaped) == 0 {
+			continue
+		}
 		home = append(home, [2]int{h.start, h.end})
 	}
 	for _, u := range uncAll(line) {
