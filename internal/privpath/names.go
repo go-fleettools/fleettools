@@ -67,7 +67,8 @@ func canon(s string) (string, []int32) {
 	b.Grow(len(s) + len(s)/2)
 	seg := make([]int32, 0, len(s)+len(s)/2+1)
 	var it norm.Iter
-	it.InitString(norm.NFD, s)
+	it.InitString(norm.NFKD, s)
+	last := rune(0)
 	for start := 0; !it.Done(); {
 		chunk := it.Next()
 		end := it.Pos()
@@ -79,17 +80,57 @@ func canon(s string) (string, []int32) {
 				i++
 				continue
 			}
+			i += n
 			l := b.Len()
-			b.WriteRune(unicode.ToLower(r))
+			r = unicode.ToLower(r)
+			switch {
+			case ignorable(r):
+				continue
+			case r == 0x307 && last == 'i':
+				// İ (U+0130) decomposes to I + U+0307: the dot is part of the letter.
+				continue
+			case r == 'ß':
+				b.WriteString("ss")
+			case r == 'ς':
+				b.WriteRune('σ')
+			default:
+				if c, ok := confusables[r]; ok {
+					r = c
+				}
+				b.WriteRune(r)
+				last = r
+			}
+			if r == 'ß' || r == 'ς' {
+				last = r
+			}
 			for k := b.Len() - l; k > 0; k-- {
 				seg = append(seg, int32(start))
 			}
-			i += n
 		}
 		start = end
 	}
 	seg = append(seg, int32(len(s)))
 	return b.String(), seg
+}
+
+// ignorable reports whether r is invisible in a name: a soft hyphen, a zero-width
+// space or joiner, a word joiner, a byte-order mark, a combining grapheme joiner.
+func ignorable(r rune) bool {
+	switch r {
+	case 0xAD, 0x34F, 0x180E, 0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF:
+		return true
+	}
+	return false
+}
+
+// confusables folds the Cyrillic letters that are drawn like a Latin one, and the
+// dotless i, onto it: `/Uѕers/` is `/Users/` to a reader (UTS #39, confusables).
+// Both sides of every comparison are folded, so a name written wholly in
+// Cyrillic still matches itself.
+var confusables = map[rune]rune{
+	'а': 'a', 'с': 'c', 'е': 'e', 'о': 'o', 'р': 'p', 'х': 'x', 'у': 'y',
+	'і': 'i', 'ј': 'j', 'ѕ': 's', 'ԁ': 'd', 'һ': 'h', 'ԛ': 'q', 'ԝ': 'w',
+	'ѵ': 'v', 'ӏ': 'l', 'ı': 'i',
 }
 
 // isWordRune reports whether r continues a word: a letter, a digit, an
@@ -109,7 +150,14 @@ func isWordRune(r rune) bool {
 var unspacedScripts = []*unicode.RangeTable{
 	unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Thai, unicode.Lao,
 	unicode.Khmer, unicode.Myanmar, unicode.Tibetan,
+	// Hangul is spaced, but agglutinative: a particle is written glued to the name
+	// it follows (한글은 = 한글 + 은), so a name must match inside a word (UAX #29
+	// gives no word break inside a Hangul syllable run).
+	unicode.Hangul,
 }
+
+// maxChain bounds how many dictionary entries one start position may reject.
+const maxChain = 32
 
 func isUnspaced(r rune) bool { return unicode.IsOneOf(unspacedScripts, r) }
 
@@ -378,13 +426,25 @@ func (s *nameSet) search(orig string, mode matchMode, merge bool) []nameHit {
 				continue
 			}
 		}
+		failed := 0
 		for ; n != 0; n = s.dict[n] {
 			idx := int(s.end[n]) - 1
+			rejected := false
 			switch {
 			case mode == modeWord && !wordEnd(i+s.clen[idx]):
-				continue
+				rejected = true
 			case mode == modeToken && !s.unsp[idx] && !(startOK && tokenEnd(i+s.clen[idx])):
-				continue
+				rejected = true
+			}
+			// ⛔ The chain is walked at most maxChain times per start. Names that are
+			// suffixes of one another (`BBaB`, `BBaBBaB`, …) fail at their END, so a
+			// text of n bytes against names of m bytes cost n x m. Past the cap the
+			// next entry is ACCEPTED unjudged: the longer name is over-reported or
+			// over-elided, never missed — an error on the side of the gate.
+			if rejected {
+				if failed++; failed < maxChain {
+					continue
+				}
 			}
 			rev = append(rev, nameHit{src(i), src(i + s.clen[idx]), idx})
 			break

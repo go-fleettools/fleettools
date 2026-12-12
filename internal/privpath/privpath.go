@@ -32,7 +32,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 )
@@ -71,7 +70,7 @@ func (f Finding) Reveal() string {
 	return fmt.Sprintf("line %d, col %d: %s (%s) — %s", f.Line, f.Col, f.Match, f.Kind, f.Why)
 }
 
-// homePath matches a home directory with the account name inside it AND the rest
+// The home-path pattern (homePath, in home.go) matches a home directory with the account name inside it AND the rest
 // of the path after it: the account is the first capture because it identifies a
 // person, the tail is the second because it names their projects and documents.
 //
@@ -102,13 +101,8 @@ func (f Finding) Reveal() string {
 // ⛔ The classes hold combining marks (\p{M}): a name decomposed (NFD, UAX #15 —
 // what macOS file APIs return) is a base letter and a mark, and a class without
 // the mark stops the account at the base letter and publishes the rest.
-var homePath = regexp.MustCompile(`(?:/Users|/home|(?:[A-Za-z]:)?\\{1,2}(?i:Users))(?:\\{1,2}|/)([\p{L}\p{N}][\p{L}\p{M}\p{N}._@-]*)((?:(?:\\{1,2}|/)[\p{L}\p{M}\p{N}._-]+)*)`)
-
-// spacedAccount reads a Windows account of several words
-// (`C:\Users\Jean Dupont\…`): homePath stops at the first space, so every word
-// after the first is a name nothing else would find. A space is accepted only
-// when a separator follows the last word, so prose after a path is not eaten.
-var spacedAccount = regexp.MustCompile(`(?:[A-Za-z]:)?\\{1,2}(?i:Users)\\{1,2}([\p{L}\p{N}][\p{L}\p{M}\p{N}._@-]*(?: [\p{L}\p{M}\p{N}._-]+)+)(?:\\{1,2}|/)`)
+//
+// (The pattern itself, the spaced-account reading and the `..` escape are in home.go.)
 
 // uncPath matches a Windows share, which names a machine as well as a person.
 //
@@ -233,11 +227,23 @@ func Names(text string) []string {
 		}
 		keep(n)
 	}
-	for _, m := range homePath.FindAllStringSubmatch(text, -1) {
-		if genericAccounts[trimAccount(m[1])] {
+	for _, v := range views(text) {
+		namesOf(v, keep, add)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// namesOf feeds keep the accounts and add the path components of one reading of
+// a text.
+func namesOf(text string, keep, add func(string)) {
+	for _, h := range homeScan(text) {
+		if genericAccounts[h.account] && len(h.escaped) == 0 {
 			continue
 		}
-		keep(trimAccount(m[1]))
+		for _, id := range h.ids() {
+			keep(id)
+		}
 		// ⛔ NOTHING UNDER A DOT-DIRECTORY IS HUNTED BARE. A component beginning
 		// with a dot is a TOOL's directory, and everything below it belongs to
 		// that tool's layout, not to the person. Measured 2026-11-09 on the one
@@ -253,7 +259,7 @@ func Names(text string) []string {
 		// protected. The cost, stated: a genuinely private document under a
 		// dot-directory (`~/.config/notes.md`) is caught in its path but not on
 		// its own.
-		for _, c := range strings.FieldsFunc(m[2], func(r rune) bool { return r == '/' || r == '\\' }) {
+		for _, c := range h.comps {
 			if strings.HasPrefix(c, ".") {
 				break
 			}
@@ -261,15 +267,24 @@ func Names(text string) []string {
 		}
 	}
 	for _, m := range uncAll(text) {
-		keep(strings.TrimSuffix(m.host(), "$"))
-		if !genericShare(m.share()) {
-			keep(strings.TrimSuffix(m.share(), "$"))
+		for _, id := range uncIDs(m) {
+			keep(id)
 		}
 		for _, c := range tailComponents(m.tail()) {
 			add(c)
 		}
 	}
-	sort.Strings(out)
+}
+
+// uncIDs are the private names of a share: the host, and the share unless it is
+// a role, each with the words it is made of.
+func uncIDs(m uncMatch) []string {
+	h := strings.TrimSuffix(m.host(), "$")
+	out := append([]string{h}, namePieces(h)...)
+	if s := strings.TrimSuffix(m.share(), "$"); !genericShare(s) {
+		out = append(out, s)
+		out = append(out, namePieces(s)...)
+	}
 	return out
 }
 
@@ -322,10 +337,20 @@ func Self() (name string, generic bool) {
 func Accounts(text string) []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, m := range homePath.FindAllStringSubmatch(text, -1) {
-		if a := trimAccount(m[1]); a != "" && !genericAccounts[a] && !seen[a] {
-			seen[a] = true
-			out = append(out, a)
+	for _, v := range views(text) {
+		for _, h := range homeScan(v) {
+			for _, a := range append([]string{h.account}, h.escaped...) {
+				a = trimAccount(a)
+				if a == "" || genericAccounts[a] {
+					continue
+				}
+				// One account however it is spelled: the reader's view of a text
+				// composes what the text decomposes.
+				if k, _ := canon(a); !seen[k] {
+					seen[k] = true
+					out = append(out, a)
+				}
+			}
 		}
 	}
 	sort.Strings(out)
@@ -386,22 +411,19 @@ func Identities(text string) []string {
 		seen[n] = true
 		out = append(out, n)
 	}
-	for _, a := range Accounts(text) {
-		for _, p := range accountParts(a) {
-			keep(p)
-		}
-	}
-	for _, m := range spacedAccount.FindAllStringSubmatch(text, -1) {
-		for _, w := range strings.Fields(m[1]) {
-			for _, p := range accountParts(trimAccount(w)) {
-				keep(p)
+	for _, v := range views(text) {
+		for _, h := range homeScan(v) {
+			if genericAccounts[h.account] && len(h.escaped) == 0 {
+				continue
+			}
+			for _, id := range h.ids() {
+				keep(id)
 			}
 		}
-	}
-	for _, m := range uncAll(text) {
-		keep(strings.TrimSuffix(m.host(), "$"))
-		if !genericShare(m.share()) {
-			keep(strings.TrimSuffix(m.share(), "$"))
+		for _, m := range uncAll(v) {
+			for _, id := range uncIDs(m) {
+				keep(id)
+			}
 		}
 	}
 	sort.Strings(out)
@@ -444,24 +466,45 @@ func ScanKnown(text string, known []string) []Finding {
 		}
 	}
 
+	// A text written in an escaped or look-alike spelling (`&#47;`, `%2F`, a
+	// Cyrillic `а`) discloses names its raw form hides from the path patterns:
+	// what the reader's view of it names is held to the same rule.
+	if v := normView(text); v != text {
+		for _, n := range Names(v) {
+			if names[n] == "" {
+				names[n] = "document name"
+			}
+		}
+	}
+	for _, n := range Identities(text) {
+		identity[n] = true
+		if names[n] == "" || names[n] == "document name" {
+			names[n] = "name"
+		}
+	}
+
 	lines := strings.Split(text, "\n")
 	for i, line := range lines {
-		for _, loc := range homePath.FindAllStringSubmatchIndex(line, -1) {
-			m := line[loc[0]:loc[1]]
-			account := trimAccount(line[loc[2]:loc[3]])
-			if account == "" || genericAccounts[account] {
+		var homeF, uncF []Finding
+		for _, h := range homeScan(line) {
+			if genericAccounts[h.account] && len(h.escaped) == 0 {
 				continue
 			}
+			m := line[h.start:h.end]
+			mine := map[string]bool{}
+			for _, id := range h.ids() {
+				mine[id] = true
+			}
 			for _, n := range Names(m) {
-				if n == account {
+				if mine[n] {
 					identity[n] = true
 					names[n] = "account name"
 				} else if names[n] == "" {
 					names[n] = "document name"
 				}
 			}
-			out = append(out, Finding{
-				Line: i + 1, Col: loc[0] + 1, Match: m, Kind: "home path", Account: account,
+			homeF = append(homeF, Finding{
+				Line: i + 1, Col: h.start + 1, Match: m, Kind: "home path", Account: h.account,
 				Why: "a home directory names its account holder, their layout and their documents; the measurement is the content, the path is not",
 			})
 		}
@@ -472,16 +515,17 @@ func ScanKnown(text string, known []string) []Finding {
 					names[n] = "name"
 				}
 			}
-			for _, n := range []string{strings.TrimSuffix(u.host(), "$"), strings.TrimSuffix(u.share(), "$")} {
+			for _, n := range uncIDs(u) {
 				if names[n] != "" && !genericAccounts[n] && !genericShare(n) {
 					identity[n] = true
 				}
 			}
-			out = append(out, Finding{
+			uncF = append(uncF, Finding{
 				Line: i + 1, Col: u.start + 1, Match: m, Kind: "unc path",
 				Why: "a Windows share names a machine as well as a person",
 			})
 		}
+		out = append(out, mergeFindings(homeF, uncF)...)
 	}
 
 	// Second pass: the bare names, now that the paths have said which they are.
@@ -506,23 +550,24 @@ func ScanKnown(text string, known []string) []Finding {
 		}
 	}
 	idSet, docSet := newNameSet(idNames), newNameSet(docNames)
+	var bare []Finding
 	for i, line := range lines {
 		// No length or generic filter here: Names already applied it, and a name
 		// a caller supplied explicitly is one it means. One filter, one place —
 		// two copies of a predicate is how a gate and its fix drift apart.
-		var hits []nameHit
+		var idHits, docHits []nameHit
 		for _, h := range idSet.find(line) {
 			h.name = sort.SearchStrings(ordered, idNames[h.name])
-			hits = append(hits, h)
+			idHits = append(idHits, h)
 		}
 		for _, h := range docSet.findWords(line) {
 			h.name = sort.SearchStrings(ordered, docNames[h.name])
-			hits = append(hits, h)
+			docHits = append(docHits, h)
 		}
-		if len(hits) == 0 {
+		if len(idHits)+len(docHits) == 0 {
 			continue
 		}
-		sort.SliceStable(hits, func(a, b int) bool { return hits[a].start < hits[b].start })
+		hits := mergeHits(idHits, docHits)
 		spans := pathSpans(line)
 		reach := spanReach(spans)
 		for _, h := range hits {
@@ -540,32 +585,103 @@ func ScanKnown(text string, known []string) []Finding {
 			if kind == "account name" || kind == "name" {
 				f.Account = name
 			}
-			out = append(out, f)
+			bare = append(bare, f)
 		}
 	}
-
-	sort.SliceStable(out, func(a, b int) bool {
-		if out[a].Line != out[b].Line {
-			return out[a].Line < out[b].Line
-		}
-		return out[a].Col < out[b].Col
-	})
-	return out
+	return mergeFindings(out, bare)
 }
 
-// pathSpans returns the byte ranges of every path match in line, sorted by
-// start. It is computed ONCE per line: asking the regexes again for every
-// occurrence of a name made a line of n occurrences cost n x its length.
+// mergeFindings merges two lists, each already in (line, column) order, into one,
+// the first list's finding first on a tie. It replaces a sort: the two passes
+// emit in order, so the merge is linear.
+func mergeFindings(a, b []Finding) []Finding {
+	if len(b) == 0 {
+		return a
+	}
+	if len(a) == 0 {
+		return b
+	}
+	out := make([]Finding, 0, len(a)+len(b))
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		if b[j].Line < a[i].Line || (b[j].Line == a[i].Line && b[j].Col < a[i].Col) {
+			out = append(out, b[j])
+			j++
+		} else {
+			out = append(out, a[i])
+			i++
+		}
+	}
+	out = append(out, a[i:]...)
+	return append(out, b[j:]...)
+}
+
+// mergeHits merges two lists of hits ordered by start, the first list's hit first
+// on a tie.
+func mergeHits(a, b []nameHit) []nameHit {
+	out := make([]nameHit, 0, len(a)+len(b))
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		if b[j].start < a[i].start {
+			out = append(out, b[j])
+			j++
+		} else {
+			out = append(out, a[i])
+			i++
+		}
+	}
+	out = append(out, a[i:]...)
+	return append(out, b[j:]...)
+}
+
+// mergeSpans merges two lists of spans ordered by start.
+func mergeSpans(a, b [][2]int) [][2]int {
+	out := make([][2]int, 0, len(a)+len(b))
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		if b[j][0] < a[i][0] {
+			out = append(out, b[j])
+			j++
+		} else {
+			out = append(out, a[i])
+			i++
+		}
+	}
+	out = append(out, a[i:]...)
+	return append(out, b[j:]...)
+}
+
+// pathSpans returns the byte ranges of every path match in line, and of every
+// placeholder a fix left there, sorted by start. It is computed ONCE per line:
+// asking the regexes again for every occurrence of a name made a line of n
+// occurrences cost n x its length.
+//
+// ⛔ A placeholder is a span: `<name elided>` holds `eli` and `<path elided>`
+// holds `pat`, and an account of that name made every redacted text refuse
+// itself.
 func pathSpans(line string) [][2]int {
-	var spans [][2]int
-	for _, loc := range homePath.FindAllStringIndex(line, -1) {
-		spans = append(spans, [2]int{loc[0], loc[1]})
+	var home, unc, ph [][2]int
+	for _, h := range homeScan(line) {
+		home = append(home, [2]int{h.start, h.end})
 	}
 	for _, u := range uncAll(line) {
-		spans = append(spans, [2]int{u.start, u.end})
+		unc = append(unc, [2]int{u.start, u.end})
 	}
-	sort.Slice(spans, func(i, j int) bool { return spans[i][0] < spans[j][0] })
-	return spans
+	ph = mergeSpans(occurrences(line, Placeholder), occurrences(line, NamePlaceholder))
+	return mergeSpans(mergeSpans(home, unc), ph)
+}
+
+// occurrences returns the spans of every non-overlapping occurrence of s in line.
+func occurrences(line, s string) [][2]int {
+	var out [][2]int
+	for at := 0; ; {
+		i := strings.Index(line[at:], s)
+		if i < 0 {
+			return out
+		}
+		out = append(out, [2]int{at + i, at + i + len(s)})
+		at += i + len(s)
+	}
 }
 
 // inSpans reports whether the byte at index sits inside one of spans (sorted by
@@ -631,16 +747,22 @@ func RedactKnown(text string, known []string) (string, int) {
 		}
 	}
 
-	out := homePath.ReplaceAllStringFunc(text, func(m string) string {
-		if sub := homePath.FindStringSubmatch(m); len(sub) > 1 && genericAccounts[sub[1]] {
-			return m
+	var hb strings.Builder
+	hat := 0
+	for _, h := range homeScan(text) {
+		if genericAccounts[h.account] && len(h.escaped) == 0 {
+			continue
 		}
-		for _, k := range Names(m) {
+		for _, k := range Names(text[h.start:h.end]) {
 			names[k] = true
 		}
 		n++
-		return Placeholder
-	})
+		hb.WriteString(text[hat:h.start])
+		hb.WriteString(Placeholder)
+		hat = h.end
+	}
+	hb.WriteString(text[hat:])
+	out := hb.String()
 	var rb strings.Builder
 	at := 0
 	for _, u := range uncAll(out) {

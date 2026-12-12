@@ -188,9 +188,10 @@ func TestExportWritesOutAndTheMarker(t *testing.T) {
 
 func TestExportRefusesOnAResidualMatchAndRemovesOut(t *testing.T) {
 	cfg := machine(t)
-	// The account sits in the TAIL of the path, which is kept as public text:
-	// the re-scan must catch it.
-	src := write(t, "src.md", "see /Users/alicia/notes/alicia-private/x.md\n")
+	// The account sits INSIDE A WORD of the TAIL of the path, which is kept as
+	// public text and not elided (an account standing as a token is): the re-scan
+	// must catch it.
+	src := write(t, "src.md", "see /Users/alicia/notes/xalicia-private/x.md\n")
 	dst := filepath.Join(t.TempDir(), "out.md")
 	var out, errOut bytes.Buffer
 	if code := run([]string{"export", "--no-self", src, dst}, &out, &errOut); code != 1 {

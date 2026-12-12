@@ -91,12 +91,17 @@ func TestReview562R2RescanIsNotQuadraticInALine(t *testing.T) {
 		return "/Users/alicia/x\n" + strings.Repeat("alicia ", n) + "\n"
 	}
 	// 8000 occurrences (a 56 KB line) took ~100 s per ScanKnown at load 60.
+	//
+	// Round 5 (O4): this was timed, and the stable sorts of the hits (n log^2 n)
+	// put the ratio at ~5.8 of a limit of 8, so a loaded host flipped it. The cost
+	// is counted in ALLOCATIONS now, which are exact under load: linear is x4,
+	// quadratic would be x16.
 	small, large := build(500), build(2000)
-	ts := minDuration(func() { ScanKnown(small, []string{"alicia"}) })
-	tl := minDuration(func() { ScanKnown(large, []string{"alicia"}) })
-	ratio := float64(tl) / float64(ts)
-	t.Logf("input x4, time x%.1f", ratio)
-	if ratio > 8 {
-		t.Errorf("time x%.1f for input x4: the re-scan is quadratic in the length of a line", ratio)
+	as := testing.AllocsPerRun(3, func() { ScanKnown(small, []string{"alicia"}) })
+	al := testing.AllocsPerRun(3, func() { ScanKnown(large, []string{"alicia"}) })
+	ratio := al / as
+	t.Logf("input x4, allocations x%.1f", ratio)
+	if ratio > 6 {
+		t.Errorf("allocations x%.1f for input x4: the re-scan is superlinear in the length of a line", ratio)
 	}
 }

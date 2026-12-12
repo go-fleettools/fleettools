@@ -93,10 +93,20 @@ func TestSecR3DecomposedAccountSurvives(t *testing.T) {
 	}
 }
 
-// Control: an account inside a kept tail or inside the clone's module path is
-// REFUSED by the re-scan (fail closed).
-func TestSecR3ControlAccountInTailIsRefused(t *testing.T) {
+// Round 5 (O3): an account standing as a token inside a kept tail is ELIDED, not
+// refused: the tail is public text, the account in it is not.
+func TestSecR3AccountInTailIsElided(t *testing.T) {
 	code, got, _ := r3export(t, "in /Users/alicia/Documents/alicia-thesis/main.tex\n")
+	t.Logf("exit %d, OUT=%q", code, got)
+	if code != 0 || strings.Contains(strings.ToLower(got), "alicia") {
+		t.Errorf("exit %d, OUT names the account in the kept tail: %q", code, got)
+	}
+}
+
+// Control: an account inside a larger token of a kept tail (not a token of its
+// own, so not elided) is REFUSED by the re-scan (fail closed).
+func TestSecR3ControlAccountInsideATailWordIsRefused(t *testing.T) {
+	code, got, _ := r3export(t, "in /Users/alicia/Documents/xalicia-thesis/main.tex\n")
 	t.Logf("exit %d, OUT=%q", code, got)
 	if code == 0 {
 		t.Errorf("exit 0 with the account in the kept tail: %q", got)

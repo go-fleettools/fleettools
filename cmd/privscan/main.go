@@ -353,6 +353,14 @@ func scanFile(out, errOut io.Writer, o options, known []string, path string, r *
 	found := privpath.ScanKnown(text, known)
 	if o.fix {
 		res := rewriteText(errOut, o, known, text)
+		// ⛔ THE RESIDUAL SCAN ALWAYS RUNS, also when the fix replaced nothing: an
+		// account inside a word ("Aliciana") is not something the fix can
+		// replace, and answering "clean" there while the gate refuses the same
+		// file was review 562 r5 S1.
+		if rest := privpath.ScanKnown(res.Text, append(append([]string{}, known...), privpath.Identities(text)...)); len(rest) > 0 {
+			fmt.Fprintf(errOut, "privscan: %s still holds %d finding(s) after the fix; the file was not rewritten\n", path, len(rest))
+			return len(rest), 2
+		}
 		if res.Total() == 0 {
 			fmt.Fprintf(out, "%s: clean\n", path)
 			return 0, 0
@@ -361,10 +369,6 @@ func scanFile(out, errOut io.Writer, o options, known []string, path string, r *
 		// 301 elisions and kept nothing. The backup is written first, with
 		// O_EXCL: an existing backup is refused, never overwritten, because it
 		// may be the only copy of an earlier original.
-		if rest := privpath.ScanKnown(res.Text, append(append([]string{}, known...), privpath.Identities(text)...)); len(rest) > 0 {
-			fmt.Fprintf(errOut, "privscan: %s still holds %d finding(s) after the fix; the file was not rewritten\n", path, len(rest))
-			return len(rest), 2
-		}
 		// The backup holds the private text: it lives under the user config dir,
 		// where `git add .` cannot reach it.
 		bak, err := backupPath(path)
