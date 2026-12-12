@@ -145,8 +145,10 @@ var docExts = map[string]bool{".md": true, ".txt": true, ".rst": true}
 // finding of v behind the inherited one, or whether a complaint is not one of the
 // module's own files. It answers true whenever it cannot tell.
 func touchedBy(dir, base string, v vetFailure, cs []complaint) bool {
-	list, err := gitIn(dir, "diff", "--name-only", "--no-renames", "-z", base, "HEAD")
-	if err != nil {
+	list, err := gitIn(dir, "diff", "--raw", "--no-renames", "-z", base, "HEAD")
+	// A symlink lets an edit to one name change the code under another, so a
+	// path-by-name judgement is worthless once either side tracks one.
+	if err != nil || hasSymlink(dir, base) || hasSymlink(dir, "HEAD") {
 		return true
 	}
 	for _, c := range cs {
@@ -154,8 +156,19 @@ func touchedBy(dir, base string, v vetFailure, cs []complaint) bool {
 			return true
 		}
 	}
-	for _, p := range strings.Split(list, "\x00") {
+	toks := strings.Split(list, "\x00")
+	for _, p := range toks {
 		if p == "" {
+			continue
+		}
+		if strings.HasPrefix(p, ":") {
+			// ":<old mode> <new mode> <old sha> <new sha> <status>": only a regular
+			// file (or an absent side) is judged by its name; a symlink or a
+			// submodule is a path the name does not describe.
+			f := strings.Fields(p)
+			if len(f) < 5 || !regularMode(f[0][1:]) || !regularMode(f[1]) {
+				return true
+			}
 			continue
 		}
 		switch ext := path.Ext(p); {
@@ -165,9 +178,29 @@ func touchedBy(dir, base string, v vetFailure, cs []complaint) bool {
 			if goFileChanged(dir, base, p) {
 				return true
 			}
-		case docExts[ext] || strings.HasPrefix(p, ".github/"):
+		case docExts[ext] || (strings.HasPrefix(p, ".github/workflows/") && (ext == ".yml" || ext == ".yaml")):
 		default:
 			return true // go.mod, go.sum, go.work, vendor, native, embedded, ...
+		}
+	}
+	return false
+}
+
+// regularMode reports whether a git object mode is a regular file, or none.
+func regularMode(m string) bool {
+	return m == "100644" || m == "100755" || m == "000000"
+}
+
+// hasSymlink reports whether the tree at rev tracks a symlink (mode 120000), or
+// cannot be listed.
+func hasSymlink(dir, rev string) bool {
+	out, err := gitIn(dir, "ls-tree", "-r", rev)
+	if err != nil {
+		return true
+	}
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, "120000 ") {
+			return true
 		}
 	}
 	return false
@@ -240,24 +273,30 @@ func sameSemantics(a, b []byte) bool {
 	if !slices.Equal(directives(a), directives(b)) {
 		return false
 	}
-	na, ok1 := normalized(a)
-	nb, ok2 := normalized(b)
-	return ok1 && ok2 && na == nb
+	// A build constraint counts only in the header, the bytes before the package
+	// clause, and in spellings go/build accepts that no prefix list names
+	// (`//+build`, a constraint in a block comment or below the clause, a blank
+	// line removed after `// +build`): so the header is held byte for byte.
+	ha, na, ok1 := normalized(a)
+	hb, nb, ok2 := normalized(b)
+	return ok1 && ok2 && bytes.Equal(ha, hb) && na == nb
 }
 
 // The call below cannot fail on input that parsed, so tests replace it to hold the
 // refusal that follows it.
 var printFile = func(w io.Writer, fset *token.FileSet, f *ast.File) error { return printer.Fprint(w, fset, f) }
 
-func normalized(src []byte) (string, bool) {
+// normalized returns the bytes of src before its package clause, and the source
+// printed without its layout.
+func normalized(src []byte) (hdr []byte, norm string, ok bool) {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "x.go", src, parser.SkipObjectResolution)
 	if err != nil {
-		return "", false
+		return nil, "", false
 	}
 	var buf bytes.Buffer
 	if err := printFile(&buf, fset, f); err != nil {
-		return "", false
+		return nil, "", false
 	}
-	return buf.String(), true
+	return src[:fset.Position(f.Package).Offset], buf.String(), true
 }
