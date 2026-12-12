@@ -166,7 +166,7 @@ func TestVersionVarAndDynamic(t *testing.T) {
 			t.Errorf("scriptSets missed %q", s)
 		}
 	}
-	for _, s := range []string{"echo $V", "echo ${V}", "XV=1", "read W", "echo \"${V}\" \"$V\""} {
+	for _, s := range []string{"echo $V", "echo ${V}", "XV=1", "echo \"${V}\" \"$V\""} {
 		if scriptSets(s, "V") {
 			t.Errorf("scriptSets false positive %q", s)
 		}

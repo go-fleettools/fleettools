@@ -52,7 +52,7 @@ func dynamicVersion(ver string) bool {
 // hides the script), and a shell that is not bash or sh.
 var (
 	identRE  = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
-	dangerRE = regexp.MustCompile(`\b(eval|source)\b|\bexport\s+\$|(^|[\s;&|({])\.\s|\bGITHUB_ENV\b|\bBASH_ENV\b`)
+	dangerRE = regexp.MustCompile(`\b(eval|source)\b|\bexport\s+\$|(^|[\s;&|({])\.\s|\bGITHUB_ENV\b|\bBASH_ENV\b|\bGITHUB_PATH\b|RUNNER_TEMP|_runner_file|set_env|file_commands|/proc/|\benviron\b`)
 )
 
 const never = int(^uint(0) >> 1)
@@ -76,7 +76,10 @@ func scanScript(script string) (map[string]bool, bool) {
 	}
 	// safeScript is the allowlist (safescript.go): any command word outside it,
 	// an indirect expansion, a nameref or a word it cannot read is danger.
-	return names, dangerRE.MatchString(script) || strings.Contains(script, "${{") || !safeScript(script)
+	// deq removes quotes and backslashes, so GO''VER-style splits of a danger
+	// word are read as the word.
+	unsafe := !safeScript(script)
+	return names, dangerRE.MatchString(script) || dangerRE.MatchString(deq(script)) || strings.Contains(script, "${{") || unsafe
 }
 
 // scriptSets reports whether a run: script may change name: it mentions it
@@ -153,6 +156,12 @@ func deref(n *yaml.Node) *yaml.Node {
 
 func newJobScan(root, job *yaml.Node, steps []*yaml.Node) *jobScan {
 	js := &jobScan{uses: never, danger: never, exec: never, mention: map[string]int{}}
+	type scanned struct {
+		names  map[string]bool
+		danger bool
+		runs   bool
+	}
+	memo := map[*yaml.Node]scanned{}
 	for _, scope := range []*yaml.Node{root, job} {
 		_, d := get(scope, "defaults")
 		_, r := get(d, "run")
@@ -190,11 +199,19 @@ func newJobScan(root, job *yaml.Node, steps []*yaml.Node) *jobScan {
 			}
 			continue
 		}
-		names, danger := scanScript(run.Value)
+		// An aliased step is the same node: scan it once, so N aliases of one
+		// long script cost one scan, not N.
+		r, ok := memo[run]
+		if !ok {
+			r.names, r.danger = scanScript(run.Value)
+			r.runs = runsProgram(run.Value)
+			memo[run] = r
+		}
+		names, danger := r.names, r.danger
 		if danger && i < js.danger {
 			js.danger = i
 		}
-		if runsProgram(run.Value) && i < js.exec {
+		if r.runs && i < js.exec {
 			js.exec = i // a program can append to $GITHUB_ENV without the word appearing
 		}
 		for n := range names {

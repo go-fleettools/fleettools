@@ -15,11 +15,24 @@ func TestIsDigits(t *testing.T) {
 
 func TestSafeScript(t *testing.T) {
 	safe := []string{
-		"echo hi", "echo $V ${V} \"${V:-x}\" >> out.txt 2>&1", "cd a && go install p@$V", "export A=1; read -r x",
-		"declare -r A=1", "local -a arr", "if [ -f x ]; then echo y; fi", "[[ $a == b* ]] && echo ok",
-		"for f in a b; do echo $f; done", "x=$(date +%s); echo $x", "echo `date`", "A=1 B=2 go test ./...",
+		"echo hi", "echo $V ${V} \"${V:-x}\" >> out.txt 2>&1", "cd a && go install p@$V", "go install p@${V}",
+		"if [ -f x ]; then echo y; fi", "[[ $a == b* ]] && echo ok", "test -f x || exit 1", "set -euo pipefail",
+		"for f in a b; do echo $f; done", "x=$(date +%s); echo $x", "echo `date`", "make; go test ./...",
+		"PATH=$PWD:$PATH; ls", "sort --compress-program=x f", "tar --to-command=x -xf a", "go install -toolexec x ./...",
+		"git diff --output=f", "cp a \"$x\"", "echo hi >/dev/null 2>&1", "echo v >> $GITHUB_OUTPUT",
 		"echo a \\\n  b", "# comment\ngo build", "cat <<< word", "(cd x; ls)", "echo \"$(git rev-parse HEAD)\"",
-		"declare -- x=1", "echo $", "cat <(echo hi)", "echo \"`date`\"",
+		"echo $", "cat <(echo hi)", "echo \"`date`\"",
+	}
+	// safe to read, but they can run a program or write a file the scan cannot see
+	runs := []string{"PATH=$PWD:$PATH; ls", "make", "go test ./...", "sort --compress-program=x f", "tar --to-command=x -xf a",
+		"go install -toolexec x ./...", "git diff --output=f", "cp a \"$x\""}
+	for _, s := range runs {
+		if !safeScript(s) {
+			t.Errorf("safeScript refused %q", s)
+		}
+		if !runsProgram(s) {
+			t.Errorf("runsProgram missed %q", s)
+		}
 	}
 	for _, s := range safe {
 		if !safeScript(s) {
@@ -44,6 +57,15 @@ func TestSafeScript(t *testing.T) {
 		"echo `date", "echo \"`date", "echo 'abc", "echo abc\\", "echo \"$",
 		// a backquote inside double quotes is checked too
 		"echo \"`eval x`\"", "echo \"`unset V`\"",
+		// the allowlist fails closed: a command outside it, or a state the lexer does not model
+		"for x do anyprogram a b; done", "A=1 [[ a || anyprogram a b ]]", "anyprogram a b", "fi anyprogram",
+		`x='\u'; echo "${x@P}"`, `echo ${x@Q}`, `echo $[1]`, `printf -vGOVER x`, `printf -${e}v GOVER x`, `printf -v GOVER x`,
+		`declare GO''VER=1`, `typeset GOVER=1`, `e=; declare GO${e}VER=1`, `declare a[e]=1`, `declare -i n`, `local x`,
+		`export A=1`, `readonly A=1`, `read -aGOVER <<< x`, `read x`, `export A=1; read -r x`, `declare -r A=1`, `local -a arr`,
+		`declare -- x=1`, `A=1 B=2 go test ./...`, `A=1 go test`, `test $o "a[${k}VER=9]"`, `[ 1 -eq 2 ]`, `echo >$f`, `echo >> "$f"`,
+		`echo {fd}> x`, `f() { echo; }`, `echo x >/etc/passwd`, `echo x > ../y`, `cat <<< x > "${y}"`,
+		`for x in $(a); do ls; done`, `[[ a; anyprogram ]]`, `[[ a | anyprogram ]]`, `[[ a`,
+		`echo | sh`,
 	}
 	// the nesting bound: a backquote under eight substitutions is one level too deep
 	deep := strings.Repeat("echo $(", 8) + "echo `date`" + strings.Repeat(")", 8)

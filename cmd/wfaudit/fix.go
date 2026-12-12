@@ -83,11 +83,19 @@ type treeScan struct {
 	steps     []*yaml.Node
 	why       []string // first refusal among the steps before i
 	checkouts []int    // checkouts among the steps before i
-	gitAt     map[int]int
+	gitAt     map[gitKey]int
+	moves     map[*yaml.Node]bool // gitMoves of a run scalar, once per node: aliases share it
+}
+
+// gitKey names a script: its yaml node (aliased steps share one), or, when the
+// step has none, its index.
+type gitKey struct {
+	n  *yaml.Node
+	si int
 }
 
 func newTreeScan(steps []*yaml.Node) *treeScan {
-	ts := &treeScan{steps: steps, why: make([]string, len(steps)+1), checkouts: make([]int, len(steps)+1), gitAt: map[int]int{}}
+	ts := &treeScan{steps: steps, why: make([]string, len(steps)+1), checkouts: make([]int, len(steps)+1), gitAt: map[gitKey]int{}, moves: map[*yaml.Node]bool{}}
 	for i, st := range steps {
 		ts.why[i+1], ts.checkouts[i+1] = ts.why[i], ts.checkouts[i]
 		if ts.why[i] != "" {
@@ -102,7 +110,7 @@ func newTreeScan(steps []*yaml.Node) *treeScan {
 		if ts.checkouts[i] == 0 {
 			continue
 		}
-		if _, r := get(st, "run"); r != nil && r.Kind == yaml.ScalarNode && gitMoves(r.Value) {
+		if _, r := get(st, "run"); r != nil && r.Kind == yaml.ScalarNode && ts.movesOf(r) {
 			ts.why[i+1] = "a step before it runs git checkout or git switch (or worktree, or reset --hard)"
 		} else if _, sh := get(st, "shell"); sh != nil && !bashShell(sh.Value) && r != nil && r.Kind == yaml.ScalarNode {
 			ts.why[i+1] = "a step before it, or the step itself, sets shell: " + sh.Value + ", and the rewritten command is bash-only"
@@ -142,7 +150,11 @@ func (ts *treeScan) refusal(si int, run string, line int) string {
 // script that does not move it anywhere does not in any prefix; otherwise the
 // first line that does is found once, by bisection, and kept.
 func (ts *treeScan) gitBefore(si int, run string, line int) bool {
-	at, ok := ts.gitAt[si]
+	key := gitKey{si: si}
+	if _, r := get(ts.steps[si], "run"); r != nil {
+		key = gitKey{n: r}
+	}
+	at, ok := ts.gitAt[key]
 	if !ok {
 		lines := strings.Split(run, "\n")
 		at = -1
@@ -158,9 +170,19 @@ func (ts *treeScan) gitBefore(si int, run string, line int) bool {
 			}
 			at = lo
 		}
-		ts.gitAt[si] = at
+		ts.gitAt[key] = at
 	}
 	return at >= 0 && at <= line
+}
+
+// movesOf is gitMoves of a run scalar, computed once per node.
+func (ts *treeScan) movesOf(r *yaml.Node) bool {
+	m, ok := ts.moves[r]
+	if !ok {
+		m = gitMoves(r.Value)
+		ts.moves[r] = m
+	}
+	return m
 }
 
 // sideModule is the module that will hold one version's tools.
@@ -212,13 +234,19 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 			}
 			var js *jobScan // built once per job, on the first variable pin
 			var ts *treeScan
+			pinned := map[*yaml.Node][]goPinned{} // aliased steps share a node: parse it once
 			for si, st := range steps.Content {
 				_, run := get(st, "run")
 				if run == nil || run.Kind != yaml.ScalarNode {
 					continue
 				}
 				base := runBase(run) - 1 // 0-based
-				for _, p := range goPinnedSteps(run.Value) {
+				ps, seen := pinned[run]
+				if !seen {
+					ps = goPinnedSteps(run.Value)
+					pinned[run] = ps
+				}
+				for _, p := range ps {
 					why := jobWhy
 					if why == "" {
 						if ts == nil {
