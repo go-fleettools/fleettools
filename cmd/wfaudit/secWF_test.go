@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 // Security review of PR #563 at 9404d7bffeee92bb4f9206c94941c3770126c775.
@@ -114,7 +113,9 @@ func TestSecWFSingleQuotedIsNotAVariable(t *testing.T) {
 func TestSecWFVariablePinsCostIsNotQuadratic(t *testing.T) {
 	// The control is the same workflow with a literal version: findPins has
 	// older per-step costs, and they must not be charged to the variable path.
-	cost := func(n int, ver string) time.Duration {
+	// A count, not a clock (a wall-clock ratio went red once under load): the
+	// number of scripts scanScript reads. Each distinct step is read once.
+	scans := func(n int, ver string) int64 {
 		var b strings.Builder
 		b.WriteString(secHead)
 		for i := 0; i < n; i++ {
@@ -122,27 +123,17 @@ func TestSecWFVariablePinsCostIsNotQuadratic(t *testing.T) {
 		}
 		dir := fixtureRepo(t, b.String())
 		f := filepath.Join(dir, ".github", "workflows", "ci.yml")
-		best := time.Duration(1 << 62)
-		for r := 0; r < 3; r++ {
-			t0 := time.Now()
-			if _, _, err := findPins([]string{f}); err != nil {
-				t.Fatal(err)
-			}
-			if d := time.Since(t0); d < best {
-				best = d
-			}
+		before := scriptScans.Load()
+		if _, _, err := findPins([]string{f}); err != nil {
+			t.Fatal(err)
 		}
-		return best
+		return scriptScans.Load() - before
 	}
 	const n = 150
-	lit, vr := cost(n, "v1.0.0"), cost(n, "$V")
-	lit2, vr2 := cost(2*n, "v1.0.0"), cost(2*n, "$V")
-	t.Logf("%d steps: literal %v, variable %v; %d steps: literal %v, variable %v", n, lit, vr, 2*n, lit2, vr2)
-	extra, extra2 := vr-lit, vr2-lit2
-	t.Logf("cost added by the variable path: %v then %v (linear = 2x, quadratic = 4x)", extra, extra2)
-	if vr2 > 3*lit2 && float64(extra2) > 3*float64(extra) {
-		t.Errorf("the variable path costs %.1fx the literal one at %d steps and grew %.1fx for 2x the steps",
-			float64(vr2)/float64(lit2), 2*n, float64(extra2)/float64(extra))
+	c1, c2 := scans(n, "$V"), scans(2*n, "$V")
+	t.Logf("scripts scanned: %d for %d steps, %d for %d", c1, n, c2, 2*n)
+	if c1 == 0 || c1 > n || c2 > 2*n {
+		t.Errorf("scanned %d scripts for %d steps and %d for %d: more than one scan per step", c1, n, c2, 2*n)
 	}
 }
 

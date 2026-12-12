@@ -46,6 +46,8 @@ type goRunner func(dir string, args ...string) error
 func execGo(dir string, args ...string) error {
 	c := exec.Command("go", args...)
 	c.Dir = dir
+	// the side module is its own; a go.work above the repository must not adopt it
+	c.Env = append(os.Environ(), "GOWORK=off")
 	var out bytes.Buffer
 	c.Stdout, c.Stderr = &out, &out
 	if err := c.Run(); err != nil {
@@ -574,10 +576,11 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 	for _, m := range mods {
 		rel := path.Join("tools", m.name)
 		mdir := filepath.Join(dir, "tools", m.name)
-		if err := os.MkdirAll(mdir, 0o755); err != nil {
+		// check BEFORE creating anything (tools/ itself was checked above)
+		if err := insideRepo(dir, mdir); err != nil {
 			return nil, nil, err
 		}
-		if err := insideRepo(dir, mdir); err != nil {
+		if err := os.MkdirAll(mdir, 0o755); err != nil {
 			return nil, nil, err
 		}
 		// a link, even to a place inside the repository, would run go on

@@ -105,6 +105,9 @@ func safeAt(script string, depth int, v *verdict) bool {
 	return ok && analyze(toks, v)
 }
 
+// openers are the reserved words after which a `(` opens a subshell.
+var openers = map[string]bool{"if": true, "then": true, "else": true, "elif": true, "while": true, "until": true, "do": true, "!": true, "{": true}
+
 func isBlank(c byte) bool { return c == ' ' || c == '\t' }
 
 var fdWordRE = regexp.MustCompile(`^\{[A-Za-z_][A-Za-z0-9_]*\}$`)
@@ -158,8 +161,10 @@ func (l *lexer) lex(sub bool) ([]tok, bool) {
 			if l.i+1 < len(s) && s[l.i+1] == '(' {
 				return nil, false // arithmetic command
 			}
-			if lastEnd == l.i {
-				return nil, false // `f(`, `a=(`: a function or an array
+			// `f()`, `f ()` and `a=(`: a function or an array. A word directly
+			// before `(` is refused unless it is a keyword that starts a command.
+			if n := len(toks); n > 0 && toks[n-1].kind == tWord && !openers[toks[n-1].raw] {
+				return nil, false
 			}
 			parens++
 			toks = append(toks, tok{tOp, "("})
@@ -327,10 +332,13 @@ func (l *lexer) word0() bool {
 			return true
 		case c == '\\':
 			last := l.i+1 >= len(s)
-			l.i = min(l.i+2, len(s))
-			if last {
-				return false // an escape with nothing to escape
+			// bash deletes a backslash-newline before it splits words, so
+			// `ev\<newline>al` is `eval`: the lexer would read two.
+			if last || s[l.i+1] == '\n' {
+				l.i = min(l.i+2, len(s))
+				return false // an escape with nothing to escape, or a continuation
 			}
+			l.i += 2
 		case c == '\'':
 			_, rest, ok := strings.Cut(s[l.i+1:], "'")
 			l.i = len(s) - len(rest) // the end when the quote never closes
@@ -346,6 +354,9 @@ func (l *lexer) word0() bool {
 					l.i++
 					closed = true
 				case '\\':
+					if l.at(l.i+1) == '\n' {
+						return false // a continuation inside the quotes is deleted by bash
+					}
 					l.i = min(l.i+2, len(s)) // the loop then ends unclosed
 				case '$':
 					if ok := l.expansion(); !ok {

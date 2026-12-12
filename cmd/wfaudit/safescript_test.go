@@ -51,6 +51,8 @@ func TestSafeScript(t *testing.T) {
 		"git diff --output=f", "cp a \"$x\"", "echo hi >/dev/null 2>&1", "echo v >> $GITHUB_OUTPUT",
 		"echo a \\\n  b", "# comment\ngo build", "cat <<< word", "(cd x; ls)", "echo \"$(git rev-parse HEAD)\"",
 		"echo $", "cat <(echo hi)", "echo \"`date`\"",
+		"if true; then (cd a; ls); fi", "! (ls)", "echo a && (ls)",
+		"if(true); then ls; fi",
 	}
 	// safe to read, but they can run a program or write a file the scan cannot see
 	runs := []string{"PATH=$PWD:$PATH; ls", "make", "go test ./...", "sort --compress-program=x f", "tar --to-command=x -xf a",
@@ -105,6 +107,11 @@ func TestSafeScript(t *testing.T) {
 		`declare -n r=x`, `declare -rn r=x`, `typeset -n r=x`, `local -n r=x`, `declare ${k}=1`, `declare -- ${k}VER=1`, `declare --`,
 		`export ${k}VER=1`, `export "${k}VER"`, `readonly ${k}=1`, `read ${k}`, `read -r ${k}VER`, `printf -v ${k}VER x`, `printf -v "a b" x`,
 		"echo <<EOF\nx\nEOF", "echo <<-EOF\nx\nEOF", "echo <<",
+		// bash deletes a backslash-newline before splitting words (security round 6, finding 1)
+		"ev\\\nal x", "e\\\nval x", "echo \"a\\\nb\"", "$\\\n(eval x)", "echo ${V\\\n=9}", "echo a\\\nb", "echo \"$(ev\\\nal x)\"",
+		// a function defined with a blank before the parentheses (finding 3)
+		"f () { eval x; }; f", "echo () { ls; }; echo hi", "f ()\n{ ls; }", "f() { ls; }", "a=(x y)", "echo(ls)",
+		"if(eval x); then ls; fi",
 	}
 	// the nesting bound: a backquote under eight substitutions is one level too deep
 	deep := strings.Repeat("echo $(", 8) + "echo `date`" + strings.Repeat(")", 8)

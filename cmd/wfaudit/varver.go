@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync/atomic"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -57,9 +58,14 @@ var (
 
 const never = int(^uint(0) >> 1)
 
+// scriptScans counts the scripts scanScript has read: the tests bound the cost
+// of the variable path by this count, which unlike a clock is exact.
+var scriptScans atomic.Int64
+
 // scanScript returns the names a script mentions other than as a plain read,
 // and whether it can write variables behind the scan's back.
 func scanScript(script string) (map[string]bool, bool) {
+	scriptScans.Add(1)
 	var names map[string]bool
 	for _, m := range identRE.FindAllStringIndex(script, -1) {
 		s, e := m[0], m[1]
