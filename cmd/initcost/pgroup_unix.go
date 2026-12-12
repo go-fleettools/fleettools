@@ -20,6 +20,11 @@ func ownGroup(c *exec.Cmd) {
 
 // killGroup kills what the binary left behind in its process group once it has
 // exited; ownGroup made the group, so -pid names exactly the binary's children.
+//
+// The leader has been reaped by Wait before this runs, so its PID could in
+// theory be reused by an unrelated group leader before the kill: a window of a
+// few microseconds, documented in --help, not closed (signalling before the
+// reap would miss a child that outlives the leader's exit).
 func killGroup(c *exec.Cmd) {
 	if c.Process != nil {
 		_ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL)

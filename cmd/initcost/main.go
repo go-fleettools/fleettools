@@ -18,6 +18,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"debug/buildinfo"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -70,15 +72,23 @@ bare name is refused, because exec would look it up in PATH. Exit status: 0 ok,
 1 refused, 2 unreadable (no inittrace line, binary will not start, a non-Go
 binary, interrupted, usage).
 
-SIGINT and SIGTERM to initcost stop the measured binary and go list, then exit
-2. Each run is in a process group of its own, killed at the end of every run
-and on a timeout or signal; a child that makes its own session (setsid) or
-group escapes that, and on windows no group is made, so a timeout kills the
-binary only, never its children.
+SIGINT, SIGTERM, SIGHUP and SIGQUIT to initcost stop the measured binary and go
+list, then exit 2; the signal is caught for the whole run, between rounds too,
+so a baseline is never half written. SIGKILL cannot be caught: it leaves the
+binary running. Each run is in a process group of its own, killed at the end of
+every run and on a timeout or signal; a child that makes
+its own session (setsid) or group escapes that, and on windows no group is made,
+so a timeout kills the binary only, never its children. The group is killed after the binary
+was reaped, so in theory its pid could have been reused by an unrelated group in
+that instant; the window is the time between two system calls.
 
 --deny reads go list with the default build tags: pass --tags a,b when the
 binary was built with -tags a,b, or a package linked only under a tag is not
-seen.
+seen. go list runs with GOFLAGS empty (an ambient GOFLAGS such as -mod=mod or
+-tags is ignored) and GOPROXY=off: it reads the module cache and downloads
+nothing. A pattern also matches the copy the standard library vendors
+(golang.org/x/net/... matches vendor/golang.org/x/net/idna). The baseline file
+is created with the process umask.
 
 Example, a CI step (replystamp links regexp, so deny a package it does not):
 
@@ -91,10 +101,17 @@ Example, a CI step (replystamp links regexp, so deny a package it does not):
 
 The measured binary must exit 0 with the arguments given: a binary that exits
 non-zero (replystamp without arguments exits 1) is refused as unreadable, so
-give it arguments that exit 0, after "--".`
+give it arguments that exit 0, after "--". The arguments must also let every
+init finish: a binary that handles --help inside an init (flag.Parse in an init
+func exits 0 there) never reaches the end of init main, so a rise of main's
+init would be invisible. check therefore refuses a Go binary whose trace has no
+"init main" line; pass --no-main-init when its main package has no init work.
+check needs at least 3 rounds (a single noisy round could exceed the recorded
+maximum).`
 
 const (
 	defaultRounds  = 5
+	minCheckRounds = 3  // check refuses on a minimum: one round could be a noisy one
 	writeRounds    = 20 // --write-baseline measures at least this many rounds
 	maxRounds      = 100
 	maxBaseline    = 1 << 20
@@ -118,6 +135,16 @@ type options struct {
 	tags     string
 	dir      string
 	write    bool
+	noMain   bool
+}
+
+// stopSignals end the tool; each must stop the measured binary too, which sits
+// in a process group of its own that a terminal or a supervisor does not reach.
+var stopSignals = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT}
+
+// signalCtx is ctx cancelled by one of stopSignals; the caller calls stop.
+func signalCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(ctx, stopSignals...)
 }
 
 // RootCmd is the command, driven by tests through SetArgs/SetOut/SetErr.
@@ -146,6 +173,7 @@ func RootCmd() *cobra.Command {
 	check.Flags().StringVar(&co.deny, "deny", "", "comma-separated package paths that must not be linked (exact, or path/...)")
 	check.Flags().StringVar(&co.dir, "dir", ".", "directory `go list` runs in")
 	check.Flags().BoolVar(&co.write, "write-baseline", false, "write the baseline from this measurement and exit 0")
+	check.Flags().BoolVar(&co.noMain, "no-main-init", false, "the binary's main package has no init work: do not refuse a trace without \"init main\"")
 
 	root.AddCommand(run, check)
 	return root
@@ -187,6 +215,8 @@ func doRun(ctx context.Context, out io.Writer, o options, args []string) error {
 	if err != nil {
 		return err
 	}
+	ctx, stop := signalCtx(ctx) // the whole run, not one round
+	defer stop()
 	rows, total, err := measure(ctx, bin, rest, o)
 	if err != nil {
 		return cli.Unanswerable("initcost: %v", err)
@@ -243,7 +273,7 @@ func once(ctx context.Context, bin string, args []string, timeout time.Duration)
 	}
 	// SIGINT and SIGTERM to the tool stop the measured binary too: it runs in a
 	// process group of its own, which a terminal's ^C no longer reaches.
-	sctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	sctx, stop := signalCtx(ctx)
 	defer stop()
 	tctx, cancel := context.WithTimeout(sctx, timeout)
 	defer cancel()
@@ -304,6 +334,23 @@ func measure(ctx context.Context, bin string, args []string, o options) ([]Row, 
 	return rows, total, nil
 }
 
+// hasMainInit says whether the trace holds the main package's own init line.
+func hasMainInit(rows []Row) bool {
+	for _, r := range rows {
+		if r.Pkg == "main" {
+			return true
+		}
+	}
+	return false
+}
+
+// isGoBinary says whether bin carries Go build information; a shell script or
+// another program does not, and has no "init main" to look for.
+func isGoBinary(bin string) bool {
+	_, err := buildinfo.ReadFile(bin)
+	return err == nil
+}
+
 // printTable prints the rows, the total, and the baseline beside each when one
 // is given.
 func printTable(w io.Writer, rows []Row, total Row, base *baseline) {
@@ -349,15 +396,14 @@ func writeBaseline(path string, b baseline) error {
 	// Write a temp file in the same directory, then rename it over the path:
 	// rename replaces a symlink itself, never its target, and a crash leaves
 	// the old baseline whole.
-	f, err := os.CreateTemp(filepath.Dir(path), ".initcost-baseline-*")
+	// The file is created with 0666 and the process umask applies, as for any
+	// file the user creates (os.CreateTemp would force 0600).
+	tmp := filepath.Join(filepath.Dir(path), ".initcost-baseline-"+rand.Text())
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
 	if err != nil {
 		return err
 	}
-	tmp := f.Name()
 	_, err = f.Write(append(data, '\n'))
-	if err == nil {
-		err = f.Chmod(0o644)
-	}
 	if err == nil {
 		err = f.Sync()
 	}
@@ -504,6 +550,9 @@ func doCheck(ctx context.Context, out io.Writer, o options, args []string) error
 	}
 	var base baseline
 	if !o.write {
+		if o.rounds < minCheckRounds {
+			return cli.Unanswerable("initcost: check needs at least %d rounds (--rounds %d): it gates the minimum, and one noisy round could exceed the recorded maximum", minCheckRounds, o.rounds)
+		}
 		if base, err = readBaseline(o.baseline); err != nil {
 			return cli.Unanswerable("initcost: cannot read the baseline: %v", err)
 		}
@@ -512,11 +561,25 @@ func doCheck(ctx context.Context, out io.Writer, o options, args []string) error
 		// More rounds for the recorded maximum, so the noise is seen at its widest.
 		o.rounds = max(o.rounds, writeRounds)
 	}
+	ctx, stop := signalCtx(ctx) // the whole run, not one round
+	defer stop()
 	rows, total, err := measure(ctx, bin, rest, o)
 	if err != nil {
 		return cli.Unanswerable("initcost: %v", err)
 	}
+	if !o.noMain && !hasMainInit(rows) && isGoBinary(bin) {
+		const why = "no \"init main\" line in the trace: the binary may have exited inside an init (a --help handled by flag.Parse in an init), which hides a rise of main's init; give arguments that let every init finish, or pass --no-main-init when main has no init work"
+		if !o.write {
+			return cli.Unanswerable("initcost: %s: %s", bin, why)
+		}
+		// Writing stays possible, so the hole is seen; the gate refuses it.
+		fmt.Fprintf(out, "warning: %s: %s (check will refuse this baseline's binary)\n", bin, why)
+	}
 	if o.write {
+		// A signal in any round, or between two, fails that round (once reads the
+		// context) before this point; one after the last round lets the write
+		// finish, because the signal context is still installed: the file is
+		// whole or absent, never torn, and no temp file stays.
 		if err := writeBaseline(o.baseline, newBaseline(rows, total)); err != nil {
 			return cli.Unanswerable("initcost: cannot write the baseline: %v", err)
 		}
@@ -591,6 +654,15 @@ func parseDeny(s string) ([]string, error) {
 
 // matches reports whether pkg is pat, or, for "path/...", path or below it.
 func matches(pat, pkg string) bool {
+	// The standard library vendors golang.org/x/... as vendor/golang.org/x/...;
+	// it is the same code, linked, so a pattern for the module matches it too.
+	if v, ok := strings.CutPrefix(pkg, "vendor/"); ok && matchPath(pat, v) {
+		return true
+	}
+	return matchPath(pat, pkg)
+}
+
+func matchPath(pat, pkg string) bool {
 	if root, ok := strings.CutSuffix(pat, "/..."); ok {
 		return pkg == root || strings.HasPrefix(pkg, root+"/")
 	}
@@ -623,7 +695,7 @@ func goList(ctx context.Context, dir, pkg string, tags ...string) ([]string, err
 	if strings.HasPrefix(pkg, "-") {
 		return nil, fmt.Errorf("package %q looks like a flag", pkg)
 	}
-	sctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	sctx, stop := signalCtx(ctx)
 	defer stop()
 	ctx, cancel := context.WithTimeout(sctx, 2*time.Minute)
 	defer cancel()
@@ -639,6 +711,9 @@ func goList(ctx context.Context, dir, pkg string, tags ...string) ([]string, err
 	argv = append(argv, pkg)
 	c := exec.CommandContext(ctx, "go", argv...)
 	c.Dir = dir
+	// No ambient GOFLAGS (-mod=mod would let go list edit go.mod) and no network:
+	// the later entry of a variable wins in exec.
+	c.Env = append(os.Environ(), "GOFLAGS=", "GOPROXY=off")
 	c.Stdin = nil
 	ownGroup(c)
 	c.WaitDelay = time.Second

@@ -166,7 +166,7 @@ func TestCheckWritesThenPassesThenRefusesAGrowth(t *testing.T) {
 	if code, out, e := run(t, "check", "--baseline", base, "--write-baseline", "--rounds", "2", bin); code != 0 {
 		t.Fatalf("write: exit %d out %q err %q", code, out, e)
 	}
-	if code, out, e := run(t, "check", "--baseline", base, "--rounds", "2", bin); code != 0 || !strings.Contains(out, "initcost: ok") || !strings.Contains(out, "startbench") {
+	if code, out, e := run(t, "check", "--baseline", base, "--rounds", "3", bin); code != 0 || !strings.Contains(out, "initcost: ok") || !strings.Contains(out, "startbench") {
 		t.Fatalf("check: exit %d out %q err %q", code, out, e)
 	}
 	// Lower main's baseline: the binary now allocates more than it.
@@ -178,7 +178,7 @@ func TestCheckWritesThenPassesThenRefusesAGrowth(t *testing.T) {
 	if err := writeBaseline(base, b); err != nil {
 		t.Fatal(err)
 	}
-	code, out, _ := run(t, "check", "--baseline", base, "--rounds", "2", bin)
+	code, out, _ := run(t, "check", "--baseline", base, "--rounds", "3", bin)
 	if code != 1 || !strings.Contains(out, "REFUSED main: allocs") {
 		t.Errorf("exit %d out %q", code, out)
 	}
@@ -200,7 +200,7 @@ func TestDenyReadsGoListNotInittrace(t *testing.T) {
 		{"net/http/...", 0, "initcost: ok"},
 		{"net/http,regexp", 1, "(--deny regexp)"},
 	} {
-		code, out, e := run(t, "check", "--baseline", base, "--rounds", "1", "--dir", dir, "--pkg", ".", "--deny", c.deny, bin)
+		code, out, e := run(t, "check", "--baseline", base, "--rounds", "3", "--dir", dir, "--pkg", ".", "--deny", c.deny, bin)
 		if code != c.want || !strings.Contains(out, c.text) {
 			t.Errorf("--deny %s: exit %d (want %d) out %q err %q", c.deny, code, c.want, out, e)
 		}
@@ -215,7 +215,7 @@ func TestGoListFailuresAreUnreadable(t *testing.T) {
 		"no such package": {"--dir", dir, "--pkg", "example.com/nope"},
 		"no such dir":     {"--dir", filepath.Join(dir, "absent"), "--pkg", "."},
 	} {
-		a := append([]string{"check", "--baseline", base, "--rounds", "1", "--deny", "regexp"}, args...)
+		a := append([]string{"check", "--baseline", base, "--rounds", "3", "--deny", "regexp"}, args...)
 		if code, out, e := run(t, append(a, bin)...); code != 2 || !strings.Contains(e, "go list -deps") || (name == "no such package" && !strings.Contains(e, "exit status")) {
 			t.Errorf("%s: exit %d out %q err %q", name, code, out, e)
 		}
@@ -381,7 +381,7 @@ func TestCheckGatesEachRiseAndNamesIt(t *testing.T) {
 		if err := writeBaseline(p, b); err != nil {
 			t.Fatal(err)
 		}
-		code, out, _ := run(t, "check", "--baseline", p, "--rounds", "1", bin)
+		code, out, _ := run(t, "check", "--baseline", p, "--rounds", "3", bin)
 		return code, out
 	}
 	// equal: ok; fewer than the baseline: ok
@@ -392,11 +392,11 @@ func TestCheckGatesEachRiseAndNamesIt(t *testing.T) {
 		t.Errorf("lower: %d %q", code, out)
 	}
 	// total only
-	if code, out := check(baseline{TotalAllocs: 12, Packages: map[string]uint64{"foo": 3, "bar": 10}}); code != 1 || !strings.Contains(out, "REFUSED total allocs 13 (minimum over 1 rounds) > baseline 12") {
+	if code, out := check(baseline{TotalAllocs: 12, Packages: map[string]uint64{"foo": 3, "bar": 10}}); code != 1 || !strings.Contains(out, "REFUSED total allocs 13 (minimum over 3 rounds) > baseline 12") {
 		t.Errorf("total: %d %q", code, out)
 	}
 	// one package
-	if code, out := check(baseline{TotalAllocs: 99, Packages: map[string]uint64{"foo": 2, "bar": 10}}); code != 1 || !strings.Contains(out, "REFUSED foo: allocs 3 (minimum over 1 rounds) > baseline 2") {
+	if code, out := check(baseline{TotalAllocs: 99, Packages: map[string]uint64{"foo": 2, "bar": 10}}); code != 1 || !strings.Contains(out, "REFUSED foo: allocs 3 (minimum over 3 rounds) > baseline 2") {
 		t.Errorf("package: %d %q", code, out)
 	}
 	// a package absent from the baseline that allocates is a rise
@@ -409,7 +409,7 @@ func TestAnAbsentPackageWithoutAllocationsIsNotARefusal(t *testing.T) {
 	bin := script(t, lines("init zero @1 ms, 0.001 ms clock, 0 bytes, 0 allocs"))
 	p := filepath.Join(t.TempDir(), "b.json")
 	writeBaseline(p, baseline{Packages: map[string]uint64{}})
-	if code, out, _ := run(t, "check", "--baseline", p, "--rounds", "1", bin); code != 0 {
+	if code, out, _ := run(t, "check", "--baseline", p, "--rounds", "3", bin); code != 0 {
 		t.Errorf("exit %d out %q", code, out)
 	}
 }

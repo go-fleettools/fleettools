@@ -135,7 +135,7 @@ func TestSec564WriteBaselineReplacesALinkAtomically(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, err := os.Lstat(link)
-	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0o644 {
+	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0o600 != 0o600 { // the umask decides the rest
 		t.Errorf("the path after the write: %v %v", st, err)
 	}
 	if b, err := readBaseline(link); err != nil || b.TotalAllocs != 7 {

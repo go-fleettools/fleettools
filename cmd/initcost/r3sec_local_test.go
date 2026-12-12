@@ -317,15 +317,21 @@ func TestR3BombHelper(t *testing.T) {
 		t.Skip("helper")
 	}
 	// ulimit -v, set by the process on itself and inherited by its children.
-	lim := syscall.Rlimit{Cur: 2 << 30, Max: 2 << 30}
-	if err := syscall.Setrlimit(syscall.RLIMIT_AS, &lim); err != nil {
-		t.Fatal(err)
+	// Not under the race detector: its shadow memory cannot fit in an
+	// RLIMIT_AS (CI runs `go test -race`); GOMEMLIMIT still applies there.
+	if raceOn {
+		t.Logf("RLIMIT_AS=unset (race detector) GOMEMLIMIT=%s", os.Getenv("GOMEMLIMIT"))
+	} else {
+		lim := syscall.Rlimit{Cur: 2 << 30, Max: 2 << 30}
+		if err := syscall.Setrlimit(syscall.RLIMIT_AS, &lim); err != nil {
+			t.Fatal(err)
+		}
+		var got syscall.Rlimit
+		if err := syscall.Getrlimit(syscall.RLIMIT_AS, &got); err != nil || got.Cur != 2<<30 {
+			t.Fatalf("RLIMIT_AS not set: %v %+v", err, got)
+		}
+		t.Logf("RLIMIT_AS=%d GOMEMLIMIT=%s", got.Cur, os.Getenv("GOMEMLIMIT"))
 	}
-	var got syscall.Rlimit
-	if err := syscall.Getrlimit(syscall.RLIMIT_AS, &got); err != nil || got.Cur != 2<<30 {
-		t.Fatalf("RLIMIT_AS not set: %v %+v", err, got)
-	}
-	t.Logf("RLIMIT_AS=%d GOMEMLIMIT=%s", got.Cur, os.Getenv("GOMEMLIMIT"))
 	dir := t.TempDir()
 
 	refusedBaseline := func(name, want string, make func(f *os.File) error) {
@@ -402,7 +408,11 @@ func TestR3BombsAreRefusedUnderLimits(t *testing.T) {
 	if err != nil {
 		t.Errorf("bomb helper: %v", err)
 	}
-	if !bytes.Contains(out, []byte("RLIMIT_AS=2147483648 GOMEMLIMIT=128MiB")) || !bytes.Contains(out, []byte("--- PASS: TestR3BombHelper")) {
+	marker := "RLIMIT_AS=2147483648 GOMEMLIMIT=128MiB"
+	if raceOn {
+		marker = "RLIMIT_AS=unset (race detector) GOMEMLIMIT=128MiB"
+	}
+	if !bytes.Contains(out, []byte(marker)) || !bytes.Contains(out, []byte("--- PASS: TestR3BombHelper")) {
 		t.Errorf("the helper did not run under the limits, or did not pass")
 	}
 }
