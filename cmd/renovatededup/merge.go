@@ -108,8 +108,10 @@ fenced, tabulated or about an older round. A veto comes from three readings.
    it) or names no commit of 7 or more digits; gitsafe's per-agent line
    "Reviewer-agent: <id> (<model>)" is an identity, not a verdict.
 A body is about ANOTHER commit, and escapes readings 1 and 2, only when it names a
-full 40-hex SHA that is not the head and names the head in no form (a run of digits
-such as a comment id names nothing). A body over 262144 bytes (GitHub's limit is 65536
+full 40-hex SHA that is provably an OLDER HEAD OF THIS PULL REQUEST (a commit listed
+by pulls/N/commits, or a head before a force push read from the issue events) and
+names the head in no form (a run of digits such as a comment id names nothing); a
+body citing only another SHA that is not provably older vetoes. A body over 262144 bytes (GitHub's limit is 65536
 characters) is not read: it vetoes when it starts with "Reviewer-agent:" or names
 the head. Inline review comments of the account and a CHANGES_REQUESTED review on the
 head veto too; a review body is read for a veto only and never approves.
@@ -118,7 +120,13 @@ Only the token's own account counts (anyone else's is ignored). An approval coun
 only if REST created_at equals updated_at and GraphQL IssueComment.lastEditedAt is
 null (REST stops at the second; at most 5 GraphQL queries per pull request, newest
 first, none when a veto stands): an edited approval is ignored, and an unreadable
-answer is an error (UNREAD), never an approval. An edited DEFECT still vetoes.
+answer is an error (UNREAD), never an approval. An edited DEFECT still vetoes, and
+so does an edited comment of the account that neither approves nor blocks (updated_at
+differs from created_at, or none): what it said before is unknown. A comment deleted
+outright leaves no evidence and cannot be detected.
+Lists are paged by offset, so when more than one page is needed they are read again
+until two passes name the same items (at most 4 passes, else UNREAD); an answer that
+is JSON null is UNREAD, not an empty list.
 Pages are read up to 100000 items, past which the PR is UNREAD.
 No approval: NO-REVIEW <repo>#<n> with the reason (and the vetoing URL),
 not merged, exit 2 after the rest, counted as "no review" in the summary.
@@ -396,7 +404,11 @@ func isApproval(body, head string) bool { return verdictOf(body, head) == approv
 //     history; a body is about another commit only by a full 40-hex SHA.
 //
 // A body whose line 1 approves or blocks the head is decided by line 1.
-func verdictOf(body, head string) reviewVerdict {
+//
+// older, when given, says which full SHAs are provably older heads of the pull
+// request (see aboutAnotherCommit); without it none is, and a body citing only
+// another SHA is read as being about the head.
+func verdictOf(body, head string, older ...func(string) bool) reviewVerdict {
 	head = strings.ToLower(head)
 	if !reHexSHA.MatchString(head) {
 		return notAboutHead
@@ -412,7 +424,7 @@ func verdictOf(body, head string) reviewVerdict {
 			// body (reviewgate.verdict): a Verdict line that does not approve, is
 			// bound to another commit or disagrees with another approving word
 			// refuses the whole body, so it must not be cited.
-			if v == approves && (gateVeto(body, head) == blocks || agentLineBlocks(body, head)) {
+			if v == approves && (gateVeto(body, head, older...) == blocks || agentLineBlocks(body, head)) {
 				return blocks
 			}
 			return v
@@ -429,7 +441,7 @@ func verdictOf(body, head string) reviewVerdict {
 	if agentLineBlocks(body, head) {
 		return blocks
 	}
-	return gateVeto(body, head)
+	return gateVeto(body, head, older...)
 }
 
 // agentLineBlocks reads every line of the folded body whose decoration (quote
@@ -499,7 +511,7 @@ func lineVerdict(line, head string) reviewVerdict {
 // the raw or folded body (negativeVeto) blocks, except the one strict approval
 // line; only a full 40-hex SHA other than the head makes a body about another
 // commit (aboutAnotherCommit), never a run of digits.
-func gateVeto(body, head string) reviewVerdict {
+func gateVeto(body, head string, older ...func(string) bool) reviewVerdict {
 	// A body over the bound cannot come from GitHub: a veto, unread (and the
 	// scans below are therefore linear in at most maxReviewBody bytes).
 	if len(body) > maxReviewBody {
@@ -518,7 +530,7 @@ func gateVeto(body, head string) reviewVerdict {
 	// no form, is about another commit (aboutAnotherCommit, fold.go). Every other
 	// body is read as being about the head (fail closed): a run of digits names no
 	// commit (round 8).
-	if aboutAnotherCommit(body, head) {
+	if aboutAnotherCommit(body, head, older...) {
 		return notAboutHead
 	}
 	first := ""
@@ -709,31 +721,73 @@ type prReview struct {
 
 // reviewPageLoop reads GET base+page until a short page, calling each on every item.
 // A page that repeats the previous one is an error (a server ignoring `page`).
+//
+// Pages are offsets: a comment deleted between two page reads moves a later item
+// onto a page already read, and it is never seen. A list of more than one page is
+// therefore read again until two passes agree (same items, same order); it is
+// UNREAD when they never agree. A list of one page is one request, so it cannot
+// slide. An answer of JSON null is not a list.
 func reviewPageLoop[T any](s *mergeState, base, what string, id func(T) string, each func(T)) error {
+	var last []T
+	for pass := 0; pass < maxListPasses; pass++ {
+		all, pages, err := readPages[T](s, base, what, id)
+		if err != nil {
+			return err
+		}
+		if pages == 1 || (last != nil && sameIDs(last, all, id)) {
+			for _, it := range all {
+				each(it)
+			}
+			return nil
+		}
+		last = all
+	}
+	return fmt.Errorf("GET %s: the list kept changing between reads: UNREAD", what)
+}
+
+// maxListPasses bounds the re-reads of a changing multi-page list.
+const maxListPasses = 4
+
+func sameIDs[T any](a, b []T, id func(T) string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if id(a[i]) != id(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// readPages reads one pass over every page of a list.
+func readPages[T any](s *mergeState, base, what string, id func(T) string) ([]T, int, error) {
+	var all []T
 	var prevFirst string
 	for page := 1; page <= maxReviewPages; page++ {
 		var items []T
 		status, err := (&state{a: s.a}).get(base+strconv.Itoa(page), &items)
 		if err != nil {
-			return err
+			return nil, page, err
 		}
 		if status != http.StatusOK {
-			return fmt.Errorf("GET %s: HTTP %d", what, status)
+			return nil, page, fmt.Errorf("GET %s: HTTP %d", what, status)
+		}
+		if items == nil {
+			return nil, page, fmt.Errorf("GET %s: the answer is not a list (null): UNREAD", what)
 		}
 		if len(items) > 0 {
 			if first := id(items[0]); first != "" && first == prevFirst {
-				return fmt.Errorf("GET %s: page %d repeats page %d", what, page, page-1)
+				return nil, page, fmt.Errorf("GET %s: page %d repeats page %d", what, page, page-1)
 			}
 			prevFirst = id(items[0])
 		}
-		for _, it := range items {
-			each(it)
-		}
+		all = append(all, items...)
 		if len(items) < 100 {
-			return nil
+			return all, page, nil
 		}
 	}
-	return fmt.Errorf("more than %d %s: the newest were not read", maxReviewPages*100, what)
+	return nil, maxReviewPages, fmt.Errorf("more than %d %s: the newest were not read", maxReviewPages*100, what)
 }
 
 // reviewURL returns the html_url of the LATEST approving comment of the pull
@@ -754,6 +808,7 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string
 		}
 	}
 	root := "repos/" + pathOf(strings.Split(repo, "/")...)
+	older := s.olderHeads(root, n, head)
 	err = reviewPageLoop(s, root+"/issues/"+strconv.Itoa(n)+"/comments?per_page=100&page=", "comments",
 		func(c issueComment) string { return c.HTMLURL },
 		func(c issueComment) {
@@ -763,7 +818,7 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string
 			if c.User == nil || !strings.EqualFold(c.User.Login, s.me) {
 				return
 			}
-			switch verdictOf(c.Body, head) {
+			switch verdictOf(c.Body, head, older) {
 			case approves:
 				// `user` names who CREATED the comment; whoever can write to the
 				// repository can edit the body afterwards. An edited approval, or
@@ -777,6 +832,16 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string
 				}
 			case blocks:
 				veto(c.HTMLURL, "comment")
+			default:
+				// A comment of the account that reads as harmless prose but was
+				// edited (or whose timestamps were not read) may have been a veto
+				// before: whoever can write to the repository can rewrite it. What
+				// it said is unknown, so it vetoes. (An edit within the second of
+				// the posting is invisible to REST; status comments are not asked
+				// about through GraphQL one by one.)
+				if c.CreatedAt == "" || c.CreatedAt != c.UpdatedAt {
+					veto(c.HTMLURL, "edited comment")
+				}
 			}
 		})
 	if err != nil {
@@ -790,7 +855,7 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string
 			}
 			// A review body can be edited and carries no updated_at, so it never
 			// approves; it can only veto, by its text or by its state.
-			if verdictOf(r.Body, head) == blocks || (strings.EqualFold(r.State, "CHANGES_REQUESTED") && strings.EqualFold(r.CommitID, head)) {
+			if verdictOf(r.Body, head, older) == blocks || (strings.EqualFold(r.State, "CHANGES_REQUESTED") && strings.EqualFold(r.CommitID, head)) {
 				veto(r.HTMLURL, "review")
 			}
 		})
@@ -806,7 +871,7 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string
 			if c.User == nil || !strings.EqualFold(c.User.Login, s.me) {
 				return
 			}
-			if verdictOf(c.Body, head) == blocks {
+			if verdictOf(c.Body, head, older) == blocks {
 				veto(c.HTMLURL, "inline comment")
 			}
 		})
@@ -833,6 +898,52 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string
 		return "", fmt.Sprintf("no unedited comment of the account approves head %s (first line: %s)", head, reviewLineFormat), nil
 	}
 	return found, "", nil
+}
+
+// olderHeads returns the predicate "sha is provably an older head of this pull
+// request": a commit of the pull request (GET pulls/N/commits) or a head it had
+// before a force push (issue events head_ref_force_pushed), other than head. It
+// is read on the first use only. A list that cannot be read proves nothing: the
+// predicate then says false for every SHA, so a body citing another SHA is read as
+// being about the head (a veto), never the reverse.
+func (s *mergeState) olderHeads(root string, n int, head string) func(string) bool {
+	var known map[string]bool
+	return func(sha string) bool {
+		if known == nil {
+			known = map[string]bool{}
+			var heads []string
+			if all, _, err := readPages[prCommit](s, root+"/pulls/"+strconv.Itoa(n)+"/commits?per_page=100&page=", "commits",
+				func(c prCommit) string { return c.SHA }); err == nil {
+				for _, c := range all {
+					heads = append(heads, c.SHA)
+				}
+			}
+			if all, _, err := readPages[issueEvent](s, root+"/issues/"+strconv.Itoa(n)+"/events?per_page=100&page=", "events",
+				func(e issueEvent) string { return strconv.FormatInt(e.ID, 10) }); err == nil {
+				for _, e := range all {
+					if e.Event == "head_ref_force_pushed" {
+						heads = append(heads, e.CommitID)
+					}
+				}
+			}
+			for _, h := range heads {
+				if h = strings.ToLower(h); h != head && reHexSHA.MatchString(h) {
+					known[h] = true
+				}
+			}
+		}
+		return known[strings.ToLower(sha)]
+	}
+}
+
+type prCommit struct {
+	SHA string `json:"sha"`
+}
+
+type issueEvent struct {
+	ID       int64  `json:"id"`
+	Event    string `json:"event"`
+	CommitID string `json:"commit_id"`
 }
 
 // landed reads the pull request again and says whether GitHub has it merged.

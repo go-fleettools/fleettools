@@ -68,6 +68,7 @@ type mergeWorld struct {
 	reviewsIgnorePage bool // every page answers page 1
 
 	prInline         []map[string]any // GET pulls/N/comments (inline review comments), paged
+	prCommitSHAs     []string         // GET pulls/N/commits answers these (older heads of every PR)
 	inlineErr        error
 	inlineStatus     int  // non-zero: GET inline comments answers this status
 	inlineIgnorePage bool // every page answers page 1
@@ -125,7 +126,7 @@ func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) 
 		}
 		for _, p := range w.prs {
 			if u.Path == fmt.Sprintf("repos/%s/issues/%d/comments", p.repo, p.n) {
-				var cs []map[string]any
+				cs := []map[string]any{} // GitHub answers [] for an empty page, never null
 				page, per := 1, 100
 				fmt.Sscan(u.Query().Get("page"), &page)
 				if w.commentsIgnorePage {
@@ -174,6 +175,16 @@ func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) 
 		lo := min((page-1)*per, len(w.prInline))
 		hi := min(lo+per, len(w.prInline))
 		return reply(append([]map[string]any{}, w.prInline[lo:hi]...))
+	case method == http.MethodGet && strings.Contains(u.Path, "/pulls/") && strings.HasSuffix(u.Path, "/commits"):
+		page := 1
+		fmt.Sscan(u.Query().Get("page"), &page)
+		out := []map[string]any{}
+		if page == 1 {
+			for _, sha := range w.prCommitSHAs {
+				out = append(out, map[string]any{"sha": sha})
+			}
+		}
+		return reply(out)
 	case method == http.MethodGet && strings.Contains(u.Path, "/pulls/") && strings.HasSuffix(u.Path, "/reviews"):
 		if w.reviewsErr != nil {
 			return nil, w.reviewsErr

@@ -182,7 +182,17 @@ func negativeVeto(body string) bool {
 // head and names the head in no form: no hex run of the raw or the folded text is
 // the head, extends it, or is a prefix of 4 or more digits of it. A run of digits
 // (a comment id, a run id, a byte count) names nothing.
-func aboutAnotherCommit(body, head string) bool {
+//
+// Round 11: citing another full SHA is not enough, or any DEFECT could be waved
+// off by pasting one. The SHA must be PROVABLY an older head of this pull request
+// (older reports true for it: a commit of the pull request, or a head it had
+// before a force push). With no older predicate nothing is provable and the body
+// is read as being about the head.
+func aboutAnotherCommit(body, head string, olderOpt ...func(string) bool) bool {
+	older := func(string) bool { return false }
+	if len(olderOpt) > 0 && olderOpt[0] != nil {
+		older = olderOpt[0]
+	}
 	other := false
 	for _, text := range []string{strings.ToLower(body), strings.ToLower(foldText(body))} {
 		scanWork.Add(int64(len(text)))
@@ -190,7 +200,7 @@ func aboutAnotherCommit(body, head string) bool {
 			if run == head || (len(run) >= 4 && (strings.HasPrefix(head, run) || strings.HasPrefix(run, head))) {
 				return false
 			}
-			if len(run) == 40 {
+			if len(run) == 40 && older(run) {
 				other = true
 			}
 		}

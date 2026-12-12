@@ -64,6 +64,7 @@ func TestAnyNegativeVerdictOnTheHeadVetoes(t *testing.T) {
 	// A comment that does not name the head neither approves nor vetoes.
 	other := "fedcba9876543210fedcba9876543210fedcba98"
 	w = reviewWorld(summary(headSHA, "a", "MERGE-OK"), summary(other, "b", "DEFECT"), "chatter")
+	w.prCommitSHAs = []string{other} // round 11: "another commit" must be provably an older head
 	if code, out, _ := w.drive(t, args...); code != 0 || reviewArg(w) != "https://x/c/0" {
 		t.Fatalf("other-head defect vetoed: exit %d, review %q\n%s", code, reviewArg(w), out)
 	}
@@ -247,7 +248,7 @@ func TestAMalformedVerdictLineVetoesTheHeadItNames(t *testing.T) {
 		}
 	}
 	// A malformed line about ANOTHER commit does not veto this head.
-	if got := verdictOf("Reviewer-agent: opus - DEFECT on "+secOldSHA+"\n", headSHA); got != notAboutHead {
+	if got := verdictOf("Reviewer-agent: opus - DEFECT on "+secOldSHA+"\n", headSHA, oldEverything); got != notAboutHead {
 		t.Errorf("a malformed verdict on another commit: %d", got)
 	}
 	// An abbreviation of the head: negative vetoes, approving is not an approval.

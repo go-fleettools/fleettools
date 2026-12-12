@@ -56,7 +56,7 @@ func TestR5W2Edges(t *testing.T) {
 		"NUL after sha":                                    {"Reviewer-agent: a — MERGE-OK on " + headSHA + "\x00\n", blocks},
 		"oversize, approving line 1":                       {"Reviewer-agent: a — MERGE-OK on " + headSHA + "\n" + strings.Repeat("x", maxReviewBody), blocks},
 	} {
-		if got := verdictOf(c.body, headSHA); got != c.want {
+		if got := verdictOf(c.body, headSHA, oldEverything); got != c.want {
 			t.Errorf("%s: %d, want %d", name, got, c.want)
 		}
 	}

@@ -91,11 +91,11 @@ func TestR8HeadIsMatchedOnTheFoldedText(t *testing.T) {
 			t.Errorf("%s: read as not about the head", name)
 		}
 	}
-	if got := gateVeto("Verdict: DEFECT at "+secOldSHA, headSHA); got != notAboutHead {
+	if got := gateVeto("Verdict: DEFECT at "+secOldSHA, headSHA, oldEverything); got != notAboutHead {
 		t.Errorf("a body naming another commit: %d, want notAboutHead", got)
 	}
 	// The other SHA is found in the folded text too.
-	if got := gateVeto("Verdict: DEFECT at "+secOldSHA[:10]+"&#x200b;"+secOldSHA[10:], headSHA); got != notAboutHead {
+	if got := gateVeto("Verdict: DEFECT at "+secOldSHA[:10]+"&#x200b;"+secOldSHA[10:], headSHA, oldEverything); got != notAboutHead {
 		t.Errorf("another commit split by an entity: %d, want notAboutHead", got)
 	}
 	// Oversize: only the raw rule applies, so no head means not about it.
@@ -182,8 +182,12 @@ func TestR8DigitRunsNameNoCommit(t *testing.T) {
 	if aboutAnotherCommit("Verdict: DEFECT "+secOldSHA+"0", headSHA) {
 		t.Errorf("41 hex digits are no commit")
 	}
-	if !aboutAnotherCommit("Verdict: DEFECT "+secOldSHA, headSHA) {
-		t.Errorf("40 hex digits that are not the head are another commit")
+	if !aboutAnotherCommit("Verdict: DEFECT "+secOldSHA, headSHA, oldEverything) {
+		t.Errorf("40 hex digits that are provably an older head are another commit")
+	}
+	// Round 11: an unknown 40-hex run proves nothing, so it is not another commit.
+	if aboutAnotherCommit("Verdict: DEFECT "+secOldSHA, headSHA) {
+		t.Errorf("40 hex digits that are not provably older are no other commit")
 	}
 	if aboutAnotherCommit(headSHA, headSHA) {
 		t.Errorf("the head is not another commit")

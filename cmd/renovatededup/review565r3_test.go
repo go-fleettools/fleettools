@@ -34,7 +34,7 @@ func TestTheMergeGateFormatCanOnlyVeto(t *testing.T) {
 		"the per-agent line, DEFECT below":     {"Reviewer-agent: opus-1 (claude-opus-4)\n" + headSHA + "\nVerdict: DEFECT\n", blocks},
 		"a per-agent line with a bad model":    {"Reviewer-agent: opus-1 (m 1)\n", blocks},
 	} {
-		if got := verdictOf(c.body, headSHA); got != c.want {
+		if got := verdictOf(c.body, headSHA, oldEverything); got != c.want {
 			t.Errorf("%s: %d, want %d", name, got, c.want)
 		}
 	}
