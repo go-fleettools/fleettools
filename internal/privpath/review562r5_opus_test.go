@@ -111,6 +111,33 @@ func TestR5MergeFindingsKeepsLineColumnOrder(t *testing.T) {
 	}
 }
 
+// The two guards the old code carried survive the rewrite: a generic account's
+// home path is kept by RedactKnown, and ScanKnown orders by line, then column.
+func TestR5RedactKnownKeepsAGenericAccountPath(t *testing.T) {
+	text := "see /Users/runner/work/x and /Users/zoelle/y"
+	got, n := RedactKnown(text, nil)
+	if !strings.Contains(got, "/Users/runner/work/x") {
+		t.Errorf("a generic account was redacted: %q", got)
+	}
+	if strings.Contains(got, "zoelle") || n != 1 {
+		t.Errorf("RedactKnown = %q, %d; want the personal path redacted once", got, n)
+	}
+}
+
+func TestR5ScanKnownOrdersByLineThenColumn(t *testing.T) {
+	text := "x /Users/zoelle/a\nzoelle-more /Users/zoelle/b /Users/maelle/c\n/Users/zoelle/d"
+	fs := ScanKnown(text, []string{"zoelle", "maelle"})
+	if len(fs) < 3 {
+		t.Fatalf("ScanKnown found %d: %v", len(fs), fs)
+	}
+	for i := 1; i < len(fs); i++ {
+		p, q := fs[i-1], fs[i]
+		if q.Line < p.Line || (q.Line == p.Line && q.Col < p.Col) {
+			t.Errorf("finding %d (%d:%d) precedes %d (%d:%d)", i, q.Line, q.Col, i-1, p.Line, p.Col)
+		}
+	}
+}
+
 func TestR5Occurrences(t *testing.T) {
 	got := occurrences("aXXXXb", "XX")
 	if len(got) != 2 || got[0] != [2]int{1, 3} || got[1] != [2]int{3, 5} {
