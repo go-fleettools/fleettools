@@ -1,0 +1,2 @@
+go test fuzz v1
+string("&#47Users&#00000000047;alicia&#x000000002Fthesis")

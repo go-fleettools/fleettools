@@ -1,0 +1,2 @@
+go test fuzz v1
+string("/Users/a&#108;icia/thesis.tex\n/Users/a%6Cicia/x\n&#47Users&#47alicia")

@@ -1,0 +1,2 @@
+go test fuzz v1
+string("/Users/ren&eacute;e&NewLine;%2FUsers%252Fa%6Cicia\\u002F\\u000a&frasl;")

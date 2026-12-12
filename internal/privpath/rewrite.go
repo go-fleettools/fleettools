@@ -80,6 +80,40 @@ type piece struct {
 // $GOMODCACHE/…; a path in a local clone → the clone's module path + the path
 // relative to the clone; anything else under home → ~/….
 func Rewrite(text string, known []string, env Env) Result {
+	res := rewriteRaw(text, known, env)
+	v := normView(text)
+	if v == text {
+		return res
+	}
+	// ⛔ Round 6: a line whose home path the reader sees differently from the raw
+	// pattern (an escape INSIDE the account: `/Users/a&#108;icia`) was rewritten
+	// up to the escape and certified by a re-scan that no longer saw the name. Such
+	// a line is rewritten as the reader sees it, the whole account at once; a line
+	// whose view agrees with the raw reading is left as written.
+	lines, vlines := strings.Split(text, "\n"), strings.Split(v, "\n")
+	if len(lines) != len(vlines) {
+		return res
+	}
+	changed := false
+	for i := range lines {
+		if vlines[i] != lines[i] && len(viewOnlyHomes(rewritePath, lines[i], vlines[i])) > 0 {
+			lines[i] = vlines[i]
+			changed = true
+		}
+	}
+	for _, f := range ScanKnown(res.Text, append(append([]string{}, known...), Identities(text)...)) {
+		if i := f.Line - 1; i >= 0 && i < len(lines) && vlines[i] != lines[i] {
+			lines[i] = vlines[i]
+			changed = true
+		}
+	}
+	if !changed {
+		return res
+	}
+	return rewriteRaw(strings.Join(lines, "\n"), known, env)
+}
+
+func rewriteRaw(text string, known []string, env Env) Result {
 	if strings.ContainsAny(text, "&") {
 		text = invisibleEnt.ReplaceAllString(text, "")
 	}

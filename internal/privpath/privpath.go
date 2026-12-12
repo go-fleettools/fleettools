@@ -500,8 +500,20 @@ func ScanKnown(text string, known []string) []Finding {
 	}
 
 	lines := strings.Split(text, "\n")
+	var viewLines []string
+	if v := normView(text); v != text {
+		viewLines = strings.Split(v, "\n")
+	}
 	for i, line := range lines {
 		var homeF, uncF []Finding
+		if i < len(viewLines) && viewLines[i] != line {
+			for _, h := range viewOnlyHomes(homePath, line, viewLines[i]) {
+				homeF = append(homeF, Finding{
+					Line: i + 1, Col: 1, Match: viewLines[i][h.start:h.end], Kind: "home path", Account: h.account,
+					Why: "a home directory, spelled in an escaped or look-alike form, names its account holder; the column is the line's first (the view has other offsets)",
+				})
+			}
+		}
 		for _, h := range homeScan(line) {
 			if genericAccounts[h.account] && len(h.escaped) == 0 {
 				continue

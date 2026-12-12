@@ -1,6 +1,7 @@
 package privpath
 
 import (
+	"html"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -164,6 +165,30 @@ type homeHit struct {
 // homeScan reads every home path of text.
 func homeScan(text string) []homeHit { return homeScanRe(homePath, text) }
 
+// viewOnlyHomes returns the home paths a reader sees in vline (the normalised view
+// of line) whose account the raw line does not show as such: a path spelled in
+// escapes (`%2FUsers%2Falicia`), or an account an escape cuts in two
+// (`/Users/a&#108;icia`, raw account `a`, seen account `alicia`).
+//
+// ⛔ Round 6: the gate scanned the raw line for paths and the view for names only,
+// so a path that exists only in the view was no finding, and a fix that rewrote
+// the first piece of such an account was certified by a re-scan that found the
+// rest unrecognisable.
+func viewOnlyHomes(re *regexp.Regexp, line, vline string) []homeHit {
+	raw := map[string]bool{}
+	for _, h := range homeScanRe(re, line) {
+		raw[h.account] = true
+	}
+	var out []homeHit
+	for _, h := range homeScanRe(re, vline) {
+		if raw[h.account] || (genericAccounts[h.account] && len(h.escaped) == 0) {
+			continue
+		}
+		out = append(out, h)
+	}
+	return out
+}
+
 func homeScanRe(re *regexp.Regexp, text string) []homeHit {
 	var out []homeHit
 	last := 0
@@ -313,14 +338,21 @@ var (
 	// numEnt is an HTML numeric reference in any padding and any length
 	// (`&#47;`, `&#047;`, `&#x002F;`): HTML 5, section 13.2.5.80, reads digits
 	// without a bound.
-	numEnt = regexp.MustCompile(`(?i)&#(?:x([0-9a-f]{1,8})|([0-9]{1,10}));`)
+	//
+	// ⛔ Round 6: the closing `;` is optional (a parse error, still decoded) and the
+	// padding has no bound. ParseUint gives its largest value on overflow, which
+	// decodeRune refuses, so a long run of zeros is read in linear time.
+	numEnt = regexp.MustCompile(`(?i)&#(?:x([0-9a-f]+)|([0-9]+));?`)
 	// namedEnt is a named reference a path is spelled with (WHATWG named
 	// character references).
 	namedEnt = regexp.MustCompile(`&(?:sol|bsol|lowbar|hyphen|dash|period|commat|nbsp|shy|Tab|plus|ast|midast);`)
-	pctRun   = regexp.MustCompile(`(?:%[0-9A-Fa-f]{2})+`)
-	uEsc     = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
-	emphasis = regexp.MustCompile(`([\p{L}\p{N}])\*{1,3}([\p{L}\p{N}])`)
-	plusJoin = regexp.MustCompile(`(\p{L})\+(\p{L})`)
+	// anyNamedEnt is every other `&name;`, decoded by html.UnescapeString
+	// (`&eacute;` in an account is part of the account).
+	anyNamedEnt = regexp.MustCompile(`&[A-Za-z][A-Za-z0-9]{1,31};`)
+	pctRun      = regexp.MustCompile(`(?:%[0-9A-Fa-f]{2})+`)
+	uEsc        = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
+	emphasis    = regexp.MustCompile(`([\p{L}\p{N}])\*{1,3}([\p{L}\p{N}])`)
+	plusJoin    = regexp.MustCompile(`(\p{L})\+(\p{L})`)
 )
 
 var namedEntValue = map[string]string{
@@ -356,6 +388,13 @@ func decodeEscapes(v string) string {
 		return decodeRune(n, s)
 	})
 	v = namedEnt.ReplaceAllStringFunc(v, func(s string) string { return namedEntValue[s] })
+	v = anyNamedEnt.ReplaceAllStringFunc(v, func(s string) string {
+		d := html.UnescapeString(s)
+		if d == s || strings.ContainsAny(d, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x7f") || len(d) > len(s) {
+			return s // unknown, or a control (a decoded newline would move every line)
+		}
+		return d
+	})
 	for i := 0; i < 3 && strings.Contains(v, "%25"); i++ {
 		v = strings.ReplaceAll(v, "%25", "%")
 	}
