@@ -4,7 +4,7 @@
 package reviewledger
 
 import (
-	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -81,77 +81,41 @@ const maxLedger = 32 << 20
 
 // Append adds one record: directory 0700, file 0600, one write.
 func (l Ledger) Append(r Record) error {
-	line, err := r.Line()
-	if err != nil {
-		return err
-	}
+	line, _ := r.Line() // a struct of strings and ints always marshals
 	if len(line) > MaxLine {
 		return errors.New("record over the line bound")
 	}
-	if err := os.MkdirAll(filepath.Dir(l.Path), 0o700); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(l.Path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	if err := f.Chmod(0o600); err != nil {
-		f.Close()
-		return err
-	}
-	if _, err := f.Write(append(line, '\n')); err != nil {
-		f.Close()
-		return err
-	}
-	return f.Close()
+	// A failed MkdirAll or OpenFile leaves f nil, whose Write, Chmod and Close
+	// report os.ErrInvalid. One write, then the mode of a file that already
+	// existed, then the close: every failure is joined, none is swallowed.
+	mkerr := os.MkdirAll(filepath.Dir(l.Path), 0o700)
+	f, oerr := os.OpenFile(l.Path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	_, werr := f.Write(append(line, '\n'))
+	return errors.Join(mkerr, oerr, werr, f.Chmod(0o600), f.Close())
 }
 
 // Read returns every well-formed record, oldest first, and the count of lines
 // it could not parse (reported, never counted as clean).
 func (l Ledger) Read() (recs []Record, bad int, err error) {
-	f, err := os.Open(l.Path)
-	if errors.Is(err, os.ErrNotExist) {
+	f, oerr := os.Open(l.Path)
+	if errors.Is(oerr, os.ErrNotExist) {
 		return nil, 0, nil
 	}
-	if err != nil {
+	// A failed Open leaves f nil, whose Read and Close report os.ErrInvalid.
+	raw, rerr := io.ReadAll(io.LimitReader(f, maxLedger))
+	if err := errors.Join(oerr, rerr, f.Close()); err != nil {
 		return nil, 0, err
 	}
-	defer f.Close()
-	br := bufio.NewReaderSize(io.LimitReader(f, maxLedger), 64<<10)
-	for {
-		line, tooLong, rerr := readLine(br)
-		if len(line) > 0 || tooLong {
-			if tooLong {
-				bad++
-			} else if r, perr := ParseRecord(line); perr != nil {
-				bad++
-			} else {
-				recs = append(recs, r)
-			}
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		if len(line) == 0 {
+			continue
 		}
-		if rerr != nil {
-			if rerr == io.EOF {
-				return recs, bad, nil
-			}
-			return recs, bad, rerr
+		r, perr := ParseRecord(line) // refuses a line over MaxLine itself
+		if perr != nil {
+			bad++
+			continue
 		}
+		recs = append(recs, r)
 	}
-}
-
-// readLine reads up to MaxLine bytes of one line, discarding the rest.
-func readLine(br *bufio.Reader) (line []byte, tooLong bool, err error) {
-	for {
-		part, isPrefix, e := br.ReadLine()
-		if e != nil {
-			return line, tooLong, e
-		}
-		if !tooLong && len(line)+len(part) <= MaxLine {
-			line = append(line, part...)
-		} else {
-			tooLong = true
-		}
-		if !isPrefix {
-			return line, tooLong, nil
-		}
-	}
+	return recs, bad, nil
 }

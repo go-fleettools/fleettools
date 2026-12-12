@@ -33,14 +33,23 @@ func (f fakeKeys) Key(bool) ([]byte, error) {
 type fakeFetch struct {
 	viewer, author, head string
 	body                 []byte
-	err                  error
+	err                  error // all three, unless a more specific one is set
+	viewerErr, headErr   error
+	commentErr           error
 }
 
-func (f fakeFetch) Viewer() (string, error) { return f.viewer, f.err }
-func (f fakeFetch) Comment(string, string) (string, []byte, error) {
-	return f.author, f.body, f.err
+func first(a, b error) error {
+	if a != nil {
+		return a
+	}
+	return b
 }
-func (f fakeFetch) PRHead(string, int) (string, error) { return f.head, f.err }
+
+func (f fakeFetch) Viewer() (string, error) { return f.viewer, first(f.viewerErr, f.err) }
+func (f fakeFetch) Comment(string, string) (string, []byte, error) {
+	return f.author, f.body, first(f.commentErr, f.err)
+}
+func (f fakeFetch) PRHead(string, int) (string, error) { return f.head, first(f.headErr, f.err) }
 
 func setup(t *testing.T, ff fakeFetch) {
 	t.Helper()

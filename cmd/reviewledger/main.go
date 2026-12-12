@@ -21,6 +21,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -44,18 +45,28 @@ var (
 	newFetcher = func() (Fetcher, error) { return ghFetcher{}, nil }
 )
 
+// drive is the seam for the hook-mode run.
+var drive = cli.Drive
+
 func main() {
-	if hookMode(os.Args[1:]) {
-		// Under --hook the status belongs to the protocol: always 0.
-		if code := cli.Drive(RootCmd(), os.Args[1:], os.Stdout, os.Stderr); code != 0 {
-			fmt.Fprintf(os.Stderr, "reviewledger: NOT judged: the command itself failed (status %d)\n", code)
-		}
+	entry(os.Args[1:], os.Stdout, os.Stderr, func() {
+		// Not in hook mode: this runs around Bash calls, and the staleness
+		// check is a network round trip.
+		fleet.WarnIfStale(os.Stderr)
+		cli.Run(RootCmd())
+	})
+}
+
+// entry runs the command in hook mode, where the status belongs to the
+// protocol (always 0), or calls plain.
+func entry(args []string, out, errw io.Writer, plain func()) {
+	if !hookMode(args) {
+		plain()
 		return
 	}
-	// Not in hook mode: this runs around Bash calls, and the staleness check
-	// is a network round trip.
-	fleet.WarnIfStale(os.Stderr)
-	cli.Run(RootCmd())
+	if code := drive(RootCmd(), args, out, errw); code != 0 {
+		fmt.Fprintf(errw, "reviewledger: NOT judged: the command itself failed (status %d)\n", code)
+	}
 }
 
 func hookMode(args []string) bool {
@@ -163,17 +174,14 @@ func post(cmd *cobra.Command, in rl.HookInput) error {
 		return nil
 	}
 	urls := rl.CommentURLs(in.Stdout())
-	if len(urls) != 1 {
+	var comment string
+	if len(urls) == 1 {
+		comment = urls[0]
+	} else {
 		fmt.Fprintf(errw, "reviewledger: NOT recorded: ghissue printed %d comment URL(s), need exactly 1 (ghissue must print it)\n", len(urls))
 		return nil
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		fmt.Fprintf(errw, "reviewledger: NOT recorded: %v\n", err)
-		return nil
-	}
-	body, err := io.ReadAll(io.LimitReader(f, maxBody+1))
-	f.Close()
+	body, err := readBody(path)
 	if err != nil || len(body) > maxBody {
 		fmt.Fprintf(errw, "reviewledger: NOT recorded: body file unreadable or over %d bytes\n", maxBody)
 		return nil
@@ -182,7 +190,7 @@ func post(cmd *cobra.Command, in rl.HookInput) error {
 		return nil
 	}
 	heads := rl.HeadSHAs(body)
-	repo, n, _, ok := rl.ParseCommentURL(urls[0])
+	repo, n, _, ok := rl.ParseCommentURL(comment)
 	if len(heads) == 0 || !ok {
 		fmt.Fprintf(errw, "reviewledger: NOT recorded: the body names no full 40-hex head SHA\n")
 		return nil
@@ -193,7 +201,7 @@ func post(cmd *cobra.Command, in rl.HookInput) error {
 		return nil
 	}
 	rec := rl.Sign(key, rl.Record{
-		V: rl.Version, URL: urls[0], Repo: repo, Number: n, Heads: heads,
+		V: rl.Version, URL: comment, Repo: repo, Number: n, Heads: heads,
 		SessionID: in.SessionID, AgentID: in.AgentID, AgentType: in.AgentType,
 		Time: now().UTC().Format(time.RFC3339), BodySHA256: rl.BodyHash(body),
 	})
@@ -205,8 +213,18 @@ func post(cmd *cobra.Command, in rl.HookInput) error {
 		fmt.Fprintf(errw, "reviewledger: NOT recorded: %v\n", err)
 		return nil
 	}
-	fmt.Fprintf(errw, "reviewledger: recorded %s as agent_type=%q\n", urls[0], in.AgentType)
+	fmt.Fprintf(errw, "reviewledger: recorded %s as agent_type=%q\n", comment, in.AgentType)
 	return nil
+}
+
+// readBody reads at most maxBody+1 bytes of path, so the caller can tell
+// "over the bound" without reading a large file whole.
+func readBody(path string) ([]byte, error) {
+	// A failed Open leaves f nil, whose Read and Close both report
+	// os.ErrInvalid: the joined error carries the Open failure first.
+	f, oerr := os.Open(path)
+	b, rerr := io.ReadAll(io.LimitReader(f, maxBody+1))
+	return b, errors.Join(oerr, rerr, f.Close())
 }
 
 // Fetcher is what the gate asks GitHub.
@@ -221,13 +239,8 @@ func pre(cmd *cobra.Command, in rl.HookInput) error {
 	if in.ToolName != "Bash" {
 		return nil
 	}
-	urls, gated := rl.ReviewURLs(in.ToolInput.Command)
-	if !gated {
-		return nil
-	}
-	if len(urls) == 0 {
-		return nil // no --review given: ghmerge's own rule
-	}
+	// Not gated, or gated without --review (ghmerge's own rule): no URLs.
+	urls, _ := rl.ReviewURLs(in.ToolInput.Command)
 	for _, u := range urls {
 		if reason := judge(u, rl.Caller{AgentID: in.AgentID}); reason != "" {
 			return deny(cmd, reason)
@@ -290,14 +303,21 @@ func judge(url string, caller rl.Caller) string {
 }
 
 // ghFetcher asks the REST API with the token file.
-type ghFetcher struct{}
+type ghFetcher struct {
+	tokenFile string // "" is ~/.github-token
+	base      string // "" is api.github.com; a test points it at a local server
+}
 
-func (ghFetcher) get(path string, v any) error {
-	tok, err := ghtoken.Read("")
+func (g ghFetcher) get(path string, v any) error {
+	tok, err := ghtoken.Read(g.tokenFile)
 	if err != nil {
 		return err
 	}
-	r, err := ghclient.New(tok, 100).Do("GET", path, nil)
+	c := ghclient.New(tok, 100)
+	if g.base != "" {
+		c.Base = g.base
+	}
+	r, err := c.Do("GET", path, nil)
 	if err != nil {
 		return err
 	}

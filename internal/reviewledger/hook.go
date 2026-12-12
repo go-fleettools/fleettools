@@ -168,26 +168,19 @@ func Capture(dir string, raw []byte, now time.Time) (string, error) {
 			return "", errors.New("capture directory is inside a .git")
 		}
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
-	}
-	ents, err := os.ReadDir(dir)
-	if err != nil {
+	mkerr := os.MkdirAll(dir, 0o700)
+	ents, rderr := os.ReadDir(dir)
+	if err := errors.Join(mkerr, rderr); err != nil {
 		return "", err
 	}
 	if len(ents) >= maxCaptures {
 		return "", fmt.Errorf("capture directory holds %d files: not writing more", len(ents))
 	}
 	name := filepath.Join(dir, fmt.Sprintf("%s-%d.json", now.UTC().Format("20060102T150405.000000000Z"), os.Getpid()))
-	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return "", err
-	}
-	if _, err := f.Write(raw); err != nil {
-		f.Close()
-		return "", err
-	}
-	return name, f.Close()
+	// A failed OpenFile leaves f nil, whose Write and Close report os.ErrInvalid.
+	f, oerr := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	_, werr := f.Write(raw)
+	return name, errors.Join(oerr, werr, f.Close())
 }
 
 // Fields reports which identity fields a captured payload carries, with their

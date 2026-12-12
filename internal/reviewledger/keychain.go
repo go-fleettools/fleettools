@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
-	"runtime"
 	"strings"
 )
 
@@ -44,10 +43,7 @@ func (k Keychain) run(stdin string, args ...string) (string, int, error) {
 	if k.Run != nil {
 		return k.Run(stdin, args...)
 	}
-	if runtime.GOOS != "darwin" {
-		return "", 0, errors.New("the Keychain key store exists on macOS only")
-	}
-	cmd := exec.Command("/usr/bin/security", args...)
+	cmd := exec.Command(securityBin, args...)
 	cmd.Stdin = strings.NewReader(stdin)
 	var out bytes.Buffer
 	cmd.Stdout = &out
@@ -58,6 +54,10 @@ func (k Keychain) run(stdin string, args ...string) (string, int, error) {
 	}
 	return out.String(), 0, err
 }
+
+// securityBin is the system tool; a test points it at another program.
+// It does not exist off macOS, and running it then fails with an error.
+var securityBin = "/usr/bin/security"
 
 const notFound = 44 // errSecItemNotFound as security(1) exits
 
@@ -74,9 +74,7 @@ func (k Keychain) Key(create bool) ([]byte, error) {
 		return nil, fmt.Errorf("keychain: security exited %d: key NOT read", code)
 	}
 	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
-		return nil, err
-	}
+	rand.Read(raw) // crypto/rand.Read does not return an error (it aborts the program)
 	if strings.ContainsAny(k.Exe, " \t\n\"'\\") || k.Exe == "" {
 		return nil, errors.New("keychain: binary path must be absolute and free of spaces and quotes")
 	}
