@@ -83,6 +83,10 @@ func TestSafeScript(t *testing.T) {
 		"[[ a\nb ]]", `printf ''`, `printf ""`, `[ -f x`, `[`, `echo >`, `echo > ;`, `>/etc/passwd echo x`, `>/etc/passwd`,
 		`if echo; then echo; fi >/etc/passwd`, `{ echo; } >/etc/passwd`, `for x in a; do echo; done >/etc/passwd`, `if echo; then echo; fi > ../x`, `for x in a b`, `for a-b in c; do echo; done`, `set -o`, `set -o badopt`,
 		`echo() { ls; }; echo hi`, `x=(a b)`, "cp `a` b",
+		// inputs the removed declare/export/read/printf argument checks used to refuse
+		`declare -n r=x`, `declare -rn r=x`, `typeset -n r=x`, `local -n r=x`, `declare ${k}=1`, `declare -- ${k}VER=1`, `declare --`,
+		`export ${k}VER=1`, `export "${k}VER"`, `readonly ${k}=1`, `read ${k}`, `read -r ${k}VER`, `printf -v ${k}VER x`, `printf -v "a b" x`,
+		"echo <<EOF\nx\nEOF", "echo <<-EOF\nx\nEOF", "echo <<",
 	}
 	// the nesting bound: a backquote under eight substitutions is one level too deep
 	deep := strings.Repeat("echo $(", 8) + "echo `date`" + strings.Repeat(")", 8)
