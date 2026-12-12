@@ -30,18 +30,22 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
-	"strings"
 
 	"github.com/go-fleettools/fleettools/internal/cli"
 	"github.com/go-fleettools/fleettools/internal/fleet"
 	"github.com/go-fleettools/fleettools/internal/privpath"
 	"github.com/spf13/cobra"
 )
+
+// maxForge bounds one forge answer held in memory by decodeItems.
+var maxForge = 1 << 30
 
 const longHelp = `Reports every place a text names a person's own file system: a home directory,
 the account name inside it, and the project and document names along the path.
@@ -61,6 +65,28 @@ sometimes a public log. --show prints the match, for a local run.
 
 --fix rewrites FILES only. A forge body cannot be fixed by rewriting: the edit
 history keeps the original, so the remedy there is to delete and re-create.
+
+Private: the account, a host and a share. Document and folder names are KEPT.
+--fix removes only the private PREFIX of a path and keeps the rest, which is
+public text: a toolchain under the module cache becomes $GOROOT/src/..., the
+module cache $GOMODCACHE/..., a path in a local clone that clone's module path
+(from go.mod, else the origin remote) plus the path inside it, anything else
+under home ~/.... Path components are never hunted as bare words; the account
+name is. A clone directory whose name differs from the public one is elided from
+the prose only with --repo owner/name, and only if that public repository does
+not contain the name. The original is kept under the user config dir
+(fleettools/privscan/backups), never beside the file, so it cannot be committed;
+an existing backup refuses the fix, and a file that would still leak after the
+rewrite is not touched. A table of every replaced kind and its count is printed
+before the verdict (the private text itself only with --show): "clean" certifies
+privacy, NOT readability.
+
+    privscan export SRC OUT     the only sanctioned way to make a file for readers
+                                outside GitHub: rewrites SRC, re-scans the result
+                                BEFORE it has the name OUT, writes nothing and
+                                exits 1 if anything private is left, and records
+                                OUT's sha256 under the user config dir
+                                (fleettools/privscan/exports).
 
 The account of the user running the command is hunted by default, so that a body
 naming it with no path in it is still caught; --no-self turns that off.
@@ -97,6 +123,7 @@ func RootCmd() *cobra.Command {
 	f.StringArrayVar(&o.orgs, "org", nil, "scan every repository of this organisation")
 	f.BoolVar(&o.accounts, "accounts", false,
 		"report WHOSE file systems were named, and whether this machine's account is among them")
+	c.AddCommand(exportCmd())
 	return c
 }
 
@@ -112,6 +139,9 @@ type options struct {
 	names    []string
 	repos    []string
 	orgs     []string
+	// publicRepo is the repository a private clone directory name is checked
+	// against, for --fix and export.
+	publicRepo string
 }
 
 // roll collects, across every input, whose file systems were named.
@@ -225,8 +255,16 @@ func scan(out, errOut io.Writer, o options, files []string) int {
 	// ⛔ --fix on a forge body is refused rather than attempted. Rewriting one
 	// does not remove what it published: the original stays under "edited". A
 	// tool that offered the fix would be telling the author the leak is undone.
-	if o.fix && (len(o.repos) > 0 || len(o.orgs) > 0) {
+	// With --fix, ONE --repo names the public repository a clone directory name
+	// is checked against (see huntDir); it is not scanned.
+	if o.fix && (len(o.orgs) > 0 || len(o.repos) > 1 || len(files) == 0) {
 		fmt.Fprintln(errOut, "privscan: --fix rewrites files only. A published body keeps its original under \"edited\", so rewriting it does not undo the disclosure — delete and re-create it instead (ghissue --delete).")
+		return 2
+	}
+	if o.fix && len(o.repos) == 1 {
+		o.publicRepo, o.repos = o.repos[0], nil
+	}
+	if o.fix && !validRepo(errOut, o) {
 		return 2
 	}
 
@@ -306,32 +344,56 @@ func selfAccount() string {
 }
 
 func scanFile(out, errOut io.Writer, o options, known []string, path string, r *roll) (int, int) {
-	b, err := os.ReadFile(path)
+	b, err := readBounded(path)
 	if err != nil {
-		fmt.Fprintf(errOut, "privscan: %v\n", err)
+		fmt.Fprintf(errOut, "privscan: %s\n", scrub(err))
 		return 0, 2
 	}
 	text := string(b)
 	found := privpath.ScanKnown(text, known)
 	if o.fix {
-		fixed, n := privpath.RedactKnown(text, known)
-		if n == 0 {
+		res := rewriteText(errOut, o, known, text)
+		// ⛔ THE RESIDUAL SCAN ALWAYS RUNS, also when the fix replaced nothing: an
+		// account inside a word ("Aliciana") is not something the fix can
+		// replace, and answering "clean" there while the gate refuses the same
+		// file was review 562 r5 S1.
+		if rest := privpath.ScanKnown(res.Text, append(append([]string{}, known...), privpath.Identities(text)...)); len(rest) > 0 {
+			fmt.Fprintf(errOut, "privscan: %s still holds %d finding(s) after the fix; the file was not rewritten\n", path, len(rest))
+			return len(rest), 2
+		}
+		if res.Total() == 0 {
 			fmt.Fprintf(out, "%s: clean\n", path)
 			return 0, 0
 		}
-		if err := os.WriteFile(path, []byte(fixed), 0o644); err != nil {
-			fmt.Fprintf(errOut, "privscan: %v\n", err)
+		// ⛔ THE ORIGINAL IS NEVER LOST. The first --fix overwrote the report with
+		// 301 elisions and kept nothing. The backup is written first, with
+		// O_EXCL: an existing backup is refused, never overwritten, because it
+		// may be the only copy of an earlier original.
+		// The backup holds the private text: it lives under the user config dir,
+		// where `git add .` cannot reach it.
+		bak, err := backupPath(path)
+		if err == nil {
+			err = os.MkdirAll(filepath.Dir(bak), 0o700)
+		}
+		if err == nil {
+			// MkdirAll leaves an existing directory as it is: one made 0755 by
+			// another tool would list the base name of every fixed report.
+			err = os.Chmod(filepath.Dir(bak), 0o700)
+		}
+		if err == nil {
+			err = writeNew(bak, b, 0o600)
+		}
+		if err != nil {
+			fmt.Fprintf(errOut, "privscan: not rewriting %s: cannot keep the original (%s)\n", tildeHome(path), scrub(err))
 			return 0, 2
 		}
-		// ⛔ Checked after the write, against the names from BEFORE it: Scan
-		// learns a name by reading it in a path, so re-scanning redacted text
-		// cannot see a name whose path the fix just removed.
-		if rest := privpath.ScanKnown(fixed, append(known, privpath.Names(text)...)); len(rest) > 0 {
-			fmt.Fprintf(errOut, "privscan: %s still holds %d finding(s) after the fix\n", path, len(rest))
-			return len(rest), 2
+		if err := replaceFile(path, []byte(res.Text)); err != nil {
+			fmt.Fprintf(errOut, "privscan: %s (the original is untouched; backup at %s)\n", scrub(err), tildeHome(bak))
+			return 0, 2
 		}
-		fmt.Fprintf(out, "%s: %d replacement(s)\n", path, n)
-		return n, 0
+		printTable(out, res, o.show)
+		fmt.Fprintf(out, "%s: %d replacement(s); original kept as %s\n", path, res.Total(), tildeHome(bak))
+		return res.Total(), 0
 	}
 	for _, f := range found {
 		r.add(f.Account, path)
@@ -350,7 +412,7 @@ type item struct {
 func scanRepo(out, errOut io.Writer, o options, known []string, repo string, r *roll) (int, int) {
 	items, err := forgeText(repo)
 	if err != nil {
-		fmt.Fprintf(errOut, "privscan: %s: %v\n", repo, err)
+		fmt.Fprintf(errOut, "privscan: %s: %s\n", repo, scrub(err))
 		return 0, 2
 	}
 	found := 0
@@ -402,9 +464,15 @@ func forgeText(repo string) ([]item, error) {
 // decodeItems reads gh's --paginate output, which concatenates one JSON array
 // per page rather than merging them.
 func decodeItems(raw []byte, repo, kind string) ([]item, error) {
+	if len(raw) > maxForge {
+		return nil, fmt.Errorf("%s of %s: the answer is larger than %d bytes", kind, repo, maxForge)
+	}
 	var out []item
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	for {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	// ⛔ The loop ends on ANY error by construction: no branch has to remember to
+	// return, so a decoder that keeps failing cannot loop for ever.
+	var err error
+	for err == nil {
 		var page []struct {
 			Number int    `json:"number"`
 			Title  string `json:"title"`
@@ -413,11 +481,7 @@ func decodeItems(raw []byte, repo, kind string) ([]item, error) {
 			Issue  string `json:"issue_url"`
 			PR     string `json:"pull_request_url"`
 		}
-		if err := dec.Decode(&page); err == io.EOF {
-			return out, nil
-		} else if err != nil {
-			return out, fmt.Errorf("%s %s: %w", repo, kind, err)
-		}
+		err = dec.Decode(&page)
 		for _, p := range page {
 			ref := p.URL
 			if p.Number != 0 {
@@ -431,6 +495,10 @@ func decodeItems(raw []byte, repo, kind string) ([]item, error) {
 			out = append(out, item{ref, kind, p.Body})
 		}
 	}
+	if err != io.EOF {
+		return out, fmt.Errorf("%s %s: %w", repo, kind, err)
+	}
+	return out, nil
 }
 
 func report(out io.Writer, o options, name string, found []privpath.Finding) {

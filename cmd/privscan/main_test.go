@@ -72,10 +72,14 @@ func TestFixRewritesTheFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixed := string(b)
-	for _, secret := range []string{"alicia", "fairshare-b300", "/Users/"} {
+	for _, secret := range []string{"alicia", "/Users/"} {
 		if strings.Contains(fixed, secret) {
 			t.Errorf("the fix left %q behind:\n%s", secret, fixed)
 		}
+	}
+	// The path after the private prefix is public text and is kept.
+	if !strings.Contains(fixed, "~/Documents/fairshare-b300/fairshare-b300.tex") {
+		t.Errorf("the fix did not keep the path below the prefix:\n%s", fixed)
 	}
 	if !strings.Contains(fixed, "The measurement") || !strings.Contains(fixed, "36 pages") {
 		t.Errorf("the fix destroyed the prose that was the point:\n%s", fixed)
