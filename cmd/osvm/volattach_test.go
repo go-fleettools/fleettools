@@ -331,13 +331,13 @@ func TestVolumeAttachFailures(t *testing.T) {
 		}, "", 0},
 		{"server read fails", func(v *vaFake) {
 			v.failWhen(func(r *http.Request) bool { return r.Method == "GET" && r.URL.Path == "/compute/v2.1/servers/s1" })
-		}, "server s1", 0},
+		}, "server s1: Expected HTTP response code", 0},
 		{"server answers another id", func(v *vaFake) { v.answerID = "s2" }, `the answer is for server "s2"`, 0},
 		{"quota read fails", func(v *vaFake) {
 			v.failWhen(func(r *http.Request) bool {
 				return r.Method == "GET" && strings.HasPrefix(r.URL.Path, bv+"os-quota-sets/")
 			})
-		}, "volume quota", 0},
+		}, "volume quota: Expected HTTP response code", 0},
 		{"create fails", func(v *vaFake) {
 			v.failWhen(func(r *http.Request) bool { return r.Method == "POST" && r.URL.Path == bv+"volumes" })
 		}, `create volume "data-4"`, 0},
@@ -348,12 +348,12 @@ func TestVolumeAttachFailures(t *testing.T) {
 		}, "created volume vol1", 1},
 		{"wait for available fails", func(v *vaFake) {
 			v.failWhen(func(r *http.Request) bool { return r.Method == "GET" && r.URL.Path == bv+"volumes/vol1" })
-		}, "volume vol1", 1},
+		}, "volume vol1: Expected HTTP response code", 1},
 		{"wait for in-use fails", func(v *vaFake) {
 			v.failWhen(func(r *http.Request) bool {
 				return r.Method == "GET" && r.URL.Path == bv+"volumes/vol1" && v.isAttached()
 			})
-		}, "volume vol1", 2},
+		}, "volume vol1: Expected HTTP response code", 2},
 		{"device read fails", func(v *vaFake) {
 			v.failWhen(func(r *http.Request) bool {
 				return r.Method == "GET" && r.URL.Path == "/compute/v2.1/servers/s1/os-volume_attachments"
