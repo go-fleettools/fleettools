@@ -29,7 +29,7 @@ func TestTheMergeGateFormatCanOnlyVeto(t *testing.T) {
 		"an approving first line, then DEFECT": {"Reviewer-agent: r — MERGE-OK on " + headSHA + "\nVerdict: DEFECT\n", blocks},
 		"an approving first line, clean gate":  {"Reviewer-agent: r — MERGE-OK on " + headSHA + "\n" + headSHA + "\nVerdict: MERGE-OK\n", approves},
 		"approving words that disagree":        {"Reviewer-agent: r — MERGE-OK on " + headSHA + "\nVerdict: MERGE\nVerdict: SOUND\n", blocks},
-		"approving words that agree":           {"Reviewer-agent: r — MERGE-OK on " + headSHA + "\nVerdict: SOUND\n\n**Verdict:** SOUND\n", approves},
+		"approving words that agree":           {"Reviewer-agent: r — MERGE-OK on " + headSHA + "\nVerdict: SOUND\n\n**Verdict:** SOUND\n", blocks}, // round 8: only the exact machine line holds the word
 		"the per-agent line, no commit":        {"Reviewer-agent: opus-1 (claude-opus-4)\n", notAboutHead},
 		"the per-agent line, DEFECT below":     {"Reviewer-agent: opus-1 (claude-opus-4)\n" + headSHA + "\nVerdict: DEFECT\n", blocks},
 		"a per-agent line with a bad model":    {"Reviewer-agent: opus-1 (m 1)\n", blocks},
@@ -100,9 +100,9 @@ func TestAnAbbreviatedHeadBesideAnotherCommitVetoes(t *testing.T) {
 		"4 hex beside another commit": {"Reviewer-agent: opus — DEFECT on " + headSHA[:4] + " (was " + secOldSHA[:7] + ")", blocks},
 		"5 hex beside another commit": {"Reviewer-agent: opus — DEFECT on " + headSHA[:5] + " (was " + secOldSHA[:7] + ")", blocks},
 		"6 hex beside another commit": {"Reviewer-agent: opus — DEFECT on " + headSHA[:6] + " (was " + secOldSHA[:7] + ")", blocks},
-		"only another commit":         {"Reviewer-agent: opus — DEFECT on " + secOldSHA[:7] + " (old)", notAboutHead},
+		"only another commit":         {"Reviewer-agent: opus — DEFECT on " + secOldSHA[:7] + " (old)", blocks}, // round 8: only a full 40-hex SHA is another commit
 		"malformed, short unrelated":  {"Reviewer-agent: opus DEFECT on ffff", blocks},
-		"well-formed, another short":  {"Reviewer-agent: opus — DEFECT on ffff", notAboutHead},
+		"well-formed, another short":  {"Reviewer-agent: opus — DEFECT on ffff", blocks}, // round 8: no 40-hex SHA names another commit
 	} {
 		if got := verdictOf(c.line, headSHA); got != c.want {
 			t.Errorf("%s: %d, want %d", name, got, c.want)

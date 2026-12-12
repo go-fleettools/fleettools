@@ -41,10 +41,11 @@ func TestR7bOpusApprovalWithVisibleNegativeVerdictBlocks(t *testing.T) {
 }
 
 // R7b (opus). False veto probe: an approving re-review that mentions the
-// previous round's verdict in prose, unbound.
+// previous round's verdict in prose, unbound. Round 8 reversed it: a history
+// word never un-vetoes, the word "verdict" does.
 func TestR7bOpusApprovalMentioningPreviousRoundInProse(t *testing.T) {
 	body := summary(headSHA, "1 agent, opus", "MERGE-OK") + "\nPrevious verdict: DEFECT (round 6), now fixed.\n"
-	if got := verdictOf(body, headSHA); got != approves {
-		t.Errorf("verdictOf = %d, want approves (%d)", got, approves)
+	if got := verdictOf(body, headSHA); got != blocks {
+		t.Errorf("verdictOf = %d, want blocks (%d)", got, blocks)
 	}
 }

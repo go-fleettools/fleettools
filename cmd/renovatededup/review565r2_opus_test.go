@@ -33,8 +33,9 @@ func TestR2PositiveVerdictsThatGhmergeAcceptsDoNotVeto(t *testing.T) {
 // good: the word "verdict(s)", or any word ending in r followed by "dict...".
 func TestR2ProseInAnApprovalIsNotANegativeVerdict(t *testing.T) {
 	for name, extra := range map[string]string{
-		"round-1 verdicts": "Both round-1 verdicts are addressed at this head.\n",
-		"order dict":       "The fake keeps comments in an order dictionary.\n",
+		// (round 8: the word "verdict" itself vetoes anywhere but on the exact
+		// approval line; see TestR2ProseWithTheWordVerdictVetoes.)
+		"order dict": "The fake keeps comments in an order dictionary.\n",
 		"per dictum":       "Paging is per dictum of the REST docs.\n",
 	} {
 		w := reviewWorld(summary(headSHA, "a", "MERGE-OK") + extra)
@@ -49,12 +50,24 @@ func TestR2ProseInAnApprovalIsNotANegativeVerdict(t *testing.T) {
 // head, yet an own-account status comment (all agents share the token) that
 // mentions the new head and the word "verdict" vetoes it permanently, so the
 // re-review that follows the fix cannot land.
+//
+// Round 8 reversed this: the veto is any negative word in a body that names the
+// head, so such a status comment now vetoes (fail closed; a human re-reviews).
 func TestR2AFixStatusCommentDoesNotVetoTheReReview(t *testing.T) {
 	status := "Round-1 DEFECT verdicts fixed; new head " + headSHA + ", ready for round 2.\n"
 	w := reviewWorld(status, summary(headSHA, "a", "MERGE-OK"))
 	code, out, _ := w.drive(t, r2OpusArgs...)
-	if code != 0 || w.merged() != 1 {
-		t.Fatalf("status comment vetoed the re-review: exit %d, merged %d\n%s", code, w.merged(), out)
+	if code != 2 || w.merged() != 0 {
+		t.Fatalf("status comment did not veto: exit %d, merged %d\n%s", code, w.merged(), out)
+	}
+}
+
+// Round 8: the word "verdict" in an approving re-review vetoes it.
+func TestR2ProseWithTheWordVerdictVetoes(t *testing.T) {
+	w := reviewWorld(summary(headSHA, "a", "MERGE-OK") + "Both round-1 verdicts are addressed at this head.\n")
+	code, out, _ := w.drive(t, r2OpusArgs...)
+	if code != 2 || w.merged() != 0 {
+		t.Errorf("exit %d, merged %d\n%s", code, w.merged(), out)
 	}
 }
 

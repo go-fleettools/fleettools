@@ -300,13 +300,17 @@ func TestLine1WinsOverLaterVerdictLines(t *testing.T) {
 }
 
 func TestProseAndStatusCommentsAreNeverVerdicts(t *testing.T) {
-	for _, body := range []string{
-		"Round-1 DEFECT verdicts fixed; new head " + headSHA + "\n",
-		"",
-	} {
-		if got := verdictOf(body, headSHA); got != notAboutHead {
-			t.Errorf("%q: %d, want notAboutHead", body, got)
-		}
+	if got := verdictOf("", headSHA); got != notAboutHead {
+		t.Errorf("empty body: %d, want notAboutHead", got)
+	}
+	// Round 8: a status comment that names the head and holds a negative word
+	// vetoes (fail closed), it is no longer prose.
+	if got := verdictOf("Round-1 DEFECT verdicts fixed; new head "+headSHA+"\n", headSHA); got != blocks {
+		t.Errorf("a status comment with DEFECT: %d, want blocks", got)
+	}
+	// ...and one with no negative word is prose.
+	if got := verdictOf("Round 1 fixed; new head "+headSHA+"\n", headSHA); got != notAboutHead {
+		t.Errorf("a status comment: %d, want notAboutHead", got)
 	}
 	// Round 5b: a lower-case "verdict:" naming the head is a veto, not prose.
 	if got := verdictOf("verdict: DEFECT on "+headSHA+"\n", headSHA); got != blocks {

@@ -6,10 +6,12 @@ import (
 	"time"
 )
 
-// Round 8 regressions (PR #565, round-7 reviews). Each case names its finding.
+// Round 8 regressions (PR #565). The approval is one strict machine line; the
+// veto is any negative word anywhere in the raw or the folded body, except on an
+// exact approving machine line. A quotation, a fence, a table or a dating word
+// never un-vetoes.
 
-// Finding 2: a verdict value that is not an approving word vetoes, whatever
-// decorates the key.
+// Any decoration of the key, any value that is not exactly an approving word.
 func TestR8UnrecognisedVerdictValueVetoes(t *testing.T) {
 	for name, body := range map[string]string{
 		"emoji":          "Verdict: ❌ nope",
@@ -30,27 +32,32 @@ func TestR8UnrecognisedVerdictValueVetoes(t *testing.T) {
 		"not approved":   "Verdict: Not approved",
 		"blocking":       "Verdict: Blocking",
 		"dash separator": "Verdict — REJECTED",
+		"bold ok":        "**Verdict:** MERGE-OK",
+		"table ok":       "| Verdict | MERGE-OK |",
+		"heading ok":     "## Verdict\nMERGE-OK",
+		"colon ok":       "Verdict∶ MERGE-OK",
+		"braille blank":  "Verdict: ⠀MERGE-OK",
+		"dash ok":        "Verdict -- MERGE-OK",
+		"arrow":          "Verdict → DEFECT",
 	} {
 		body := headSHA + "\n" + body + "\n"
 		if got := gateVeto(body, headSHA); got != blocks {
 			t.Errorf("%s: gateVeto = %d, want blocks", name, got)
 		}
 	}
+	// The exact machine lines are the only ones that may hold the word.
 	for name, body := range map[string]string{
 		"merge-ok":    "Verdict: MERGE-OK",
-		"bold ok":     "**Verdict:** MERGE-OK",
-		"table ok":    "| Verdict | MERGE-OK |",
-		"heading ok":  "## Verdict\nMERGE-OK",
-		"colon ok":    "Verdict∶ MERGE-OK",
+		"sound":       "Verdict: SOUND",
 		"bound to us": "Verdict: MERGE-OK at " + headSHA,
 	} {
 		if got := gateVeto(headSHA+"\n"+body+"\n", headSHA); got == blocks {
-			t.Errorf("%s: an approving value vetoed", name)
+			t.Errorf("%s: an approving machine line vetoed", name)
 		}
 	}
 }
 
-// Finding 1: text between a literal < and a later > is not a tag.
+// Text between a literal < and a later > is not a tag.
 func TestR8LiteralAngleBracketsAreText(t *testing.T) {
 	body := headSHA + "\nn < 4 and Verdict: DEFECT and m > 2\n"
 	if got := gateVeto(body, headSHA); got != blocks {
@@ -64,8 +71,8 @@ func TestR8LiteralAngleBracketsAreText(t *testing.T) {
 	}
 }
 
-// Finding 3: the head is matched against the folded text; a body naming no
-// commit, or an abbreviation of 4 to 6 digits, is read as about the head.
+// A body is about another commit only when it names a full 40-hex SHA that is
+// not the head and names the head in no form; a run of digits names nothing.
 func TestR8HeadIsMatchedOnTheFoldedText(t *testing.T) {
 	zw := "​"
 	for name, body := range map[string]string{
@@ -75,6 +82,11 @@ func TestR8HeadIsMatchedOnTheFoldedText(t *testing.T) {
 		"abbreviated 6":     "Verdict: DEFECT at " + headSHA[:6],
 		"bold-split":        "Verdict: DEFECT at **" + headSHA + "**",
 		"entity in the sha": "Verdict: DEFECT at " + headSHA[:10] + "&#" + "x" + "0;" + headSHA[10:],
+		"short other":       "Verdict: DEFECT at " + secOldSHA[:12],
+		"other and head":    "Verdict: DEFECT at " + secOldSHA + " " + headSHA,
+		"other and prefix":  "Verdict: DEFECT at " + secOldSHA + " " + headSHA[:4],
+		"other and ext":     "Verdict: DEFECT at " + secOldSHA + " " + headSHA + "00",
+		"digit run":         "Verdict: DEFECT 7646511121",
 	} {
 		if got := gateVeto(body, headSHA); got == notAboutHead {
 			t.Errorf("%s: read as not about the head", name)
@@ -83,6 +95,10 @@ func TestR8HeadIsMatchedOnTheFoldedText(t *testing.T) {
 	if got := gateVeto("Verdict: DEFECT at "+secOldSHA, headSHA); got != notAboutHead {
 		t.Errorf("a body naming another commit: %d, want notAboutHead", got)
 	}
+	// The other SHA is found in the folded text too.
+	if got := gateVeto("Verdict: DEFECT at "+secOldSHA[:10]+"&#x200b;"+secOldSHA[10:], headSHA); got != notAboutHead {
+		t.Errorf("another commit split by an entity: %d, want notAboutHead", got)
+	}
 	// Oversize: only the raw rule applies, so no head means not about it.
 	big := "Verdict: DEFECT\n" + strings.Repeat("x", maxReviewBody)
 	if got := gateVeto(big, headSHA); got != notAboutHead {
@@ -90,7 +106,7 @@ func TestR8HeadIsMatchedOnTheFoldedText(t *testing.T) {
 	}
 }
 
-// Finding 4: a negative Reviewer-agent line in any decoration vetoes.
+// A negative Reviewer-agent line in any decoration vetoes.
 func TestR8DecoratedAgentLineVetoes(t *testing.T) {
 	line := "Reviewer-agent: a — DEFECT on " + headSHA
 	for name, body := range map[string]string{
@@ -111,46 +127,71 @@ func TestR8DecoratedAgentLineVetoes(t *testing.T) {
 	}
 }
 
-// Finding 5: four spaces of indent is code, not a fence; a pipe alone is not a table.
-func TestR8IndentedFenceAndPipes(t *testing.T) {
+// Nothing is forgiven for being fenced (indented or not, escaped or not),
+// tabulated, quoted or dated: after an approval, every such negative word blocks.
+func TestR8NothingIsForgivenAfterAnApproval(t *testing.T) {
 	ok := summary(headSHA, "1 agent, opus", "MERGE-OK")
-	// An indented ``` opens nothing: the verdict is a plain, hard line.
-	body := ok + "\n    ```\nVerdict: DEFECT\n    ```\n"
-	if got := verdictOf(body, headSHA); got != blocks {
-		t.Errorf("an indented fence hid a verdict: %d", got)
-	}
-	// A real three-space fence is still soft.
-	body = ok + "\n   ```\nVerdict: DEFECT\n   ```\n"
-	if got := verdictOf(body, headSHA); got != approves {
-		t.Errorf("a three-space fence: %d, want approves", got)
-	}
-	// A pipe in a line is not a table.
-	body = ok + "\na | Verdict: DEFECT | b\n"
-	if got := verdictOf(body, headSHA); got != blocks {
-		t.Errorf("a pipe made a table: %d", got)
-	}
-}
-
-// Finding 6: a verdict dated as previous is history and does not veto itself.
-func TestR8DatedVerdictIsHistory(t *testing.T) {
-	ok := summary(headSHA, "1 agent, opus", "MERGE-OK")
-	for _, line := range []string{
-		"Previous verdict: DEFECT (round 6), now fixed.",
-		"Earlier verdict: BLOCK",
-		"Superseded verdict: DEFECT",
-		"Last round verdict: DEFECT",
+	for name, tail := range map[string]string{
+		"indented fence":    "    ```\nVerdict: DEFECT\n    ```\n",
+		"three-space fence": "   ```\nVerdict: DEFECT\n   ```\n",
+		"closed fence":      "```\nVerdict: DEFECT\n```\n",
+		"pipe":              "a | Verdict: DEFECT | b\n",
+		"table row":         "| a | b |\n|---|---|\n| Verdict | DEFECT |\n",
+		"header row":        "| Verdict | DEFECT |\n|---|---|\n| Head | " + headSHA + " |\n",
+		"quote":             "> Verdict: DEFECT\n",
+		"previous":          "Previous verdict: DEFECT (round 6), now fixed.\n",
+		"earlier":           "Earlier verdict: BLOCK\n",
+		"superseded":        "Superseded verdict: DEFECT\n",
+		"last round":        "Last round verdict: DEFECT\n",
+		"escaped fence":     "\\`\\`\\`\nverdict: DEFECT\n\\`\\`\\`\n",
+		"entity fence":      "&#96;&#96;&#96;\nverdict: DEFECT\n&#96;&#96;&#96;\n",
+		"list item fence":   "- note\n  ```\nverdict: DEFECT\n  ```\n",
+		"escaped quote":     "\\> verdict: DEFECT\n",
+		"two keys":          "Last round verdict: SOUND; this round verdict: DEFECT.\n",
+		"dash dash":         "Verdict -- DEFECT\n",
+		"arrow":             "Verdict → DEFECT\n",
+		"but":               "SOUND at a glance, but DEFECT\n",
+		"digits":            "Verdict: DEFECT, see #issuecomment-7646511121 and actions/runs/12345678901, 1048576 bytes\n",
+		"html comment":      "<!-- Verdict: DEFECT -->\n",
+		"entity letter":     "&#68;EFECT\n",
+		"tag split":         "DE<b></b>FECT\n",
+		"fullwidth":         "ＤＥＦＥＣＴ\n",
+		"not approved":      "This is not approved.\n",
+		"do not merge":      "do not merge\n",
 	} {
-		if got := verdictOf(ok+"\n"+line+"\n", headSHA); got != approves {
-			t.Errorf("%q: %d, want approves", line, got)
+		if got := verdictOf(ok+"\n"+tail, headSHA); got != blocks {
+			t.Errorf("%s: verdictOf = %d, want blocks", name, got)
 		}
-		// History never approves on its own, and does not hide a live defect.
-		if got := verdictOf(ok+"\n"+line+"\nVerdict: DEFECT\n", headSHA); got != blocks {
-			t.Errorf("%q then a live defect: %d, want blocks", line, got)
-		}
+	}
+	if got := verdictOf(ok, headSHA); got != approves {
+		t.Errorf("the plain summary: %d, want approves", got)
 	}
 }
 
-// Finding 7: the folding is linear and the body is bounded.
+// Finding 1 of round 8 (end to end form of the opus witness): a digit run beside
+// a DEFECT does not make the comment about another commit.
+func TestR8DigitRunsNameNoCommit(t *testing.T) {
+	for _, d := range []string{"7646511121", "12345678901", "1048576", "deadbeef0", "0123456789abcdef"} {
+		if got := gateVeto("Verdict: DEFECT "+d+"\n", headSHA); got != blocks {
+			t.Errorf("%s: gateVeto = %d, want blocks", d, got)
+		}
+	}
+	// ...but only 40 hex that is not the head is another commit.
+	if aboutAnotherCommit("Verdict: DEFECT "+secOldSHA[:39], headSHA) {
+		t.Errorf("39 hex digits are no commit")
+	}
+	if aboutAnotherCommit("Verdict: DEFECT "+secOldSHA+"0", headSHA) {
+		t.Errorf("41 hex digits are no commit")
+	}
+	if !aboutAnotherCommit("Verdict: DEFECT "+secOldSHA, headSHA) {
+		t.Errorf("40 hex digits that are not the head are another commit")
+	}
+	if aboutAnotherCommit(headSHA, headSHA) {
+		t.Errorf("the head is not another commit")
+	}
+}
+
+// The folding is linear and the body is bounded.
 func TestR8FoldIsLinear(t *testing.T) {
 	cell := "| a b c d e f g h "
 	for _, n := range []int{1000, 20000} {
@@ -172,28 +213,11 @@ func TestR8FoldIsLinear(t *testing.T) {
 	}
 }
 
-// Mutation survivors of the round-8 sweep, each held by a test of its own.
+// Mutation survivors of the sweeps, each held by a test of its own.
 func TestR8SweepSurvivors(t *testing.T) {
 	// fold.go: a BRAILLE PATTERN BLANK renders as a blank.
 	if got := foldText("a⠀b"); got != "a b" {
 		t.Errorf("braille blank folded to %q", got)
-	}
-	// (the raw mirror of ghmerge's parser reads the blank as part of the word, so
-	// only the folded reading is asked.)
-	if foldVeto(headSHA+"\nVerdict: ⠀MERGE-OK\n", headSHA, false) {
-		t.Errorf("a braille blank before an approving word vetoed")
-	}
-	// fold.go isDelimRow: a row of dashes with no pipe is no delimiter row.
-	if hits := foldedVerdicts("| a |\n---\n| Verdict: DEFECT |"); len(hits) != 1 || hits[0].soft {
-		t.Errorf("a pipeless dash row made a table: %+v", hits)
-	}
-	// fold.go isDelimRow: every cell must be a delimiter cell, not just hold a dash.
-	if hits := foldedVerdicts("| a | b |\n| x-y | Verdict: DEFECT |"); len(hits) != 1 || hits[0].soft {
-		t.Errorf("a row with dashes made a table: %+v", hits)
-	}
-	// fold.go add: a key with no value reads nothing, and so vetoes nothing.
-	if hits := foldedVerdicts("Verdict:"); len(hits) != 0 {
-		t.Errorf("an empty value read %+v", hits)
 	}
 	// merge.go verdictOf: an oversize body behind a blank line that opens with a
 	// Reviewer-agent line is a veto even when the line names only 5 digits.

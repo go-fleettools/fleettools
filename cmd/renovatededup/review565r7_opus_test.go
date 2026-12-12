@@ -13,8 +13,9 @@ func TestR7OpusAReReviewQuotingAnOlderDefectIsNoVeto(t *testing.T) {
 		"table row": summary(headSHA, "1 agent, opus", "MERGE-OK") +
 			"\n| round | verdict |\n|---|---|\n| 5 | Verdict: DEFECT |\n",
 	} {
-		if got := verdictOf(body, headSHA); got != approves {
-			t.Errorf("%s: verdictOf = %d, want approves (%d)", name, got, approves)
+		// Round 8 reversed this: a quotation never un-vetoes.
+		if got := verdictOf(body, headSHA); got != blocks {
+			t.Errorf("%s: verdictOf = %d, want blocks (%d)", name, got, blocks)
 		}
 	}
 }

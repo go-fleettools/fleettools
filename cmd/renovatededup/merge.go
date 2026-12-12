@@ -386,9 +386,10 @@ func isApproval(body, head string) bool { return verdictOf(body, head) == approv
 //   - a Reviewer-agent line behind a blank line, a space or a byte-order mark
 //     never approves, but blocks as above;
 //   - every other body, and a body whose line 1 is about another commit, is read
-//     by gateVeto for a veto only, with ghmerge's own grammar (gitsafe
-//     reviewgate): it names the head as a hex run and holds a "Verdict:" line
-//     whose word does not approve (or bound to another commit) blocks.
+//     by gateVeto for a veto only. Round 8, asymmetric: approval comes from
+//     line 1 alone; a veto is any negative word (verdict, DEFECT, ...) anywhere
+//     in the raw or folded body, nothing forgiven for quote, fence, table or
+//     history; a body is about another commit only by a full 40-hex SHA.
 //
 // A body whose line 1 approves or blocks the head is decided by line 1.
 func verdictOf(body, head string) reviewVerdict {
@@ -407,7 +408,7 @@ func verdictOf(body, head string) reviewVerdict {
 			// body (reviewgate.verdict): a Verdict line that does not approve, is
 			// bound to another commit or disagrees with another approving word
 			// refuses the whole body, so it must not be cited.
-			if v == approves && (gateVetoWith(body, head, true) == blocks || agentLineBlocks(body, head)) {
+			if v == approves && (gateVeto(body, head) == blocks || agentLineBlocks(body, head)) {
 				return blocks
 			}
 			return v
@@ -490,14 +491,13 @@ func lineVerdict(line, head string) reviewVerdict {
 // "Verdict:" lines of verdictRests (:529). A body that names the head and holds a
 // verdict whose word does not approve, or that is bound to another commit,
 // blocks, whatever its first line says; one over maxReviewBody that names the
-// head blocks unread.
-func gateVeto(body, head string) reviewVerdict { return gateVetoWith(body, head, false) }
-
-// gateVetoWith is gateVeto for a body whose line 1 approves the head when
-// approving is true: such a re-review may quote or tabulate earlier rounds.
-func gateVetoWith(body, head string, approving bool) reviewVerdict {
+// head blocks unread. Round 8: beyond that mirror, any negative word anywhere in
+// the raw or folded body (negativeVeto) blocks, except the one strict approval
+// line; only a full 40-hex SHA other than the head makes a body about another
+// commit (aboutAnotherCommit), never a run of digits.
+func gateVeto(body, head string) reviewVerdict {
 	// A body over the bound cannot come from GitHub: a veto, unread (and the
-	// fold below is therefore linear in at most maxReviewBody bytes).
+	// scans below are therefore linear in at most maxReviewBody bytes).
 	if len(body) > maxReviewBody {
 		// Unread, so only the head as a raw hex run names it: an oversize body that
 		// names no commit is not claimed (GitHub cannot have made it).
@@ -508,11 +508,11 @@ func gateVetoWith(body, head string, approving bool) reviewVerdict {
 		}
 		return notAboutHead
 	}
-	// The head is looked for in the FOLDED text (zero-width characters and
-	// entities removed, as GitHub renders it), and a body that names no commit at
-	// all, or only an abbreviation of 4 to 6 digits of the head, is read as being
-	// about the head (fail closed): only a body that names ANOTHER commit is not.
-	if !namesHeadFolded(strings.ToLower(foldText(body)), head) {
+	// Only a body that names a full 40-hex SHA other than the head, and the head in
+	// no form, is about another commit (aboutAnotherCommit, fold.go). Every other
+	// body is read as being about the head (fail closed): a run of digits names no
+	// commit (round 8).
+	if aboutAnotherCommit(body, head) {
 		return notAboutHead
 	}
 	first := ""
@@ -527,30 +527,14 @@ func gateVetoWith(body, head string, approving bool) reviewVerdict {
 		}
 		first = word
 	}
-	// The veto alone also reads the body as GitHub renders it (foldVeto, fold.go):
-	// folded text, nothing skipped for being indented or fenced, fail closed; the
-	// approval is never widened.
-	if foldVeto(body, head, approving) {
+	// The veto is asymmetric to the approval (round 8): any negative word anywhere
+	// in the raw or the folded body, other than on an exact approving machine
+	// line, vetoes. Nothing is forgiven for being quoted, fenced, tabulated or
+	// dated.
+	if negativeVeto(body) {
 		return blocks
 	}
 	return notAboutHead
-}
-
-// namesHeadFolded reports whether the folded, lower-case text is about head: a
-// hex run is the head, extends it, or is a prefix of 4 or more digits of it; or
-// the text holds no run that could be another commit (7 or more hex digits with
-// at least one digit: "defaced" is a word, not a commit).
-func namesHeadFolded(folded, head string) bool {
-	other := false
-	for _, run := range reHexRuns.FindAllString(folded, -1) {
-		if run == head || (len(run) >= 4 && (strings.HasPrefix(head, run) || strings.HasPrefix(run, head))) {
-			return true
-		}
-		if len(run) >= 7 && strings.ContainsAny(run, "0123456789") {
-			other = true
-		}
-	}
-	return !other
 }
 
 // Mirrors of gitsafe reviewgate agents.go:54-56 (db15231): the per-agent line

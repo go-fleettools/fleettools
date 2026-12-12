@@ -45,8 +45,10 @@ func TestTheLooseReadingNeverApprovesAndNeverWidensTheApproval(t *testing.T) {
 		"a defect bound to another":  headSHA + "\nverdict: DEFECT at " + secOldSHA + "\n",
 		"bound to another":           headSHA + "\nverdict: MERGE-OK at " + secOldSHA + "\n",
 	} {
-		if got := gateVeto(body, headSHA); got != notAboutHead {
-			t.Errorf("%s: gateVeto = %d, want notAboutHead", name, got)
+		// Round 8: the word "verdict" anywhere but on an exact approving machine
+		// line vetoes, whatever its value says and wherever it is bound.
+		if got := gateVeto(body, headSHA); got != blocks {
+			t.Errorf("%s: gateVeto = %d, want blocks", name, got)
 		}
 	}
 	// Round 8: a value that is not exactly an approving word is a veto, prose included.
@@ -88,8 +90,9 @@ func TestAFencedVerdictVetoesUnlessTheCommentApproves(t *testing.T) {
 		t.Errorf("fenced: %d, want blocks", got)
 	}
 	approving := summary(headSHA, "1 agent, opus", "MERGE-OK")
-	if got := verdictOf(approving+"\n```\nverdict: DEFECT\n```\n", headSHA); got != approves {
-		t.Errorf("fenced quote in an approval: %d, want approves", got)
+	// Round 8: an approving re-review may not quote it either.
+	if got := verdictOf(approving+"\n```\nverdict: DEFECT\n```\n", headSHA); got != blocks {
+		t.Errorf("fenced quote in an approval: %d, want blocks", got)
 	}
 	if got := verdictOf(approving+"\n```\nverdict: DEFECT at "+headSHA+"\n```\n", headSHA); got != blocks {
 		t.Errorf("fenced verdict bound to the head: %d, want blocks", got)
