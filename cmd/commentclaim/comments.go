@@ -243,6 +243,7 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 	inBlock := false
 	inTriple := ""
 	doc := false // the triple-quoted string we are in is a docstring
+	var fs []fframe
 	for n, l := range lines {
 		if inTriple != "" {
 			str[n+1] = true
@@ -254,8 +255,15 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 		// later q of the line lies inside that scan, which found no closer, so it
 		// cannot close either: skipping the scan keeps the line linear.
 		var failed [2]bool
-		fline := false // an f-string opened on this line
+		fcont := false // a backslash ends the line inside an f-string's text
+		if len(fs) > 0 && !fs[len(fs)-1].field {
+			str[n+1] = true
+		}
 		for i := 0; i < len(l); {
+			if len(fs) > 0 {
+				i = fstringStep(&fs, l, i, n+1, &segs, &fcont, &problem)
+				continue
+			}
 			if inTriple != "" {
 				end := indexTriple(l[i:], inTriple)
 				if end < 0 {
@@ -313,27 +321,30 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 			prefixed, fstring := false, false
 			if o.triple && quoteIndex(l[i]) >= 0 {
 				prefixed, fstring = pyPrefix(l, i)
-				fline = fline || fstring
+				if fstring {
+					// An f-string is read field by field (PEP 701): see fstringStep.
+					fs = append(fs, fframe{q: l[i]})
+					i++
+					continue
+				}
 			}
 			if q := quoteIndex(l[i]); q >= 0 && !failed[q] {
 				end, closed = skipQuoted(l, i)
 				failed[q] = !closed
-				if !closed && o.triple && (prefixed || i == 0 || !isWord(l[i-1])) {
+				if !closed && o.triple && (prefixed || i == 0 || !isWord(l[i-1]) || pyKeywords[wordBefore(l, i)]) {
 					if contEnd(l[i+1:]) {
 						// A backslash at the end of the line continues the string
 						// (Python lexical analysis, "Explicit line joining").
 						inTriple, doc = l[i:i+1], false
 						break
 					}
-					// An f-string may reuse its own quote inside {…} (PEP 701), which
-					// leaves a quote that closes nothing: the line is not judged.
-					if problem == "" && !fline {
+					if problem == "" {
 						problem = fmt.Sprintf("line %d has a string that does not close on its line", n+1)
 					}
 				}
 			}
 			switch {
-			case closed && !(l[i] == '\'' && i > 0 && isWord(l[i-1]) && !prefixed):
+			case closed && !(l[i] == '\'' && i > 0 && isWord(l[i-1]) && !prefixed && !(o.triple && pyKeywords[wordBefore(l, i)])):
 				i = end
 			case l[i] == '#' && (o.anyHash || i == 0 || l[i-1] == ' ' || l[i-1] == '\t'):
 				segs = append(segs, segment{n + 1, strings.TrimLeft(l[i:], "# \t")})
@@ -351,11 +362,99 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 		if inBlock && len(l) == 0 {
 			segs = append(segs, segment{n + 1, ""})
 		}
+		if len(fs) > 0 && !fs[len(fs)-1].field && !fcont {
+			// The text of an f-string that neither closes nor continues.
+			if problem == "" {
+				problem = fmt.Sprintf("line %d has a string that does not close on its line", n+1)
+			}
+			fs = nil
+		}
+	}
+	if len(fs) > 0 && problem == "" {
+		problem = "the file ends inside an f-string"
 	}
 	if inTriple != "" && problem == "" {
 		problem = "the file ends inside a multi-line string"
 	}
 	return segs, str, problem
+}
+
+// pyKeywords are the words after which a string can start with no space.
+var pyKeywords = map[string]bool{
+	"and": true, "as": true, "assert": true, "await": true, "case": true,
+	"del": true, "elif": true, "else": true, "except": true, "for": true,
+	"from": true, "if": true, "import": true, "in": true, "is": true,
+	"match": true, "not": true, "or": true, "raise": true, "return": true,
+	"while": true, "with": true, "yield": true,
+}
+
+// fframe is one level of an f-string being read: its text (the quote q that
+// closes it) or one of its replacement fields.
+type fframe struct {
+	q     byte
+	field bool
+	paren int  // ( and [ open in the field: a : inside them starts no format spec
+	spec  bool // after the : of a format spec, where only { and } matter
+}
+
+// fstringStep reads one step of an f-string at l[i] and returns the next index.
+// Python 3.12 (PEP 701) lets a replacement field hold the quote that closes the
+// f-string, strings of every quote, nested f-strings, comments and line breaks,
+// so a field is read as code and the text around it as text; {{ and }} are
+// literal braces. A string in a field that does not close on its line, or a
+// triple-quoted one, is not understood and sets problem.
+func fstringStep(fs *[]fframe, l string, i, line int, segs *[]segment, fcont *bool, problem *string) int {
+	top := &(*fs)[len(*fs)-1]
+	c := l[i]
+	if !top.field {
+		switch {
+		case c == '\\':
+			if i+1 >= len(l) {
+				*fcont = true
+			}
+			return i + 2
+		case c == '{' && i+1 < len(l) && l[i+1] == '{':
+			return i + 2
+		case c == '{':
+			*fs = append(*fs, fframe{field: true})
+		case c == top.q:
+			*fs = (*fs)[:len(*fs)-1]
+		}
+		return i + 1
+	}
+	switch {
+	case c == '}':
+		*fs = (*fs)[:len(*fs)-1]
+	case c == '{':
+		*fs = append(*fs, fframe{field: true})
+	case top.spec:
+	case c == '#':
+		*segs = append(*segs, segment{line, strings.TrimLeft(l[i:], "# \t")})
+		return len(l)
+	case c == '(' || c == '[':
+		top.paren++
+	case c == ')' || c == ']':
+		if top.paren > 0 {
+			top.paren--
+		}
+	case c == ':' && top.paren == 0:
+		top.spec = true
+	case c == '"' || c == '\'':
+		if prefixed, f := pyPrefix(l, i); prefixed && f && !strings.HasPrefix(l[i:], strings.Repeat(string(c), 3)) {
+			*fs = append(*fs, fframe{q: c})
+			return i + 1
+		}
+		end, closed := skipQuoted(l, i)
+		if !closed || strings.HasPrefix(l[i:], strings.Repeat(string(c), 3)) {
+			if *problem == "" {
+				*problem = fmt.Sprintf("line %d has a string in an f-string field that is not understood", line)
+			}
+			*fs = nil
+			return len(l)
+		}
+		return end
+	}
+	return i + 1
 }
 
 // indexTriple is the index of the first unescaped d (a """ or ”') in s, or -1.

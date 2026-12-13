@@ -40,12 +40,13 @@ type cLang struct {
 	strSpan   bool // an ordinary "…" string spans lines (Rust)
 	strCont   bool // a backslash at the end of a line continues a string
 	cxxRaw    bool // C++ raw strings R"delim(…)delim"
+	jsx       bool // an apostrophe after a word is JSX text, not a string
 }
 
 var cLangs = map[string]cLang{
 	"c":      {goRaw: true, strCont: true, cxxRaw: true},
 	"java":   {triple: true, tripleEsc: true},
-	"js":     {template: true, sq: true, regex: true, strCont: true},
+	"js":     {template: true, sq: true, regex: true, strCont: true, jsx: true},
 	"rust":   {nested: true, rustRaw: true, strSpan: true},
 	"swift":  {nested: true, triple: true, tripleEsc: true, hashed: true},
 	"kotlin": {nested: true, triple: true},
@@ -84,7 +85,7 @@ func hashedOpen(l string, i int) (hashes int, next byte) {
 // the number of # and the index just past the opening quote.
 func rustRawOpen(l string, i int) (hashes, next int, ok bool) {
 	j := i
-	if l[j] == 'b' {
+	if l[j] == 'b' || l[j] == 'c' { // br"…" and cr"…" (C string literals, Rust 1.77)
 		j++
 	}
 	if j >= len(l) || l[j] != 'r' {
@@ -122,7 +123,7 @@ func cxxRawOpen(l string, i int) (delim string, next int, ok bool) {
 		return "", 0, false
 	}
 	k := i - 1
-	for k > 0 && isWord(l[k-1]) {
+	for k > 0 && isIdent(l[k-1]) {
 		k--
 	}
 	switch l[k : i-1] {
@@ -182,7 +183,17 @@ func regexStart(l string, i int) bool {
 		if k >= 0 && l[k] == '.' {
 			return false // a property named like a keyword is an operand
 		}
-		return regexKeywords[l[k+1:j+1]]
+		w := l[k+1 : j+1]
+		switch {
+		case !regexKeywords[w]:
+			return false
+		case i+1 < len(l) && l[i+1] == '>':
+			return false // <Item new /> : a JSX attribute named like a keyword
+		case w == "of":
+			// of is a name outside for (x of /re/): a division by a variable.
+			return hasWord(l[:k+1], "for")
+		}
+		return true
 	}
 	if l[j] == '}' && i+1 < len(l) && l[i+1] == '>' {
 		return false // the /> of a JSX element after {expr} or {...props}
@@ -201,6 +212,39 @@ var regexKeywords = map[string]bool{
 }
 
 func isIdent(c byte) bool { return isWord(c) || c == '_' || c == '$' }
+
+// hasWord reports whether s holds w as a whole identifier.
+func hasWord(s, w string) bool {
+	for i := 0; i+len(w) <= len(s); i++ {
+		if s[i:i+len(w)] == w && (i == 0 || !isIdent(s[i-1])) && (i+len(w) == len(s) || !isIdent(s[i+len(w)])) {
+			return true
+		}
+	}
+	return false
+}
+
+// wordBefore is the identifier that ends just before l[i], or "".
+func wordBefore(l string, i int) string {
+	k := i
+	for k > 0 && isIdent(l[k-1]) {
+		k--
+	}
+	return l[k:i]
+}
+
+// jsxText reports whether the ' at l[i] is an apostrophe in JSX text (Don't) and
+// not the start of a string: it follows a word that is not one of the keywords
+// after which an operand, a string among them, can start.
+func jsxText(l string, i int) bool {
+	if i == 0 || !(isIdent(l[i-1]) || l[i-1] >= 0x80) {
+		return false
+	}
+	switch w := wordBefore(l, i); {
+	case regexKeywords[w], w == "import", w == "from", w == "default", w == "export", w == "extends":
+		return false
+	}
+	return true
+}
 
 // skipRegex returns the index past the regular expression literal opening at
 // l[i], which a / inside a [...] class or after a backslash does not close; a
@@ -237,7 +281,13 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 	contStr := false // the string we are in was continued by a backslash
 	inTmpl := false  // in the text of a JavaScript template
 	var tstack []int // per open ${: the { opened inside it and not yet closed
+	spliced := false // the line before was a // comment ending in a backslash
 	for n, l := range lines {
+		if spliced {
+			segs = append(segs, segment{n + 1, strings.TrimLeft(l, "/ \t")})
+			spliced = contEnd(l)
+			continue
+		}
 		if rawEnd != "" || inTmpl {
 			str[n+1] = true
 		}
@@ -332,7 +382,7 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 				default:
 					i = open
 				}
-			case lg.rustRaw && (l[i] == 'r' || l[i] == 'b') && (i == 0 || !isWord(l[i-1])):
+			case lg.rustRaw && (l[i] == 'r' || l[i] == 'b' || l[i] == 'c') && (i == 0 || !isIdent(l[i-1])):
 				if h, next, ok := rustRawOpen(l, i); ok {
 					rawEnd, rawEsc = `"`+strings.Repeat("#", h), ""
 					i = next
@@ -345,6 +395,8 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 					rawEsc = `\`
 				}
 				i += 3
+			case lg.jsx && l[i] == '\'' && jsxText(l, i):
+				i++
 			case l[i] == '"' || l[i] == '\'' && lg.sq:
 				if lg.cxxRaw && l[i] == '"' {
 					if delim, next, ok := cxxRawOpen(l, i); ok {
@@ -393,6 +445,10 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 				}
 			case strings.HasPrefix(l[i:], "//"):
 				segs = append(segs, segment{n + 1, strings.TrimLeft(l[i+2:], "/ \t")})
+				// A backslash at the end of the line splices the next one into the
+				// comment in C and C++ ([lex.phases] 2); read for Go as well, which
+				// only adds comment text.
+				spliced = lg.cxxRaw && contEnd(l[i+2:])
 				i = len(l)
 			case strings.HasPrefix(l[i:], "/*"):
 				depth = 1

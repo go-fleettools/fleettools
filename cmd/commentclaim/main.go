@@ -85,7 +85,8 @@ that ends inside a comment, a string or a template literal (an unterminated /*,
 a raw string, a """ or #""" string, a #/ regex, a backtick), and a Python file
 that ends inside a triple-quoted string or holds a quoted string that does not
 close on its line (a backslash at the end of the line continues it; a line that
-opens an f-string is not judged, PEP 701), was not
+opens an f-string is read as PEP 701 reads it, fields may span lines; a field
+string that does not close, or an f-string that never closes, is refused), was not
 understood by the lexer, and is refused as "could not lex FILE", exit 2, and
 never read as having no claim. The # languages other than Python (shell, YAML,
 Make, HCL) have no such check. Swift extended delimiters (#"…"#, #"""…"""#,
