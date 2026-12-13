@@ -428,24 +428,40 @@ func tailWithoutEscapes(comps []string) (kept, accounts []string) {
 	if !escaped {
 		return comps, nil
 	}
-	depth = 0
+	// level 0: inside a home; -1: in the home root (`/home`), the next name is an
+	// account; -2: at `/`, where POSIX 4.16 lets `..` refer to the root itself, so
+	// any number of further climbs stays here. At `/` a `home` or `Users` is the
+	// home root again; any other name is hunted (nothing at `/` is kept public,
+	// and the account may hide behind it: `/mnt/home/b`).
+	level := 0
 	for _, c := range comps {
 		switch {
 		case c == ".":
 		case c == "..":
-			if len(kept) > 0 {
+			if level == 0 && len(kept) > 0 {
 				kept = kept[:len(kept)-1]
-			} else {
-				depth = -1
+			} else if level > -2 {
+				level--
 			}
-		case depth < 0:
+		case level == -2:
+			if !homeRootName(c) {
+				accounts = append(accounts, c)
+			} else {
+				level = -1
+			}
+		case level == -1:
 			accounts = append(accounts, c)
-			depth = 0
+			level = 0
 		default:
 			kept = append(kept, c)
 		}
 	}
 	return kept, accounts
+}
+
+// homeRootName reports whether c is the POSIX directory that holds the homes.
+func homeRootName(c string) bool {
+	return strings.EqualFold(c, "home") || strings.EqualFold(c, "Users")
 }
 
 // namePieces are the words an account is made of: `alicia.dupont` is two people's

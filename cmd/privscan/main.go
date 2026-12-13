@@ -358,11 +358,11 @@ func scanFile(out, errOut io.Writer, o options, known []string, path string, r *
 		// replace, and answering "clean" there while the gate refuses the same
 		// file was review 562 r5 S1.
 		if rest := privpath.ScanKnown(res.Text, append(append([]string{}, known...), privpath.Identities(text)...)); len(rest) > 0 {
-			fmt.Fprintf(errOut, "privscan: %s still holds %d finding(s) after the fix; the file was not rewritten\n", path, len(rest))
+			fmt.Fprintf(errOut, "privscan: %s still holds %d finding(s) after the fix; the file was not rewritten\n", tildeHome(path), len(rest))
 			return len(rest), 2
 		}
 		if res.Total() == 0 {
-			fmt.Fprintf(out, "%s: clean\n", path)
+			fmt.Fprintf(out, "%s: clean\n", tildeHome(path))
 			return 0, 0
 		}
 		// ⛔ THE ORIGINAL IS NEVER LOST. The first --fix overwrote the report with
@@ -392,7 +392,7 @@ func scanFile(out, errOut io.Writer, o options, known []string, path string, r *
 			return 0, 2
 		}
 		printTable(out, res, o.show)
-		fmt.Fprintf(out, "%s: %d replacement(s); original kept as %s\n", path, res.Total(), tildeHome(bak))
+		fmt.Fprintf(out, "%s: %d replacement(s); original kept as %s\n", tildeHome(path), res.Total(), tildeHome(bak))
 		return res.Total(), 0
 	}
 	for _, f := range found {

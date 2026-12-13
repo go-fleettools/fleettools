@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // bombChildEnv names the file the child process reads; its presence makes
@@ -27,6 +28,26 @@ func TestBombChild(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
+	// The child's own bound, for platforms whose `ulimit -v` is refused (darwin):
+	// a regression that reads the file is killed when the heap passes 256 MiB,
+	// instead of taking the host's memory.
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		var m runtime.MemStats
+		for {
+			select {
+			case <-done:
+				return
+			case <-time.After(time.Millisecond):
+			}
+			runtime.ReadMemStats(&m)
+			if m.HeapAlloc > 256<<20 {
+				fmt.Println("BOMB killed: heap over its own bound")
+				os.Exit(3)
+			}
+		}
+	}()
 	_, err := readBounded(p)
 	runtime.ReadMemStats(&after)
 	fmt.Printf("BOMB refused=%v alloc=%d\n", err != nil, after.TotalAlloc-before.TotalAlloc)
@@ -49,7 +70,13 @@ func TestOverBoundInputIsRefusedBeforeItIsRead(t *testing.T) {
 	}
 	f.Close()
 
-	cmd := exec.Command("sh", "-c", `ulimit -v 3145728 && exec "$0" -test.run '^TestBombChild$' -test.v`, os.Args[0])
+	// `ulimit -v` is refused on darwin ("Invalid argument"): there the bound is
+	// the child's own heap watchdog (TestBombChild) plus GOMEMLIMIT.
+	script := `ulimit -v 3145728 && exec "$0" -test.run '^TestBombChild$' -test.v`
+	if runtime.GOOS == "darwin" {
+		script = `exec "$0" -test.run '^TestBombChild$' -test.v`
+	}
+	cmd := exec.Command("sh", "-c", script, os.Args[0])
 	cmd.Env = append(os.Environ(), bombChildEnv+"="+p, "GOMEMLIMIT=64MiB")
 	out, err := cmd.CombinedOutput()
 	if err != nil {

@@ -20,7 +20,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// backupSuffix names the copy --fix keeps of the original, next to the file.
+// backupSuffix names the copy --fix keeps of the original, under the config
+// directory (fixfile.go), not next to the file.
 const backupSuffix = ".privscan-bak"
 
 // maxInput bounds what is read: a text to be pasted is not 64 MiB, and the
@@ -195,7 +196,8 @@ func exportCmd() *cobra.Command {
 		`The only sanctioned way to produce a file for readers outside GitHub (private
 advisories, web forms). SRC is never touched. OUT must not exist. It is written
 with the private path prefixes rewritten (see privscan --help), re-read and
-scanned; any home path or account name left removes OUT and exits 1. A
+scanned; any home path or account name left means OUT is never created (the
+temporary file beside it is removed) and exits 1. A
 provenance marker (the sha256 of OUT) is written under
 <user config dir>/fleettools/privscan/exports/.
 
