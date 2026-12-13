@@ -85,13 +85,21 @@ func Rewrite(text string, known []string, env Env) Result {
 	if v == text {
 		return res
 	}
+	return rewriteView(text, v, res, known, env)
+}
+
+// rewriteView takes the raw rewrite res of text and the reader's view v of it
+// (they differ), and rewrites again the lines whose home path the reader sees
+// differently. normView never adds or removes a line (TestR6ViewKeepsLines);
+// were it to, the lines could not be paired and res stands.
+func rewriteView(text, v string, res Result, known []string, env Env) Result {
 	// ⛔ Round 6: a line whose home path the reader sees differently from the raw
 	// pattern (an escape INSIDE the account: `/Users/a&#108;icia`) was rewritten
 	// up to the escape and certified by a re-scan that no longer saw the name. Such
 	// a line is rewritten as the reader sees it, the whole account at once; a line
 	// whose view agrees with the raw reading is left as written.
 	lines, vlines := strings.Split(text, "\n"), strings.Split(v, "\n")
-	if !pairedLines(lines, vlines) {
+	if len(lines) != len(vlines) {
 		return res
 	}
 	changed := false
@@ -112,12 +120,6 @@ func Rewrite(text string, known []string, env Env) Result {
 	}
 	return rewriteRaw(strings.Join(lines, "\n"), known, env)
 }
-
-// pairedLines reports whether the raw lines and the view's lines can be read
-// side by side. normView never adds or removes a line (TestR6ViewKeepsLines),
-// so a mismatch is a bug there; the fix then declines to splice rather than
-// index one against the other.
-func pairedLines(lines, vlines []string) bool { return len(lines) == len(vlines) }
 
 func rewriteRaw(text string, known []string, env Env) Result {
 	if strings.ContainsAny(text, "&") {

@@ -102,20 +102,17 @@ func TestR6RewriteDoesNotRepeatWhenViewsAgree(t *testing.T) {
 	}
 }
 
-func TestPairedLines(t *testing.T) {
-	for name, c := range map[string]struct {
-		a, b []string
-		want bool
-	}{
-		"same count":   {[]string{"a", "b"}, []string{"c", "d"}, true},
-		"view shorter": {[]string{"a", "b"}, []string{"c"}, false},
-		"view longer":  {[]string{"a"}, []string{"c", "d"}, false},
-		"both empty":   {nil, nil, true},
-		"one empty":    {nil, []string{"x"}, false},
-	} {
-		if got := pairedLines(c.a, c.b); got != c.want {
-			t.Errorf("%s: pairedLines = %v, want %v", name, got, c.want)
-		}
+// A view that does not have the text's lines cannot be paired with it: the raw
+// rewrite stands. The control, a view with the same lines, does splice.
+func TestR6RewriteViewNeedsPairedLines(t *testing.T) {
+	text := "/Users/a&#108;icia/x\nend"
+	res := rewriteRaw(text, nil, Env{})
+	paired := rewriteView(text, "/Users/alicia/x\nend", res, nil, Env{})
+	if paired.Text == res.Text {
+		t.Fatalf("control: a paired view must change %q, got the raw rewrite", res.Text)
+	}
+	if got := rewriteView(text, "/Users/alicia/x\nend\nextra", res, nil, Env{}); got.Text != res.Text {
+		t.Errorf("a longer view spliced %q over the raw rewrite %q", got.Text, res.Text)
 	}
 }
 
