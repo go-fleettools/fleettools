@@ -122,6 +122,14 @@ jobs:
           ulimit -v 4194304
           GOMEMLIMIT=256MiB ./unarc.test -test.run 'DeclaredDictionary' -test.v
 
+      # The reviewledger bombs (oversize and deeply nested commands) run as a
+      # compiled binary under GOMEMLIMIT and an address-space limit (R6_AS_MB is
+      # read by bombs_linux_test.go and applied as RLIMIT_AS).
+      - name: reviewledger bombs under limits
+        run: |
+          go test -c -o reviewledger.test ./internal/reviewledger
+          GOMEMLIMIT=1GiB R6_AS_MB=4096 ./reviewledger.test -test.run '^TestBombs$' -test.v
+
       # ⛔ THE WINDOWS HALF OF A PLATFORM SPLIT WAS COMPILED BY NOTHING.
       # cmd/brief has signal_unix.go and signal_windows.go because WaitStatus
       # is not portable -- and signal_unix.go's comment claimed "the tests this

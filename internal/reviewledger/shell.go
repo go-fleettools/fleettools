@@ -64,7 +64,7 @@ type call struct{ words []word }
 // them is still invoked. The first argument whose basename is a gated tool is
 // where the wrapped command starts (`env X=1 ghmerge …`, `brief -n 5 -- …`).
 // A wrapper in front of a shell or `eval` is NOT followed: it is refused.
-var wrappers = []string{"env", "command", "exec", "nohup", "time", "nice", "sudo", "brief", "xargs", "timeout", "builtin", "setsid", "stdbuf", "ionice", "caffeinate"}
+var wrappers = []string{"env", "command", "exec", "nohup", "time", "nice", "sudo", "brief", "xargs", "parallel", "timeout", "builtin", "setsid", "stdbuf", "ionice", "caffeinate"}
 
 // shells take their program as the argument of -c.
 var shells = []string{"sh", "bash", "zsh", "dash", "ksh", "ash"}
@@ -125,7 +125,7 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 	var words []*syntax.Word
 	owner := map[*syntax.Word]*syntax.CallExpr{} // here-doc and here-string bodies: the call they feed
 	written := map[string]bool{}                 // file names this command creates
-	ev := evidenceCount(command) > 0             // the command carries review evidence
+	mg := mentionsGate(command)                  // the command names a gated tool or flag: the text may build the call
 	syntax.Walk(f, func(n syntax.Node) bool {
 		switch n := n.(type) {
 		case *syntax.CallExpr:
@@ -170,10 +170,11 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 				data[w] = true
 			}
 		}
-		// Dynamic-execution refusals apply only to a command that carries review
-		// evidence: without it a gated tool fails closed on its own (ghmerge:
-		// "no review evidence"), so refusing here only costs false refusals.
-		if ev {
+		// The program-position refusals apply to a command that mentions a gated
+		// tool or flag, not only to one that carries LITERAL evidence: the
+		// evidence may come from a variable at run time while the name is spelled
+		// by a glob. A command that mentions nothing is not the gated call.
+		if mg {
 			if err := wrapperProgramErr(command, ce, c.words); err != nil {
 				return nil, err
 			}
@@ -187,7 +188,10 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 		if !c.words[0].static {
 			continue
 		}
-		if err := dynamicCall(command, c, written); err != nil && ev {
+		// What dynamicCall refuses outright (a shell fed by xargs, `source` of a
+		// device or a computed path) is refused whether or not a gated name
+		// appears: it is the way a payload decoded at run time is run.
+		if err := dynamicCall(command, c, written); err != nil {
 			return nil, err
 		}
 		// `sh -c STRING` and `eval STRING…` as the first word run text: judge it
@@ -242,7 +246,7 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 		}
 	}
 	for _, c := range cs {
-		if !ev {
+		if !mg {
 			break
 		}
 		if err := runsWritten(c, written); err != nil {

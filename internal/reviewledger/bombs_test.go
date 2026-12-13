@@ -43,13 +43,42 @@ func TestBombs(t *testing.T) {
 		{"over judged bytes, no gate", strings.Repeat("a", 200<<10)},
 		{"over judged bytes, gate", strings.Repeat("a", 200<<10) + " ghmerge"},
 	} {
+		var before, ms runtime.MemStats
+		runtime.ReadMemStats(&before)
 		st := time.Now()
 		urls, _, err := ReviewURLs(c.cmd)
-		var ms runtime.MemStats
+		el := time.Since(st)
 		runtime.ReadMemStats(&ms)
-		t.Logf("%-38s len=%d urls=%d refused=%v %v sysMiB=%d", c.name, len(c.cmd), len(urls), err != nil, time.Since(st), ms.Sys>>20)
+		alloc := (ms.TotalAlloc - before.TotalAlloc) >> 20
+		t.Logf("%-38s len=%d urls=%d refused=%v %v allocMiB=%d sysMiB=%d", c.name, len(c.cmd), len(urls), err != nil, el, alloc, ms.Sys>>20)
+		if el > bombMaxTime {
+			t.Errorf("%s: took %v, bound %v", c.name, el, bombMaxTime)
+		}
+		if alloc > bombMaxAllocMiB {
+			t.Errorf("%s: allocated %d MiB, bound %d MiB", c.name, alloc, bombMaxAllocMiB)
+		}
 		if strings.Contains(c.cmd, "ghmerge") && err == nil && len(urls) == 0 {
 			t.Errorf("%s: gate named, neither refused nor resolved", c.name)
 		}
+		// a resolved row resolves to the injected URL, not another one
+		if err == nil {
+			for _, u := range urls {
+				if u != bombURL {
+					t.Errorf("%s: resolved %q, injected %q", c.name, u, bombURL)
+				}
+			}
+		}
+		// a command that names no gated tool is not judged: neither refused nor resolved
+		if !strings.Contains(c.cmd, "ghmerge") && (err != nil || len(urls) != 0) {
+			t.Errorf("%s: names no gated tool, got urls=%v err=%v", c.name, urls, err)
+		}
 	}
 }
+
+// Generous bounds: the measured worst row took 0.2 s and 157 MiB of Sys on a
+// 2-core host; a regression that parses a bomb in full overshoots both by far
+// (parsing 4 MiB of nested sh -c allocated 2484 MiB).
+const (
+	bombMaxTime     = 5 * time.Second
+	bombMaxAllocMiB = 1024
+)

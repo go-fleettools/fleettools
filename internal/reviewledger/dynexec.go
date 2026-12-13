@@ -234,7 +234,7 @@ func dynamicCall(command string, c call, written map[string]bool) error {
 		}
 	case contains(wrappers, prog):
 		for _, w := range ws[1:] {
-			if w.static && (contains(shells, lowerBase(w.text)) || lowerBase(w.text) == "eval") && (prog == "xargs" || mentionsGate(command)) {
+			if w.static && (contains(shells, lowerBase(w.text)) || lowerBase(w.text) == "eval") && (prog == "xargs" || prog == "parallel" || mentionsGate(command)) {
 				return fmt.Errorf("a shell behind %s runs a program that cannot be judged", prog)
 			}
 		}
