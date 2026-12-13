@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"packages\":{\"K\":1,\"K\":2}}")
