@@ -387,7 +387,7 @@ func scanFile(out, errOut io.Writer, o options, known []string, file string, r *
 			err = writeNew(bak, b, 0o600)
 		}
 		if err != nil {
-			fmt.Fprintf(errOut, "privscan: not rewriting %s: cannot keep the original (%s)\n", path, scrub(err))
+			fmt.Fprintf(errOut, "privscan: not rewriting %s: cannot keep the original (%s)\n", tildeHome(path), scrub(err))
 			return 0, 2
 		}
 		if err := replaceFile(file, []byte(res.Text)); err != nil {
