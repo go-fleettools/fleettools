@@ -26,7 +26,9 @@ type secSrv struct {
 	// shortPage > 0: issue comments are served shortPage a page with a Link
 	// rel="next" header while more remain (a page shorter than per_page).
 	shortPage int
-	ghmerge   []string
+	// rawComments, when set, is served verbatim as the issue comments answer.
+	rawComments string
+	ghmerge     []string
 }
 
 func srvComment(i int, body, created, updated string) map[string]any {
@@ -63,6 +65,10 @@ func (w *secSrv) drive(t *testing.T) (int, string) {
 				"head": map[string]any{"ref": branch, "sha": headSHA, "repo": map[string]string{"full_name": "acme/a"}},
 				"base": map[string]any{"repo": map[string]string{"full_name": "acme/a"}}})
 		case p == "/repos/acme/a/issues/7/comments":
+			if w.rawComments != "" {
+				fmt.Fprint(rw, w.rawComments)
+				return
+			}
 			if w.shortPage > 0 {
 				lo := min((page-1)*w.shortPage, len(w.comments))
 				hi := min(lo+w.shortPage, len(w.comments))
