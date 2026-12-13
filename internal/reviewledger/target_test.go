@@ -82,6 +82,11 @@ func TestMergeTarget(t *testing.T) {
 		{`ghmerge o/r 7 && echo $HOME`, "o/r", 7, ""},
 		{`ghmerge --issues-waiver "refs" o/r 8`, "o/r", 8, ""},
 		{`ghmerge --issues-waiver="refs" o/r 8`, "o/r", 8, ""},
+		{`eval eval eval eval eval eval ghmerge o/r 8`, "", 0, "deeper"},
+		{`eval "$X" ghmerge o/r 8`, "", 0, "eval of a parameter expansion"},
+		{`sh -c 'eval "$X" ghmerge o/r 8'`, "", 0, "eval of a parameter expansion"},
+		{`ghmerge --issues-waiver "a*b" o/r 8`, "o/r", 8, ""},
+		{`ghmerge --issues-waiver "a{1,2}" o/r 8`, "o/r", 8, ""},
 	} {
 		repo, n, err := MergeTarget(c.command)
 		if c.err == "" {
@@ -93,6 +98,17 @@ func TestMergeTarget(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), c.err) {
 			t.Errorf("%q: got %q %d %v, want error %q", c.command, repo, n, err, c.err)
 		}
+	}
+}
+
+// A word with no backslash is returned as it is, without building a copy: the
+// judge runs once per hook call on every Bash command.
+func TestUnescapeCopiesNothingWithoutABackslash(t *testing.T) {
+	if got := unescape("plain", false); got != "plain" {
+		t.Fatal(got)
+	}
+	if n := testing.AllocsPerRun(100, func() { _ = unescape("plain", false) }); n != 0 {
+		t.Fatalf("%v allocations for a word without a backslash", n)
 	}
 }
 
