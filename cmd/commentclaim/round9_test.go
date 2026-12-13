@@ -15,6 +15,8 @@ func TestR9LexerReadsWhatTheReviewerHid(t *testing.T) {
 		{"of as a variable divides", "js", "let of = 4; a = of / 2; // 214 packages\n", "1:214 packages"},
 		{"new as a JSX attribute", "js", "const m = <Item new />; // 214 packages\n", "1:214 packages"},
 		{"for-of over a regex still reads it", "js", "for (const x of /a'b/g.exec(s)) // c3\n", "1:c3"},
+		{"for-of over a regex holding slashes", "js", "for (const x of /\\/\\//g) // c3\n", "1:c3"},
+		{"nested f-string with the same quote", "py", "x = f\"{f'{'a'}'}\" # c9\n", "1:c9"},
 		{"a name ending in for is no for header", "js", "let xfor = 1, of = 4; a = of / 2; // c5\n", "1:c5"},
 		{"a name starting with for is no for header", "js", "let forx = 1, of = 4; a = of / 2; // c6\n", "1:c6"},
 		// 5. A // comment that ends in a backslash continues.
@@ -44,6 +46,7 @@ func TestR9ValidCodeIsNotRefused(t *testing.T) {
 		{"a.py", "x = 1 if y else'a.'\n"},
 		{"a.py", "x = f\"{x:'>10}\" + f'{y!r:{w}}' + f\"{{literal}}\"\n"},
 		{"a.py", "x = f'{f\"{a}\"}' # c\n"},
+		{"a.py", "x = f\"{f'{'a'}'}\"\n"},
 		{"a.rs", "let s = cr#\"a\"b\"#;\n"},
 		{"a.tsx", "const m = <p>Don't panic</p>;\n"},
 	} {
