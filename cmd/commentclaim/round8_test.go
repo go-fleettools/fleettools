@@ -23,6 +23,11 @@ func TestR8LexerReadsWhatTheReviewerHid(t *testing.T) {
 		{"c++ raw string spans lines", "c", "auto s = R\"(\nhello // not\n)\";\n// c2\n", "4:c2"},
 		{"c++ u8R raw string", "c", "auto s = u8R\"d(a // not)d\"; // c3\n", "1:c3"},
 		{"an identifier ending in R is no raw string", "c", "f(FOOR\"a\"); // c4 (\n", "1:c4 ("},
+		{"an ordinary string with a paren is no raw string", "c", "x = \"a(b\" // it's c5\n", "1:it's c5"},
+		{"a string at column 0 with a paren is no raw string", "c", "\"a(b\" // c6\n", "1:c6"},
+		{"an L string with a paren is no raw string", "c", "x = L\"a(b\" // c7\n", "1:c7"},
+		{"a 16 character delimiter is a raw string", "c", "x = R\"1234567890123456(a // not)1234567890123456\"; // c8\n", "1:c8"},
+		{"a 17 character delimiter is no raw string", "c", "x = R\"12345678901234567(x\" // it's c9\n", "1:it's c9"},
 		// A backslash at the end of a line continues a string in JavaScript.
 		{"js string continued by a backslash", "js", "s = \"abc \\\n // not\n\"; // it's c1\n", "3:it's c1"},
 		{"js string continued, CRLF", "js", "s = \"abc \\\r\n // not\r\n\"; // c2\r\n", "3:c2"},
