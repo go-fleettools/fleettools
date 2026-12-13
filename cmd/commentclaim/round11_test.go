@@ -36,7 +36,7 @@ func TestR11Probes(t *testing.T) {
 		{"hcl concat then quote in a comment", "a.tf", "x = a\"b \" // " + claim + " \"y\"\n", "refuse"},
 		{"yaml quoted scalar still hides a hash", "a.yml", "k: \"a # " + claim + "\"\n", "clean"},
 		{"yaml list quoted scalar still hides a hash", "a.yml", "- \"a # " + claim + "\"\n", "clean"},
-		{"ts if header then regex", "a.ts", "if (ok) /a'b/.test(s); // " + claim + " 'x'\n", "refuse"},
+		{"ts if header then regex", "a.ts", "if (ok) /[']/.test(s); // " + claim + " 'x'\n", "refuse"},
 		{"ts for-of name division after an earlier for", "a.ts", "for (const x of y) {} a = of / 2; // " + claim + "\n", "refuse"},
 		{"ts for await of regex", "a.ts", "for await (const x of /a'b/g.exec(s)) // " + claim + "\n", "refuse"},
 		{"ts paren division still divides", "a.ts", "a = (b) / 2; // " + claim + "\n", "refuse"},
