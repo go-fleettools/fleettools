@@ -328,6 +328,57 @@ func TestEmptyInputsDoNotPanic(t *testing.T) {
 	})
 }
 
+// A dynamic first word has no text, so it is neither a data program nor a
+// wrapper: dataCall and wrapperProgramErr need no `!static` test of their own
+// (it was removed on purpose). Both sides are asserted here: the dynamic head
+// is not data and not a wrapper, and the static head of the same shape is.
+func TestDynamicFirstWordIsNeitherDataNorWrapper(t *testing.T) {
+	first := func(cmd string) (*syntax.CallExpr, []word) {
+		f, err := parseShell(cmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ce *syntax.CallExpr
+		syntax.Walk(f, func(n syntax.Node) bool {
+			if x, ok := n.(*syntax.CallExpr); ok && ce == nil {
+				ce = x
+			}
+			return true
+		})
+		return ce, resolveAll(ce)
+	}
+	for _, c := range []struct {
+		cmd  string
+		data bool
+	}{
+		{`"$X" ghmerge`, false},
+		{`"$X"`, false},
+		{`$X -- ghmerge`, false},
+		{`"$X" log ghmerge`, false},
+		{`${X}grep ghmerge`, false},
+		{`grep ghmerge`, true},
+		{`man ghmerge`, true},
+	} {
+		_, ws := first(c.cmd)
+		if got := dataCall(ws); got != c.data {
+			t.Errorf("dataCall(%q) = %v, want %v", c.cmd, got, c.data)
+		}
+	}
+	for _, c := range []struct {
+		cmd string
+		bad bool
+	}{
+		{`"$X" env "$Y" ghmerge`, false}, // a dynamic head is no wrapper
+		{`env "$Y" ghmerge`, true},       // the static one is
+		{`${X}env "$Y" ghmerge`, false},
+	} {
+		ce, ws := first(c.cmd)
+		if err := wrapperProgramErr(c.cmd, ce, ws); (err != nil) != c.bad {
+			t.Errorf("wrapperProgramErr(%q) = %v, want refusal=%v", c.cmd, err, c.bad)
+		}
+	}
+}
+
 // wrapperProgram: the program position behind a wrapper.
 func TestWrapperProgramPosition(t *testing.T) {
 	for _, c := range []struct {

@@ -77,6 +77,11 @@ func TestEncodedPayloadRunIsRefusedWithoutEvidence(t *testing.T) {
 // evidenceErr makes of the same input): calls must return an error for text
 // that names a gated tool and does not parse, and none for text that does not.
 func TestParseErrorRefusalInCalls(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("calls walked an unparsable command as if it had parsed: %v", r)
+		}
+	}()
 	if _, err := calls(`ghmerge o/r 7 'unterminated`, 0, &budget{maxParsedBytes}); err == nil {
 		t.Error("calls accepted an unparsable command that names a gated tool")
 	}
