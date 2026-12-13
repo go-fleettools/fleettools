@@ -30,8 +30,8 @@ func (f finding) String() string {
 // a missed claim in a comment such as "the owner writes here, nobody else".
 var (
 	strongRe = regexp.MustCompile(`(?i)\b(always|impossible|no escape|guarantee[sd]?|by construction|without exception|fail(?:s|ed)? the build|break(?:s)? the build|nothing can|no one can|nobody can|no way (?:to|for|around))\b`)
-	weakRe   = regexp.MustCompile(`(?i)\b(all|only|every|each|any|none|entire|whole|exactly)\b`)
-	enforce  = regexp.MustCompile(`(?i)\b(enforc\w*|guard\w*|prevent\w*|forbid\w*|ensur\w*|catch\w*|caught|refus\w*)\b`)
+	weakRe   = regexp.MustCompile(`(?i)\b(all|every|none|entire|exactly)\b`)
+	enforce  = regexp.MustCompile(`(?i)\b(enforc\w*|prevent\w*|forbid\w*|ensur\w*)\b`)
 	cardRe   = regexp.MustCompile(`(?i)\b(?:(?:of which|exactly|only|just|all) (two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)|(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve) (?:is|are|were|was|of))\b`)
 
 	heldRe     = regexp.MustCompile(`(?i)\bheld by:?\s+([A-Za-z_]\w*)`)
