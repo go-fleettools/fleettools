@@ -235,6 +235,8 @@ var hiddenSecond = []struct{ name, cmd string }{
 	{"go run", `go run ./cmd/ghmerge o/r 8 $F`},
 	{"source of a written file", `echo 'ghmerge o/r 8 $F' > gm.sh; source ./gm.sh`},
 	{"source of a dynamic path", `source "$F"`},
+	{"xargs into a shell, no gated name in the text", `printf %s "$X" | xargs -0 sh -c`},
+	{"xargs gated tool", `echo o/r 8 "$F" | xargs ghmerge`},
 	{"dot of a device", `. /dev/stdin`},
 }
 
