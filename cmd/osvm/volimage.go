@@ -6,12 +6,16 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gophercloud/gophercloud/v2/openstack/blockstorage/v3/snapshots"
 	"github.com/gophercloud/gophercloud/v2/openstack/blockstorage/v3/volumes"
 	"github.com/gophercloud/gophercloud/v2/openstack/image/v2/images"
+	"github.com/gophercloud/gophercloud/v2/pagination"
 	"github.com/spf13/cobra"
 )
 
@@ -69,20 +73,100 @@ func (t boundedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return resp, err
 }
 
+// requestTimeout is the default bound of one request of a bounded client.
+const requestTimeout = 5 * time.Minute
+
+// maxListPages bounds the pages a listing may follow: a service that serves a
+// next link for ever must end in a refusal, not in an endless run.
+const maxListPages = 50
+
+// collectCapped is collect that refuses past maxListPages pages.
+func collectCapped[T any](ctx context.Context, p pagination.Pager, extract func(pagination.Page) ([]T, error)) ([]T, error) {
+	var all []T
+	pages := 0
+	err := p.EachPage(ctx, func(_ context.Context, pg pagination.Page) (bool, error) {
+		if pages++; pages > maxListPages {
+			return false, fmt.Errorf("the listing has more than %d pages: refusing to follow it further", maxListPages)
+		}
+		items, err := extract(pg)
+		if err != nil {
+			return false, err
+		}
+		all = append(all, items...)
+		return true, nil
+	})
+	return all, err
+}
+
+// cleanText makes an API-controlled text safe to print: a control character
+// (a line break, an escape sequence) is shown escaped, never acted on.
+func cleanText(s string) string {
+	if utf8.ValidString(s) && strings.IndexFunc(s, isControlRune) < 0 {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		r, n := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && n == 1:
+			// a raw byte that is not UTF-8 (0x9b is a C1 CSI to some terminals)
+			fmt.Fprintf(&b, "\\x%02x", s[i])
+		case isControlRune(r):
+			fmt.Fprintf(&b, "\\u%04x", r)
+		default:
+			b.WriteString(s[i : i+n])
+		}
+		i += n
+	}
+	return b.String()
+}
+
+// maxErrText bounds an error printed for a person: a service can answer megabytes.
+const maxErrText = 8 << 10
+
+// capText cuts s at maxErrText bytes (on a rune boundary) and says so.
+func capText(s string) string {
+	if len(s) <= maxErrText {
+		return s
+	}
+	n := maxErrText
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "...(truncated, " + strconv.Itoa(len(s)-n) + " bytes more)"
+}
+
+// isControlRune: a C0 or C1 control, a line or paragraph separator, or a format
+// character (bidirectional override, zero-width, byte order mark).
+func isControlRune(r rune) bool {
+	return r < 0x20 || (r >= 0x7f && r <= 0x9f) || r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r)
+}
+
+// q renders an API value on a line a caller parses: unchanged when it is one
+// plain token, quoted otherwise, so it cannot forge a field or a line.
+func q(s string) string {
+	if s != "" && strings.IndexFunc(s, func(r rune) bool { return r <= ' ' || r == '"' || r == '\\' || r >= 0x7f }) < 0 {
+		return s
+	}
+	return strconv.Quote(s)
+}
+
 // connectBounded is connect with every answer bounded to maxAPIBody.
 func connectBounded(ctx context.Context, cloud string) (*clients, error) {
-	c, err := connect(ctx, cloud)
+	return connectBoundedTimeout(ctx, cloud, requestTimeout)
+}
+
+// connectBoundedTimeout bounds the sign-in too: the HTTP client (answer bound
+// and per-request timeout) is in place before keystone is asked, so a keystone
+// that hangs or answers without end ends in a refusal.
+func connectBoundedTimeout(ctx context.Context, cloud string, timeout time.Duration) (*clients, error) {
+	c, err := connectWith(ctx, cloud, &http.Client{Transport: boundedTransport{http.DefaultTransport}, Timeout: timeout})
 	if err != nil {
 		return nil, err
 	}
 	if c.volume == nil {
 		return nil, errors.New("the project has no block storage service")
 	}
-	next := c.provider.HTTPClient.Transport
-	if next == nil {
-		next = http.DefaultTransport
-	}
-	c.provider.HTTPClient.Transport = boundedTransport{next}
 	return c, nil
 }
 
@@ -109,6 +193,9 @@ func transient(err error) bool {
 // maxTransient in a row; a 4xx, an oversized answer or a cancelled context
 // fails at once.
 func waitStatus(ctx context.Context, what string, timeout time.Duration, want string, get func(context.Context) (string, error)) error {
+	// the bound holds for every request too, not only between the looks
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	deadline := volNow().Add(timeout)
 	last := "unknown"
 	fails := 0
@@ -171,7 +258,7 @@ func volumeFromImageCmd(cloud *string) *cobra.Command {
 // refuses when several are: Cinder allows duplicate names, and guessing would
 // wait on (or hand back) the wrong one. The name filter is also applied here.
 func findVolume(ctx context.Context, c *clients, name string) (*volumes.Volume, error) {
-	vs, err := collect(ctx, volumes.List(c.volume, volumes.ListOpts{Name: name}), volumes.ExtractVolumes)
+	vs, err := collectCapped(ctx, volumes.List(c.volume, volumes.ListOpts{Name: name}), volumes.ExtractVolumes)
 	if err != nil {
 		return nil, fmt.Errorf("look up volume %q: %w", name, err)
 	}
@@ -191,7 +278,7 @@ func findVolume(ctx context.Context, c *clients, name string) (*volumes.Volume, 
 
 // findSnapshot is findVolume for the snapshots of one volume.
 func findSnapshot(ctx context.Context, c *clients, volume, name string) (*snapshots.Snapshot, error) {
-	ss, err := collect(ctx, snapshots.List(c.volume, snapshots.ListOpts{Name: name, VolumeID: volume}), snapshots.ExtractSnapshots)
+	ss, err := collectCapped(ctx, snapshots.List(c.volume, snapshots.ListOpts{Name: name, VolumeID: volume}), snapshots.ExtractSnapshots)
 	if err != nil {
 		return nil, fmt.Errorf("look up snapshot %q of volume %s: %w", name, volume, err)
 	}

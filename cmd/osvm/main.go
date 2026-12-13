@@ -76,7 +76,7 @@ var osExit = os.Exit
 func main() {
 	fleet.WarnIfStale(os.Stderr)
 	if err := RootCmd().Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, "osvm:", err)
+		fmt.Fprintln(os.Stderr, "osvm:", cleanText(err.Error()))
 		osExit(1)
 	}
 }
@@ -240,7 +240,7 @@ func RootCmd() *cobra.Command {
 	f.IntVar(&o.VolumeGB, "volume-gb", 0, "create and attach a data volume of this many GB (0: none)")
 	f.BoolVar(&o.DryRun, "dry-run", false, "resolve everything, create nothing")
 	root.AddCommand(create)
-	root.AddCommand(imageCmd(&cloud), quotaCmd(&cloud), hostKeysCmd(&cloud), groupCmd(&cloud), imageBuildCmd(&cloud), resizeCmd(&cloud), deleteCmd(&cloud), rebootCmd(&cloud), imageBuildWindowsCmd(&cloud), volumeDeleteCmd(&cloud), imageDeleteCmd(&cloud), imageDownloadCmd(&cloud), imageBuildWindowsKVMCmd(&cloud), volumeFromImageCmd(&cloud), volumeSnapshotCmd(&cloud), serverVolumesCmd(&cloud))
+	root.AddCommand(imageCmd(&cloud), quotaCmd(&cloud), hostKeysCmd(&cloud), groupCmd(&cloud), imageBuildCmd(&cloud), resizeCmd(&cloud), deleteCmd(&cloud), rebootCmd(&cloud), imageBuildWindowsCmd(&cloud), volumeDeleteCmd(&cloud), imageDeleteCmd(&cloud), imageDownloadCmd(&cloud), imageBuildWindowsKVMCmd(&cloud), volumeFromImageCmd(&cloud), volumeSnapshotCmd(&cloud), serverVolumesCmd(&cloud), volumeAttachCmd(&cloud))
 	return root
 }
 
@@ -715,6 +715,12 @@ type clients struct {
 }
 
 func connect(ctx context.Context, cloud string) (*clients, error) {
+	return connectWith(ctx, cloud, nil)
+}
+
+// connectWith is connect with an HTTP client given BEFORE the sign-in, so that
+// the keystone request and its answer are bounded too (nil: the default client).
+func connectWith(ctx context.Context, cloud string, hc *http.Client) (*clients, error) {
 	// A Windows build outlives the keystone token (about an hour), so the
 	// client must re-authenticate on a 401 instead of failing the whole build.
 	ao, err := clientconfig.AuthOptions(&clientconfig.ClientOpts{Cloud: cloud})
@@ -722,7 +728,16 @@ func connect(ctx context.Context, cloud string) (*clients, error) {
 		return nil, fmt.Errorf("authenticate %q: %w", cloud, err)
 	}
 	ao.AllowReauth = true
-	pc, err := openstack.AuthenticatedClient(ctx, *ao)
+	var pc *gophercloud.ProviderClient
+	if hc == nil {
+		pc, err = openstack.AuthenticatedClient(ctx, *ao)
+	} else {
+		// what AuthenticatedClient does, with the client in place first
+		if pc, err = openstack.NewClient(ao.IdentityEndpoint); err == nil {
+			pc.HTTPClient = *hc
+			err = openstack.Authenticate(ctx, pc, *ao)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("authenticate %q: %w", cloud, err)
 	}
