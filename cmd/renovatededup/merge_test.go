@@ -25,7 +25,11 @@ type mergePR struct {
 	waitTx string
 	mergSt int
 	mergTx string
+
+	comments []string // bodies, oldest first; html_url is "https://x/c/<index>"
 }
+
+const headSHA = "0123456789abcdef0123456789abcdef01234567"
 
 type mergeWorld struct {
 	prs        []mergePR
@@ -38,13 +42,36 @@ type mergeWorld struct {
 
 	lastGhmergeArgs []string
 
-	searchStatus int    // non-zero: the search answers this status
-	searchBody   string // non-empty: the search answers this body
-	badRepoURL   string // non-empty: the first item names this repository_url
-	pullErr      error
-	pullStatus   int // non-zero: GET pull request answers this status
-	pullGets     int
-	mergedAfter  bool // GET pull request says it is merged (ghmerge failed after merging)
+	searchStatus       int    // non-zero: the search answers this status
+	searchBody         string // non-empty: the search answers this body
+	badRepoURL         string // non-empty: the first item names this repository_url
+	pullErr            error
+	pullStatus         int // non-zero: GET pull request answers this status
+	pullGets           int
+	commentAuthors     map[int]string // comment index -> author login (default "me", the token's account)
+	commentEdits       map[int]string // comment index -> updated_at (created_at is always "t0")
+	commentsErr        error
+	commentsIgnorePage bool // every page answers page 1
+	commentsStatus     int  // non-zero: GET comments answers this status
+	mergedAfter        bool // GET pull request says it is merged (ghmerge failed after merging)
+
+	commentNodes map[int]string    // comment index -> node_id ("" = the field is empty; default "N<index>")
+	gqlEdited    map[string]string // node id -> lastEditedAt (absent = null)
+	gqlErr       error
+	gqlRaw       string   // non-empty: GraphQL answers this body
+	gqlCalls     []string // the node ids asked about, in order
+
+	commentCreated    map[int]string   // comment index -> created_at ("" = the field is empty)
+	prReviews         []map[string]any // GET pulls/N/reviews answers these (every PR), paged
+	reviewsErr        error
+	reviewsStatus     int  // non-zero: GET reviews answers this status
+	reviewsIgnorePage bool // every page answers page 1
+
+	prInline         []map[string]any // GET pulls/N/comments (inline review comments), paged
+	prCommitSHAs     []string         // GET pulls/N/commits answers these (older heads of every PR)
+	inlineErr        error
+	inlineStatus     int  // non-zero: GET inline comments answers this status
+	inlineIgnorePage bool // every page answers page 1
 }
 
 func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) {
@@ -90,6 +117,94 @@ func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) 
 			items[0]["repository_url"] = w.badRepoURL
 		}
 		return reply(map[string]any{"total_count": len(items), "incomplete_results": w.incomplete, "items": items})
+	case method == http.MethodGet && strings.Contains(u.Path, "/issues/") && strings.HasSuffix(u.Path, "/comments"):
+		if w.commentsErr != nil {
+			return nil, w.commentsErr
+		}
+		if w.commentsStatus != 0 {
+			return &ghclient.Response{Status: w.commentsStatus, Body: []byte(`{}`)}, nil
+		}
+		for _, p := range w.prs {
+			if u.Path == fmt.Sprintf("repos/%s/issues/%d/comments", p.repo, p.n) {
+				cs := []map[string]any{} // GitHub answers [] for an empty page, never null
+				page, per := 1, 100
+				fmt.Sscan(u.Query().Get("page"), &page)
+				if w.commentsIgnorePage {
+					page = 1
+				}
+				fmt.Sscan(u.Query().Get("per_page"), &per)
+				lo := min((page-1)*per, len(p.comments))
+				hi := min(lo+per, len(p.comments))
+				for i := lo; i < hi; i++ {
+					b := p.comments[i]
+					who := "me"
+					if a, ok := w.commentAuthors[i]; ok {
+						who = a
+					}
+					created, updated := "t0", "t0"
+					if c, ok := w.commentCreated[i]; ok {
+						created = c
+					}
+					if e, ok := w.commentEdits[i]; ok {
+						updated = e
+					}
+					node := fmt.Sprintf("N%d", i)
+					if n, ok := w.commentNodes[i]; ok {
+						node = n
+					}
+					cm := map[string]any{"body": b, "html_url": fmt.Sprintf("https://x/c/%d", i), "user": map[string]string{"login": who}, "node_id": node,
+						"created_at": created, "updated_at": updated}
+					if who != "me" && !strings.EqualFold(who, "me") {
+						cm["author_association"] = "NONE" // round 13: a stranger is told apart by its association
+					}
+					cs = append(cs, cm)
+				}
+				return reply(cs)
+			}
+		}
+		return &ghclient.Response{Status: http.StatusNotFound, Body: []byte(`{}`)}, nil
+	case method == http.MethodGet && strings.Contains(u.Path, "/pulls/") && strings.HasSuffix(u.Path, "/comments"):
+		if w.inlineErr != nil {
+			return nil, w.inlineErr
+		}
+		if w.inlineStatus != 0 {
+			return &ghclient.Response{Status: w.inlineStatus, Body: []byte(`{}`)}, nil
+		}
+		page, per := 1, 100
+		fmt.Sscan(u.Query().Get("page"), &page)
+		fmt.Sscan(u.Query().Get("per_page"), &per)
+		if w.inlineIgnorePage {
+			page = 1
+		}
+		lo := min((page-1)*per, len(w.prInline))
+		hi := min(lo+per, len(w.prInline))
+		return reply(append([]map[string]any{}, w.prInline[lo:hi]...))
+	case method == http.MethodGet && strings.Contains(u.Path, "/pulls/") && strings.HasSuffix(u.Path, "/commits"):
+		page := 1
+		fmt.Sscan(u.Query().Get("page"), &page)
+		out := []map[string]any{}
+		if page == 1 {
+			for _, sha := range w.prCommitSHAs {
+				out = append(out, map[string]any{"sha": sha})
+			}
+		}
+		return reply(out)
+	case method == http.MethodGet && strings.Contains(u.Path, "/pulls/") && strings.HasSuffix(u.Path, "/reviews"):
+		if w.reviewsErr != nil {
+			return nil, w.reviewsErr
+		}
+		if w.reviewsStatus != 0 {
+			return &ghclient.Response{Status: w.reviewsStatus, Body: []byte(`{}`)}, nil
+		}
+		page, per := 1, 100
+		fmt.Sscan(u.Query().Get("page"), &page)
+		fmt.Sscan(u.Query().Get("per_page"), &per)
+		if w.reviewsIgnorePage {
+			page = 1
+		}
+		lo := min((page-1)*per, len(w.prReviews))
+		hi := min(lo+per, len(w.prReviews))
+		return reply(append([]map[string]any{}, w.prReviews[lo:hi]...))
 	case method == http.MethodGet && strings.Contains(u.Path, "/pulls/"):
 		w.pullGets++
 		if w.pullErr != nil {
@@ -116,7 +231,7 @@ func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) 
 					"state":  st,
 					"merged": st == "closed",
 					"user":   map[string]string{"login": p.author},
-					"head":   map[string]any{"ref": ref, "repo": map[string]string{"full_name": head}},
+					"head":   map[string]any{"ref": ref, "sha": headSHA, "repo": map[string]string{"full_name": head}},
 					"base":   map[string]any{"repo": map[string]string{"full_name": p.repo}},
 				})
 			}
@@ -126,8 +241,26 @@ func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) 
 	return nil, fmt.Errorf("fake: unexpected %s %s", method, path)
 }
 
-func (w *mergeWorld) GraphQL(string, map[string]any) ([]byte, error) {
-	return nil, errors.New("fake: the merge path never asks GraphQL")
+// GraphQL answers the one question the merge path asks: IssueComment.lastEditedAt
+// of a node id "N<index>". gqlEdited gives a node its edit time, gqlErr and
+// gqlRaw break the answer.
+func (w *mergeWorld) GraphQL(q string, vars map[string]any) ([]byte, error) {
+	w.gqlCalls = append(w.gqlCalls, fmt.Sprint(vars["id"]))
+	if w.gqlRaw != "" {
+		// an error beside a body that reads as "not edited" must still refuse
+		return []byte(w.gqlRaw), w.gqlErr
+	}
+	if w.gqlErr != nil {
+		return nil, w.gqlErr
+	}
+	if !strings.Contains(q, "lastEditedAt") {
+		return nil, errors.New("fake: the merge path asks GraphQL only for lastEditedAt")
+	}
+	last := "null"
+	if e, ok := w.gqlEdited[fmt.Sprint(vars["id"])]; ok {
+		last = `"` + e + `"`
+	}
+	return []byte(`{"data":{"node":{"__typename":"IssueComment","lastEditedAt":` + last + `}}}`), nil
 }
 
 // tool is the fake prwait / ghmerge.
@@ -414,9 +547,11 @@ func TestTheReserveStopsTheRun(t *testing.T) {
 }
 
 func TestTheUserLookupFailingRefusesTheRun(t *testing.T) {
-	w := &mergeWorld{userErr: errors.New("no")}
+	w := &mergeWorld{userErr: errors.New("token expired")}
 	code, _, errs := w.drive(t, "--orgs", "acme", "--max", "5")
-	if code != 2 || !strings.Contains(errs, "no") {
+	// The exact wrapped message: a nil-pointer panic recovered by the CLI also
+	// exits 2, and its text contains "no" (the survivor at login's err guard).
+	if code != 2 || !strings.Contains(errs, "GET user: token expired") || strings.Contains(errs, "nil pointer") {
 		t.Fatalf("exit %d: %s", code, errs)
 	}
 }
