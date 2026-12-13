@@ -112,11 +112,10 @@ func TestR13StrangersAreIgnored(t *testing.T) {
 	}
 }
 
-// A change request on an older commit is not about the head.
+// Round 14 inverted this test: a change request on an older commit stays in
+// force until dismissed or superseded by the same reviewer, so it vetoes.
 func TestR13ChangeRequestOnAnOlderCommitIsNotAVeto(t *testing.T) {
 	w := &secSrv{comments: approvalOnly(), reviews: []map[string]any{changeRequest("1111111111111111111111111111111111111111", "alice", "OWNER")}}
 	code, out := w.drive(t)
-	if len(w.ghmerge) == 0 {
-		t.Errorf("an old change request vetoed (exit %d)\n%s", code, out)
-	}
+	requireVeto(t, w, code, out, "review of another account")
 }

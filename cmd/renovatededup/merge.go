@@ -120,12 +120,14 @@ head in no form. A bare mention never exempts: a DEFECT that cites an earlier co
 of the pull request still vetoes. A body over 262144 bytes (GitHub's limit is 65536
 characters) is not read: it vetoes when it starts with "Reviewer-agent:" or names
 the head. Inline review comments of the account and a CHANGES_REQUESTED review on the
-head veto too; a review body is read for a veto only and never approves.
+head veto too (the account's own); a review body is read for a veto only and never approves.
 
 Only the token's own account can approve. A negative verdict on the head, or a
-CHANGES_REQUESTED review on the head, written by another account whose
-author_association is OWNER, MEMBER or COLLABORATOR (or is absent or unknown: fail
-closed) vetoes; other associations (CONTRIBUTOR, FIRST_TIMER, FIRST_TIME_CONTRIBUTOR,
+standing CHANGES_REQUESTED review (the reviewer's LATEST APPROVED, CHANGES_REQUESTED
+or DISMISSED review, whatever its commit: it stays in force across later pushes until
+dismissed or superseded; COMMENTED reviews do not supersede), written by another
+account whose author_association is OWNER, MEMBER or COLLABORATOR (or is absent or
+unknown: fail closed) vetoes; other associations (CONTRIBUTOR, FIRST_TIMER, FIRST_TIME_CONTRIBUTOR,
 NONE, MANNEQUIN) are ignored. An EDITED comment of
 the account vetoes, whatever it says now (an edited DEFECT turned into an approval
 included): REST created_at differing from updated_at, or none, for issue comments and
@@ -872,6 +874,16 @@ func readPages[T any](s *mergeState, base, what string, id func(T) string) ([]T,
 	return nil, maxReviewPages, fmt.Errorf("more than %d %s: the newest were not read", maxReviewPages*100, what)
 }
 
+// standsState says whether a review state supersedes the same reviewer's earlier
+// ones on GitHub: APPROVED, CHANGES_REQUESTED and DISMISSED do, COMMENTED does not.
+func standsState(state string) bool {
+	switch strings.ToUpper(state) {
+	case "APPROVED", "CHANGES_REQUESTED", "DISMISSED":
+		return true
+	}
+	return false
+}
+
 // reviewURL returns the html_url of the LATEST approving comment of the pull
 // request written by the token's own account (see verdictOf), and "" with a
 // reason in why when there is none. Any verdict of that account that blocks the
@@ -937,16 +949,28 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string
 	if err != nil {
 		return "", "", err
 	}
+	standing := map[string]prReview{}
 	err = reviewPageLoop(s, root+"/pulls/"+strconv.Itoa(n)+"/reviews?per_page=100&page=", "reviews",
 		func(r prReview) string { return r.HTMLURL },
 		func(r prReview) {
 			if r.User == nil || !strings.EqualFold(r.User.Login, s.me) {
-				// Round 13: GitHub forbids the author to request changes on their own
-				// pull request, so a CHANGES_REQUESTED on the head can only come from
-				// another account: it vetoes when that account can push.
-				if vetoAssociation(r.Assoc) && (verdictOf(r.Body, head, older) == blocks ||
-					strings.EqualFold(r.State, "CHANGES_REQUESTED") && strings.EqualFold(r.CommitID, head)) {
+				// Round 14: a change request stays in force across later pushes until
+				// it is dismissed or its reviewer submits a newer review, so another
+				// account's standing state is its LATEST APPROVED, CHANGES_REQUESTED
+				// or DISMISSED review (COMMENTED does not supersede), whatever its
+				// commit. Decided below, after every page of every pass is read.
+				if !vetoAssociation(r.Assoc) {
+					return
+				}
+				if verdictOf(r.Body, head, older) == blocks {
 					veto(r.HTMLURL, "review of another account")
+				}
+				if standsState(r.State) {
+					key := ""
+					if r.User != nil {
+						key = strings.ToLower(r.User.Login)
+					}
+					standing[key] = r
 				}
 				return
 			}
@@ -967,6 +991,11 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string
 		})
 	if err != nil {
 		return "", "", err
+	}
+	for _, r := range standing {
+		if strings.EqualFold(r.State, "CHANGES_REQUESTED") {
+			veto(r.HTMLURL, "review of another account")
+		}
 	}
 	// Inline review comments (GET pulls/N/comments, #discussion_r): ghmerge --review
 	// accepts them as evidence (reviewgate.go:353), so one that blocks vetoes. They
