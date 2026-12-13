@@ -4,6 +4,18 @@ import (
 	"testing"
 )
 
+// dataEvidence on a command whose parse fails counts nothing (calls returns no
+// calls with its error), and the command is refused whole by calls itself.
+func TestDataEvidenceOnAParseError(t *testing.T) {
+	const bad = `ghmerge o/r 7 --review ` + dynURL + ` "unclosed`
+	if n := dataEvidence(bad); n != 0 {
+		t.Errorf("dataEvidence of an unparsable command = %d, want 0", n)
+	}
+	if _, _, err := ReviewURLs(bad); err == nil {
+		t.Error("an unparsable command naming a gate is not refused")
+	}
+}
+
 // A command without review evidence is judged by counting it alone: the shell
 // parse in dataEvidence is skipped (evidence.go, `total == 0`). The result is
 // the same either way, so the skip is observable only as allocations, which
