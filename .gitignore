@@ -28,6 +28,10 @@
 /cmd/*/*
 !/cmd/*/*.*
 !/cmd/*/*/
+# ... but `go test -c` writes <name>.test and Windows builds write <name>.exe,
+# both dotted, so the rule above would let them through.
+/cmd/*/*.test
+/cmd/*/*.exe
 
 # mutsweep temp copies, left in any directory when a sweep is killed; two were
 # committed under cmd/orgedit.

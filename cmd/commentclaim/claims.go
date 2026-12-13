@@ -45,9 +45,13 @@ var (
 	strongRe = regexp.MustCompile(`(?i)\b(?:impossible|no escape|guarantee[sd]?|by construction|without exception|fail(?:s|ed)? the build|break(?:s)? the build|no way around)\b`)
 	alwaysRe = regexp.MustCompile(`(?i)\b(?:(\w+)\s+)?(always)\b(?:\s+(\w+))?`)
 	notClaim = regexp.MustCompile(`(?i)^(?:almost|nearly|not|has|have|had|was|were)$`)
-	// mentionRe is what a comment mentions without asserting: a quoted or
-	// backticked span, and the past tense of the construction phrase.
-	mentionRe = regexp.MustCompile("(?i)\"[^\"]*\"|`[^`]*`|\\b(?:was|were)\\s+\\w+\\s+by construction")
+	// What a comment mentions without asserting: a quoted or backticked span,
+	// and the past tense of the construction phrase. A quote is read as one only
+	// when every quote of its kind on the line pairs (an even count): an unpaired
+	// one (3.5" disk) leaves the line unmasked, so it cannot hide a claim.
+	quoteRe   = regexp.MustCompile(`"[^"]*"`)
+	tickRe    = regexp.MustCompile("`[^`]*`")
+	historyRe = regexp.MustCompile(`(?i)\b(?:was|were)\s+\w+\s+by construction`)
 	haveRe    = regexp.MustCompile(`(?i)^(?:has|have)$`)
 	weakRe    = regexp.MustCompile(`(?i)\b(all|every|none|entire|exactly)\b`)
 	enforce   = regexp.MustCompile(`(?i)\b(enforc\w*|prevent\w*|forbid\w*|ensur\w*)\b`)
@@ -67,7 +71,13 @@ var (
 // claimsOf returns the claim a comment line makes, as the matched word and the
 // rule, or "" when it makes none.
 func claimsOf(text string) (word, rule string) {
-	text = mentionRe.ReplaceAllString(text, " ")
+	if strings.Count(text, `"`)%2 == 0 {
+		text = quoteRe.ReplaceAllString(text, " ")
+	}
+	if strings.Count(text, "`")%2 == 0 {
+		text = tickRe.ReplaceAllString(text, " ")
+	}
+	text = historyRe.ReplaceAllString(text, " ")
 	if m := strongRe.FindString(text); m != "" {
 		return m, "absolute"
 	}

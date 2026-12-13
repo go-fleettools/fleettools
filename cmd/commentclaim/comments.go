@@ -20,7 +20,8 @@ type block struct {
 }
 
 // kindOf names the comment syntax of a file from its name: "c" (// and /* */),
-// "hash" (#), "hcl" (#, // and /* */), "html" (<!-- --> and {{/* */}}), "md" (Markdown: every line is
+// "hash" (# after a blank), "py" (# anywhere outside a string, and triple-quoted
+// strings), "hcl" (# anywhere, // and /* */), "html" (<!-- --> and {{/* */}}), "md" (Markdown: every line is
 // text, and only the dependency-count rule reads it), or "" for a file that is
 // not read.
 func kindOf(name string) string {
@@ -34,7 +35,9 @@ func kindOf(name string) string {
 		return "c"
 	case ".hcl", ".tf", ".tfvars":
 		return "hcl"
-	case ".yml", ".yaml", ".sh", ".bash", ".zsh", ".toml", ".py", ".rb", ".mk", ".bats":
+	case ".py":
+		return "py"
+	case ".yml", ".yaml", ".sh", ".bash", ".zsh", ".toml", ".rb", ".mk", ".bats":
 		return "hash"
 	case ".md":
 		return "md"
@@ -55,6 +58,8 @@ func blocksOf(kind string, src []byte) []block {
 		segs = lexHash(lines)
 	case "hcl":
 		segs = lexHCL(lines)
+	case "py":
+		segs, _ = lexPython(lines)
 	case "html":
 		segs = lexHTML(lines)
 	case "md":
@@ -121,9 +126,21 @@ func skipQuoted(l string, i int) (int, bool) {
 // lexC reads // and /* */ comments, skipping "…", rune literals and raw `…`
 // strings, which may span lines.
 func lexC(lines []string) []segment {
+	segs, _ := lexCStr(lines)
+	return segs
+}
+
+// lexCStr is lexC that also returns the lines (1-based) that begin inside a
+// raw string: the Go specification ("String literals") lets a raw string span
+// lines, and what it holds is text, not code.
+func lexCStr(lines []string) ([]segment, map[int]bool) {
 	var segs []segment
+	str := map[int]bool{}
 	inBlock, inRaw := false, false
 	for n, l := range lines {
+		if inRaw {
+			str[n+1] = true
+		}
 		i := 0
 		for i < len(l) {
 			switch {
@@ -170,25 +187,82 @@ func lexC(lines []string) []segment {
 			segs = append(segs, segment{n + 1, ""})
 		}
 	}
-	return segs
+	return segs, str
+}
+
+// stringLines returns the lines (1-based) of src that begin inside a
+// multi-line string: a Go raw string, a Python triple-quoted string.
+func stringLines(kind string, src []byte) map[int]bool {
+	lines := strings.Split(string(src), "\n")
+	switch kind {
+	case "c":
+		_, s := lexCStr(lines)
+		return s
+	case "py":
+		_, s := lexPython(lines)
+		return s
+	}
+	return nil
 }
 
 // lexHash reads # comments: at the start of a line or after a blank, outside
 // single-line quotes (so $#, ${#x} and a URL fragment are not comments).
-func lexHash(lines []string) []segment { return lexHashLike(lines, false) }
+func lexHash(lines []string) []segment {
+	segs, _ := lexHashLike(lines, hashOpts{})
+	return segs
+}
 
 // lexHCL reads what HCL accepts: # and // to the end of the line, and /* */.
-func lexHCL(lines []string) []segment { return lexHashLike(lines, true) }
+// The HCL native syntax specification (comments) starts a # comment wherever a
+// token could start, so a # after a non-blank byte is one.
+func lexHCL(lines []string) []segment {
+	segs, _ := lexHashLike(lines, hashOpts{slashes: true, anyHash: true})
+	return segs
+}
 
-func lexHashLike(lines []string, slashes bool) []segment {
+// lexPython reads # comments, which Python's lexical analysis ("Comments")
+// starts at any # outside a string literal, and the triple-quoted strings
+// ("String and Bytes literals") that span lines. It also returns the lines
+// that begin inside such a string.
+func lexPython(lines []string) ([]segment, map[int]bool) {
+	return lexHashLike(lines, hashOpts{anyHash: true, triple: true})
+}
+
+// hashOpts says what a #-comment language adds to the base rules: slashes is
+// // and /* */, anyHash a # anywhere outside a string, triple the multi-line
+// """ and ”' strings.
+type hashOpts struct{ slashes, anyHash, triple bool }
+
+// lexHashLike returns the comment segments and the lines (1-based) that begin
+// inside a multi-line string.
+func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool) {
 	var segs []segment
+	str := map[int]bool{}
 	inBlock := false
+	inTriple := ""
 	for n, l := range lines {
+		if inTriple != "" {
+			str[n+1] = true
+		}
 		// failed[q] is set when a q opened and never closed on this line. Every
 		// later q of the line lies inside that scan, which found no closer, so it
 		// cannot close either: skipping the scan keeps the line linear.
 		var failed [2]bool
 		for i := 0; i < len(l); {
+			if inTriple != "" {
+				end := indexTriple(l[i:], inTriple)
+				if end < 0 {
+					break
+				}
+				i += end + 3
+				inTriple = ""
+				continue
+			}
+			if o.triple && (strings.HasPrefix(l[i:], `"""`) || strings.HasPrefix(l[i:], "'''")) {
+				inTriple = l[i : i+3]
+				i += 3
+				continue
+			}
 			if inBlock {
 				end := strings.Index(l[i:], "*/")
 				if end < 0 {
@@ -211,13 +285,13 @@ func lexHashLike(lines []string, slashes bool) []segment {
 			switch {
 			case closed && !(l[i] == '\'' && i > 0 && isWord(l[i-1])):
 				i = end
-			case l[i] == '#' && (i == 0 || l[i-1] == ' ' || l[i-1] == '\t'):
+			case l[i] == '#' && (o.anyHash || i == 0 || l[i-1] == ' ' || l[i-1] == '\t'):
 				segs = append(segs, segment{n + 1, strings.TrimLeft(l[i:], "# \t")})
 				i = len(l)
-			case slashes && strings.HasPrefix(l[i:], "//"):
+			case o.slashes && strings.HasPrefix(l[i:], "//"):
 				segs = append(segs, segment{n + 1, strings.TrimLeft(l[i+2:], "/ \t")})
 				i = len(l)
-			case slashes && strings.HasPrefix(l[i:], "/*"):
+			case o.slashes && strings.HasPrefix(l[i:], "/*"):
 				inBlock = true
 				i += 2
 			default:
@@ -228,7 +302,19 @@ func lexHashLike(lines []string, slashes bool) []segment {
 			segs = append(segs, segment{n + 1, ""})
 		}
 	}
-	return segs
+	return segs, str
+}
+
+// indexTriple is the index of the first unescaped d (a """ or ”') in s, or -1.
+func indexTriple(s, d string) int {
+	for j := 0; j < len(s); j++ {
+		if s[j] == '\\' {
+			j++
+		} else if strings.HasPrefix(s[j:], d) {
+			return j
+		}
+	}
+	return -1
 }
 
 // quoteIndex is 0 for ", 1 for ' and -1 for any other byte.

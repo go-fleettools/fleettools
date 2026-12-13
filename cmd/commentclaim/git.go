@@ -136,7 +136,8 @@ func declaredInAny(out []byte, prefix string, read func(string) ([]byte, error),
 // declaredInCode reports whether a line of data matches a declaration pattern
 // and is not read as a comment: a line on which the lexer finds comment text
 // that names the test is a comment line (or one that carries the name in a
-// comment), and is not counted.
+// comment), and is not counted; nor is a line that begins inside a multi-line
+// string (a Go raw string, a Python triple-quoted string), which is text.
 func declaredInCode(file string, data []byte, res []*regexp.Regexp, name string) bool {
 	commented := map[int]bool{}
 	for _, b := range blocksOf(kindOf(file), data) {
@@ -146,8 +147,9 @@ func declaredInCode(file string, data []byte, res []*regexp.Regexp, name string)
 			}
 		}
 	}
+	inString := stringLines(kindOf(file), data)
 	for n, l := range strings.Split(string(data), "\n") {
-		if commented[n+1] {
+		if commented[n+1] || inString[n+1] {
 			continue
 		}
 		for _, re := range res {

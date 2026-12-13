@@ -60,9 +60,9 @@ is bound to its file, has one of:
                             DECLARED so in a test file, on a line the lexer
                             does not read as a comment (a mention in a comment
                             or a string is not one, nor is a declaration inside
-                            a // or /* */ comment; a Python docstring is not
-                            read as a comment; that the test fails without the
-                            guard is for mutsweep, not for this program)
+                            a // or /* */ comment, a Go raw string or a Python
+                            triple-quoted string; that the test fails without
+                            the guard is for mutsweep, not for this program)
   Held-by: PATH TestName    the same, as a commit trailer, for the claims of the
   Held-by: PATH:LINE TestName   file PATH, or of the block holding its line LINE
 
