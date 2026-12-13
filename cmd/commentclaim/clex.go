@@ -18,41 +18,63 @@ import (
 //	Rust        r"…" and r#"…"# raw strings spanning lines, block comments that
 //	            nest (https://doc.rust-lang.org/reference/tokens.html#raw-string-literals,
 //	            https://doc.rust-lang.org/reference/comments.html)
-//	Swift, Kotlin  block comments that nest, """…""" strings spanning lines
+//	            and a template's ${…} nests code, which holds strings and
+//	            templates of its own (https://tc39.es/ecma262/#sec-template-literals)
+//	Swift       block comments that nest, """…""" strings spanning lines, and the
+//	            extended delimiters #"…"#, #"""…"""# and #/…/# with any number of #
+//	            (https://docs.swift.org/swift-book/documentation/the-swift-programming-language/stringsandcharacters/#Extended-String-Delimiters)
+//	Kotlin      block comments that nest, """…""" strings spanning lines in which
+//	            a backslash is a plain character: a raw string has no escapes
+//	            (https://kotlinlang.org/spec/syntax-and-grammar.html, MultiLineStrText)
 //	Java        """…""" text blocks spanning lines
 type cLang struct {
-	goRaw    bool
-	template bool
-	sq       bool
-	nested   bool
-	rustRaw  bool
-	triple   bool
-	regex    bool
+	goRaw     bool
+	template  bool
+	sq        bool
+	nested    bool
+	rustRaw   bool
+	triple    bool
+	tripleEsc bool // a backslash escapes inside the """ string
+	hashed    bool // Swift extended delimiters
+	regex     bool
 }
 
 var cLangs = map[string]cLang{
 	"c":      {goRaw: true},
-	"java":   {triple: true},
+	"java":   {triple: true, tripleEsc: true},
 	"js":     {template: true, sq: true, regex: true},
 	"rust":   {nested: true, rustRaw: true},
-	"swift":  {nested: true, triple: true},
+	"swift":  {nested: true, triple: true, tripleEsc: true, hashed: true},
 	"kotlin": {nested: true, triple: true},
 }
 
-// indexEnd is the index of the first d in s, skipping a backslash and the byte
-// after it when esc, or -1.
-func indexEnd(s, d string, esc bool) int {
-	if !esc {
+// indexEnd is the index of the first d in s, skipping the escape sequence esc
+// and the byte after it when esc is not empty, or -1.
+func indexEnd(s, d, esc string) int {
+	if esc == "" {
 		return strings.Index(s, d)
 	}
 	for j := 0; j < len(s); j++ {
-		if s[j] == '\\' {
-			j++
+		if strings.HasPrefix(s[j:], esc) {
+			j += len(esc)
 		} else if strings.HasPrefix(s[j:], d) {
 			return j
 		}
 	}
 	return -1
+}
+
+// hashedOpen reads the opening of a Swift extended-delimiter literal at l[i],
+// which is a #: the number of #, and the byte after them ('"' or '/').
+func hashedOpen(l string, i int) (hashes int, next byte) {
+	j := i
+	for j < len(l) && l[j] == '#' {
+		j++
+	}
+	if j < len(l) {
+		next = l[j]
+	}
+	return j - i, next
 }
 
 // rustRawOpen reads the opening of a Rust raw string at l[i] (r"  r#"  br#"):
@@ -98,7 +120,13 @@ func regexStart(l string, i int) bool {
 	for j >= 0 && (l[j] == ' ' || l[j] == '\t') {
 		j--
 	}
-	return j < 0 || strings.IndexByte("(,=:[!&|?{};+-*%<>~^", l[j]) >= 0
+	if j < 0 {
+		return true
+	}
+	if (l[j] == '+' || l[j] == '-') && j > 0 && l[j-1] == l[j] {
+		return false // a postfix ++ or -- ends an operand: the / divides
+	}
+	return strings.IndexByte("(,=:[!&|?{};+-*%<>~^", l[j]) >= 0
 }
 
 // skipRegex returns the index past the regular expression literal opening at
@@ -123,23 +151,28 @@ func skipRegex(l string, i int) (int, bool) {
 
 // lexCLang reads // and /* */ comments, skipping the string forms of lg. It
 // returns the comment segments and the lines (1-based) that begin inside a
-// multi-line string, whose content is text and not code.
-func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool) {
+// multi-line string, whose content is text and not code. The third result is
+// what the file ends inside (a comment, a string, a template) or "": a file
+// that ends inside one was not understood, and a caller must not take its
+// segments for the comments of the file.
+func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 	var segs []segment
 	str := map[int]bool{}
-	depth := 0      // block comments open
-	rawEnd := ""    // what closes the multi-line string we are in
-	rawEsc := false // whether a backslash escapes in it
+	depth := 0       // block comments open
+	rawEnd := ""     // what closes the multi-line string we are in
+	rawEsc := ""     // the escape sequence in it, "" for none
+	inTmpl := false  // in the text of a JavaScript template
+	var tstack []int // per open ${: the { opened inside it and not yet closed
 	for n, l := range lines {
-		if rawEnd != "" {
+		if rawEnd != "" || inTmpl {
 			str[n+1] = true
 		}
 		// failed[q] is set when a q opened and never closed on this line: every
 		// later q of the line lies inside that scan, which found no closer, so it
 		// cannot close either, and the quote is a character, not a string. The
 		// comment after it is read, and the scan stays linear. 0 is ", 1 is ' and
-		// 2 is a regular expression.
-		var failed [3]bool
+		// 2 is a regular expression and 3 is a Swift #"…"# string.
+		var failed [4]bool
 		i := 0
 		for i < len(l) {
 			switch {
@@ -166,18 +199,64 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool) {
 					i += end + len(rawEnd)
 					rawEnd = ""
 				}
-			case l[i] == '`' && (lg.goRaw || lg.template):
-				rawEnd, rawEsc = "`", lg.template
+			case inTmpl:
+				j := i
+				for j < len(l) {
+					if l[j] == '\\' {
+						j += 2
+					} else if l[j] == '`' {
+						inTmpl = false
+						j++
+						break
+					} else if strings.HasPrefix(l[j:], "${") {
+						inTmpl = false
+						tstack = append(tstack, 0)
+						j += 2
+						break
+					} else {
+						j++
+					}
+				}
+				i = min(j, len(l))
+			case l[i] == '`' && lg.template:
+				inTmpl = true
 				i++
+			case l[i] == '`' && lg.goRaw:
+				rawEnd, rawEsc = "`", ""
+				i++
+			case lg.hashed && l[i] == '#':
+				h, next := hashedOpen(l, i)
+				pound := strings.Repeat("#", h)
+				open := i + h
+				switch {
+				case next == '/':
+					rawEnd, rawEsc = "/"+pound, ""
+					i = open + 1
+				case strings.HasPrefix(l[open:], `"""`):
+					rawEnd, rawEsc = `"""`+pound, `\`+pound
+					i = open + 3
+				case next == '"' && !failed[3]:
+					if end := indexEnd(l[open+1:], `"`+pound, `\`+pound); end < 0 {
+						failed[3] = true
+						i = open
+					} else {
+						i = open + 1 + end + 1 + h
+					}
+				default:
+					i = open
+				}
 			case lg.rustRaw && (l[i] == 'r' || l[i] == 'b') && (i == 0 || !isWord(l[i-1])):
 				if h, next, ok := rustRawOpen(l, i); ok {
-					rawEnd, rawEsc = `"`+strings.Repeat("#", h), false
+					rawEnd, rawEsc = `"`+strings.Repeat("#", h), ""
 					i = next
 				} else {
 					i++
 				}
 			case lg.triple && strings.HasPrefix(l[i:], `"""`):
-				rawEnd, rawEsc = `"""`, true
+				rawEnd, rawEsc = `"""`, ""
+				if lg.tripleEsc {
+					rawEsc = `\`
+				}
 				i += 3
 			case l[i] == '"' || l[i] == '\'' && lg.sq:
 				q := quoteIndex(l[i])
@@ -218,6 +297,17 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool) {
 			case strings.HasPrefix(l[i:], "/*"):
 				depth = 1
 				i += 2
+			case lg.template && len(tstack) > 0 && l[i] == '{':
+				tstack[len(tstack)-1]++
+				i++
+			case lg.template && len(tstack) > 0 && l[i] == '}':
+				if top := len(tstack) - 1; tstack[top] == 0 {
+					tstack = tstack[:top]
+					inTmpl = true
+				} else {
+					tstack[top]--
+				}
+				i++
 			default:
 				i++
 			}
@@ -226,5 +316,14 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool) {
 			segs = append(segs, segment{n + 1, ""})
 		}
 	}
-	return segs, str
+	open := ""
+	switch {
+	case depth > 0:
+		open = "a block comment"
+	case rawEnd != "":
+		open = "a multi-line string"
+	case inTmpl || len(tstack) > 0:
+		open = "a template literal"
+	}
+	return segs, str, open
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"path"
 	"regexp"
 	"strings"
@@ -60,12 +61,27 @@ func kindOf(name string) string {
 	return ""
 }
 
+// lexCheck is an error when src, read as the syntax kind, ends inside a comment,
+// a string or a template: the lexer then did not understand the file, and what
+// it took for comments (or for code) is not the file's. Failing closed here is
+// what makes the next gap in a grammar a refusal and not a silent pass.
+func lexCheck(file, kind string, src []byte) error {
+	lg, ok := cLangs[kind]
+	if !ok {
+		return nil
+	}
+	if _, _, open := lexCLang(strings.Split(string(src), "\n"), lg); open != "" {
+		return fmt.Errorf("could not lex %s: the file ends inside %s", file, open)
+	}
+	return nil
+}
+
 // blocksOf lexes src as the syntax kind and groups the comment text into blocks.
 func blocksOf(kind string, src []byte) []block {
 	lines := strings.Split(string(src), "\n")
 	var segs []segment
 	if lg, ok := cLangs[kind]; ok {
-		segs, _ = lexCLang(lines, lg)
+		segs, _, _ = lexCLang(lines, lg)
 	}
 	switch kind {
 	case "hash":
@@ -142,7 +158,7 @@ func skipQuoted(l string, i int) (int, bool) {
 func stringLines(kind string, src []byte) map[int]bool {
 	lines := strings.Split(string(src), "\n")
 	if lg, ok := cLangs[kind]; ok {
-		_, s := lexCLang(lines, lg)
+		_, s, _ := lexCLang(lines, lg)
 		return s
 	}
 	if kind == "py" {

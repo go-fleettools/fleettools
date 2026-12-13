@@ -75,8 +75,16 @@ would be an unverified exemption. A trailer that names no file holds nothing: on
 claim of a push. The holder is read per comment block, not per claim. A named
 test that does not exist is refused in its own right.
 
-There is no flag, variable or marker that skips a comment. A claim that is
-false-positive is reworded or given its holder.
+There is no flag, variable or marker that skips a comment. The only text not
+read for claim words is a short quoted or backticked span (a mention, above)
+and a test file; a claim that is false-positive is reworded or given its holder.
+
+A file that ends inside a comment, a string or a template literal (an
+unterminated /*, a raw string, a """ or #""" string, a #/ regex, a backtick) was
+not understood by the lexer, and is refused as "could not lex FILE", exit 2,
+and never read as having no claim. Swift extended delimiters (#"…"#, #"""…"""#,
+#/…/# with any number of #) and JavaScript template literals with nested ${…}
+are read; a Kotlin """ string has no escapes, a Java or Swift one has.
 
 Exit status: 0 nothing refused, 1 a claim is unheld, 2 it could not be read.
 Under --hook a 2 is reported as 1, as every fleet hook does.`

@@ -221,6 +221,9 @@ func analyze(src source) ([]finding, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := lexCheck(f, kindOf(f), data); err != nil {
+			return nil, err
+		}
 		for _, b := range blocksOf(kindOf(f), data) {
 			fs, err := judge(f, kindOf(f), b, added[f], holds, has)
 			if err != nil {
