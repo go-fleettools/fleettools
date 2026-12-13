@@ -24,6 +24,23 @@ func TestRawTokensPairUp(t *testing.T) {
 	}
 }
 
+// A list of records that does not pair up is touched, even when every complete
+// record in it is harmless: the dangling token is a record cut short.
+func TestRecordsTouchRefusesAnOddList(t *testing.T) {
+	dir := newClone(t, false)
+	head := git(t, dir, "rev-parse", "HEAD")
+	harmless := ":100644 100644 a b M\x00notes.md\x00"
+	if recordsTouch(dir, head, harmless) {
+		t.Fatal("a complete record of a prose file: want false")
+	}
+	if !recordsTouch(dir, head, harmless+":100644 100644 a b M\x00") {
+		t.Error("a harmless record then a metadata token with no path: want true")
+	}
+	if !recordsTouch(dir, head, harmless+"stray\x00") {
+		t.Error("a harmless record then a lone path: want true")
+	}
+}
+
 // mayIncludeDocs answers yes on a match, yes on every failure of the search, and no
 // only when the search ran and found nothing.
 func TestMayIncludeDocsOnEveryPath(t *testing.T) {

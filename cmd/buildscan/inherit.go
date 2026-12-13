@@ -158,15 +158,20 @@ func touchedBy(dir, base string, v vetFailure, cs []complaint) bool {
 			return true
 		}
 	}
-	// The records of `--raw -z --no-renames` are pairs: a metadata token
-	// ":<old mode> <new mode> <old sha> <new sha> <status>", then the path. They are
-	// read by that structure, never by a leading ':' (a path may begin with one).
+	return recordsTouch(dir, base, list)
+}
+
+// recordsTouch judges the records of `git diff --raw -z --no-renames`: pairs of a
+// metadata token ":<old mode> <new mode> <old sha> <new sha> <status>", then the
+// path. They are read by that structure, never by a leading ':' (a path may begin
+// with one). A list that does not pair up is touched.
+func recordsTouch(dir, base, list string) bool {
 	toks, paired := rawTokens(list)
 	if !paired {
 		return true
 	}
 	cgoDocs := mayIncludeDocs(dir, base) || mayIncludeDocs(dir, "HEAD")
-	for i := 0; i < len(toks); i += 2 {
+	for i := 0; i+1 < len(toks); i += 2 {
 		// Only a regular file (or an absent side) is judged by its name; a symlink
 		// or a submodule is a path the name does not describe.
 		f := strings.Fields(toks[i])
