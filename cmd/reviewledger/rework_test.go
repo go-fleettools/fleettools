@@ -43,13 +43,15 @@ func gate(t *testing.T, command string) string {
 func TestReviewOfAnotherPullRequestIsRefused(t *testing.T) {
 	recordReview(t, fakeFetch{author: "bot", head: head, body: []byte(reviewText)})
 	for name, c := range map[string]struct{ command, want string }{
-		"other number":       {"ghmerge o/r 8 --review " + url, "merges o/r#8"},
-		"other repository":   {"ghmerge x/r 7 --review " + url, "merges x/r#7"},
-		"release, other":     {"ghrelease o/r 8 v1.0.0 --review " + url, "merges o/r#8"},
-		"repository unnamed": {"ghmerge 7 --review " + url, "owner/repo"},
-		"flag before":        {"ghmerge --wait 5m o/r 9 --review " + url, "merges o/r#9"},
-		"two invocations":    {"ghmerge o/r 7 --review " + url + " && ghmerge o/r 8 --review " + url, "more than one"},
-		"unknown flag":       {"ghmerge --frobnicate o/r 7 --review " + url, "frobnicate"},
+		"other number":         {"ghmerge o/r 8 --review " + url, "merges o/r#8"},
+		"other repository":     {"ghmerge x/r 7 --review " + url, "merges x/r#7"},
+		"release, other":       {"ghrelease o/r 8 v1.0.0 --review " + url, "merges o/r#8"},
+		"repository unnamed":   {"ghmerge 7 --review " + url, "owner/repo"},
+		"flag before":          {"ghmerge --wait 5m o/r 9 --review " + url, "merges o/r#9"},
+		"two invocations":      {"ghmerge o/r 7 --review " + url + " && ghmerge o/r 8 --review " + url, "more than one"},
+		"unknown flag":         {"ghmerge --frobnicate o/r 7 --review " + url, "frobnicate"},
+		"quoted value, spaced": {`ghmerge --issues-waiver "see o/r 7" o/r 8 --review ` + url, "does not close"},
+		"quoted value, equals": {`ghmerge --issues-waiver="see o/r 7" o/r 8 --review ` + url, "does not close"},
 	} {
 		out := gate(t, c.command)
 		if !strings.Contains(out, `"permissionDecision":"deny"`) || !strings.Contains(out, c.want) {
@@ -69,6 +71,35 @@ func TestReviewOfAnotherPullRequestIsRefused(t *testing.T) {
 	} {
 		if out := gate(t, command); out != "" {
 			t.Errorf("%s: denied %s", name, out)
+		}
+	}
+}
+
+// A payload that parses but names no known event, holding a gated command,
+// refuses; one holding nothing gated (or a known harmless event) is ignored.
+func TestUnknownEventRefusesAGatedCommand(t *testing.T) {
+	recordReview(t, fakeFetch{author: "bot", head: head, body: []byte(reviewText)})
+	cmdline := map[string]string{"command": "ghmerge o/r 8 --review " + url}
+	for name, ev := range map[string]any{"missing": nil, "misspelt": "preToolUse", "empty": ""} {
+		m := map[string]any{"tool_name": "Bash", "tool_input": cmdline}
+		if ev != nil {
+			m["hook_event_name"] = ev
+		}
+		out, e := run(t, payload(t, m), "--hook")
+		if !strings.Contains(out, `"permissionDecision":"deny"`) || !strings.Contains(out, "unknown hook event") {
+			t.Errorf("%s: want deny, got %q", name, out)
+		}
+		if !strings.Contains(e, "NOT judged") {
+			t.Errorf("%s: stderr %q", name, e)
+		}
+	}
+	for name, in := range map[string]string{
+		"null": "null", "empty object": "{}",
+		"ungated": `{"hook_event_name":"Other","tool_name":"Bash","tool_input":{"command":"ls"}}`,
+	} {
+		out, e := run(t, in, "--hook")
+		if out != "" || e != "" {
+			t.Errorf("%s: out %q err %q", name, out, e)
 		}
 	}
 }

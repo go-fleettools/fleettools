@@ -151,6 +151,17 @@ func MergeTarget(command string) (repo string, number int, err error) {
 			name, _, has := strings.Cut(t, "=")
 			switch {
 			case contains(valueFlags, name):
+				// A value that opens a quote it does not close spans several
+				// words, whose tail would be read as the positionals.
+				val := ""
+				if has {
+					_, val, _ = strings.Cut(toks[j], "=")
+				} else if j+1 < len(toks) {
+					val = toks[j+1]
+				}
+				if _, whole := split(val); !whole {
+					return "", 0, fmt.Errorf("the value of %s opens a quote it does not close on the same word: write it without spaces, so that the pull request can be told", name)
+				}
 				if !has {
 					j++
 				}

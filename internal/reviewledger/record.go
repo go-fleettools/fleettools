@@ -1,8 +1,9 @@
 // Copyright (c) the go-fleettools authors.
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Package reviewledger proves WHO posted a review comment, from the harness
-// instead of from GitHub.
+// Package reviewledger records WHICH AGENT POSTED a review comment, from the
+// harness hook input instead of from GitHub. It records the POSTER, not the
+// reviewer.
 //
 // Every agent on this machine posts as the same GitHub user, so a review
 // comment says nothing about whether the reviewer was a different agent from
@@ -28,7 +29,15 @@
 // the documented shortest path. Not covered: shell spellings that defeat the
 // whitespace tokeniser (subshell parentheses, empty-quote splicing, variable
 // indirection), a record minted from text that was only echoed, and deliberate
-// forgery.
+// forgery. Also not covered: the record names who POSTED, not who reviewed, so
+// a reviewer-typed subagent that only relays a file written by the implementer
+// yields a passing record.
+//
+// STATUS, stated plainly: agent_id and agent_type are taken from the harness
+// hook input, and STEP 0 (cmd/reviewledger --capture of real hook input, to
+// test that an agent cannot set them) has NOT been run. The guard-bash refusal
+// named above is NOT merged. Until both are in place the record ATTESTS the
+// poster; it proves nothing.
 package reviewledger
 
 import (

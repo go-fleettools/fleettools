@@ -1,8 +1,11 @@
 // Copyright (c) the go-fleettools authors.
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Command reviewledger lets ghmerge/ghrelease PROVE that a review comment was
-// posted by a different agent than the caller, of type reviewer or security.
+// Command reviewledger lets ghmerge/ghrelease check a record of which agent
+// POSTED a review comment: a different agent than the caller, of type reviewer
+// or security. It records the poster, not the reviewer, and it attests rather
+// than proves: agent_id and agent_type come from the harness hook input, and
+// STEP 0 (capturing real hook input) has not been run.
 //
 // Every agent posts to GitHub as the same user, so GitHub cannot say. The
 // harness can: a hook's stdin carries session_id, agent_id and agent_type.
@@ -102,7 +105,7 @@ Under --hook the status is always 0 and a refusal travels as JSON on stdout.`
 // RootCmd builds the command.
 func RootCmd() *cobra.Command {
 	var hook, capture, inspect bool
-	root := cli.New("reviewledger [file...]", "Prove which agent posted a review comment", long)
+	root := cli.New("reviewledger [file...]", "Record which agent posted a review comment", long)
 	root.RunE = func(cmd *cobra.Command, args []string) error {
 		if inspect {
 			return inspectFiles(cmd, args)
@@ -140,6 +143,13 @@ func RootCmd() *cobra.Command {
 			return post(cmd, in)
 		case "PreToolUse":
 			return pre(cmd, in)
+		}
+		// An event this hook does not know (`null`, `{}`, a missing or
+		// misspelt hook_event_name) gates nothing by itself, but a gated Bash
+		// command under it must not pass in silence.
+		if urls, _ := rl.ReviewURLs(in.ToolInput.Command); in.ToolName == "Bash" && len(urls) > 0 {
+			fmt.Fprintf(cli.Err(cmd), "reviewledger: NOT judged: unknown hook event %q\n", in.EventName)
+			return deny(cli.Out(cmd), fmt.Sprintf("NOT judged: unknown hook event %q on a command that names --review", in.EventName))
 		}
 		return nil
 	}

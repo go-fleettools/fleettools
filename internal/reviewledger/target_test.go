@@ -35,6 +35,11 @@ func TestMergeTarget(t *testing.T) {
 		{"ghmerge --frobnicate o/r 7", "", 0, "frobnicate"},
 		{"ghmerge $(echo x) 7", "", 0, "ends before"},
 		{"ghmerge a/b/c 7", "", 0, "owner/repo"},
+		{`ghmerge --issues-waiver "see o/r 7" o/r 8`, "", 0, "does not close"},
+		{`ghmerge --issues-waiver="see o/r 7" o/r 8`, "", 0, "does not close"},
+		{`ghmerge --issues-waiver 'see o/r 7' o/r 8`, "", 0, "does not close"},
+		{`ghmerge --issues-waiver "refs" o/r 8`, "o/r", 8, ""},
+		{`ghmerge --issues-waiver="refs" o/r 8`, "o/r", 8, ""},
 	} {
 		repo, n, err := MergeTarget(c.command)
 		if c.err == "" {
