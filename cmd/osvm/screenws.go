@@ -84,8 +84,8 @@ func readWSFrameHeader(r io.Reader) (wsFrame, error) {
 			return wsFrame{}, err
 		}
 		u := binary.BigEndian.Uint64(b[:])
-		if u > wsMaxFrame {
-			return wsFrame{}, fmt.Errorf("websocket: frame of %d bytes exceeds the %d bound", u, wsMaxFrame)
+		if u>>63 != 0 { // RFC 6455 §5.2: the most significant bit must be 0
+			return wsFrame{}, errors.New("websocket: frame length has its most significant bit set")
 		}
 		n = int64(u)
 	}
@@ -156,9 +156,24 @@ func (w *wsConn) Write(p []byte) (int, error) {
 	return sent, nil
 }
 
+// wsRandRead fills b with random bytes (frame masks, handshake key); tests
+// replace it to reach the failure paths, which crypto/rand no longer has.
+var wsRandRead = func(b []byte) error {
+	_, err := rand.Read(b)
+	return err
+}
+
+// wsDialConn opens the transport of a websocket; tests replace it.
+var wsDialConn = func(ctx context.Context, u *url.URL, addr string) (net.Conn, error) {
+	if u.Scheme == "wss" {
+		return (&tls.Dialer{Config: &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12}}).DialContext(ctx, "tcp", addr)
+	}
+	return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+}
+
 func (w *wsConn) writeFrame(op byte, payload []byte) error {
 	var key [4]byte
-	if _, err := rand.Read(key[:]); err != nil {
+	if err := wsRandRead(key[:]); err != nil {
 		return err
 	}
 	hdr := []byte{0x80 | op}
@@ -211,13 +226,7 @@ func dialWS(ctx context.Context, u *url.URL, origin string) (*wsConn, error) {
 	}
 	dctx, cancel := context.WithTimeout(ctx, wsDialTimeout)
 	defer cancel()
-	var conn net.Conn
-	var err error
-	if u.Scheme == "wss" {
-		conn, err = (&tls.Dialer{Config: &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12}}).DialContext(dctx, "tcp", addr)
-	} else {
-		conn, err = (&net.Dialer{}).DialContext(dctx, "tcp", addr)
-	}
+	conn, err := wsDialConn(dctx, u, addr)
 	if err != nil {
 		return nil, fmt.Errorf("websocket: connect to the console proxy: %w", err)
 	}
@@ -225,7 +234,7 @@ func dialWS(ctx context.Context, u *url.URL, origin string) (*wsConn, error) {
 		_ = conn.SetDeadline(dl)
 	}
 	var kb [16]byte
-	if _, err := rand.Read(kb[:]); err != nil {
+	if err := wsRandRead(kb[:]); err != nil {
 		conn.Close()
 		return nil, err
 	}

@@ -169,8 +169,12 @@ type fakeConsoleCloud struct {
 	script   func(t *testing.T, n int, s *fakeWSServer)
 	noURL    bool
 	denyWS   bool
-	mu       sync.Mutex
-	seen     []string
+	// postDelay and getDelay slow the console request and the status read;
+	// consoleURL, when set, is the console URL Nova returns.
+	postDelay, getDelay time.Duration
+	consoleURL          string
+	mu                  sync.Mutex
+	seen                []string
 }
 
 func newFakeConsole(t *testing.T) *fakeConsoleCloud {
@@ -190,9 +194,16 @@ func newFakeConsole(t *testing.T) *fakeConsoleCloud {
 				fmt.Fprint(w, `{"badRequest":{"message":"no console","code":400}}`)
 				return
 			}
+			select {
+			case <-time.After(fc.postDelay):
+			case <-r.Context().Done():
+				return
+			}
 			n := fc.tokens.Add(1)
 			var u string
-			if fc.paramURL {
+			if fc.consoleURL != "" {
+				u = fc.consoleURL
+			} else if fc.paramURL {
 				u = fmt.Sprintf("%s/vnc_auto.html?path=%%3Ftoken%%3DSECRETTOKEN%d", f.srv.URL, n)
 			} else {
 				u = fmt.Sprintf("%s/vnc_auto.html?token=SECRETTOKEN%d", f.srv.URL, n)
@@ -201,6 +212,11 @@ func newFakeConsole(t *testing.T) *fakeConsoleCloud {
 			w.WriteHeader(200)
 			fmt.Fprintf(w, `{"remote_console":{"protocol":"vnc","type":"novnc","url":%q}}`, u)
 		case r.Method == "GET" && r.URL.Path == "/compute/v2.1/servers/s1":
+			select {
+			case <-time.After(fc.getDelay):
+			case <-r.Context().Done():
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprintf(w, `{"server":{"id":"s1","name":"vm","status":%q}}`, fc.status.Load().(string))
 		case r.Header.Get("Upgrade") != "" && (r.URL.Path == "/" || r.URL.Path == "/websockify"):
@@ -410,7 +426,9 @@ func TestScreenTimelineSecurityTypesNamed(t *testing.T) {
 		s.send(wsOpBinary, []byte{2, 19, 2})
 		time.Sleep(200 * time.Millisecond)
 	}
-	_, err := run(cloudArg, "screen-timeline", "--server=vm", "--out="+t.TempDir(), "--interval=20ms")
+	// A short --timeout: were the refusal ignored, the command would reconnect
+	// until the timeout and return nil instead of hanging for the default 40 min.
+	_, err := run(cloudArg, "screen-timeline", "--server=vm", "--out="+t.TempDir(), "--interval=20ms", "--timeout=3s")
 	if err == nil || !strings.Contains(err.Error(), "19 (VeNCrypt)") || !strings.Contains(err.Error(), "2 (VNC Authentication)") {
 		t.Fatalf("err = %v", err)
 	}

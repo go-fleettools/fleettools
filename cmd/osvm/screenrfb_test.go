@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 )
 
 // postHandshake builds a session as it is after the handshake: a 16x16 screen.
@@ -16,7 +17,39 @@ func postHandshake(in []byte) (*rfbSession, *bytes.Buffer) {
 	return &rfbSession{rw: struct {
 		io.Reader
 		io.Writer
-	}{bytes.NewReader(in), out}, fb: fb}, out
+	}{&cappedReader{r: bytes.NewReader(in), left: 1000}, &cappedWriter{w: out, left: 1000}}, fb: fb}, out
+}
+
+// cappedReader turns the 1000th read after the end of the input into an error
+// that is not io.EOF, so a session that carries on after EOF fails instead of
+// spinning.
+type cappedReader struct {
+	r    io.Reader
+	left int
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if err == io.EOF {
+		if c.left--; c.left < 0 {
+			return 0, errors.New("read cap reached: the session spins at EOF")
+		}
+	}
+	return n, err
+}
+
+// cappedWriter refuses writes after left of them, so a session that ignores
+// the end of its input fails (and stops) instead of spinning on a buffer.
+type cappedWriter struct {
+	w    io.Writer
+	left int
+}
+
+func (c *cappedWriter) Write(p []byte) (int, error) {
+	if c.left--; c.left < 0 {
+		return 0, errors.New("write cap reached: the session spins")
+	}
+	return c.w.Write(p)
 }
 
 func isFatal(err error) bool {
@@ -64,7 +97,8 @@ func TestRFBServeAnswersEachUpdate(t *testing.T) {
 	in := append(update(rawRect(0, 0, 2, 2, 1, 2, 3)), 2) // update, then bell
 	s, out := postHandshake(in)
 	n := 0
-	err := s.serve(func() { n++ })
+	var err error
+	within(t, 3*time.Second, func() { err = s.serve(func() { n++ }) })
 	if !errors.Is(err, io.EOF) || n != 1 {
 		t.Fatalf("err %v updates %d", err, n)
 	}

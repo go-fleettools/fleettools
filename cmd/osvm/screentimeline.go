@@ -35,6 +35,16 @@ var rfbHandshakeLimit = 30 * time.Second
 // screenNow is the clock of the timeline; tests replace it.
 var screenNow = time.Now
 
+// screenAbs and screenCreate are the file-system seams of the timeline; tests
+// replace them to reach failures a real directory cannot be made to produce
+// on demand. screenCreate must fail with os.ErrExist when the file exists.
+var (
+	screenAbs    = filepath.Abs
+	screenCreate = func(path string) (io.WriteCloser, error) {
+		return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	}
+)
+
 // screenStamp renders an elapsed time as t+MM:SS.
 func screenStamp(d time.Duration) string {
 	s := int(d / time.Second)
@@ -83,7 +93,7 @@ func parseConsoleURL(raw string) (ws *url.URL, origin string, err error) {
 // checkScreenOutDir refuses a directory under a .git directory, by its own
 // path and by the path its existing ancestors resolve to.
 func checkScreenOutDir(dir string) (string, error) {
-	abs, err := filepath.Abs(dir)
+	abs, err := screenAbs(dir)
 	if err != nil {
 		return "", err
 	}
@@ -247,7 +257,7 @@ func (fw *frameWriter) save(fb *framebuffer) error {
 	el := screenNow().Sub(fw.start)
 	secs := max(int(el/time.Second), 0)
 	base := fmt.Sprintf("t+%02d%02d", secs/60, secs%60)
-	var f *os.File
+	var f io.WriteCloser
 	var name string
 	for i := 1; ; i++ {
 		name = base + ".png"
@@ -255,7 +265,7 @@ func (fw *frameWriter) save(fb *framebuffer) error {
 			name = fmt.Sprintf("%s-%d.png", base, i)
 		}
 		var err error
-		f, err = os.OpenFile(filepath.Join(fw.dir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		f, err = screenCreate(filepath.Join(fw.dir, name))
 		if err == nil {
 			break
 		}
