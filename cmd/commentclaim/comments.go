@@ -440,12 +440,13 @@ func fstringStep(fs *[]fframe, l string, i, line int, segs *[]segment, fcont *bo
 	case c == ':' && top.paren == 0:
 		top.spec = true
 	case c == '"' || c == '\'':
-		if _, f := pyPrefix(l, i); f && !strings.HasPrefix(l[i:], strings.Repeat(string(c), 3)) {
+		triple := strings.HasPrefix(l[i:], strings.Repeat(string(c), 3))
+		if _, f := pyPrefix(l, i); f && !triple {
 			*fs = append(*fs, fframe{q: c})
 			return i + 1
 		}
 		end, closed := skipQuoted(l, i)
-		if !closed || strings.HasPrefix(l[i:], strings.Repeat(string(c), 3)) {
+		if !closed || triple {
 			if *problem == "" {
 				*problem = fmt.Sprintf("line %d has a string in an f-string field that is not understood", line)
 			}

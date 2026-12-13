@@ -16,6 +16,7 @@ func TestR9LexerReadsWhatTheReviewerHid(t *testing.T) {
 		{"new as a JSX attribute", "js", "const m = <Item new />; // 214 packages\n", "1:214 packages"},
 		{"for-of over a regex still reads it", "js", "for (const x of /a'b/g.exec(s)) // c3\n", "1:c3"},
 		{"for-of over a regex holding slashes", "js", "for (const x of /\\/\\//g) // c3\n", "1:c3"},
+		{"an empty f-string in a field", "py", "x = f\"{f'' + ''}\" # c11\n", "1:c11"},
 		{"a raw string in a field is no f-string", "py", "x = f\"{r'{'}\" # c10\n", "1:c10"},
 		{"nested f-string with the same quote", "py", "x = f\"{f'{'a'}'}\" # c9\n", "1:c9"},
 		{"a name ending in for is no for header", "js", "let xfor = 1, of = 4; a = of / 2; // c5\n", "1:c5"},
