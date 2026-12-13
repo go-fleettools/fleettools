@@ -78,11 +78,11 @@ func rustRawOpen(l string, i int) (hashes, next int, ok bool) {
 // a backslash escape that closes on the line, or one rune and a closing quote
 // (a Rust lifetime 'a and a stray apostrophe are not).
 func charLit(l string, i int) (int, bool) {
-	if i+1 < len(l) && l[i+1] == '\\' {
-		return skipQuoted(l, i)
-	}
 	if i+1 >= len(l) {
 		return 0, false
+	}
+	if l[i+1] == '\\' {
+		return skipQuoted(l, i)
 	}
 	r, size := utf8.DecodeRuneInString(l[i+1:])
 	if r != '\'' && i+1+size < len(l) && l[i+1+size] == '\'' {
