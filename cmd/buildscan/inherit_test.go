@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"go/ast"
+	"go/parser"
 	"go/token"
 	"io"
 	"io/fs"
@@ -75,6 +76,18 @@ func TestTouchedBy(t *testing.T) {
 		{"a file embedded, or any file that is not prose", true, func(d string) { write(t, d, "sub/data.json", "{}\n") }},
 		{"a vendored file", true, func(d string) { write(t, d, "vendor/m/v.txt", "x\n") }},
 		{"a workflow", false, func(d string) { write(t, d, ".github/workflows/x.yml", "x: 1\n") }},
+		// The raw diff is read by record, whatever the names look like.
+		{"a doc named with spaces", false, func(d string) { write(t, d, "my notes.md", "x\n") }},
+		{"a doc named like a raw record", false, func(d string) {
+			write(t, d, ":100644 100644 aaaaaaa bbbbbbb M.md", "x\n")
+		}},
+		{"a code file named like a raw record", true, func(d string) {
+			write(t, d, ":100644 100644 aaaaaaa bbbbbbb M.go", "package z\n")
+		}},
+		{"a doc a cgo preamble includes", true, func(d string) {
+			write(t, d, "sub/c.go", "package sub\n\n/*\n#include \"t.md\"\n*/\nimport \"C\"\n")
+			write(t, d, "sub/t.md", "x\n")
+		}},
 		{"a line directive in a comment-only change", true, func(d string) {
 			write(t, d, "sub/s.go", "package sub\n\n// F is.\nfunc F() int { return /*line other.go:9:1*/ 1 }\n")
 		}},
@@ -166,8 +179,36 @@ func TestSameSemantics(t *testing.T) {
 			t.Errorf("%s: %v", c.name, got)
 		}
 	}
-	if got := directives([]byte("a\n\t//go:x\n// plain\n//export F\n// +build x\n")); len(got) != 3 {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "x.go", "package a\n\n//go:x\n// plain\n//export F\n// +build x\nvar V int /*go:y*/\n", parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := directives(f); len(got) != 4 {
 		t.Errorf("directives = %q", got)
+	}
+}
+
+// A directive moved to another declaration, into a body, or out of its place in
+// the printed tree is a change of code, a plain comment moved is not.
+func TestAMovedDirectiveIsNotTheSameCode(t *testing.T) {
+	for _, c := range []struct {
+		name, a, b string
+		want       bool
+	}{
+		{"moved to a var", "package a\n\n//go:embed x.txt\nvar A string\nvar N int\n", "package a\n\nvar A string\n//go:embed x.txt\nvar N int\n", false},
+		{"moved into a body", "package a\n\n//go:noinline\nfunc F() {}\n\nfunc G() {\n}\n", "package a\n\nfunc F() {}\n\nfunc G() {\n\t//go:noinline\n}\n", false},
+		{"plain comment edited", "package a\n\n// about A\nvar A string\nvar N int\n", "package a\n\n// about B\nvar A string\nvar N int\n", true},
+		{"directive kept in place", "package a\n\n// about F\n//go:noinline\nfunc F() {}\n", "package a\n\n// about F\n//go:noinline\nfunc  F()  {}\n", true},
+		{"directive wrapped in a block", "package a\n\n//go:noinline\nfunc F() {}\n", "package a\n\n/*go:noinline*/\nfunc F() {}\n", false},
+		{"trailing directive", "package a\n\nfunc F() {}\n", "package a\n\nfunc F() {} //go:noinline\n", false},
+		{"build line below the clause", "package a\n\nvar V = 1\n", "package a\n\n//+build x\nvar V = 1\n", false},
+		{"raw string import C", "package a\n\n// int x;\nimport `C`\n", "package a\n\n// int y;\nimport `C`\n", false},
+		{"escaped import C", "package a\n\n// int x;\nimport \"\\x43\"\n", "package a\n\n// int y;\nimport \"\\x43\"\n", false},
+	} {
+		if got := sameSemantics([]byte(c.a), []byte(c.b)); got != c.want {
+			t.Errorf("%s: %v", c.name, got)
+		}
 	}
 }
 

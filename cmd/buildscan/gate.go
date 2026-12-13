@@ -63,6 +63,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -337,15 +338,44 @@ func skippedDir(f string) bool {
 
 // ---- reading the push ------------------------------------------------------
 
-func gitIn(dir string, args ...string) (string, error) {
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	var e bytes.Buffer
-	cmd.Stderr = &e
-	out, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(e.String()))
+// gitTimeout and gitMaxOut bound a git call: a repository is untrusted input, and
+// a hung or endless git must refuse (every caller reads an error as "cannot tell").
+var (
+	gitTimeout       = 2 * time.Minute
+	gitMaxOut  int64 = 64 << 20
+)
+
+var errGitTooBig = errors.New("output over the bound")
+
+// capBuf keeps what is written to it, up to max bytes, and refuses the rest.
+// It does not embed bytes.Buffer: io.Copy would find the promoted ReadFrom and
+// bypass Write, and with it the bound.
+type capBuf struct {
+	buf    bytes.Buffer
+	max    int64
+	cancel context.CancelFunc // kills the process once the bound is crossed
+}
+
+func (b *capBuf) Write(p []byte) (int, error) {
+	if int64(b.buf.Len()+len(p)) > b.max {
+		b.cancel()
+		return 0, errGitTooBig
 	}
-	return string(out), nil
+	return b.buf.Write(p)
+}
+
+func gitIn(dir string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	var e bytes.Buffer
+	out := &capBuf{max: gitMaxOut, cancel: cancel}
+	cmd.Stderr = &e
+	cmd.Stdout = out
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(e.String()))
+	}
+	return out.buf.String(), nil
 }
 
 func oneLine(err error) string { return strings.Join(strings.Fields(err.Error()), " ") }

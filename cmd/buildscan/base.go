@@ -127,6 +127,10 @@ func judgeAgainstBase(stderr io.Writer, dir string, f finding) finding {
 		fmt.Fprintf(stderr, "buildscan: findings kept: the configurations of the base tree cannot be read: %s\n", oneLine(err))
 		return f
 	}
+	if relativeReplace(wt) {
+		fmt.Fprintf(stderr, "buildscan: note: go.mod has a `replace` to a relative path; the base tree is vetted under %s, "+
+			"where that path may not resolve, and a finding the base cannot load counts as new\n", parent)
+	}
 	added, inherited := splitInherited(f.vetFail, vetBase(bf, wt), dir, wt)
 	for _, v := range inherited {
 		cs, _ := parseComplaints(v.out, dir)
@@ -146,6 +150,16 @@ func judgeAgainstBase(stderr io.Writer, dir string, f finding) finding {
 	}
 	return f
 }
+
+// relativeReplace reports whether the root go.mod of dir replaces a module by a
+// path relative to it (`=> ./x`, `=> ../x`), which the base tree, made elsewhere,
+// may not resolve.
+func relativeReplace(dir string) bool {
+	b, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+	return err == nil && relReplace.Match(b)
+}
+
+var relReplace = regexp.MustCompile(`=>\s*\.\.?/`)
 
 // staleAfter is how old a base-* directory must be to be a casualty of a killed
 // run rather than the work of a run still going in another session.

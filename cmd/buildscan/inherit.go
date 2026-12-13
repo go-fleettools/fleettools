@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/printer"
@@ -9,10 +10,11 @@ import (
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
-	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -156,21 +158,25 @@ func touchedBy(dir, base string, v vetFailure, cs []complaint) bool {
 			return true
 		}
 	}
+	// The records of `--raw -z --no-renames` are pairs: a metadata token
+	// ":<old mode> <new mode> <old sha> <new sha> <status>", then the path. They are
+	// read by that structure, never by a leading ':' (a path may begin with one).
 	toks := strings.Split(list, "\x00")
-	for _, p := range toks {
-		if p == "" {
-			continue
+	if len(toks) > 0 && toks[len(toks)-1] == "" {
+		toks = toks[:len(toks)-1]
+	}
+	if len(toks)%2 != 0 {
+		return true
+	}
+	cgoDocs := mayIncludeDocs(dir, base) || mayIncludeDocs(dir, "HEAD")
+	for i := 0; i < len(toks); i += 2 {
+		// Only a regular file (or an absent side) is judged by its name; a symlink
+		// or a submodule is a path the name does not describe.
+		f := strings.Fields(toks[i])
+		if len(f) != 5 || f[0][0] != ':' || !regularMode(f[0][1:]) || !regularMode(f[1]) {
+			return true
 		}
-		if strings.HasPrefix(p, ":") {
-			// ":<old mode> <new mode> <old sha> <new sha> <status>": only a regular
-			// file (or an absent side) is judged by its name; a symlink or a
-			// submodule is a path the name does not describe.
-			f := strings.Fields(p)
-			if len(f) < 5 || !regularMode(f[0][1:]) || !regularMode(f[1]) {
-				return true
-			}
-			continue
-		}
+		p := toks[i+1]
 		switch ext := path.Ext(p); {
 		case strings.Contains("/"+p, "/vendor/"):
 			return true // whatever it is: a vendored tree is compiled in place of the module cache
@@ -178,12 +184,25 @@ func touchedBy(dir, base string, v vetFailure, cs []complaint) bool {
 			if goFileChanged(dir, base, p) {
 				return true
 			}
-		case docExts[ext] || (strings.HasPrefix(p, ".github/workflows/") && (ext == ".yml" || ext == ".yaml")):
+		case docExts[ext] && !cgoDocs:
+		case strings.HasPrefix(p, ".github/workflows/") && (ext == ".yml" || ext == ".yaml"):
 		default:
-			return true // go.mod, go.sum, go.work, vendor, native, embedded, ...
+			return true // go.mod, go.sum, go.work, vendor, native, embedded, a cgo-includable file...
 		}
 	}
 	return false
+}
+
+// mayIncludeDocs reports whether a Go file of the tree at rev could make cgo read
+// a file by its name (`#include`, `#cgo`), or the tree cannot be searched: then no
+// file is documentation, whatever its extension.
+func mayIncludeDocs(dir, rev string) bool {
+	_, err := gitIn(dir, "grep", "-l", "-e", "#include", "-e", "#cgo", rev, "--", "*.go")
+	if err == nil {
+		return true
+	}
+	var ee *exec.ExitError
+	return !errors.As(err, &ee) || ee.ExitCode() != 1
 }
 
 // regularMode reports whether a git object mode is a regular file, or none.
@@ -232,21 +251,36 @@ func goFileChanged(dir, base, p string) bool {
 	return !sameSemantics([]byte(oldSrc), newSrc)
 }
 
-// directivePrefixes are the comments that are not comments to the compiler.
-var directivePrefixes = []string{"//go:", "// +build", "//export "}
+// directiveMarks are the words that can make a comment a directive to the
+// compiler or the go tool. Where one may start (the start of a line, after a block
+// comment, after code, inside a block comment) is the compiler's business and has
+// moved before, so no position is assumed: a comment holding a mark is a directive.
+var directiveMarks = []string{"go:", "+build", "export"}
 
-func directives(src []byte) []string {
+// directives returns, in order, the text of every comment of f that holds a mark.
+func directives(f *ast.File) []string {
 	var out []string
-	for _, l := range strings.Split(string(src), "\n") {
-		l = strings.TrimSpace(l)
-		for _, p := range directivePrefixes {
-			if strings.HasPrefix(l, p) {
-				out = append(out, l)
-				break
+	for _, cg := range f.Comments {
+		for _, c := range cg.List {
+			for _, m := range directiveMarks {
+				if strings.Contains(c.Text, m) {
+					out = append(out, c.Text)
+					break
+				}
 			}
 		}
 	}
 	return out
+}
+
+// importsC reports whether f imports "C", however the path is spelled.
+func importsC(f *ast.File) bool {
+	for _, s := range f.Imports {
+		if p, err := strconv.Unquote(s.Path.Value); err == nil && p == "C" {
+			return true
+		}
+	}
+	return false
 }
 
 // lineDirective reports whether src holds the text of a line directive anywhere,
@@ -257,20 +291,15 @@ func lineDirective(src []byte) bool {
 }
 
 // sameSemantics reports whether two sources of a file are the same code: equal once
-// comments and layout are left out. A file that imports "C" is compared byte for
-// byte, its preamble being a comment cgo reads, and so is one that holds a line
+// comments and layout are left out, except the comments that can be a directive
+// (directives, wherever they sit). A file that imports "C" is never the same code
+// as another, its preamble being a comment cgo reads, nor is one that holds a line
 // directive.
 func sameSemantics(a, b []byte) bool {
 	if bytes.Equal(a, b) {
 		return true
 	}
-	if bytes.Contains(a, []byte(`"C"`)) || bytes.Contains(b, []byte(`"C"`)) {
-		return false
-	}
 	if lineDirective(a) || lineDirective(b) {
-		return false
-	}
-	if !slices.Equal(directives(a), directives(b)) {
 		return false
 	}
 	// A build constraint counts only in the header, the bytes before the package
@@ -286,14 +315,58 @@ func sameSemantics(a, b []byte) bool {
 // refusal that follows it.
 var printFile = func(w io.Writer, fset *token.FileSet, f *ast.File) error { return printer.Fprint(w, fset, f) }
 
-// normalized returns the bytes of src before its package clause, and the source
-// printed without its layout.
+// onlyDirectives drops from f every comment group that holds no directive mark,
+// the groups the tree links to its nodes (Doc, Comment) as well as the file's list,
+// so that the printer prints the directives where they sit, attached to what they
+// sit against, and nothing else.
+func onlyDirectives(f *ast.File) {
+	keep := map[*ast.CommentGroup]bool{}
+	var groups []*ast.CommentGroup
+	for _, cg := range f.Comments {
+		if len(directives(&ast.File{Comments: []*ast.CommentGroup{cg}})) > 0 {
+			keep[cg] = true
+			groups = append(groups, cg)
+		}
+	}
+	f.Comments = groups
+	k := func(cg *ast.CommentGroup) *ast.CommentGroup {
+		if keep[cg] {
+			return cg
+		}
+		return nil
+	}
+	f.Doc = k(f.Doc)
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.GenDecl:
+			n.Doc = k(n.Doc)
+		case *ast.FuncDecl:
+			n.Doc = k(n.Doc)
+		case *ast.ValueSpec:
+			n.Doc, n.Comment = k(n.Doc), k(n.Comment)
+		case *ast.TypeSpec:
+			n.Doc, n.Comment = k(n.Doc), k(n.Comment)
+		case *ast.ImportSpec:
+			n.Doc, n.Comment = k(n.Doc), k(n.Comment)
+		case *ast.Field:
+			n.Doc, n.Comment = k(n.Doc), k(n.Comment)
+		}
+		return true
+	})
+}
+
+// normalized returns the bytes of src before its package clause and the source
+// printed without its layout or its comments, the comments that can be a directive
+// excepted: they are printed with the node they sit against, so one moved to
+// another declaration, or into a body, prints differently. It refuses a source that
+// does not parse or that imports "C".
 func normalized(src []byte) (hdr []byte, norm string, ok bool) {
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "x.go", src, parser.SkipObjectResolution)
-	if err != nil {
+	f, err := parser.ParseFile(fset, "x.go", src, parser.ParseComments|parser.SkipObjectResolution)
+	if err != nil || importsC(f) {
 		return nil, "", false
 	}
+	onlyDirectives(f)
 	var buf bytes.Buffer
 	if err := printFile(&buf, fset, f); err != nil {
 		return nil, "", false

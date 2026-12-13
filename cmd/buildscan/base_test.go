@@ -392,3 +392,26 @@ func TestTheBaseIsVettedUnderItsResolvedPathAndLeftNothingBehind(t *testing.T) {
 		t.Fatalf("base worktree %q was not removed", tree)
 	}
 }
+
+func TestRelativeReplace(t *testing.T) {
+	for _, c := range []struct {
+		mod  string
+		want bool
+	}{
+		{"module m\n\nreplace x => ../x\n", true},
+		{"module m\n\nreplace x => ./x\n", true},
+		{"module m\n\nreplace x => y v1.0.0\n", false},
+		{"module m\n", false},
+	} {
+		d := t.TempDir()
+		if err := os.WriteFile(filepath.Join(d, "go.mod"), []byte(c.mod), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := relativeReplace(d); got != c.want {
+			t.Errorf("%q: %v", c.mod, got)
+		}
+	}
+	if relativeReplace(t.TempDir()) {
+		t.Error("no go.mod reads as a relative replace")
+	}
+}
