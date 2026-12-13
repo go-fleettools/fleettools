@@ -152,8 +152,12 @@ func (w *mergeWorld) Do(method, path string, _ any) (*ghclient.Response, error) 
 					if n, ok := w.commentNodes[i]; ok {
 						node = n
 					}
-					cs = append(cs, map[string]any{"body": b, "html_url": fmt.Sprintf("https://x/c/%d", i), "user": map[string]string{"login": who}, "node_id": node,
-						"created_at": created, "updated_at": updated})
+					cm := map[string]any{"body": b, "html_url": fmt.Sprintf("https://x/c/%d", i), "user": map[string]string{"login": who}, "node_id": node,
+						"created_at": created, "updated_at": updated}
+					if who != "me" && !strings.EqualFold(who, "me") {
+						cm["author_association"] = "NONE" // round 13: a stranger is told apart by its association
+					}
+					cs = append(cs, cm)
 				}
 				return reply(cs)
 			}

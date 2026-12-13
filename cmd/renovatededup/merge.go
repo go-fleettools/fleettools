@@ -122,7 +122,11 @@ characters) is not read: it vetoes when it starts with "Reviewer-agent:" or name
 the head. Inline review comments of the account and a CHANGES_REQUESTED review on the
 head veto too; a review body is read for a veto only and never approves.
 
-Only the token's own account counts (anyone else's is ignored). An EDITED comment of
+Only the token's own account can approve. A negative verdict on the head, or a
+CHANGES_REQUESTED review on the head, written by another account whose
+author_association is OWNER, MEMBER or COLLABORATOR (or is absent or unknown: fail
+closed) vetoes; other associations (CONTRIBUTOR, FIRST_TIMER, FIRST_TIME_CONTRIBUTOR,
+NONE, MANNEQUIN) are ignored. An EDITED comment of
 the account vetoes, whatever it says now (an edited DEFECT turned into an approval
 included): REST created_at differing from updated_at, or none, for issue comments and
 inline comments, and GraphQL lastEditedAt not null for every issue comment, review and
@@ -680,6 +684,21 @@ type issueComment struct {
 	CreatedAt string        `json:"created_at"`
 	UpdatedAt string        `json:"updated_at"`
 	User      *reviewAuthor `json:"user"`
+	Assoc     string        `json:"author_association"`
+}
+
+// vetoAssociation says whether a negative verdict written by another account
+// counts: the repository's OWNER, MEMBER and COLLABORATOR can push, so their
+// DEFECT is a real veto; the other known associations (CONTRIBUTOR, FIRST_TIMER,
+// FIRST_TIME_CONTRIBUTOR, NONE, MANNEQUIN) are anyone on a public repository and
+// cannot stall a merge. An association that is absent or unknown is unreadable and
+// counts, which fails closed. An approval is never read from another account.
+func vetoAssociation(a string) bool {
+	switch strings.ToUpper(strings.TrimSpace(a)) {
+	case "CONTRIBUTOR", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "NONE", "MANNEQUIN":
+		return false
+	}
+	return true
 }
 
 // approvalCandidate is an approving comment of the account whose REST
@@ -744,6 +763,7 @@ type prComment struct {
 	CreatedAt string        `json:"created_at"`
 	UpdatedAt string        `json:"updated_at"`
 	User      *reviewAuthor `json:"user"`
+	Assoc     string        `json:"author_association"`
 }
 
 type prReview struct {
@@ -753,6 +773,7 @@ type prReview struct {
 	State    string        `json:"state"`
 	CommitID string        `json:"commit_id"`
 	User     *reviewAuthor `json:"user"`
+	Assoc    string        `json:"author_association"`
 }
 
 // reviewPageLoop reads GET base+page until a short page, calling each on every item.
@@ -874,10 +895,15 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string
 	err = reviewPageLoop(s, root+"/issues/"+strconv.Itoa(n)+"/comments?per_page=100&page=", "comments",
 		func(c issueComment) string { return c.HTMLURL },
 		func(c issueComment) {
-			// Only the token's own account counts: the reviews are posted
+			// Only the token's own account can APPROVE: the reviews are posted
 			// through ghissue with that token, and anyone else who can comment
-			// on a public repository could otherwise forge an approval or a veto.
+			// on a public repository could otherwise forge an approval. Round 13: a
+			// negative verdict on the head of another account that can push (OWNER,
+			// MEMBER, COLLABORATOR, or an association that cannot be read) vetoes.
 			if c.User == nil || !strings.EqualFold(c.User.Login, s.me) {
+				if vetoAssociation(c.Assoc) && verdictOf(c.Body, head, older) == blocks {
+					veto(c.HTMLURL, "comment of another account")
+				}
 				return
 			}
 			// Round 12, fail closed: `user` names who CREATED the comment, and whoever
@@ -915,6 +941,13 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string
 		func(r prReview) string { return r.HTMLURL },
 		func(r prReview) {
 			if r.User == nil || !strings.EqualFold(r.User.Login, s.me) {
+				// Round 13: GitHub forbids the author to request changes on their own
+				// pull request, so a CHANGES_REQUESTED on the head can only come from
+				// another account: it vetoes when that account can push.
+				if vetoAssociation(r.Assoc) && (verdictOf(r.Body, head, older) == blocks ||
+					strings.EqualFold(r.State, "CHANGES_REQUESTED") && strings.EqualFold(r.CommitID, head)) {
+					veto(r.HTMLURL, "review of another account")
+				}
 				return
 			}
 			// A review body can be edited and carries no updated_at, so it never
@@ -942,6 +975,9 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string
 		func(c prComment) string { return c.HTMLURL },
 		func(c prComment) {
 			if c.User == nil || !strings.EqualFold(c.User.Login, s.me) {
+				if vetoAssociation(c.Assoc) && verdictOf(c.Body, head, older) == blocks {
+					veto(c.HTMLURL, "inline comment of another account")
+				}
 				return
 			}
 			// Round 12: an inline comment of the account is read like an issue comment:

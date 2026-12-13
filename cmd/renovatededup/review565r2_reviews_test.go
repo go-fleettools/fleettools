@@ -10,8 +10,12 @@ import (
 var r2Flags = []string{"--orgs", "acme", "--max", "5", "--review-from-comments"}
 
 func fakeReview(login, state, commit, body string) map[string]any {
-	return map[string]any{"body": body, "html_url": "https://x/r/" + login + state, "state": state, "commit_id": commit,
+	r := map[string]any{"body": body, "html_url": "https://x/r/" + login + state, "state": state, "commit_id": commit,
 		"node_id": "NR-" + login + state, "user": map[string]string{"login": login}}
+	if login != "me" {
+		r["author_association"] = "NONE" // round 13: a stranger is told apart by its association
+	}
+	return r
 }
 
 // A review is read as well as a comment, but it can only veto: its body is
@@ -63,7 +67,7 @@ func TestAStrangersReviewIsIgnored(t *testing.T) {
 	w.prReviews = []map[string]any{
 		fakeReview("mallory", "CHANGES_REQUESTED", headSHA, ""),
 		fakeReview("mallory", "COMMENTED", headSHA, summary(headSHA, "x", "DEFECT")),
-		{"body": summary(headSHA, "x", "DEFECT"), "state": "COMMENTED", "commit_id": headSHA, "user": nil},
+		{"body": summary(headSHA, "x", "DEFECT"), "state": "COMMENTED", "commit_id": headSHA, "user": nil, "author_association": "NONE"},
 	}
 	if code, out, _ := w.drive(t, r2Flags...); code != 0 || reviewArg(w) != "https://x/c/0" {
 		t.Fatalf("exit %d, review %q\n%s", code, reviewArg(w), out)

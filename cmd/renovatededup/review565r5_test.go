@@ -7,8 +7,12 @@ import (
 )
 
 func fakeInline(login, body string) map[string]any {
-	return map[string]any{"body": body, "html_url": "https://x/i/1", "user": map[string]string{"login": login},
+	c := map[string]any{"body": body, "html_url": "https://x/i/1", "user": map[string]string{"login": login},
 		"node_id": "NI-" + login, "created_at": "2026-12-12T10:00:00Z", "updated_at": "2026-12-12T10:00:00Z"}
+	if login != "me" {
+		c["author_association"] = "NONE" // round 13: a stranger is told apart by its association
+	}
+	return c
 }
 
 // Round 5: an inline review comment (#discussion_r) is evidence ghmerge reads, so
@@ -27,7 +31,7 @@ func TestAStrangersOrApprovingInlineCommentIsNotAVeto(t *testing.T) {
 	w.prInline = []map[string]any{
 		fakeInline("stranger", summary(headSHA, "b", "DEFECT")),
 		fakeInline("me", summary(headSHA, "b", "MERGE-OK")),
-		{"body": summary(headSHA, "b", "DEFECT"), "html_url": "https://x/i/2", "user": nil},
+		{"body": summary(headSHA, "b", "DEFECT"), "html_url": "https://x/i/2", "user": nil, "author_association": "NONE"},
 	}
 	if code, out, _ := w.drive(t, r2Flags...); code != 0 || w.merged() != 1 {
 		t.Errorf("exit %d, merged %d\n%s", code, w.merged(), out)
