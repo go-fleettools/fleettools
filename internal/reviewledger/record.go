@@ -27,10 +27,16 @@
 //
 // KNOWN LIMITS (documented, not coded): the threat model is an honest agent on
 // the documented shortest path. The command is judged from a real shell syntax
-// tree (mvdan.cc/sh, see shell.go): quoting, subshells, wrappers and sh -c are
-// resolved, and a word the shell would compute (parameter, substitution, glob,
-// $'...') is refused by name. A payload without tool_name or command is
-// refused too. Not covered: a record minted from text that was only echoed, and
+// tree (mvdan.cc/sh, see shell.go) and the DEFAULT IS REFUSAL: a command that
+// names a gated tool (case folded, quotes removed) is read only when every word
+// naming it is a plain direct invocation (alone, behind a listed wrapper, or as
+// the text of sh -c / eval at the head of a call). Any other word naming it (a
+// heredoc, here-string, pipe into a shell, find -exec, trap, alias, function
+// argument, zsh =cmd or noglob, a wrapper before a shell) is refused, not
+// modelled; so is a word the shell would compute (parameter, substitution, glob,
+// $'...'), a command that does not parse, and one over the size or nesting
+// bound. A payload whose event is not a known lifecycle event, or which has a
+// tool or a command, is judged, so renamed fields are refused. Not covered: a record minted from text that was only echoed, and
 // deliberate forgery. Also not covered: the record names who POSTED, not who reviewed, so
 // a reviewer-typed subagent that only relays a file written by the implementer
 // yields a passing record.

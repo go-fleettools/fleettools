@@ -17,13 +17,33 @@ import (
 // quoted piece, an escaped character and an adjacent quoted piece all belong
 // to ONE word, which is what strings.Fields got wrong.
 //
-// What cannot be resolved without running the shell is REFUSED, not guessed:
-// a parameter expansion, a command or process substitution, an arithmetic
+// The default is REFUSAL. A command that names a gated tool anywhere (case
+// folded, quotes and backslashes removed) is judged only when every word that
+// names it is a PLAIN DIRECT INVOCATION: the program word of a call, alone or
+// behind one of `wrappers`, or the text of `sh -c` / `eval` as the first word
+// of a call, which is itself judged the same way. Any other word that names a
+// gated tool (a find -exec argument, a trap or alias string, a heredoc or
+// here-string body, a pipe into a shell, `sh -c` behind a wrapper, a function
+// argument, zsh `=cmd`, `noglob`…) is refused: the walk does not model what
+// such a program does with it, and an unknown program is NOT "not the tool".
+//
+// What cannot be resolved without running the shell is refused too: a
+// parameter expansion, a command or process substitution, an arithmetic
 // expansion, an ANSI-C `$'…'` or locale `$"…"` string, a glob or brace
 // expansion, and a program name made of any of them.
 
-// maxShellDepth bounds `sh -c '…'` and `eval` nesting.
-const maxShellDepth = 4
+const (
+	// maxShellDepth bounds `sh -c '…'` and `eval` nesting.
+	maxShellDepth = 4
+	// maxJudgedBytes bounds the size of one command that is parsed: a larger one
+	// that names a gated tool or flag is refused, a larger one that does not is
+	// not judged (it cannot be the gated call). MaxHook (4 MiB) is only the read
+	// bound; parsing 4 MiB of nested `sh -c` allocated 2484 MiB.
+	maxJudgedBytes = 128 << 10
+	// maxParsedBytes bounds the text parsed over a whole command, nested texts
+	// included.
+	maxParsedBytes = 512 << 10
+)
 
 // word is one shell word: its text when every part of it is literal, and
 // static=false when the shell would compute it.
@@ -39,50 +59,106 @@ type call struct{ words []word }
 // wrappers run the next command as their own argument: the gated tool behind
 // them is still invoked. The first argument whose basename is a gated tool is
 // where the wrapped command starts (`env X=1 ghmerge …`, `brief -n 5 -- …`).
+// A wrapper in front of a shell or `eval` is NOT followed: it is refused.
 var wrappers = []string{"env", "command", "exec", "nohup", "time", "nice", "sudo", "brief", "xargs", "timeout", "builtin", "setsid", "stdbuf", "ionice", "caffeinate"}
 
 // shells take their program as the argument of -c.
 var shells = []string{"sh", "bash", "zsh", "dash", "ksh", "ash"}
 
-// gatedTools are the programs reviewledger judges.
+// gatedTools are the programs reviewledger judges (compared case-folded: the
+// file system of the machine is case-insensitive).
 var gatedTools = []string{"ghmerge", "ghrelease", "ghissue"}
+
+// safeReaders never run their arguments: naming a gated tool as a file is not
+// invoking it.
+var safeReaders = []string{"ls", "cat", "head", "tail", "wc", "stat", "file", "grep", "rg", "which", "type", "diff", "cp", "mv", "rm", "mkdir", "cd", "test", "echo", "printf"}
+
+// quoteStripper removes what splicing uses to split a name: `gh”merge`.
+var quoteStripper = strings.NewReplacer("'", "", `"`, "", `\`, "")
+
+// budget is the text left to parse for one command.
+type budget struct{ left int }
+
+// parseShell parses as Bash, then as zsh (the Bash tool of this machine runs
+// zsh): the first that accepts the text.
+func parseShell(command string) (*syntax.File, error) {
+	f, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
+	if err == nil {
+		return f, nil
+	}
+	if f, zerr := syntax.NewParser(syntax.Variant(syntax.LangZsh)).Parse(strings.NewReader(command), ""); zerr == nil {
+		return f, nil
+	}
+	return nil, err
+}
 
 // calls parses command and returns every simple command in it, including the
 // ones inside `&&`, `||`, `;`, pipelines, subshells, groups, loops, functions
-// and command substitutions. A command that does not parse is an error only
-// when it mentions a gated word (see mentionsGate): the shell would refuse it
-// too, but a hook must not call "unreadable" a command it was asked to judge.
-func calls(command string, depth int) ([]call, error) {
+// and command substitutions. A command that does not parse, or is too large or
+// too deeply nested, is an error only when it mentions a gated word (see
+// mentionsGate): the shell would refuse it too, but a hook must not call
+// "unreadable" a command it was asked to judge.
+func calls(command string, depth int, b *budget) ([]call, error) {
 	if depth > maxShellDepth {
-		return nil, fmt.Errorf("shell nesting deeper than %d (sh -c / eval): cannot be resolved statically", maxShellDepth)
+		if mentionsGate(command) {
+			return nil, fmt.Errorf("shell nesting deeper than %d (sh -c / eval): cannot be resolved statically", maxShellDepth)
+		}
+		return nil, nil
 	}
-	f, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
+	if len(command) > b.left {
+		if mentionsGate(command) {
+			return nil, fmt.Errorf("the command (with its nested sh -c / eval texts) is larger than the %d bytes that are judged: it cannot be resolved", maxParsedBytes)
+		}
+		return nil, nil
+	}
+	b.left -= len(command)
+	f, err := parseShell(command)
 	if err != nil {
 		if mentionsGate(command) {
 			return nil, fmt.Errorf("the command does not parse as shell (%v), so no word of it can be judged", err)
 		}
 		return nil, nil
 	}
+	var ces []*syntax.CallExpr
+	var words []*syntax.Word
+	syntax.Walk(f, func(n syntax.Node) bool {
+		switch n := n.(type) {
+		case *syntax.CallExpr:
+			if len(n.Args) > 0 {
+				ces = append(ces, n)
+			}
+		case *syntax.Word:
+			words = append(words, n)
+		}
+		return true
+	})
 	var out []call
 	var nested []string
-	syntax.Walk(f, func(n syntax.Node) bool {
-		ce, ok := n.(*syntax.CallExpr)
-		if !ok || len(ce.Args) == 0 {
-			return true
-		}
+	ok := map[*syntax.Word]bool{}       // a word the walk judges: not a stray mention
+	parent := map[*syntax.Word]string{} // the program of the call a word is an argument of
+	for _, ce := range ces {
 		c := call{}
 		for _, w := range ce.Args {
 			c.words = append(c.words, resolve(w))
 		}
 		out = append(out, c)
-		return true
-	})
-	// `sh -c STRING` and `eval STRING…` run text: judge it as a command too.
-	for _, c := range out {
-		if len(c.words) == 0 || !c.words[0].static {
+		if c.words[0].static {
+			for _, w := range ce.Args[1:] {
+				parent[w] = lowerBase(c.words[0].text)
+			}
+		}
+		if start, _ := entry(c.words); start >= 0 {
+			for _, w := range ce.Args {
+				ok[w] = true
+			}
 			continue
 		}
-		prog := base(c.words[0].text)
+		// `sh -c STRING` and `eval STRING…` as the first word run text: judge it
+		// as a command too.
+		if !c.words[0].static {
+			continue
+		}
+		prog := lowerBase(c.words[0].text)
 		switch {
 		case contains(shells, prog):
 			for i := 1; i+1 < len(c.words); i++ {
@@ -93,13 +169,14 @@ func calls(command string, depth int) ([]call, error) {
 						}
 						break
 					}
+					ok[ce.Args[i+1]] = true
 					nested = append(nested, c.words[i+1].text)
 					break
 				}
 			}
 		case prog == "eval":
 			var parts []string
-			for _, w := range c.words[1:] {
+			for i, w := range c.words[1:] {
 				if !w.static {
 					if mentionsGate(command) {
 						return nil, fmt.Errorf("eval of %s: it cannot be resolved statically", w.why)
@@ -107,6 +184,7 @@ func calls(command string, depth int) ([]call, error) {
 					parts = nil
 					break
 				}
+				ok[ce.Args[i+1]] = true
 				parts = append(parts, w.text)
 			}
 			if len(parts) > 0 {
@@ -114,8 +192,23 @@ func calls(command string, depth int) ([]call, error) {
 			}
 		}
 	}
+	// Every other word that names a gated tool is a mention nothing here models.
+	for _, w := range words {
+		if ok[w] {
+			continue
+		}
+		lo, hi := w.Pos().Offset(), w.End().Offset()
+		if lo > hi || int(hi) > len(command) {
+			return nil, errors.New("a word of the command has no position: it cannot be judged")
+		}
+		src := outsideSubst(w, command, lo, hi)
+		if !mentionsTool(src) || harmlessMention(src, parent[w]) {
+			continue
+		}
+		return nil, fmt.Errorf("the word %q names a gated tool outside a plain invocation (find -exec, trap, alias, heredoc, here-string, pipe into a shell, a shell behind a wrapper, function argument, zsh =cmd/noglob…): it is not modelled, so it is refused", clip(src))
+	}
 	for _, s := range nested {
-		more, err := calls(s, depth+1)
+		more, err := calls(s, depth+1, b)
 		if err != nil {
 			return nil, err
 		}
@@ -124,11 +217,114 @@ func calls(command string, depth int) ([]call, error) {
 	return out, nil
 }
 
+// outsideSubst is the source of w without its command and process
+// substitutions: the words inside them are walked, and judged, on their own.
+func outsideSubst(w *syntax.Word, command string, lo, hi uint) string {
+	var spans [][2]uint
+	syntax.Walk(w, func(n syntax.Node) bool {
+		switch n.(type) {
+		case *syntax.CmdSubst, *syntax.ProcSubst:
+			spans = append(spans, [2]uint{n.Pos().Offset(), n.End().Offset()})
+			return false
+		}
+		return true
+	})
+	if len(spans) == 0 {
+		return command[lo:hi]
+	}
+	var b strings.Builder
+	at := lo
+	for _, s := range spans {
+		if s[0] >= at && s[1] <= hi {
+			b.WriteString(command[at:s[0]])
+			at = s[1]
+		}
+	}
+	b.WriteString(command[at:hi])
+	return b.String()
+}
+
+func clip(s string) string {
+	if len(s) > 60 {
+		return s[:60] + "…"
+	}
+	return s
+}
+
+// harmlessMention reports whether a word that names a gated tool only names a
+// FILE: a single token (no blank, no shell metacharacter) whose last path
+// element is not exactly a gated tool (`ghmerge@latest`, `ghissue-body.md`), or
+// is exactly one but is the argument of a program that only reads it.
+func harmlessMention(src, prog string) bool {
+	t := quoteStripper.Replace(src)
+	if strings.ContainsAny(t, " \t\r\n$`;&|<>(){}") {
+		return false
+	}
+	name := strings.ToLower(base(t))
+	if i := strings.LastIndexByte(name, '='); i >= 0 {
+		name = name[i+1:]
+	}
+	if !contains(gatedTools, name) {
+		return true
+	}
+	return !strings.HasPrefix(t, "=") && contains(safeReaders, prog)
+}
+
+// normalise removes what splicing hides a name with, and folds case.
+func normalise(s string) string { return strings.ToLower(quoteStripper.Replace(s)) }
+
+// mentionsTool is the cheap text test for a gated tool name.
+func mentionsTool(s string) bool {
+	s = normalise(s)
+	for _, t := range gatedTools {
+		if strings.Contains(s, t) {
+			return true
+		}
+	}
+	return false
+}
+
 // mentionsGate is the cheap text test that decides whether a command that
-// cannot be resolved matters: it names a gated tool or a --review flag.
+// cannot be resolved matters: it names a gated tool or a --review flag, after
+// quote removal (`gh”merge`, `--rev""iew`).
 func mentionsGate(command string) bool {
-	return strings.Contains(command, "--review") || strings.Contains(command, "--body-file") ||
-		strings.Contains(command, "ghmerge") || strings.Contains(command, "ghrelease") || strings.Contains(command, "ghissue")
+	s := normalise(command)
+	return strings.Contains(s, "--review") || strings.Contains(s, "--body-file") || mentionsTool(s)
+}
+
+// lowerBase is the case-folded last path element of a program word.
+func lowerBase(text string) string { return strings.ToLower(base(text)) }
+
+// entry returns the index of the word where a gated tool starts: 0 for a tool
+// at the head of the call, or the first tool behind a listed wrapper. It is -1
+// for anything else, a shell or `eval` behind a wrapper included. viaXargs
+// reports that the tool's arguments may come from standard input.
+func entry(ws []word) (start int, viaXargs bool) {
+	if !ws[0].static {
+		return -1, false
+	}
+	name := lowerBase(ws[0].text)
+	if contains(gatedTools, name) {
+		return 0, false
+	}
+	if !contains(wrappers, name) {
+		return -1, false
+	}
+	xargs := name == "xargs"
+	for i := 1; i < len(ws); i++ {
+		if !ws[i].static {
+			continue
+		}
+		switch n := lowerBase(ws[i].text); {
+		case contains(gatedTools, n):
+			return i, xargs
+		case contains(shells, n), n == "eval":
+			return -1, false
+		case n == "xargs":
+			xargs = true
+		}
+	}
+	return -1, false
 }
 
 // invocation is a call of a gated tool.
@@ -141,7 +337,13 @@ type invocation struct {
 // is not static while the command mentions a gated flag is an error: it may be
 // the gated tool.
 func invocations(command string) ([]invocation, error) {
-	cs, err := calls(command, 0)
+	if len(command) > maxJudgedBytes {
+		if mentionsGate(command) {
+			return nil, fmt.Errorf("the command is %d bytes, more than the %d that are judged: it names a gated tool or flag, so it is refused", len(command), maxJudgedBytes)
+		}
+		return nil, nil
+	}
+	cs, err := calls(command, 0, &budget{maxParsedBytes})
 	if err != nil {
 		return nil, err
 	}
@@ -154,21 +356,14 @@ func invocations(command string) ([]invocation, error) {
 			}
 			continue
 		}
-		start := -1
-		if contains(gatedTools, base(p.text)) {
-			start = 0
-		} else if contains(wrappers, base(p.text)) {
-			for i := 1; i < len(c.words); i++ {
-				if c.words[i].static && contains(gatedTools, base(c.words[i].text)) {
-					start = i
-					break
-				}
-			}
-		}
+		start, viaXargs := entry(c.words)
 		if start < 0 {
 			continue
 		}
-		out = append(out, invocation{tool: base(c.words[start].text), args: c.words[start+1:]})
+		if viaXargs {
+			return nil, fmt.Errorf("%s runs under xargs: its arguments may come from standard input, so they cannot be judged", lowerBase(c.words[start].text))
+		}
+		out = append(out, invocation{tool: lowerBase(c.words[start].text), args: c.words[start+1:]})
 	}
 	return out, nil
 }

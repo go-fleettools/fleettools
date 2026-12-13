@@ -143,8 +143,9 @@ func RootCmd() *cobra.Command {
 		// must not open without a word.
 		// A named lifecycle event (Stop, SessionStart...) that carries neither a
 		// tool nor a command is not a tool call: nothing to judge, nothing missing.
-		lifecycle := in.EventName != "" && in.EventName != "PreToolUse" && in.EventName != "PostToolUse" &&
-			in.ToolName == "" && in.ToolInput.Command == ""
+		lifecycle := contains(lifecycleEvents, in.EventName) && in.ToolName == "" && in.ToolInput.Command == ""
+		// (an event name outside lifecycleEvents is not trusted to be one: a
+		// harness that renamed the event AND the fields would open the gate)
 		if why := missing(in); why != "" && !lifecycle {
 			fmt.Fprintf(cli.Err(cmd), "reviewledger: NOT judged: %s\n", why)
 			if in.EventName == "PostToolUse" { // gates nothing: the missing record refuses the merge
@@ -158,9 +159,10 @@ func RootCmd() *cobra.Command {
 		case "PreToolUse":
 			return pre(cmd, in)
 		}
-		// An event this hook does not know (`null`, `{}`, a missing or
-		// misspelt hook_event_name) gates nothing by itself, but a gated Bash
-		// command under it must not pass in silence.
+		// An event this hook does not judge itself (a missing or misspelt
+		// hook_event_name, or a lifecycle one) is refused when its Bash command
+		// cannot be judged or names --review. `null` and `{}` never get here:
+		// missing() refuses them above.
 		urls, _, uerr := rl.ReviewURLs(in.ToolInput.Command)
 		if in.ToolName == "Bash" && uerr != nil {
 			fmt.Fprintf(cli.Err(cmd), "reviewledger: NOT judged: %v\n", uerr)
@@ -339,6 +341,19 @@ func pre(cmd *cobra.Command, in rl.HookInput) error {
 		}
 	}
 	return nil
+}
+
+// lifecycleEvents are the Claude Code hook events that are not tool calls.
+var lifecycleEvents = []string{"Stop", "SubagentStop", "SubagentStart", "SessionStart", "SessionEnd",
+	"UserPromptSubmit", "Notification", "PreCompact"}
+
+func contains(s []string, v string) bool {
+	for _, x := range s {
+		if x == v {
+			return true
+		}
+	}
+	return false
 }
 
 // missing names what a payload lacks for its command to be judged, "" when it
