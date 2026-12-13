@@ -12,6 +12,7 @@ func TestR5LexerGuardsChangeWhatIsRead(t *testing.T) {
 	for _, c := range []struct{ name, kind, src, want string }{
 		{"go raw string ends on a backslash", "c", "s := `a\\` // c1\n", "1:c1"},
 		{"rust byte string is not a raw string", "rust", "let s = b\"a\\\" // x\"; // c2\n", "1:c2"},
+		{"rust empty byte string is not a raw string", "rust", "let s = b\"\"; // c6\n", "1:c6"},
 		{"rust b at the end of a line", "rust", "let x = b\n", ""},
 		{"rust r at the end of a line", "rust", "let x = r\n", ""},
 		{"rust escaped quote character", "rust", "let c = '\\\"'; // c3 \"q\"\n", "1:c3 \"q\""},
