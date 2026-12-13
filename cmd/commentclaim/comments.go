@@ -20,7 +20,7 @@ type block struct {
 }
 
 // kindOf names the comment syntax of a file from its name: "c" (// and /* */),
-// "hash" (#), "html" (<!-- --> and {{/* */}}), "md" (Markdown: every line is
+// "hash" (#), "hcl" (#, // and /* */), "html" (<!-- --> and {{/* */}}), "md" (Markdown: every line is
 // text, and only the dependency-count rule reads it), or "" for a file that is
 // not read.
 func kindOf(name string) string {
@@ -32,7 +32,9 @@ func kindOf(name string) string {
 	switch strings.ToLower(path.Ext(base)) {
 	case ".go", ".c", ".h", ".cc", ".cpp", ".hpp", ".js", ".mjs", ".ts", ".tsx", ".rs", ".java", ".swift", ".kt":
 		return "c"
-	case ".yml", ".yaml", ".sh", ".bash", ".zsh", ".hcl", ".tf", ".tfvars", ".toml", ".py", ".rb", ".mk", ".bats":
+	case ".hcl", ".tf", ".tfvars":
+		return "hcl"
+	case ".yml", ".yaml", ".sh", ".bash", ".zsh", ".toml", ".py", ".rb", ".mk", ".bats":
 		return "hash"
 	case ".md":
 		return "md"
@@ -51,6 +53,8 @@ func blocksOf(kind string, src []byte) []block {
 		segs = lexC(lines)
 	case "hash":
 		segs = lexHash(lines)
+	case "hcl":
+		segs = lexHCL(lines)
 	case "html":
 		segs = lexHTML(lines)
 	case "md":
@@ -171,16 +175,38 @@ func lexC(lines []string) []segment {
 
 // lexHash reads # comments: at the start of a line or after a blank, outside
 // single-line quotes (so $#, ${#x} and a URL fragment are not comments).
-func lexHash(lines []string) []segment {
+func lexHash(lines []string) []segment { return lexHashLike(lines, false) }
+
+// lexHCL reads what HCL accepts: # and // to the end of the line, and /* */.
+func lexHCL(lines []string) []segment { return lexHashLike(lines, true) }
+
+func lexHashLike(lines []string, slashes bool) []segment {
 	var segs []segment
+	inBlock := false
 	for n, l := range lines {
+		// failed[q] is set when a q opened and never closed on this line. Every
+		// later q of the line lies inside that scan, which found no closer, so it
+		// cannot close either: skipping the scan keeps the line linear.
+		var failed [2]bool
 		for i := 0; i < len(l); {
+			if inBlock {
+				end := strings.Index(l[i:], "*/")
+				if end < 0 {
+					segs = append(segs, segment{n + 1, strings.Trim(l[i:], "* \t")})
+					break
+				}
+				segs = append(segs, segment{n + 1, strings.Trim(l[i:i+end], "* \t")})
+				i += end + 2
+				inBlock = false
+				continue
+			}
 			// A quote that never closes on its line, or a ' after a letter or
 			// digit (an apostrophe: "it's"), is a character and not a string, so
 			// it does not hide the comment after it.
 			end, closed := 0, false
-			if l[i] == '"' || l[i] == '\'' {
+			if q := quoteIndex(l[i]); q >= 0 && !failed[q] {
 				end, closed = skipQuoted(l, i)
+				failed[q] = !closed
 			}
 			switch {
 			case closed && !(l[i] == '\'' && i > 0 && isWord(l[i-1])):
@@ -188,12 +214,32 @@ func lexHash(lines []string) []segment {
 			case l[i] == '#' && (i == 0 || l[i-1] == ' ' || l[i-1] == '\t'):
 				segs = append(segs, segment{n + 1, strings.TrimLeft(l[i:], "# \t")})
 				i = len(l)
+			case slashes && strings.HasPrefix(l[i:], "//"):
+				segs = append(segs, segment{n + 1, strings.TrimLeft(l[i+2:], "/ \t")})
+				i = len(l)
+			case slashes && strings.HasPrefix(l[i:], "/*"):
+				inBlock = true
+				i += 2
 			default:
 				i++
 			}
 		}
+		if inBlock && len(l) == 0 {
+			segs = append(segs, segment{n + 1, ""})
+		}
 	}
 	return segs
+}
+
+// quoteIndex is 0 for ", 1 for ' and -1 for any other byte.
+func quoteIndex(c byte) int {
+	switch c {
+	case '"':
+		return 0
+	case '\'':
+		return 1
+	}
+	return -1
 }
 
 func isWord(c byte) bool {

@@ -27,8 +27,8 @@ const longHelp = `Refuses added comments that claim an absolute and name nothing
   commentclaim --hook                   read a pre-push stdin, judge each ref
   commentclaim --last N                 calibration: judge each of the last N commits
 
-Languages: Go and C-family (// and /* */), # (YAML, shell, HCL, Python, Make),
-HTML and Hugo ({{/* */}}, <!-- -->). Other files are not read, except Markdown
+Languages: Go and C-family (// and /* */), HCL (#, // and /* */), # (YAML,
+shell, Python, Make), HTML and Hugo ({{/* */}}, <!-- -->). Other files are not read, except Markdown
 for the dependency-count rule below.
 
 A claim is a comment line ADDED by the diff (a changed line counts as added)
@@ -38,7 +38,9 @@ by construction, without exception, "fails the build", "breaks the build",
 they describe inputs and problems far more often than they promise. "Always"
 is skipped when a neighbour makes it history or a hedge ("has always", "almost
 always", "not always"); "the guard that always refuses" is a claim. A quoted or
-backticked span, even one that wraps onto the next line, is a mention. Comments in a _test.go file are not judged for claims:
+backticked span that closes on its own line is a mention; one that wraps onto
+the next line is not (a stray quote must not hide the lines after it), so reword
+it. Comments in a _test.go file are not judged for claims:
 the file is the test that holds them. The weaker words
 all, every, none, entire and exactly count only beside a word that says something
 is enforced (enforce, prevent, forbid, ensure). A comment that states two or more
@@ -55,15 +57,17 @@ A claim is held when its comment block, or a trailer of the pushed commits that
 is bound to its file, has one of:
 
   held by TestName          the test must exist in the head tree: a function
-                            DECLARED so in a test file (a mention in a comment
-                            or a string is not one; that it fails without the
+                            DECLARED so in a test file, on a line the lexer
+                            does not read as a comment (a mention in a comment
+                            or a string is not one, nor is a declaration inside
+                            a // or /* */ comment; a Python docstring is not
+                            read as a comment; that the test fails without the
                             guard is for mutsweep, not for this program)
-  measured: exit N, <cmd>   a command and the status it was measured to give
   Held-by: PATH TestName    the same, as a commit trailer, for the claims of the
   Held-by: PATH:LINE TestName   file PATH, or of the block holding its line LINE
-  Measured: PATH exit N, <cmd>  (also PATH:LINE)
 
-A trailer that names no file holds nothing: one trailer must not clear every
+A measured exit status is not a holder: nothing here runs the command, so it
+would be an unverified exemption. A trailer that names no file holds nothing: one trailer must not clear every
 claim of a push. The holder is read per comment block, not per claim. A named
 test that does not exist is refused in its own right.
 
@@ -121,7 +125,7 @@ func report(w io.Writer, fs []finding) error {
 	if len(fs) == 0 {
 		return nil
 	}
-	fmt.Fprintf(w, "%d claim(s) name no holder. Add `held by TestName` (the test must exist) or `measured: exit N, <command>` to the comment.\n", len(fs))
+	fmt.Fprintf(w, "%d claim(s) name no holder. Add `held by TestName` (the test must exist) to the comment.\n", len(fs))
 	return cli.Found("%d unheld claim(s)", len(fs))
 }
 

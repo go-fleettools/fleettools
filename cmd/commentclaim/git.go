@@ -88,9 +88,15 @@ func (g gitSource) HasTest(name string) (bool, error) {
 	if !identRe.MatchString(name) {
 		return false, nil
 	}
-	args := []string{"grep", "-l", "-E"}
+	// git grep finds the candidate files; each is then read and its matching
+	// lines are kept only when they are code, since a declaration inside a block
+	// comment declares nothing.
+	args := []string{"grep", "-l", "-z", "-E"}
+	var res []*regexp.Regexp
 	for _, p := range declPatterns {
-		args = append(args, "-e", fmt.Sprintf(p, name))
+		pat := fmt.Sprintf(p, name)
+		args = append(args, "-e", pat)
+		res = append(res, regexp.MustCompile(pat))
 	}
 	args = append(args, g.head, "--")
 	out, err := git(g.dir, append(args, testPaths...)...)
@@ -98,7 +104,59 @@ func (g gitSource) HasTest(name string) (bool, error) {
 	if errors.As(err, &ee) && ee.ExitCode() == 1 && len(out) == 0 {
 		return false, nil // git grep: exit 1 is "no match", not a failure
 	}
-	return len(out) > 0, err
+	if err != nil {
+		return false, err
+	}
+	return declaredInAny(out, g.head+":", g.File, res, name)
+}
+
+// declaredInAny reads the NUL-separated names that git grep -l -z printed, each
+// starting with prefix, and reports whether one of the files read declares name
+// in code. A name without the prefix is refused, not skipped.
+func declaredInAny(out []byte, prefix string, read func(string) ([]byte, error), res []*regexp.Regexp, name string) (bool, error) {
+	for _, f := range strings.Split(string(out), "\x00") {
+		if f == "" {
+			continue
+		}
+		file, ok := strings.CutPrefix(f, prefix)
+		if !ok {
+			return false, fmt.Errorf("git grep named %q, which does not start with %q", f, prefix)
+		}
+		data, err := read(file)
+		if err != nil {
+			return false, err
+		}
+		if declaredInCode(file, data, res, name) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// declaredInCode reports whether a line of data matches a declaration pattern
+// and is not read as a comment: a line on which the lexer finds comment text
+// that names the test is a comment line (or one that carries the name in a
+// comment), and is not counted.
+func declaredInCode(file string, data []byte, res []*regexp.Regexp, name string) bool {
+	commented := map[int]bool{}
+	for _, b := range blocksOf(kindOf(file), data) {
+		for _, s := range b.segs {
+			if strings.Contains(s.text, name) {
+				commented[s.line] = true
+			}
+		}
+	}
+	for n, l := range strings.Split(string(data), "\n") {
+		if commented[n+1] {
+			continue
+		}
+		for _, re := range res {
+			if re.MatchString(l) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 var hunkRe = regexp.MustCompile(`^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
@@ -133,16 +191,28 @@ func parseDiff(out []byte) (map[string]map[int]bool, error) {
 		switch {
 		case strings.HasPrefix(l, "+++ "):
 			cur = ""
-			if p := strings.TrimPrefix(l, "+++ "); p != "/dev/null" {
-				if strings.HasPrefix(p, `"`) {
-					u, err := strconv.Unquote(p)
-					if err != nil {
-						return nil, fmt.Errorf("diff header %s: %w", l, err)
-					}
-					p = u
-				}
-				cur = strings.TrimPrefix(p, "b/")
+			// git writes a TAB after the name when it holds a space, so that a
+			// reader can find where the name ends (measured: "+++ b/d d/x.go\t");
+			// a name with a TAB or another unusual byte is C-quoted instead, and a
+			// real name never ends in a TAB.
+			p := strings.TrimSuffix(strings.TrimPrefix(l, "+++ "), "\t")
+			if p == "/dev/null" {
+				break
 			}
+			if strings.HasPrefix(p, `"`) {
+				u, err := strconv.Unquote(p)
+				if err != nil {
+					return nil, fmt.Errorf("diff header %q: %w", l, err)
+				}
+				p = u
+			}
+			// The diff is asked for with --dst-prefix=b/, so a name without it
+			// is a header this parser does not understand, and a file it cannot
+			// name is a file it cannot judge.
+			if !strings.HasPrefix(p, "b/") {
+				return nil, fmt.Errorf("diff header %q: the path does not start with b/", l)
+			}
+			cur = strings.TrimPrefix(p, "b/")
 		case strings.HasPrefix(l, "Binary files "):
 			// The diff is asked for as text, so this line should not occur;
 			// when it does for a file the lexer reads, no hunk was shown and

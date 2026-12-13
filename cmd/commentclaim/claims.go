@@ -38,8 +38,8 @@ func (f finding) String() string {
 // for every time is skipped when a neighbour makes it history or a hedge (a
 // preceding has, had, was, almost, nearly or not, or a following has or have;
 // "the guard that always refuses" is a promise, so "that" is no hedge). A
-// quoted or backticked span, even one that wraps onto the next line, is a
-// mention and not a claim, and so is the past tense of the construction phrase. Comments in a _test.go file are not judged for claims, since the file
+// quoted or backticked span that closes on its own line is a mention and not a
+// claim, and so is the past tense of the construction phrase. Comments in a _test.go file are not judged for claims, since the file
 // is the test that holds them; a count of packages is still judged there.
 var (
 	strongRe = regexp.MustCompile(`(?i)\b(?:impossible|no escape|guarantee[sd]?|by construction|without exception|fail(?:s|ed)? the build|break(?:s)? the build|no way around)\b`)
@@ -53,16 +53,15 @@ var (
 	enforce   = regexp.MustCompile(`(?i)\b(enforc\w*|prevent\w*|forbid\w*|ensur\w*)\b`)
 	cardRe    = regexp.MustCompile(`(?i)\b(?:(?:of which|exactly|only|just) (two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)|(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve) (?:is|are))\b`)
 
-	heldRe     = regexp.MustCompile(`(?i)\bheld by:?\s+([A-Za-z_]\w*)`)
-	measuredRe = regexp.MustCompile(`(?i)measured:\s*exit\s+\d+\s*,\s*\S+`)
+	heldRe = regexp.MustCompile(`(?i)\bheld by:?\s+([A-Za-z_]\w*)`)
 
 	// A trailer is bound to a file, and optionally to a line of it: "Held-by:
-	// path TestName", "Held-by: path:12 TestName", "Measured: path exit N, cmd".
-	// One that names no file holds nothing, so no trailer is a marker that
-	// waives the whole push.
-	heldTrailerRe     = regexp.MustCompile(`(?im)^held-by:[ \t]*(\S+?)(?::(\d+))?[ \t]+([A-Za-z_]\w*)[ \t]*$`)
-	measuredTrailerRe = regexp.MustCompile(`(?im)^measured:[ \t]*(\S+?)(?::(\d+))?[ \t]+exit[ \t]+\d+[ \t]*,[ \t]*\S+`)
-	testName          = regexp.MustCompile(`^(Test|Fuzz|Benchmark|Example|test_)`)
+	// path TestName", "Held-by: path:12 TestName". One that names no file holds
+	// nothing, so no trailer is a marker that waives the whole push. A measured
+	// exit status is not a holder at all: nothing here runs the command, so it
+	// would be a claim that excuses a claim.
+	heldTrailerRe = regexp.MustCompile(`(?im)^held-by:[ \t]*(\S+?)(?::(\d+))?[ \t]+([A-Za-z_]\w*)[ \t]*$`)
+	testName      = regexp.MustCompile(`^(Test|Fuzz|Benchmark|Example|test_)`)
 )
 
 // claimsOf returns the claim a comment line makes, as the matched word and the
@@ -92,21 +91,8 @@ func cardinals(text string) []string {
 	return out
 }
 
-// maskMentions blanks every mention (see mentionRe) with spaces, keeping the
-// newlines, so the lines of the result are the lines of the input.
-func maskMentions(text string) string {
-	return mentionRe.ReplaceAllStringFunc(text, func(m string) string {
-		return strings.Map(func(r rune) rune {
-			if r == '\n' {
-				return r
-			}
-			return ' '
-		}, m)
-	})
-}
-
 // A hold is a commit trailer bound to a file, and to a line of it when line is
-// not 0. A trailer that names a test has its name; a measured one has none.
+// not 0, naming the test that holds the claim.
 type hold struct {
 	file string
 	line int
@@ -117,21 +103,14 @@ type hold struct {
 // file is not a hold.
 func parseTrailers(text string) []hold {
 	var out []hold
-	read := func(re *regexp.Regexp, named bool) {
-		for _, m := range re.FindAllStringSubmatch(text, -1) {
-			h := hold{file: m[1]}
-			h.line, _ = strconv.Atoi(m[2])
-			if named {
-				if !testName.MatchString(m[3]) {
-					continue
-				}
-				h.name = m[3]
-			}
-			out = append(out, h)
+	for _, m := range heldTrailerRe.FindAllStringSubmatch(text, -1) {
+		if !testName.MatchString(m[3]) {
+			continue
 		}
+		h := hold{file: m[1], name: m[3]}
+		h.line, _ = strconv.Atoi(m[2])
+		out = append(out, h)
 	}
-	read(heldTrailerRe, true)
-	read(measuredTrailerRe, false)
 	return out
 }
 
@@ -149,7 +128,7 @@ func namedTests(text string, re *regexp.Regexp) []string {
 // analyze judges every added comment line of the diff the source describes.
 //
 // A claim is held when its comment block, or a trailer of the pushed commits,
-// names a test that exists in the head tree or a measured exit status. The
+// names a test that exists in the head tree. The
 // holder is read per block, not per claim: a comment of five sentences with one
 // "held by TestX" is held as a whole. That trade-off lets a comment name its
 // test once; it also lets a second claim in the same block ride on the first.
@@ -241,20 +220,18 @@ func judgeClaims(file string, b block, added map[int]bool, holds []hold, has fun
 	for _, s := range b.segs {
 		text = append(text, s.text)
 	}
-	// Mentions are masked over the whole block, so a quoted span that wraps onto
-	// the next line is one mention and not two stray quotes.
-	masked := strings.Split(maskMentions(strings.Join(text, "\n")), "\n")
-	for i, line := range masked {
-		s := b.segs[i]
+	// A mention is read one line at a time: a quote that does not close on its
+	// own line masks nothing, so a stray quote (3.5") cannot hide the claim on
+	// the lines after it. A mention that wraps is therefore read as text, and a
+	// claim word inside it is a finding to reword: the failure is closed.
+	for _, s := range b.segs {
 		if !added[s.line] {
 			continue
 		}
-		if w, rule := claimsOf(line); rule != "" {
+		if w, rule := claimsOf(s.text); rule != "" {
 			claims = append(claims, finding{file, s.line, rule, w, s.text})
 		}
-	}
-	for _, s := range b.segs {
-		if added[s.line] && countLine < 0 && len(cardinals(s.text)) > 0 {
+		if countLine < 0 && len(cardinals(s.text)) > 0 {
 			countLine, countText = s.line, s.text
 		}
 	}
@@ -272,17 +249,13 @@ func judgeClaims(file string, b block, added map[int]bool, holds []hold, has fun
 
 	joined := strings.Join(text, "\n")
 	names := namedTests(joined, heldRe)
-	held := measuredRe.MatchString(joined)
+	held := false
 	first, last := b.segs[0].line, b.segs[len(b.segs)-1].line
 	for _, h := range holds {
 		if h.file != file || h.line != 0 && (h.line < first || h.line > last) {
 			continue
 		}
-		if h.name == "" {
-			held = true
-		} else {
-			names = append(names, h.name)
-		}
+		names = append(names, h.name)
 	}
 	var missing []finding
 	for _, n := range names {

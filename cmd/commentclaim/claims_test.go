@@ -115,7 +115,8 @@ func TestHolders(t *testing.T) {
 		{"held by colon form", claim + " (held by: FuzzY)\n", map[string]bool{"FuzzY": true}, nil, ""},
 		{"held by a test that is absent", claim + ", held by TestGhost.\n", nil, nil, "absolute,held-by-missing"},
 		{"held by words, not a test", claim + ", held by the type system.\n", nil, nil, "absolute"},
-		{"measured", claim + " (measured: exit 3, mytool --x)\n", nil, nil, ""},
+		{"measured is no holder", claim + " (measured: exit 3, mytool --x)\n", nil, nil, "absolute"},
+		{"measured exit 0 is no holder", claim + " (measured: exit 0, true)\n", nil, nil, "absolute"},
 		{"measured without a command", claim + " (measured: exit x, go vet)\n", nil, nil, "absolute"},
 		{"trailer test", claim + "\n", map[string]bool{"TestT": true}, []string{"Held-by: a.go TestT", ""}, ""},
 		{"trailer test, on the line", claim + "\n", map[string]bool{"TestT": true}, []string{"Held-by: a.go:1 TestT"}, ""},
@@ -124,11 +125,14 @@ func TestHolders(t *testing.T) {
 		{"trailer test, bound to no file", claim + "\n", map[string]bool{"TestT": true}, []string{"Held-by: TestT"}, "absolute"},
 		{"trailer test absent", claim + "\n", nil, []string{"Held-by: a.go TestT"}, "absolute,held-by-missing"},
 		{"trailer name that is no test", claim + "\n", nil, []string{"Held-by: a.go helper"}, "absolute"},
-		{"trailer measured", claim + "\n", nil, []string{"Measured: a.go exit 1, go vet ./..."}, ""},
+		{"trailer measured is no holder", claim + "\n", nil, []string{"Measured: a.go exit 1, go vet ./..."}, "absolute"},
 		{"trailer measured, of another file", claim + "\n", nil, []string{"Measured: b.go exit 1, go vet ./..."}, "absolute"},
 		{"trailer measured, bound to no file", claim + "\n", nil, []string{"Measured: exit 1, go vet ./..."}, "absolute"},
-		{"quoted span wrapping onto the next line", "// the word \"always\n// fails\" is quoted\n", nil, nil, ""},
-		{"claim on the line after a wrapped quoted span", "// the word \"always\n// fails\" is quoted\n// this always fails\n", nil, nil, "absolute"},
+		{"quoted span wrapping onto the next line is read as text", "// the word \"always\n// fails\" is quoted\n", nil, nil, "absolute"},
+		{"quoted span on one line", "// the word \"always\" is quoted\n", nil, nil, ""},
+		{"claim on the line after a wrapped quoted span", "// the word \"always\n// fails\" is quoted\n// this always fails\n", nil, nil, "absolute,absolute"},
+		{"stray quote, claim on the next line", "// A 3.5\" disk.\n// This always fails the build.\n// See \"x\".\n", nil, nil, "absolute"},
+		{"stray backtick, claim on the next line", "// Run `go test\n// This always fails the build.\n// ./...` first.\n", nil, nil, "absolute"},
 		{"holder on another line of the block", "// held by TestX\n" + claim + "\n", map[string]bool{"TestX": true}, nil, ""},
 		{"holder in the next block does not count", claim + "\n\n// held by TestX\n", map[string]bool{"TestX": true}, nil, "absolute"},
 		{"no claim, absent test is not read", "// held by TestGhost\n", nil, nil, ""},
@@ -154,13 +158,14 @@ func TestHolders(t *testing.T) {
 	}
 }
 
-// A mention that wraps keeps the lines of the block aligned: the claim after
-// it is reported on its own line.
-func TestClaimAfterAWrappedMentionKeepsItsLine(t *testing.T) {
-	f := whole("a.go", "// the word \"always\n// fails\" is quoted\n// this always fails\n")
+// A stray quote on an OLD line of the block does not mask the added claim on
+// the lines after it, and the claim is reported on its own line.
+func TestAStrayQuoteOnAnOldLineHidesNothing(t *testing.T) {
+	f := whole("a.go", "// A 3.5\" disk.\n// This always fails the build.\n// See \"x\".\n")
+	f.added["a.go"] = map[int]bool{2: true}
 	fs, err := analyze(f)
-	if err != nil || len(fs) != 1 || fs[0].line != 3 {
-		t.Fatalf("want one finding on line 3, got %v %v", fs, err)
+	if err != nil || len(fs) != 1 || fs[0].line != 2 {
+		t.Fatalf("want one finding on line 2, got %v %v", fs, err)
 	}
 }
 
