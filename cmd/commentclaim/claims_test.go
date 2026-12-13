@@ -241,6 +241,13 @@ func TestClaimsOf(t *testing.T) {
 		{"all of them", "", ""},
 		{"an everyday word", "", ""},
 		{"neverland", "", ""},
+		// Real false positives of the 200-commit sweep, one per class.
+		{"enforced, because \"all\" and \"only\" are everywhere in prose", "", ""},
+		{"a `guarantee` word is a mention", "", ""},
+		{"check in particular was unreachable by construction, since every", "", ""},
+		{"reporter is a reporter that always reports.", "", ""},
+		{"turns this program into one that always", "", ""},
+		{"is unreachable by construction", "by construction", "absolute"},
 	}
 	for _, c := range cases {
 		if w, r := claimsOf(c.in); w != c.word || r != c.rule {

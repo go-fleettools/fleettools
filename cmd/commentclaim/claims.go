@@ -35,16 +35,21 @@ func (f finding) String() string {
 // keep green", "there was no way to say"), so they are out, and the word for
 // impossibility counts only after is, are or be. The word for every time is
 // skipped when a neighbour makes it history or a hedge (a preceding has, had,
-// was, almost, nearly or not, or a following has or have). Comments in a _test.go file are not judged for claims, since the file
+// was, almost, nearly, not or that, or a following has or have). A quoted or
+// backticked span is a mention and not a claim, and so is the past tense of
+// the construction phrase. Comments in a _test.go file are not judged for claims, since the file
 // is the test that holds them; a count of packages is still judged there.
 var (
 	strongRe = regexp.MustCompile(`(?i)\b(?:(?:is|are|be|becomes?) impossible|no escape|guarantee[sd]?|by construction|without exception|fail(?:s|ed)? the build|break(?:s)? the build|no way around)\b`)
 	alwaysRe = regexp.MustCompile(`(?i)\b(?:(\w+)\s+)?(always)\b(?:\s+(\w+))?`)
-	notClaim = regexp.MustCompile(`(?i)^(?:almost|nearly|not|has|have|had|was|were)$`)
-	haveRe   = regexp.MustCompile(`(?i)^(?:has|have)$`)
-	weakRe   = regexp.MustCompile(`(?i)\b(all|every|none|entire|exactly)\b`)
-	enforce  = regexp.MustCompile(`(?i)\b(enforc\w*|prevent\w*|forbid\w*|ensur\w*)\b`)
-	cardRe   = regexp.MustCompile(`(?i)\b(?:(?:of which|exactly|only|just) (two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)|(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve) (?:is|are))\b`)
+	notClaim = regexp.MustCompile(`(?i)^(?:almost|nearly|not|has|have|had|was|were|that)$`)
+	// mentionRe is what a comment mentions without asserting: a quoted or
+	// backticked span, and the past tense of the construction phrase.
+	mentionRe = regexp.MustCompile("(?i)\"[^\"]*\"|`[^`]*`|\\b(?:was|were)\\s+\\w+\\s+by construction")
+	haveRe    = regexp.MustCompile(`(?i)^(?:has|have)$`)
+	weakRe    = regexp.MustCompile(`(?i)\b(all|every|none|entire|exactly)\b`)
+	enforce   = regexp.MustCompile(`(?i)\b(enforc\w*|prevent\w*|forbid\w*|ensur\w*)\b`)
+	cardRe    = regexp.MustCompile(`(?i)\b(?:(?:of which|exactly|only|just) (two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)|(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve) (?:is|are))\b`)
 
 	heldRe     = regexp.MustCompile(`(?i)\bheld by:?\s+([A-Za-z_]\w*)`)
 	trailerRe  = regexp.MustCompile(`(?im)^held-by:\s*([A-Za-z_]\w*)`)
@@ -55,6 +60,7 @@ var (
 // claimsOf returns the claim a comment line makes, as the matched word and the
 // rule, or "" when it makes none.
 func claimsOf(text string) (word, rule string) {
+	text = mentionRe.ReplaceAllString(text, " ")
 	if m := strongRe.FindString(text); m != "" {
 		return m, "absolute"
 	}
