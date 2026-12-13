@@ -126,8 +126,32 @@ func regexStart(l string, i int) bool {
 	if (l[j] == '+' || l[j] == '-') && j > 0 && l[j-1] == l[j] {
 		return false // a postfix ++ or -- ends an operand: the / divides
 	}
-	return strings.IndexByte("(,=:[!&|?{};+-*%<>~^", l[j]) >= 0
+	if l[j] == '<' {
+		return false // </x>: the / of a JSX closing tag, not a regular expression
+	}
+	if isIdent(l[j]) {
+		k := j
+		for k >= 0 && isIdent(l[k]) {
+			k--
+		}
+		if k >= 0 && l[k] == '.' {
+			return false // a property named like a keyword is an operand
+		}
+		return regexKeywords[l[k+1:j+1]]
+	}
+	return strings.IndexByte("(,=:[!&|?{};+-*%>~^", l[j]) >= 0
 }
+
+// regexKeywords are the words after which a / starts a regular expression: they
+// expect an operand (ECMAScript lexical grammar, InputElementRegExp: a / is a
+// RegularExpressionLiteral wherever a division could not appear).
+var regexKeywords = map[string]bool{
+	"return": true, "typeof": true, "instanceof": true, "in": true, "of": true,
+	"new": true, "delete": true, "void": true, "throw": true, "case": true,
+	"do": true, "else": true, "yield": true, "await": true,
+}
+
+func isIdent(c byte) bool { return isWord(c) || c == '_' || c == '$' }
 
 // skipRegex returns the index past the regular expression literal opening at
 // l[i], which a / inside a [...] class or after a backslash does not close; a
@@ -197,6 +221,13 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 					i = len(l)
 				} else {
 					i += end + len(rawEnd)
+					if rawEnd == `"""` && rawEsc == "" {
+						// Kotlin: the closer is the last """ of a run of quotes, and
+						// the quotes before it are content (MultiLineStrText).
+						for i < len(l) && l[i] == '"' {
+							i++
+						}
+					}
 					rawEnd = ""
 				}
 			case inTmpl:

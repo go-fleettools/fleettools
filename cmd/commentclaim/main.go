@@ -27,9 +27,10 @@ const longHelp = `Refuses added comments that claim an absolute and name nothing
   commentclaim --hook                   read a pre-push stdin, judge each ref
   commentclaim --last N                 calibration: judge each of the last N commits
 
-Languages: Go and C-family (// and /* */), HCL (#, // and /* */), # (YAML,
-shell, Python, Make), HTML and Hugo ({{/* */}}, <!-- -->). Other files are not read, except Markdown
-for the dependency-count rule below.
+Languages: Go, C-family, JavaScript and TypeScript (JSX too), Rust, Java,
+Swift and Kotlin (// and /* */, with each language's strings), HCL (#, // and
+/* */), # (YAML, shell, Python, Make), HTML and Hugo ({{/* */}}, <!-- -->).
+Other files are not read, except Markdown for the dependency-count rule below.
 
 A claim is a comment line ADDED by the diff (a changed line counts as added)
 holding one of: always, impossible, no escape, guarantee,
@@ -79,10 +80,14 @@ There is no flag, variable or marker that skips a comment. The only text not
 read for claim words is a short quoted or backticked span (a mention, above)
 and a test file; a claim that is false-positive is reworded or given its holder.
 
-A file that ends inside a comment, a string or a template literal (an
-unterminated /*, a raw string, a """ or #""" string, a #/ regex, a backtick) was
-not understood by the lexer, and is refused as "could not lex FILE", exit 2,
-and never read as having no claim. Swift extended delimiters (#"…"#, #"""…"""#,
+A file in Go, C-family, JavaScript or TypeScript, Rust, Java, Swift or Kotlin
+that ends inside a comment, a string or a template literal (an unterminated /*,
+a raw string, a """ or #""" string, a #/ regex, a backtick), and a Python file
+that ends inside a triple-quoted string or holds a quoted string that does not
+close on its line (a backslash at the end of the line continues it), was not
+understood by the lexer, and is refused as "could not lex FILE", exit 2, and
+never read as having no claim. The # languages other than Python (shell, YAML,
+Make, HCL) have no such check. Swift extended delimiters (#"…"#, #"""…"""#,
 #/…/# with any number of #) and JavaScript template literals with nested ${…}
 are read; a Kotlin """ string has no escapes, a Java or Swift one has.
 

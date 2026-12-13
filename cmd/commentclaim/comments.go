@@ -67,6 +67,12 @@ func kindOf(name string) string {
 // what makes the next gap in a grammar a refusal and not a silent pass.
 func lexCheck(file, kind string, src []byte) error {
 	lg, ok := cLangs[kind]
+	if kind == "py" {
+		if _, _, problem := lexHashLike(strings.Split(string(src), "\n"), pyOpts); problem != "" {
+			return fmt.Errorf("could not lex %s: %s", file, problem)
+		}
+		return nil
+	}
 	if !ok {
 		return nil
 	}
@@ -89,7 +95,7 @@ func blocksOf(kind string, src []byte) []block {
 	case "hcl":
 		segs = lexHCL(lines)
 	case "py":
-		segs, _ = lexPython(lines)
+		segs, _, _ = lexHashLike(lines, pyOpts)
 	case "html":
 		segs = lexHTML(lines)
 	case "md":
@@ -162,7 +168,7 @@ func stringLines(kind string, src []byte) map[int]bool {
 		return s
 	}
 	if kind == "py" {
-		_, s := lexPython(lines)
+		_, s, _ := lexHashLike(lines, pyOpts)
 		return s
 	}
 	return nil
@@ -171,7 +177,7 @@ func stringLines(kind string, src []byte) map[int]bool {
 // lexHash reads # comments: at the start of a line or after a blank, outside
 // single-line quotes (so $#, ${#x} and a URL fragment are not comments).
 func lexHash(lines []string) []segment {
-	segs, _ := lexHashLike(lines, hashOpts{})
+	segs, _, _ := lexHashLike(lines, hashOpts{})
 	return segs
 }
 
@@ -179,16 +185,31 @@ func lexHash(lines []string) []segment {
 // The HCL native syntax specification (comments) starts a # comment wherever a
 // token could start, so a # after a non-blank byte is one.
 func lexHCL(lines []string) []segment {
-	segs, _ := lexHashLike(lines, hashOpts{slashes: true, anyHash: true})
+	segs, _, _ := lexHashLike(lines, hashOpts{slashes: true, anyHash: true})
 	return segs
 }
 
 // lexPython reads # comments, which Python's lexical analysis ("Comments")
 // starts at any # outside a string literal, and the triple-quoted strings
-// ("String and Bytes literals") that span lines. It also returns the lines
-// that begin inside such a string.
-func lexPython(lines []string) ([]segment, map[int]bool) {
-	return lexHashLike(lines, hashOpts{anyHash: true, triple: true})
+// ("String and Bytes literals") that span lines. The lines that begin inside
+// such a string are read by stringLines, and lexCheck refuses a file that ends
+// inside one, or holds a string that does not close on its line.
+var pyOpts = hashOpts{anyHash: true, triple: true}
+
+// pyPrefix reports whether the quote at l[i] follows a Python string prefix
+// (r, u, b, f, br, rb, fr, rf, in any case, standing alone): a quote after one
+// opens a string. Python lexical analysis, "String and Bytes literals":
+// https://docs.python.org/3/reference/lexical_analysis.html#string-and-bytes-literals
+func pyPrefix(l string, i int) bool {
+	j := i
+	for j > 0 && isWord(l[j-1]) {
+		j--
+	}
+	switch strings.ToLower(l[j:i]) {
+	case "r", "u", "b", "f", "br", "rb", "fr", "rf":
+		return true
+	}
+	return false
 }
 
 // hashOpts says what a #-comment language adds to the base rules: slashes is
@@ -197,8 +218,12 @@ func lexPython(lines []string) ([]segment, map[int]bool) {
 type hashOpts struct{ slashes, anyHash, triple bool }
 
 // lexHashLike returns the comment segments and the lines (1-based) that begin
-// inside a multi-line string.
-func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool) {
+// inside a multi-line string. The third result, for a language with triple
+// quotes, says what was not understood: the file ends inside a triple-quoted
+// string, or a string opens on a line and does not close there (Python has no
+// other single-line form, and a backslash at the end of the line continues it).
+func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
+	problem := ""
 	var segs []segment
 	str := map[int]bool{}
 	inBlock := false
@@ -255,13 +280,23 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool) {
 			// A quote that never closes on its line, or a ' after a letter or
 			// digit (an apostrophe: "it's"), is a character and not a string, so
 			// it does not hide the comment after it.
+			// An unquoted backslash escapes the next byte in a shell (POSIX
+			// 2.2.1), so \' and \# start nothing.
+			if l[i] == '\\' && !o.triple && !o.slashes {
+				i += 2
+				continue
+			}
 			end, closed := 0, false
+			prefixed := o.triple && quoteIndex(l[i]) >= 0 && pyPrefix(l, i)
 			if q := quoteIndex(l[i]); q >= 0 && !failed[q] {
 				end, closed = skipQuoted(l, i)
 				failed[q] = !closed
+				if !closed && o.triple && problem == "" && !strings.HasSuffix(l, "\\") && (prefixed || i == 0 || !isWord(l[i-1])) {
+					problem = fmt.Sprintf("line %d has a string that does not close on its line", n+1)
+				}
 			}
 			switch {
-			case closed && !(l[i] == '\'' && i > 0 && isWord(l[i-1])):
+			case closed && !(l[i] == '\'' && i > 0 && isWord(l[i-1]) && !prefixed):
 				i = end
 			case l[i] == '#' && (o.anyHash || i == 0 || l[i-1] == ' ' || l[i-1] == '\t'):
 				segs = append(segs, segment{n + 1, strings.TrimLeft(l[i:], "# \t")})
@@ -280,7 +315,10 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool) {
 			segs = append(segs, segment{n + 1, ""})
 		}
 	}
-	return segs, str
+	if inTriple != "" && problem == "" {
+		problem = "the file ends inside a multi-line string"
+	}
+	return segs, str, problem
 }
 
 // indexTriple is the index of the first unescaped d (a """ or ”') in s, or -1.

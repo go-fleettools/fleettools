@@ -78,7 +78,7 @@ func TestR6AnUnterminatedFileIsRefused(t *testing.T) {
 		{"a.kt", "/* a */ // b\n"},
 		{"a.go", "s := `a\nb`\n"},
 		{"a.js", "x = `${1}`\n"},
-		{"a.py", "x = '''a\n"},
+		{"a.py", "x = '''a\nb'''\n"},
 		{"a.sh", "echo `\n"},
 		{"a.sh", "# see /* here\n"},
 		{"a.py", "# see /* here\n"},
