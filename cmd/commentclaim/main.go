@@ -34,10 +34,10 @@ for the dependency-count rule below.
 A claim is a comment line ADDED by the diff (a changed line counts as added)
 holding one of: always, impossible, no escape, guarantee,
 by construction, without exception, "fails the build", "breaks the build",
-nothing/no one/nobody can, "no way to". The weaker words never, cannot, can't,
+nothing/no one/nobody can, "no way to". Never and cannot are not claims: they
+describe inputs far more often than they promise. The weaker words
 all, only, every, each, any, none, entire, whole and exactly count only beside a word that says something
-is enforced (refuse, reject, fail, enforce, guard, verify, validate, cover,
-catch, block, forbid, prevent, ensure, check). A comment that states two or more
+is enforced (refuse, enforce, guard, prevent, forbid, ensure, catch). A comment that states two or more
 different counts ("four lanes ... three are external") is a claim too: a count
 is a promise about a list.
 

@@ -22,15 +22,16 @@ func (f finding) String() string {
 }
 
 // The claim vocabulary. The strong set is a claim wherever it appears. The weak
-// set (the quantifiers, plus never and cannot) is a claim only beside a word
-// that says something is enforced, because those words fill prose that promises
-// nothing: a sweep of 200 commits flagged 161 while never and cannot were
-// strong. The cost of that choice is a missed claim in a comment such as
-// "the owner writes here, nobody else", with no enforcement verb.
+// set (the quantifiers) is a claim only beside a word that says something is
+// enforced, because those words fill prose that promises nothing. Never and
+// cannot are not in the vocabulary: they describe inputs ("cannot read") far
+// more often than they promise, and a sweep of 200 commits flagged 161 while
+// they were strong and 132 while they were scoped. The cost of that choice is
+// a missed claim in a comment such as "the owner writes here, nobody else".
 var (
 	strongRe = regexp.MustCompile(`(?i)\b(always|impossible|no escape|guarantee[sd]?|by construction|without exception|fail(?:s|ed)? the build|break(?:s)? the build|nothing can|no one can|nobody can|no way (?:to|for|around))\b`)
-	weakRe   = regexp.MustCompile(`(?i)\b(all|only|every|each|any|none|entire|whole|exactly|never|cannot|can't|can not)\b`)
-	enforce  = regexp.MustCompile(`(?i)\b(refus\w*|reject\w*|fail\w*|enforc\w*|guard\w*|verif\w*|validat\w*|cover\w*|caught|catch\w*|block\w*|forbid\w*|prevent\w*|ensur\w*|checks?|checked)\b`)
+	weakRe   = regexp.MustCompile(`(?i)\b(all|only|every|each|any|none|entire|whole|exactly)\b`)
+	enforce  = regexp.MustCompile(`(?i)\b(enforc\w*|guard\w*|prevent\w*|forbid\w*|ensur\w*|catch\w*|caught|refus\w*)\b`)
 	cardRe   = regexp.MustCompile(`(?i)\b(?:(?:of which|exactly|only|just|all) (two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)|(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve) (?:is|are|were|was|of))\b`)
 
 	heldRe     = regexp.MustCompile(`(?i)\bheld by:?\s+([A-Za-z_]\w*)`)
