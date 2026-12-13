@@ -81,7 +81,7 @@ func volumeAttachCmd(cloud *string) *cobra.Command {
 			}
 			// errors carry no control character of an API answer: they end on the terminal
 			if err := volumeAttach(cmd.Context(), *cloud, o, cmd.OutOrStdout(), cmd.ErrOrStderr()); err != nil {
-				return errors.New(cleanText(err.Error()))
+				return errors.New(capText(cleanText(err.Error())))
 			}
 			return nil
 		},
@@ -100,8 +100,10 @@ func volumeAttachCmd(cloud *string) *cobra.Command {
 // quotaRoom refuses a size the project's volume quota cannot hold; -1 is
 // unlimited.
 func quotaRoom(u quotasets.QuotaUsageSet, size int) error {
+	// in use + reserved must not wrap: 1<<40 each is already far past any quota
+	const sane = 1 << 40
 	for name, q := range map[string]quotasets.QuotaUsage{"gigabytes": u.Gigabytes, "volumes": u.Volumes} {
-		if q.InUse < 0 || q.Reserved < 0 || q.Limit < -1 {
+		if q.InUse < 0 || q.Reserved < 0 || q.Limit < -1 || q.InUse > sane || q.Reserved > sane || q.Limit > sane {
 			return fmt.Errorf("the %s quota answer cannot be true (in use %d, reserved %d, limit %d): refusing", name, q.InUse, q.Reserved, q.Limit)
 		}
 	}
@@ -142,12 +144,11 @@ func deviceOf(ctx context.Context, c *clients, srv, vol string) (string, error) 
 }
 
 func volumeAttach(ctx context.Context, cloud string, o volAttachOpts, w, ew io.Writer) error {
-	c, err := connectBounded(ctx, cloud)
+	// --timeout bounds every request, the sign-in included.
+	c, err := connectBoundedTimeout(ctx, cloud, o.Timeout)
 	if err != nil {
 		return err
 	}
-	// --timeout bounds every request, not only the waits between them.
-	c.provider.HTTPClient.Timeout = o.Timeout
 	srv, err := servers.Get(ctx, c.compute, o.ID).Extract()
 	if err != nil {
 		return fmt.Errorf("server %s: %w", o.ID, err)
@@ -168,18 +169,18 @@ func volumeAttach(ctx context.Context, cloud string, o volAttachOpts, w, ew io.W
 	if v != nil {
 		return existingVolume(ctx, c, srv, v, o, w, ew)
 	}
-	q, err := quotasets.GetUsage(ctx, c.volume, projectID(c.provider)).Extract()
+	qu, err := quotasets.GetUsage(ctx, c.volume, projectID(c.provider)).Extract()
 	if err != nil {
 		return fmt.Errorf("volume quota: %w", err)
 	}
-	if err := quotaRoom(q, o.SizeGB); err != nil {
+	if err := quotaRoom(qu, o.SizeGB); err != nil {
 		return err
 	}
 	typ := o.Type
 	if typ == "" {
 		typ = "(project default)"
 	}
-	fmt.Fprintf(w, "plan: create empty volume %q size=%dGiB type=%s, then attach it to server %s id=%s status=%s\n", o.Name, o.SizeGB, typ, srv.Name, srv.ID, srv.Status)
+	fmt.Fprintf(w, "plan: create empty volume %q size=%dGiB type=%s, then attach it to server %s id=%s status=%s\n", o.Name, o.SizeGB, typ, q(srv.Name), srv.ID, srv.Status)
 	if !o.Confirm {
 		fmt.Fprintln(w, "dry run: nothing sent; pass --confirm to act")
 		return nil
@@ -249,7 +250,7 @@ func finishAttach(ctx context.Context, c *clients, srv *servers.Server, vol stri
 	if err != nil {
 		return keptVolume(ew, vol, err)
 	}
-	fmt.Fprintf(w, "attached: volume=%s name=%q size=%dGiB server=%s id=%s device=%s\n", vol, o.Name, o.SizeGB, srv.Name, srv.ID, dev)
+	fmt.Fprintf(w, "attached: volume=%s name=%q size=%dGiB server=%s id=%s device=%s\n", vol, o.Name, o.SizeGB, q(srv.Name), srv.ID, dev)
 	return nil
 }
 
@@ -263,6 +264,9 @@ func existingVolume(ctx context.Context, c *clients, srv *servers.Server, v *vol
 	fmt.Fprintf(w, "volume %q already exists: id=%s size=%dGiB status=%s; not creating another\n", o.Name, v.ID, v.Size, q(v.Status))
 	if v.Size != o.SizeGB {
 		return fmt.Errorf("volume %s is %d GiB, not the %d GiB asked: refusing", v.ID, v.Size, o.SizeGB)
+	}
+	if o.Type != "" && v.VolumeType != o.Type {
+		return fmt.Errorf("volume %s has type %s, not the %s asked: refusing", v.ID, q(v.VolumeType), q(o.Type))
 	}
 	device := ""
 	for _, a := range v.Attachments {
@@ -279,12 +283,24 @@ func existingVolume(ctx context.Context, c *clients, srv *servers.Server, v *vol
 		fmt.Fprintf(w, "already attached to server %s id=%s device=%s\n", q(srv.Name), srv.ID, device)
 		return nil
 	case v.Status == "available" && len(v.Attachments) == 0:
-		fmt.Fprintf(w, "plan: attach the existing volume %s to server %s id=%s status=%s\n", v.ID, srv.Name, srv.ID, srv.Status)
+		if !provablyBlank(v) {
+			return fmt.Errorf("volume %s is not provably empty (bootable %s, snapshot %s, source volume %s, %d image properties): refusing to attach it as a new disk", v.ID, q(v.Bootable), q(v.SnapshotID), q(v.SourceVolID), len(v.VolumeImageMetadata))
+		}
+		fmt.Fprintf(w, "plan: attach the existing volume %s to server %s id=%s status=%s\n", v.ID, q(srv.Name), srv.ID, srv.Status)
 		if !o.Confirm {
 			fmt.Fprintln(w, "dry run: nothing sent; pass --confirm to act")
 			return nil
 		}
 		return finishAttach(ctx, c, srv, v.ID, o, w, ew)
 	}
+	if len(v.Attachments) > 0 {
+		return fmt.Errorf("volume %s is in state %s on server %s, not attached yet (in-use is the only state that counts): refusing", v.ID, q(v.Status), q(srv.Name))
+	}
 	return fmt.Errorf("volume %s is %q and not attached to server %s: refusing", v.ID, v.Status, srv.Name)
+}
+
+// provablyBlank: a volume made from a snapshot, a volume or an image, or marked
+// bootable, holds somebody's data and is not the empty disk that was asked for.
+func provablyBlank(v *volumes.Volume) bool {
+	return v.SnapshotID == "" && v.SourceVolID == "" && len(v.VolumeImageMetadata) == 0 && (v.Bootable == "" || v.Bootable == "false")
 }

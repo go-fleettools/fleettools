@@ -715,6 +715,12 @@ type clients struct {
 }
 
 func connect(ctx context.Context, cloud string) (*clients, error) {
+	return connectWith(ctx, cloud, nil)
+}
+
+// connectWith is connect with an HTTP client given BEFORE the sign-in, so that
+// the keystone request and its answer are bounded too (nil: the default client).
+func connectWith(ctx context.Context, cloud string, hc *http.Client) (*clients, error) {
 	// A Windows build outlives the keystone token (about an hour), so the
 	// client must re-authenticate on a 401 instead of failing the whole build.
 	ao, err := clientconfig.AuthOptions(&clientconfig.ClientOpts{Cloud: cloud})
@@ -722,7 +728,16 @@ func connect(ctx context.Context, cloud string) (*clients, error) {
 		return nil, fmt.Errorf("authenticate %q: %w", cloud, err)
 	}
 	ao.AllowReauth = true
-	pc, err := openstack.AuthenticatedClient(ctx, *ao)
+	var pc *gophercloud.ProviderClient
+	if hc == nil {
+		pc, err = openstack.AuthenticatedClient(ctx, *ao)
+	} else {
+		// what AuthenticatedClient does, with the client in place first
+		if pc, err = openstack.NewClient(ao.IdentityEndpoint); err == nil {
+			pc.HTTPClient = *hc
+			err = openstack.Authenticate(ctx, pc, *ao)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("authenticate %q: %w", cloud, err)
 	}
