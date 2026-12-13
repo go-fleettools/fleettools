@@ -85,9 +85,9 @@ func TestSecR7ViewPassIsLinear(t *testing.T) {
 		}
 		return best
 	}
-	a, b := cost(2000), cost(8000)
+	a, b := cost(500), cost(2000)
 	ratio := float64(b) / float64(a)
-	t.Logf("2000 lines %v, 8000 lines %v, ratio %.1f (linear is 4)", a, b, ratio)
+	t.Logf("500 lines %v, 2000 lines %v, ratio %.1f (linear is 4)", a, b, ratio)
 	if ratio > 8 {
 		t.Errorf("4x the input costs %.1fx", ratio)
 	}

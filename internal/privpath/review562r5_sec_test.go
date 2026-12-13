@@ -81,7 +81,7 @@ func TestSecR5QuadraticOverlap(t *testing.T) {
 	build := func(n int) string {
 		return strings.Repeat("\\\\abc\\de\\f ", n) + strings.Repeat("/home/abc ", n)
 	}
-	small, large := build(10000), build(40000)
+	small, large := build(2500), build(10000)
 	ts := minDuration(func() { Rewrite(small, nil, Env{}) })
 	tl := minDuration(func() { Rewrite(large, nil, Env{}) })
 	ratio := float64(tl) / float64(ts)

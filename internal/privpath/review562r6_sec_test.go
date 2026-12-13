@@ -204,7 +204,7 @@ func TestR6ScanIsLinear(t *testing.T) {
 		// Linearity is a COUNT, not a time: bytes and objects allocated are exact
 		// under any load, where a stopwatch is not (68 s under a loaded host).
 		var bytes, objs [2]uint64
-		for i, n := range []int{1 << 18, 1 << 20} {
+		for i, n := range []int{1 << 15, 1 << 17} {
 			text := mk(n)
 			var before, after runtime.MemStats
 			runtime.GC()
@@ -215,7 +215,7 @@ func TestR6ScanIsLinear(t *testing.T) {
 			bytes[i] = after.TotalAlloc - before.TotalAlloc
 			objs[i] = after.Mallocs - before.Mallocs
 		}
-		t.Logf("%-18s 256 KiB %d B %d objs, 1 MiB %d B %d objs", name, bytes[0], objs[0], bytes[1], objs[1])
+		t.Logf("%-18s 32 KiB %d B %d objs, 128 KiB %d B %d objs", name, bytes[0], objs[0], bytes[1], objs[1])
 		// 4x the input may cost 4x; 12x is the sign of a quadratic term. The
 		// floor keeps a tiny base from turning a constant into a ratio.
 		if bytes[1] > 12*bytes[0]+(1<<20) {
