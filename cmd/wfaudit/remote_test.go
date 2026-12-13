@@ -267,7 +267,7 @@ func TestRemoteUnread403And404(t *testing.T) {
 	}
 	mustHave(t, out, "UNREAD acme/forbidden 403", "UNREAD acme/gone 404", "UNREAD acme/blind 401", "UNREAD ghost 404", "acme/fine OK",
 		"TOTAL acme repos=4 ok=1 findings=0 (HIGH 0, MEDIUM 0, INFO 0) skipped-archived=0 skipped-fork=0 unread=3",
-		"TOTAL ghost repos=1 ok=0 findings=0 (HIGH 0, MEDIUM 0, INFO 0) skipped-archived=0 skipped-fork=0 unread=1")
+		"TOTAL ghost repos=0 ok=0 findings=0 (HIGH 0, MEDIUM 0, INFO 0) skipped-archived=0 skipped-fork=0 unread=1")
 	if !strings.Contains(errs, "4 UNREAD") {
 		t.Errorf("stderr should count the UNREAD: %q", errs)
 	}

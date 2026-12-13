@@ -83,6 +83,7 @@ type repoResult struct {
 	Detail   string    `json:"detail,omitempty"`
 	SHA      string    `json:"sha,omitempty"`
 	Findings []Finding `json:"-"`
+	Owner    bool      `json:"-"` // the row is an owner-level listing failure, not a repository
 }
 
 type remote struct {
@@ -90,6 +91,10 @@ type remote struct {
 	o       remoteOpts
 	stopped string // "budget-reserve" or "rate-limit" once the run must stop
 	errw    io.Writer
+
+	me         string   // the token holder's login, once read
+	loginRead  bool     // `user` was requested
+	publicOnly []string // owners listed through users/X/repos: public repositories only
 }
 
 // clean keeps a value from another party (a path, a message made of a job name)
@@ -185,10 +190,10 @@ func runRemote(out, errw io.Writer, o remoteOpts, args []string) int {
 		}
 		if status != "" {
 			ownerOf[a] = a
-			results = append(results, repoResult{Repo: a, Status: "UNREAD", Detail: status})
+			results = append(results, repoResult{Repo: a, Status: "UNREAD", Detail: status, Owner: true})
 		}
 	}
-	return report(out, errw, o, results, ownerOf)
+	return report(out, errw, o, results, ownerOf, r.publicOnly)
 }
 
 func (r *remote) get(path string) (*ghclient.Response, string) {
@@ -222,6 +227,24 @@ func (r *remote) get(path string) (*ghclient.Response, string) {
 	return resp, ""
 }
 
+// login is the authenticated user's login, read once ("" when it cannot be
+// read: the owner is then not known to be the token holder, so a user listing
+// is labelled public-only).
+func (r *remote) login() string {
+	if !r.loginRead {
+		r.loginRead = true
+		if resp, status := r.get("user"); status == "" {
+			var u struct {
+				Login string `json:"login"`
+			}
+			if json.Unmarshal(resp.Body, &u) == nil {
+				r.me = u.Login
+			}
+		}
+	}
+	return r.me
+}
+
 func (r *remote) one(full string) (repoInfo, string) {
 	resp, status := r.get("repos/" + full)
 	if status != "" {
@@ -240,7 +263,18 @@ func (r *remote) one(full string) (repoInfo, string) {
 // AND a status, so the owner is reported UNREAD with the rest still audited.
 func (r *remote) list(owner string) ([]repoInfo, string) {
 	var all []repoInfo
-	for _, p := range []string{"orgs/" + owner + "/repos?type=all&per_page=100", "users/" + owner + "/repos?per_page=100"} {
+	userPath := "users/" + owner + "/repos?per_page=100"
+	for i, p := range []string{"orgs/" + owner + "/repos?type=all&per_page=100", ""} {
+		if i == 1 {
+			// users/X/repos lists PUBLIC repositories only, even for the token's
+			// own login; the token holder's own listing is user/repos.
+			if strings.EqualFold(r.login(), owner) {
+				p = "user/repos?affiliation=owner&per_page=100"
+			} else {
+				p = userPath
+				r.publicOnly = append(r.publicOnly, owner)
+			}
+		}
 		all = nil
 		next, status := p, ""
 		pages := 0
@@ -452,7 +486,7 @@ type orgTotal struct {
 	High, Medium, Info                               int
 }
 
-func report(out, errw io.Writer, o remoteOpts, results []repoResult, ownerOf map[string]string) int {
+func report(out, errw io.Writer, o remoteOpts, results []repoResult, ownerOf map[string]string, publicOnly []string) int {
 	totals := map[string]*orgTotal{}
 	var owners []string
 	unread, serious := 0, 0
@@ -464,7 +498,9 @@ func report(out, errw io.Writer, o remoteOpts, results []repoResult, ownerOf map
 			totals[owner] = t
 			owners = append(owners, owner)
 		}
-		t.Repos++
+		if !rr.Owner {
+			t.Repos++
+		}
 		switch {
 		case rr.Status == "SKIPPED" && rr.Detail == "archived":
 			t.Archived++
@@ -504,9 +540,10 @@ func report(out, errw io.Writer, o remoteOpts, results []repoResult, ownerOf map
 			Findings []jf `json:"findings"`
 		}
 		doc := struct {
-			Repos  []jr                `json:"repos"`
-			Totals map[string]orgTotal `json:"totals"`
-		}{Totals: map[string]orgTotal{}}
+			Repos      []jr                `json:"repos"`
+			Totals     map[string]orgTotal `json:"totals"`
+			PublicOnly []string            `json:"public_only"`
+		}{Totals: map[string]orgTotal{}, PublicOnly: append([]string{}, publicOnly...)}
 		for _, rr := range results {
 			j := jr{repoResult: rr, Findings: []jf{}}
 			for _, f := range rr.Findings {
@@ -536,6 +573,9 @@ func report(out, errw io.Writer, o remoteOpts, results []repoResult, ownerOf map
 			default:
 				fmt.Fprintf(out, "%s OK\n", clean(rr.Repo))
 			}
+		}
+		for _, ow := range publicOnly {
+			fmt.Fprintf(out, "PUBLIC-ONLY %s: listed through users/%s/repos, which returns public repositories only; private ones are NOT audited (name them owner/repo, or run as that user)\n", clean(ow), clean(ow))
 		}
 		for _, ow := range owners {
 			t := totals[ow]
