@@ -1,0 +1,9 @@
+	// ⛔ NO ESCAPE, per the direction recorded in v0.37.1 for [ghbyhand]: the
+	// escape it announced was removed rather than fixed. `gotest` takes the same
+	// arguments and runs the same command, so there is nothing an escape would
+	// buy except the defect.
+	//
+	// Before [shellwork] because it is the specific rule and that one is the
+	// general one — though shellwork does not cover this at all, since
+	// `go test ./...` is invoking a tool and is exactly what it allows.
+	if f := testrun.Check(p.ToolInput.Command); f.Found() {

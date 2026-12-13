@@ -112,6 +112,10 @@ jobs:
         run: go test -run '^$' -fuzz FuzzResolve -fuzztime 30s ./cmd/editurl
       - name: fuzz the hugo configuration reader
         run: go test -run '^$' -fuzz FuzzReadConfigDoesNotPanic -fuzztime 30s ./cmd/editurl
+      - name: fuzz the comment lexers
+        run: go test -run '^$' -fuzz FuzzExtract -fuzztime 30s ./cmd/commentclaim
+      - name: fuzz the diff parser of commentclaim
+        run: go test -run '^$' -fuzz FuzzParseDiff -fuzztime 30s ./cmd/commentclaim
 
       # The planted xz bomb (1.5 GiB declared over a few bytes) runs as a
       # compiled binary under a virtual memory limit and GOMEMLIMIT, so a
@@ -181,6 +185,10 @@ jobs:
         run: |
           go test --count=1 --coverprofile=cover-initcost.out ./cmd/initcost
           go run ./cmd/covblocks --max 0 cover-initcost.out
+      - name: coverage of commentclaim (100%)
+        run: |
+          go test --count=1 --coverprofile=cover-commentclaim.out ./cmd/commentclaim
+          go run ./cmd/covblocks --max 0 cover-commentclaim.out
 
       # ⛔ THE govulncheck GATE LIVES IN vuln.yml NOW, AND IT MOVED RATHER THAN
       # BEING COPIED. It was here, under the same job name -- "govulncheck,

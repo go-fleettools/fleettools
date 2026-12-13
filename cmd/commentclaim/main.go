@@ -1,0 +1,204 @@
+// Command commentclaim refuses a push whose added comments make a claim that
+// nothing holds.
+//
+// The lesson (memory a-comment-that-promises-what-no-gate-holds) recurred four
+// times on 2026-12-13: a comment said what the code guarantees, and no test or
+// measurement stood behind it. This program reads the comment lines a diff adds
+// or changes and asks each claim to name its holder.
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/go-fleettools/fleettools/internal/fleet"
+	cli "github.com/go-fleettools/fleettools/internal/hcli"
+	"github.com/go-hamadryad/hamadryad/cobra"
+)
+
+const longHelp = `Refuses added comments that claim an absolute and name nothing that holds it.
+
+  commentclaim [--repo DIR] BASE HEAD   judge the comment lines of BASE..HEAD
+  commentclaim --hook                   read a pre-push stdin, judge each ref
+  commentclaim --last N                 calibration: judge each of the last N commits
+
+Languages: Go and C-family (// and /* */), # (YAML, shell, HCL, Python, Make),
+HTML and Hugo ({{/* */}}, <!-- -->). Markdown and other files are not read.
+
+A claim is a comment line ADDED by the diff (a changed line counts as added)
+holding one of: never, always, impossible, cannot, can't, no escape, guarantee,
+by construction, without exception, "fails the build", "breaks the build",
+nothing/no one/nobody can, "no way to". The weaker words all, only, every, each,
+any, none, entire, whole and exactly count only beside a word that says something
+is enforced (refuse, reject, fail, enforce, guard, verify, validate, cover,
+catch, block, forbid, prevent, ensure, check). A comment that states two or more
+different counts ("four lanes ... three are external") is a claim too: a count
+is a promise about a list.
+
+A second rule reads Markdown too: a line that states a package or dependency
+count with its number ("214 packages", "12 dependencies", "205 are the standard
+library") is refused unless its block also names GOOS, GOARCH and CGO_ENABLED,
+because the count of go list -deps moves with the triplet (measured 214, 215
+and 216). No holder rescues it.
+
+A claim is held when its comment block, or a trailer of the pushed commits, has
+one of:
+
+  held by TestName          the test must exist in the head tree (a lookup by name
+                            in test files; that it fails without the guard is
+                            for mutsweep, not for this program)
+  measured: exit N, <cmd>   a command and the status it was measured to give
+  Held-by: TestName         the same, as a commit trailer
+  Measured: exit N, <cmd>
+
+The holder is read per comment block, not per claim. A named test that does not
+exist is refused in its own right.
+
+There is no flag, variable or marker that skips a comment. A claim that is
+false-positive is reworded or given its holder.
+
+Exit status: 0 nothing refused, 1 a claim is unheld, 2 it could not be read.
+Under --hook a 2 is reported as 1, as every fleet hook does.`
+
+// stdin is replaceable by a test.
+var stdin io.Reader = os.Stdin
+
+// newSource is replaceable by a test that wants a fake.
+var newSource = func(dir, base, head string) source { return gitSource{dir, base, head} }
+
+const zeroSHA = "0000000000000000000000000000000000000000"
+
+func main() {
+	fleet.WarnIfStale(os.Stderr)
+	cli.Run(RootCmd())
+}
+
+// RootCmd builds the command.
+func RootCmd() *cobra.Command {
+	var hook bool
+	var repo string
+	var last int
+	c := cli.New("commentclaim [flags] [BASE HEAD]", "Does every absolute claim in the added comments name its holder?", longHelp)
+	c.RunE = func(cmd *cobra.Command, args []string) error {
+		switch {
+		case last > 0 && (hook || len(args) != 0):
+			return cli.Unanswerable("usage: --last takes no BASE HEAD and no --hook")
+		case last > 0:
+			return sweep(cli.Out(cmd), repo, last)
+		case hook && len(args) != 0:
+			return cli.Unanswerable("usage: --hook takes no arguments")
+		case hook:
+			return runHook(cli.Err(cmd), repo)
+		case len(args) != 2:
+			return cli.Unanswerable("usage: commentclaim [--repo DIR] BASE HEAD")
+		}
+		return judgeRange(cli.Out(cmd), repo, args[0], args[1])
+	}
+	c.Flags().BoolVar(&hook, "hook", false, "read a pre-push stdin (local ref, local sha, remote ref, remote sha) and judge each ref")
+	c.Flags().StringVar(&repo, "repo", ".", "the repository to read")
+	c.Flags().IntVar(&last, "last", 0, "calibration: judge each of the last N commits against its parent")
+	return c
+}
+
+// report prints the findings and returns the status: 1 when there are any.
+func report(w io.Writer, fs []finding) error {
+	for _, f := range fs {
+		fmt.Fprintln(w, "refused", f)
+	}
+	if len(fs) == 0 {
+		return nil
+	}
+	fmt.Fprintf(w, "%d claim(s) name no holder. Add `held by TestName` (the test must exist) or `measured: exit N, <command>` to the comment.\n", len(fs))
+	return cli.Found("%d unheld claim(s)", len(fs))
+}
+
+func judgeRange(w io.Writer, repo, base, head string) error {
+	fs, err := analyze(newSource(repo, base, head))
+	if err != nil {
+		return cli.Unanswerable("commentclaim: %v", err)
+	}
+	return report(w, fs)
+}
+
+// runHook reads the pre-push protocol on stdin: one line per ref,
+// "<local ref> <local sha> <remote ref> <remote sha>". A deletion has a zero
+// local sha and nothing to judge; a new branch has a zero remote sha and is judged
+// against its merge base with the remote default branch.
+func runHook(w io.Writer, repo string) error {
+	var all []finding
+	sc := bufio.NewScanner(stdin)
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) != 4 {
+			return cli.Unanswerable("commentclaim: unreadable pre-push line %q", sc.Text())
+		}
+		local, remote := f[1], f[3]
+		if local == zeroSHA {
+			continue
+		}
+		base := remote
+		if remote == zeroSHA {
+			out, err := git(repo, "merge-base", local, "origin/HEAD")
+			if err != nil {
+				return cli.Unanswerable("commentclaim: no base for a new branch: %v", err)
+			}
+			base = strings.TrimSpace(string(out))
+		}
+		fs, err := analyze(newSource(repo, base, local))
+		if err != nil {
+			return cli.Unanswerable("commentclaim: %v", err)
+		}
+		all = append(all, fs...)
+	}
+	if err := sc.Err(); err != nil {
+		return cli.Unanswerable("commentclaim: reading stdin: %v", err)
+	}
+	return report(w, all)
+}
+
+// sweep judges each of the last n non-merge commits against its parent and
+// prints every finding, then a count per rule. It is how the claim vocabulary
+// is calibrated: the findings are read by hand and sorted into true and false.
+// It always exits 0 unless a commit could not be read.
+func sweep(w io.Writer, repo string, n int) error {
+	out, err := git(repo, "rev-list", "--no-merges", "--parents", "-n", strconv.Itoa(n), "HEAD")
+	if err != nil {
+		return cli.Unanswerable("commentclaim: %v", err)
+	}
+	perRule := map[string]int{}
+	commits, flagged, roots := 0, 0, 0
+	for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		f := strings.Fields(l)
+		if len(f) < 2 {
+			roots++
+			continue
+		}
+		commits++
+		fs, err := analyze(newSource(repo, f[1], f[0]))
+		if err != nil {
+			return cli.Unanswerable("commentclaim: %s: %v", f[0], err)
+		}
+		if len(fs) > 0 {
+			flagged++
+		}
+		for _, x := range fs {
+			perRule[x.rule]++
+			fmt.Fprintf(w, "%s %s\n", f[0][:min(8, len(f[0]))], x)
+		}
+	}
+	rules := make([]string, 0, len(perRule))
+	for r := range perRule {
+		rules = append(rules, r)
+	}
+	sort.Strings(rules)
+	fmt.Fprintf(w, "commits judged: %d (root commits skipped: %d); commits with a finding: %d\n", commits, roots, flagged)
+	for _, r := range rules {
+		fmt.Fprintf(w, "  %-16s %d\n", r, perRule[r])
+	}
+	return nil
+}

@@ -1,0 +1,15 @@
+Fixture provenance. Each file is a verbatim copy of the lines named here, read
+at the named commit; no live file is referenced by any test.
+
+guardbash.go.txt  go-gitsafe/gitsafe  cmd/guard-bash/main.go  lines 297-305
+                  origin/main at 029a5f5a7d883fba6af4051e816a82c00730bdb5
+                  (the cloneroot branch, PR 226, is changing this file)
+index.html.txt    go-agentsync/go-agentsync.github.io  layouts/index.html
+                  commit a1995aef136ff6490dfba1489be26ba99a9d8317 on branch
+                  landing-agentsync-releases, the ORIGINAL comment (line 68 there).
+                  The merge base with main (dfc5db2d9978d361ed2dae0c90089bdabe70eb91)
+                  does not contain it: the branch added it and 6972897 rewrote it.
+ci.yml.txt        go-agentsync/agentsync  .github/workflows/ci.yml  lines 204-224
+                  PR 69 head f1c0c37b235555e0759f9a3c8a30caf2489f44f3 (read with ghget)
+extract.go.txt    go-zpkg/artifact  extract.go  lines 405-431
+                  branch fetchbound-http-bounds at ca5a293b3b1853af6f8436221bb218eb0ed72301

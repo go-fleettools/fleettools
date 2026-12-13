@@ -1,0 +1,208 @@
+package main
+
+import (
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// A finding is one refusal: a claim in an added comment line that nothing
+// holds, or a holder that names a test the head tree does not contain.
+type finding struct {
+	file string
+	line int
+	rule string // absolute, scoped-absolute, count-units, held-by-missing
+	word string // what matched
+	text string // the comment line
+}
+
+func (f finding) String() string {
+	return fmt.Sprintf("%s:%d: %s: %q in %q", f.file, f.line, f.rule, f.word, f.text)
+}
+
+// The claim vocabulary. The strong set is a claim wherever it appears. The weak
+// set (all, only, every...) is a claim only beside a word that says something is
+// enforced, because "all" and "only" are everywhere in prose that promises
+// nothing. The cost of that choice is a missed claim in a comment such as
+// "only the owner writes here", which has no enforcement verb.
+var (
+	strongRe = regexp.MustCompile(`(?i)\b(never|always|impossible|cannot|can't|can not|no escape|guarantee[sd]?|by construction|without exception|fail(?:s|ed)? the build|break(?:s)? the build|nothing can|no one can|nobody can|no way (?:to|for|around))\b`)
+	weakRe   = regexp.MustCompile(`(?i)\b(all|only|every|each|any|none|entire|whole|exactly)\b`)
+	enforce  = regexp.MustCompile(`(?i)\b(refus\w*|reject\w*|fail\w*|enforc\w*|guard\w*|verif\w*|validat\w*|cover\w*|caught|catch\w*|block\w*|forbid\w*|prevent\w*|ensur\w*|checks?|checked)\b`)
+	cardRe   = regexp.MustCompile(`(?i)\b(?:(?:of which|exactly|only|just|all) (two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)|(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve) (?:is|are|were|was|of))\b`)
+
+	heldRe     = regexp.MustCompile(`(?i)\bheld by:?\s+([A-Za-z_]\w*)`)
+	trailerRe  = regexp.MustCompile(`(?im)^held-by:\s*([A-Za-z_]\w*)`)
+	measuredRe = regexp.MustCompile(`(?i)measured:\s*exit\s+\d+\s*,\s*\S+`)
+	testName   = regexp.MustCompile(`^(Test|Fuzz|Benchmark|Example|test_)`)
+)
+
+// claimsOf returns the claim a comment line makes, as the matched word and the
+// rule, or "" when it makes none.
+func claimsOf(text string) (word, rule string) {
+	if m := strongRe.FindString(text); m != "" {
+		return m, "absolute"
+	}
+	if w := weakRe.FindString(text); w != "" && enforce.MatchString(text) {
+		return w, "scoped-absolute"
+	}
+	return "", ""
+}
+
+// cardinals returns the distinct counts a line states, lower-cased.
+func cardinals(text string) []string {
+	var out []string
+	for _, m := range cardRe.FindAllStringSubmatch(text, -1) {
+		out = append(out, strings.ToLower(m[1]+m[2]))
+	}
+	return out
+}
+
+// namedTests returns the test names a text names as its holder.
+func namedTests(text string, re *regexp.Regexp) []string {
+	var out []string
+	for _, m := range re.FindAllStringSubmatch(text, -1) {
+		if testName.MatchString(m[1]) {
+			out = append(out, m[1])
+		}
+	}
+	return out
+}
+
+// analyze judges every added comment line of the diff the source describes.
+//
+// A claim is held when its comment block, or a trailer of the pushed commits,
+// names a test that exists in the head tree or a measured exit status. The
+// holder is read per block, not per claim: a comment of five sentences with one
+// "held by TestX" is held as a whole. That trade-off lets a comment name its
+// test once; it also lets a second claim in the same block ride on the first.
+func analyze(src source) ([]finding, error) {
+	added, err := src.Added()
+	if err != nil {
+		return nil, err
+	}
+	trailers, err := src.Trailers()
+	if err != nil {
+		return nil, err
+	}
+	trailerText := strings.Join(trailers, "\n")
+	known := map[string]bool{}
+	has := func(name string) (bool, error) {
+		if v, ok := known[name]; ok {
+			return v, nil
+		}
+		v, err := src.HasTest(name)
+		known[name] = v
+		return v, err
+	}
+
+	files := make([]string, 0, len(added))
+	for f := range added {
+		if kindOf(f) != "" {
+			files = append(files, f)
+		}
+	}
+	sort.Strings(files)
+
+	var out []finding
+	for _, f := range files {
+		data, err := src.File(f)
+		if err != nil {
+			return nil, err
+		}
+		for _, b := range blocksOf(kindOf(f), data) {
+			fs, err := judge(f, kindOf(f), b, added[f], trailerText, has)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, fs...)
+		}
+	}
+	return out, nil
+}
+
+// judge is the verdict on one comment block.
+func judge(file, kind string, b block, added map[int]bool, trailerText string, has func(string) (bool, error)) ([]finding, error) {
+	dep := depCount(file, b, added)
+	if kind == "md" {
+		return dep, nil
+	}
+	fs, err := judgeClaims(file, b, added, trailerText, has)
+	return append(fs, dep...), err
+}
+
+// depRe is a package or dependency count stated with its number. The count of
+// `go list -deps` moves with GOOS, GOARCH and CGO_ENABLED (measured 214, 215
+// and 216 for darwin/arm64, linux/amd64 without cgo and linux/amd64 with cgo),
+// so a number without its triplet is a number about nothing in particular.
+var depRe = regexp.MustCompile(`(?i)\b\d+\s+(?:(?:direct |transitive )?(?:packages?|dependenc(?:y|ies)|deps)|are the standard library)\b`)
+
+// depCount refuses an added line that states such a count when its block does
+// not name all three of GOOS, GOARCH and CGO_ENABLED. No holder rescues it.
+func depCount(file string, b block, added map[int]bool) []finding {
+	var text []string
+	for _, s := range b.segs {
+		text = append(text, s.text)
+	}
+	joined := strings.ToUpper(strings.Join(text, "\n"))
+	if strings.Contains(joined, "GOOS") && strings.Contains(joined, "GOARCH") && strings.Contains(joined, "CGO_ENABLED") {
+		return nil
+	}
+	for _, s := range b.segs {
+		if m := depRe.FindString(s.text); m != "" && added[s.line] {
+			return []finding{{file, s.line, "dep-count", m, s.text}}
+		}
+	}
+	return nil
+}
+
+func judgeClaims(file string, b block, added map[int]bool, trailerText string, has func(string) (bool, error)) ([]finding, error) {
+	var claims []finding
+	counts := map[string]bool{}
+	countLine, countText := -1, ""
+	var text []string
+	for _, s := range b.segs {
+		text = append(text, s.text)
+		if !added[s.line] {
+			continue
+		}
+		if w, rule := claimsOf(s.text); rule != "" {
+			claims = append(claims, finding{file, s.line, rule, w, s.text})
+		}
+		if countLine < 0 && len(cardinals(s.text)) > 0 {
+			countLine, countText = s.line, s.text
+		}
+	}
+	for _, s := range b.segs {
+		for _, c := range cardinals(s.text) {
+			counts[c] = true
+		}
+	}
+	if countLine >= 0 && len(counts) >= 2 {
+		claims = append(claims, finding{file, countLine, "count-units", "several counts", countText})
+	}
+	if len(claims) == 0 {
+		return nil, nil
+	}
+
+	joined := strings.Join(text, "\n")
+	names := append(namedTests(joined, heldRe), namedTests(trailerText, trailerRe)...)
+	held := measuredRe.MatchString(joined) || measuredRe.MatchString(trailerText)
+	var missing []finding
+	for _, n := range names {
+		ok, err := has(n)
+		if err != nil {
+			return nil, fmt.Errorf("looking for test %s: %w", n, err)
+		}
+		if ok {
+			held = true
+		} else {
+			missing = append(missing, finding{file, claims[0].line, "held-by-missing", n, "no such test in the head tree"})
+		}
+	}
+	if held {
+		return missing, nil
+	}
+	return append(claims, missing...), nil
+}

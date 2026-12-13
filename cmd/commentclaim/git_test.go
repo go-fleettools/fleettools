@@ -1,0 +1,176 @@
+package main
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestParseDiff(t *testing.T) {
+	const d = `diff --git a/a.go b/a.go
+--- a/a.go
++++ b/a.go
+@@ -1,2 +3 @@
+-old1
+-old2
+\ No newline at end of file
++// new
+@@ -9,0 +10,3 @@
++// x
++++ not a header
++// z
+diff --git a/gone.go b/gone.go
+--- a/gone.go
++++ /dev/null
+@@ -1,2 +0,0 @@
+---- looks like a header
+-b
+diff --git "a/q\"x.go" "b/q\"x.go"
+--- "a/q\"x.go"
++++ "b/q\"x.go"
+@@ -0,0 +1 @@
++// q
+diff --git a/bin b/bin
+Binary files a/bin and b/bin differ
+`
+	got, err := parseDiff([]byte(d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got["a.go"]) != 4 || !got["a.go"][3] || !got["a.go"][10] || !got["a.go"][11] || !got["a.go"][12] {
+		t.Errorf("a.go = %v", got["a.go"])
+	}
+	if len(got["q\"x.go"]) != 1 || !got["q\"x.go"][1] {
+		t.Errorf("quoted = %v", got)
+	}
+	if _, ok := got["gone.go"]; ok || len(got[""]) != 0 {
+		t.Errorf("a deleted file has no added lines: %v", got)
+	}
+}
+
+func TestParseDiffContextLines(t *testing.T) {
+	got, err := parseDiff([]byte("+++ b/a.go\n@@ -1,2 +1,3 @@\n c1\n+n\n c2\n"))
+	if err != nil || !got["a.go"][2] || len(got["a.go"]) != 1 {
+		t.Fatalf("%v %v", got, err)
+	}
+}
+
+func TestParseDiffErrors(t *testing.T) {
+	for _, d := range []string{"+++ b/a\n@@ -x +y @@\n", "+++ \"b/a\n"} {
+		if _, err := parseDiff([]byte(d)); err == nil {
+			t.Errorf("no error for %q", d)
+		}
+	}
+}
+
+// repo is a throwaway git repository for the end-to-end tests.
+type repo struct {
+	t   *testing.T
+	dir string
+}
+
+func newRepo(t *testing.T) repo {
+	r := repo{t, t.TempDir()}
+	r.git("init", "-q", "-b", "main")
+	return r
+}
+
+func (r repo) git(args ...string) string {
+	r.t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", r.dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		r.t.Fatalf("git %v: %v: %s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func (r repo) write(name, content string) {
+	r.t.Helper()
+	p := filepath.Join(r.dir, name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// commit stages everything and returns the new HEAD.
+func (r repo) commit(msg string) string {
+	r.git("add", "-A")
+	r.git("commit", "-q", "-m", msg)
+	return r.git("rev-parse", "HEAD")
+}
+
+func TestGitSource(t *testing.T) {
+	r := newRepo(t)
+	r.write("a.go", "package a\n")
+	r.write("a_test.go", "package a\n\nfunc TestHeld(t *testing.T) {}\n\nfunc TestHeldMore(t *testing.T) {}\n")
+	r.write("gone.go", "package a\n")
+	r.write("README.md", "x\n")
+	base := r.commit("base")
+
+	cases := []struct {
+		name, comment, msg, want string
+	}{
+		{"unheld", "// This never fails.\n", "c", "absolute"},
+		{"held", "// This never fails, held by TestHeld.\n", "c", ""},
+		{"prefix of another name is not the name", "// This never fails, held by TestHel.\n", "c", "absolute,held-by-missing"},
+		{"absent", "// This never fails, held by TestGhost.\n", "c", "absolute,held-by-missing"},
+		{"measured", "// This never fails (measured: exit 1, go vet).\n", "c", ""},
+		{"trailer", "// This never fails.\n", "c\n\nHeld-by: TestHeld\n", ""},
+		{"trailer measured", "// This never fails.\n", "c\n\nMeasured: exit 2, tool x\n", ""},
+		{"no claim", "// This fails.\n", "c", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r.git("checkout", "-q", "-B", "work", base)
+			r.write("a.go", "package a\n"+c.comment)
+			r.write("README.md", "never always\n")
+			r.git("rm", "-q", "gone.go")
+			head := r.commit(c.msg)
+			fs, err := analyze(gitSource{r.dir, base, head})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := rules(fs); got != c.want {
+				t.Fatalf("rules = %q, want %q: %v", got, c.want, fs)
+			}
+		})
+	}
+
+	t.Run("errors", func(t *testing.T) {
+		bad := gitSource{r.dir, base, "no-such-ref"}
+		if _, err := bad.Added(); err == nil {
+			t.Error("Added: no error")
+		}
+		if _, err := bad.Trailers(); err == nil {
+			t.Error("Trailers: no error")
+		}
+		if _, err := bad.File("a.go"); err == nil {
+			t.Error("File: no error")
+		}
+		if _, err := bad.HasTest("TestHeld"); err == nil {
+			t.Error("HasTest: no error")
+		}
+		if ok, err := (gitSource{r.dir, base, base}).HasTest("not an identifier"); ok || err != nil {
+			t.Errorf("HasTest on a non-identifier = %v, %v", ok, err)
+		}
+		if ok, err := (gitSource{r.dir, base, base}).HasTest("TestAbsent"); ok || err != nil {
+			t.Errorf("HasTest on an absent name = %v, %v", ok, err)
+		}
+	})
+
+	t.Run("a file over the bound is unread", func(t *testing.T) {
+		old := maxFile
+		maxFile = 4
+		defer func() { maxFile = old }()
+		if _, err := (gitSource{r.dir, base, base}).File("a.go"); err == nil || !strings.Contains(err.Error(), "bound") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+}

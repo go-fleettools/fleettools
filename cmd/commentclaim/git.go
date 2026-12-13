@@ -1,0 +1,151 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// A source is everything the check reads about one push. The git
+// implementation is below; tests substitute a fake for the error paths.
+type source interface {
+	// Added maps each changed file to the set of its added lines (new-side,
+	// 1-based).
+	Added() (map[string]map[int]bool, error)
+	// File is the content of a file in the head tree.
+	File(name string) ([]byte, error)
+	// Trailers are the commit trailers of base..head, one string per commit.
+	Trailers() ([]string, error)
+	// HasTest reports whether a test of that name is defined in the head tree.
+	HasTest(name string) (bool, error)
+}
+
+// maxFile bounds what is read of one file. A larger file is UNREAD, not
+// skipped: a bound that skips is a way past the check.
+var maxFile = 16 << 20
+
+// git runs a git command in dir. A variable so a test can observe the calls.
+var git = func(dir string, args ...string) ([]byte, error) {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		return out.Bytes(), fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
+	}
+	return out.Bytes(), nil
+}
+
+type gitSource struct{ dir, base, head string }
+
+var testPaths = []string{"*_test.go", "test_*.py", "*_test.py", "*.test.js", "*.test.ts", "*.spec.js", "*.spec.ts", "*.bats", "*_test.rs", "*_test.c", "*_test.sh"}
+
+var identRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func (g gitSource) Added() (map[string]map[int]bool, error) {
+	out, err := git(g.dir, "-c", "core.quotepath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff",
+		"--no-renames", "--src-prefix=a/", "--dst-prefix=b/", g.base, g.head, "--")
+	if err != nil {
+		return nil, err
+	}
+	return parseDiff(out)
+}
+
+func (g gitSource) File(name string) ([]byte, error) {
+	out, err := git(g.dir, "show", g.head+":"+name)
+	if err == nil && len(out) > maxFile {
+		err = fmt.Errorf("%s: %d bytes, over the %d-byte bound", name, len(out), maxFile)
+	}
+	return out, err
+}
+
+func (g gitSource) Trailers() ([]string, error) {
+	out, err := git(g.dir, "log", "--format=%(trailers:only,unfold)%x00", g.base+".."+g.head)
+	if err != nil {
+		return nil, err
+	}
+	return strings.Split(string(out), "\x00"), nil
+}
+
+func (g gitSource) HasTest(name string) (bool, error) {
+	if !identRe.MatchString(name) {
+		return false, nil
+	}
+	args := []string{"grep", "-l", "-E", "-e", `(func|def|fn|function|test|it|@test)[^A-Za-z0-9_].*` + name + `([^A-Za-z0-9_]|$)`, g.head, "--"}
+	out, err := git(g.dir, append(args, testPaths...)...)
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ee.ExitCode() == 1 && len(out) == 0 {
+		return false, nil // git grep: exit 1 is "no match", not a failure
+	}
+	return len(out) > 0, err
+}
+
+var hunkRe = regexp.MustCompile(`^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
+
+// parseDiff reads the output of `git diff --unified=0` (git-diff(1), "Generating
+// patch text"): per file a "+++ b/path" header, then hunks "@@ -a,b +c,d @@"
+// whose body lines start with "+", "-", " " or "\". The hunk counts say how many
+// lines belong to the body, so a body line that looks like a header is not
+// mistaken for one.
+func parseDiff(out []byte) (map[string]map[int]bool, error) {
+	added := map[string]map[int]bool{}
+	cur := ""
+	oldN, newN, next := 0, 0, 0
+	for _, l := range strings.Split(string(out), "\n") {
+		if oldN > 0 || newN > 0 {
+			switch {
+			case strings.HasPrefix(l, "+"):
+				if cur != "" {
+					added[cur][next] = true
+				}
+				next++
+				newN--
+			case strings.HasPrefix(l, "-"):
+				oldN--
+			case strings.HasPrefix(l, " "):
+				next++
+				oldN--
+				newN--
+			}
+			continue
+		}
+		switch {
+		case strings.HasPrefix(l, "+++ "):
+			cur = ""
+			if p := strings.TrimPrefix(l, "+++ "); p != "/dev/null" {
+				if strings.HasPrefix(p, `"`) {
+					u, err := strconv.Unquote(p)
+					if err != nil {
+						return nil, fmt.Errorf("diff header %s: %w", l, err)
+					}
+					p = u
+				}
+				cur = strings.TrimPrefix(p, "b/")
+			}
+		case strings.HasPrefix(l, "@@ "):
+			m := hunkRe.FindStringSubmatch(l)
+			if m == nil {
+				return nil, fmt.Errorf("unreadable hunk header: %s", l)
+			}
+			oldN = atoiOr1(m[1])
+			next, _ = strconv.Atoi(m[2])
+			newN = atoiOr1(m[3])
+			if cur != "" && added[cur] == nil {
+				added[cur] = map[int]bool{}
+			}
+		}
+	}
+	return added, nil
+}
+
+// atoiOr1 is the hunk count, which git omits when it is 1.
+func atoiOr1(s string) int {
+	if s == "" {
+		return 1
+	}
+	n, _ := strconv.Atoi(s)
+	return n
+}

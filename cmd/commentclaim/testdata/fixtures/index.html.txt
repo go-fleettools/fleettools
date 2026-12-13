@@ -1,0 +1,1 @@
+    {{/* Every entry must name its repository: a missing key fails the build, it never defaults. */}}
