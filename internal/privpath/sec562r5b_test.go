@@ -139,12 +139,25 @@ func TestSecR5bOneLineManyAccounts(t *testing.T) {
 		"Rewrite":   func(s string) { Rewrite(s, nil, Env{}) },
 		"ScanKnown": func(s string) { ScanKnown(s, nil) },
 	} {
-		ts := minDuration(func() { f(small) })
-		tl := minDuration(func() { f(large) })
-		ratio := float64(tl) / float64(ts)
-		t.Logf("%s: input x4, time x%.1f (%v -> %v)", name, ratio, ts, tl)
-		if ratio > 11 {
-			t.Errorf("%s: time x%.1f for input x4", name, ratio)
+		// A COUNT, not a time: a stopwatch read x11.3 on a loaded host for an
+		// unchanged tree. Bytes and objects allocated are exact under any load.
+		count := func(s string) (uint64, uint64) {
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			f(s)
+			runtime.ReadMemStats(&after)
+			return after.TotalAlloc - before.TotalAlloc, after.Mallocs - before.Mallocs
+		}
+		bs, os := count(small)
+		bl, ol := count(large)
+		t.Logf("%s: input x4, %d B %d objs -> %d B %d objs", name, bs, os, bl, ol)
+		// Linear is x4; x8 is the sign of a term that grows faster.
+		if bl > 8*bs+(1<<20) {
+			t.Errorf("%s: input x4 allocated %d B -> %d B", name, bs, bl)
+		}
+		if ol > 8*os+1024 {
+			t.Errorf("%s: input x4 allocated %d -> %d objects", name, os, ol)
 		}
 	}
 }
