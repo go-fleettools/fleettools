@@ -2,10 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"go/build/constraint"
 	"os/exec"
+	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -28,34 +32,119 @@ type source interface {
 // skipped: a bound that skips is a way past the check.
 var maxFile = 16 << 20
 
+// maxGitOut bounds what one git command may print to this program: a larger
+// output is refused (the command is killed), not read whole and judged after.
+var maxGitOut = 64 << 20
+
+// errOverBound is what a bounded read reports.
+var errOverBound = errors.New("output over the bound")
+
+// limitWriter keeps what is written to it up to max bytes and, at the first
+// byte past, stops the command that writes: a command blocked on a pipe nobody
+// reads would never exit.
+type limitWriter struct {
+	buf    bytes.Buffer
+	max    int
+	over   bool
+	cancel context.CancelFunc
+}
+
+func (w *limitWriter) Write(p []byte) (int, error) {
+	if w.buf.Len()+len(p) > w.max {
+		w.over = true
+		w.cancel()
+		return 0, errOverBound
+	}
+	return w.buf.Write(p)
+}
+
+// gitLimit runs a git command in dir and refuses an output over max bytes.
+func gitLimit(dir string, max int, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	out := &limitWriter{max: max, cancel: cancel}
+	var errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = out, &errb
+	err := cmd.Run()
+	if out.over {
+		return nil, fmt.Errorf("git %s: %w (%d bytes allowed)", strings.Join(args, " "), errOverBound, max)
+	}
+	if err != nil {
+		return out.buf.Bytes(), fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
+	}
+	return out.buf.Bytes(), nil
+}
+
 // git runs a git command in dir. A variable so a test can observe the calls.
 var git = func(dir string, args ...string) ([]byte, error) {
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
-	if err := cmd.Run(); err != nil {
-		return out.Bytes(), fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
-	}
-	return out.Bytes(), nil
+	return gitLimit(dir, maxGitOut, args...)
 }
 
 type gitSource struct{ dir, base, head string }
 
 var testPaths = []string{"*_test.go", "test_*.py", "*_test.py", "*.test.js", "*.test.ts", "*.spec.js", "*.spec.ts", "*.bats", "*_test.rs", "*_test.c", "*_test.sh"}
 
-// declPatterns are the ways a test is DECLARED, one per language, with %s the
-// name. A line that merely mentions the name (a TODO, a string) is not one: the
-// pattern is anchored at the start of the line on the declaring keyword.
-var declPatterns = []string{
-	`^func[[:space:]]+([(][^)]*[)][[:space:]]*)?%s[(]`,                          // Go
-	`^[[:space:]]*(async[[:space:]]+)?def[[:space:]]+%s[(]`,                     // Python
-	`^[[:space:]]*(pub[[:space:]]+)?(async[[:space:]]+)?fn[[:space:]]+%s[(<]`,   // Rust
-	`^[[:space:]]*(async[[:space:]]+)?function[[:space:]]+%s[[:space:]]*[(]`,    // JS, TS, shell
-	`^[[:space:]]*(test|it)[(][[:space:]]*['"` + "`" + `]%s['"` + "`" + `]`,     // JS, TS
-	`^@test[[:space:]]+['"]%s['"]`,                                              // bats
-	`^[[:space:]]*(static[[:space:]]+)?(void|int)[[:space:]]+%s[[:space:]]*[(]`, // C
-	`^[[:space:]]*%s[[:space:]]*[(][)]`,                                         // shell
+// isTestFile reports whether name is a test file by the patterns HasTest reads
+// holders from, and not a fixture under a testdata directory.
+func isTestFile(name string) bool {
+	if inTestdata(name) {
+		return false
+	}
+	base := path.Base(name)
+	for _, g := range testPaths {
+		if ok, _ := path.Match(g, base); ok {
+			return true
+		}
+	}
+	return false
 }
+
+// inTestdata reports whether a path has a testdata directory: the go tool
+// ignores one, and its files are fixtures that no test run executes.
+func inTestdata(name string) bool {
+	for _, d := range strings.Split(name, "/") {
+		if d == "testdata" {
+			return true
+		}
+	}
+	return false
+}
+
+// A declRe is a declaration pattern and the extensions of the files it reads.
+type declRe struct {
+	re   *regexp.Regexp
+	exts []string // nil: any file
+}
+
+func (d declRe) reads(file string) bool {
+	if d.exts == nil {
+		return true
+	}
+	return slices.Contains(d.exts, path.Ext(file))
+}
+
+// declPatterns are the ways a test is DECLARED, one per language, with %s the
+// name, and the extensions each applies to: a shell function pattern read in a
+// Python file would take a call, test_foo(), for a declaration. A line that
+// merely mentions the name (a TODO, a string) is not one: the pattern is
+// anchored at the start of the line on the declaring keyword.
+var declPatterns = []struct {
+	pat  string
+	exts []string
+}{
+	{`^func[[:space:]]+([(][^)]*[)][[:space:]]*)?%s[(]`, []string{".go"}},
+	{`^[[:space:]]*(async[[:space:]]+)?def[[:space:]]+%s[(]`, []string{".py"}},
+	{`^[[:space:]]*(pub[[:space:]]+)?(async[[:space:]]+)?fn[[:space:]]+%s[(<]`, []string{".rs"}},
+	{`^[[:space:]]*(async[[:space:]]+)?function[[:space:]]+%s[[:space:]]*[(]`, []string{".js", ".ts", ".sh"}},
+	{`^[[:space:]]*(test|it)[(][[:space:]]*['"` + "`" + `]%s['"` + "`" + `]`, []string{".js", ".ts"}},
+	{`^@test[[:space:]]+['"]%s['"]`, []string{".bats"}},
+	{`^[[:space:]]*(static[[:space:]]+)?(void|int)[[:space:]]+%s[[:space:]]*[(]`, []string{".c"}},
+	{`^[[:space:]]*%s[[:space:]]*[(][)]`, []string{".sh", ".bats"}},
+}
+
+// maxCandidates bounds the files read for one holder name.
+const maxCandidates = 4096
 
 var identRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
@@ -69,9 +158,9 @@ func (g gitSource) Added() (map[string]map[int]bool, error) {
 }
 
 func (g gitSource) File(name string) ([]byte, error) {
-	out, err := git(g.dir, "show", g.head+":"+name)
-	if err == nil && len(out) > maxFile {
-		err = fmt.Errorf("%s: %d bytes, over the %d-byte bound", name, len(out), maxFile)
+	out, err := gitLimit(g.dir, maxFile, "show", g.head+":"+name)
+	if errors.Is(err, errOverBound) {
+		err = fmt.Errorf("%s: over the %d-byte bound: %w", name, maxFile, err)
 	}
 	return out, err
 }
@@ -92,11 +181,11 @@ func (g gitSource) HasTest(name string) (bool, error) {
 	// lines are kept only when they are code, since a declaration inside a block
 	// comment declares nothing.
 	args := []string{"grep", "-l", "-z", "-E"}
-	var res []*regexp.Regexp
+	var res []declRe
 	for _, p := range declPatterns {
-		pat := fmt.Sprintf(p, name)
+		pat := fmt.Sprintf(p.pat, name)
 		args = append(args, "-e", pat)
-		res = append(res, regexp.MustCompile(pat))
+		res = append(res, declRe{regexp.MustCompile(pat), p.exts})
 	}
 	args = append(args, g.head, "--")
 	out, err := git(g.dir, append(args, testPaths...)...)
@@ -113,14 +202,21 @@ func (g gitSource) HasTest(name string) (bool, error) {
 // declaredInAny reads the NUL-separated names that git grep -l -z printed, each
 // starting with prefix, and reports whether one of the files read declares name
 // in code. A name without the prefix is refused, not skipped.
-func declaredInAny(out []byte, prefix string, read func(string) ([]byte, error), res []*regexp.Regexp, name string) (bool, error) {
+func declaredInAny(out []byte, prefix string, read func(string) ([]byte, error), res []declRe, name string) (bool, error) {
+	seen := 0
 	for _, f := range strings.Split(string(out), "\x00") {
 		if f == "" {
 			continue
 		}
+		if seen++; seen > maxCandidates {
+			return false, fmt.Errorf("more than %d files name %s: the search is refused, not cut short", maxCandidates, name)
+		}
 		file, ok := strings.CutPrefix(f, prefix)
 		if !ok {
 			return false, fmt.Errorf("git grep named %q, which does not start with %q", f, prefix)
+		}
+		if inTestdata(file) {
+			continue
 		}
 		data, err := read(file)
 		if err != nil {
@@ -138,7 +234,10 @@ func declaredInAny(out []byte, prefix string, read func(string) ([]byte, error),
 // that names the test is a comment line (or one that carries the name in a
 // comment), and is not counted; nor is a line that begins inside a multi-line
 // string (a Go raw string, a Python triple-quoted string), which is text.
-func declaredInCode(file string, data []byte, res []*regexp.Regexp, name string) bool {
+func declaredInCode(file string, data []byte, res []declRe, name string) bool {
+	if path.Ext(file) == ".go" && buildIgnored(data) {
+		return false
+	}
 	commented := map[int]bool{}
 	for _, b := range blocksOf(kindOf(file), data) {
 		for _, s := range b.segs {
@@ -152,8 +251,31 @@ func declaredInCode(file string, data []byte, res []*regexp.Regexp, name string)
 		if commented[n+1] || inString[n+1] {
 			continue
 		}
-		for _, re := range res {
-			if re.MatchString(l) {
+		for _, d := range res {
+			if d.reads(file) && d.re.MatchString(l) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// buildIgnored reports whether a Go file's build constraint, read before the
+// package clause, is false when every tag holds but "ignore": such a file is
+// not compiled by the go tool (the convention for a file kept as a sample), so
+// what it declares runs nowhere. Any other constraint (an operating system, an
+// architecture) is read as satisfied, since the reader does not know the target.
+func buildIgnored(data []byte) bool {
+	for _, l := range strings.Split(string(data), "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		if !strings.HasPrefix(l, "//") {
+			return false
+		}
+		if constraint.IsGoBuild(l) || constraint.IsPlusBuild(l) {
+			if x, err := constraint.Parse(l); err == nil && !x.Eval(func(tag string) bool { return tag != "ignore" }) {
 				return true
 			}
 		}

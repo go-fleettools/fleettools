@@ -37,11 +37,15 @@ by construction, without exception, "fails the build", "breaks the build",
 "no way around". Never, cannot, "nobody can" and "no way to" are not claims:
 they describe inputs and problems far more often than they promise. "Always"
 is skipped when a neighbour makes it history or a hedge ("has always", "almost
-always", "not always"); "the guard that always refuses" is a claim. A quoted or
-backticked span that closes on its own line is a mention; one that wraps onto
-the next line is not (a stray quote must not hide the lines after it), so reword
-it. Comments in a _test.go file are not judged for claims:
-the file is the test that holds them. The weaker words
+always", "not always"); "the guard that always refuses" is a claim. A span in
+double quotes or backticks is a mention (and its claim word is not read) only
+when it opens before a non-space, closes on the same line within 60 bytes
+after a non-space, and, for a double quote, neither opens after a word
+character (3" board) nor closes before one; so a stray quote or an inch mark
+hides nothing, and a long quotation is not a mention: reword it. Comments in
+a test file (_test.go, test_*.py, *.test.ts, *.spec.js and the like, outside
+testdata) are not judged for claims: the file is the test that holds them. The
+weaker words
 all, every, none, entire and exactly count only beside a word that says something
 is enforced (enforce, prevent, forbid, ensure). A comment that states two or more
 different counts ("of which three are external", "only two are") is a claim too:

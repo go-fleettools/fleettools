@@ -150,7 +150,7 @@ func TestR2DeclarationInsideABlockCommentHoldsNothing(t *testing.T) {
 }
 
 func TestR2DeclaredInAnyRefusesWhatItCannotRead(t *testing.T) {
-	res := []*regexp.Regexp{regexp.MustCompile(`func TestX\(`)}
+	res := []declRe{{re: regexp.MustCompile(`func TestX\(`)}}
 	read := func(f string) ([]byte, error) {
 		if f == "bad_test.go" {
 			return nil, errors.New("unreadable")

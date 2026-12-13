@@ -21,7 +21,7 @@ func texts(bs []block) string {
 
 func TestKindOf(t *testing.T) {
 	cases := map[string]string{
-		"a/b.go": "c", "x.TS": "c", "ci.yml": "hash", "Makefile": "hash", "d/Dockerfile": "hash",
+		"a/b.go": "c", "x.TS": "js", "a.jsx": "js", "a.cjs": "js", "a.rs": "rust", "a.swift": "swift", "a.kt": "kotlin", "A.java": "java", "ci.yml": "hash", "Makefile": "hash", "d/Dockerfile": "hash",
 		"x.sh": "hash", "index.html": "html", "t.gohtml": "html", "README.md": "md", "x.txt": "", "noext": "",
 	}
 	for in, want := range cases {
@@ -53,7 +53,7 @@ func TestBlocks(t *testing.T) {
 		{"hugo comment", "html", "{{/* a */}}\n{{- /* b */ -}}\n", "1:a|2:b"},
 		{"two on one line", "html", "<!-- a --><!-- b -->\n", "1:a b"},
 		{"none", "html", "<p>x</p>\n", ""},
-		{"unterminated string hides the rest of the line", "c", "s := \"abc // d\n", ""},
+		{"an unterminated quote hides nothing", "c", "s := \"abc // d\n", "1:d"},
 		{"markdown lines", "md", "a\n\n b \n", "1:a;3:b"},
 		{"unknown kind", "", "// a\n", ""},
 	}
