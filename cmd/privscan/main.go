@@ -361,7 +361,8 @@ func scanFile(out, errOut io.Writer, o options, known []string, path string, r *
 			fmt.Fprintf(errOut, "privscan: %s still holds %d finding(s) after the fix; the file was not rewritten\n", tildeHome(path), len(rest))
 			return len(rest), 2
 		}
-		if res.Total() == 0 {
+		n := res.Total()
+		if n == 0 {
 			fmt.Fprintf(out, "%s: clean\n", tildeHome(path))
 			return 0, 0
 		}
