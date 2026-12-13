@@ -678,3 +678,72 @@ func TestRemoteBlobBase64Newlines(t *testing.T) {
 		t.Errorf("huge: %q", bad)
 	}
 }
+
+// Each case is input only one guard of audit/decodeBlob refuses: the answer
+// is syntactically what the guard reads, but not what a GitHub answer holds.
+func TestRemoteMalformedAnswersAreUnread(t *testing.T) {
+	good := map[string]string{".github/workflows/ci.yml": wfClean}
+	cases := []struct {
+		name, detail string
+		repo         fakeRepo
+		after        func(f *fakeGH)
+	}{
+		{"empty default_branch", "no-default-branch", fakeRepo{full: "acme/x", files: good}, func(f *fakeGH) {
+			f.route("/repos/acme/x", 200, `{"full_name":"acme/x","default_branch":""}`)
+		}},
+		{"branch sha not 40 hex", "malformed", fakeRepo{full: "acme/x", files: good}, func(f *fakeGH) {
+			f.route("/repos/acme/x/branches/main", 200, `{"commit":{"sha":"abc123","commit":{"tree":{"sha":"`+f.hex()+`"}}}}`)
+		}},
+		{"branch json does not parse", "malformed", fakeRepo{full: "acme/x", files: good}, func(f *fakeGH) {
+			f.route("/repos/acme/x/branches/main", 200, `{"commit":`)
+		}},
+		{"tree json does not parse", "malformed", fakeRepo{full: "acme/x", files: good, treeOverride: `{"tree":[`}, nil},
+		{"tree entry sha not hex", "malformed", fakeRepo{full: "acme/x", files: good,
+			treeOverride: `{"truncated":false,"tree":[{"path":".github/workflows/ci.yml","mode":"100644","type":"blob","sha":"../../x","size":3}]}`}, nil},
+		{"blob json does not parse", "malformed-blob .github/workflows/ci.yml", fakeRepo{full: "acme/x", files: good, blobBodyOverride: `not json`}, nil},
+		{"blob encoding not base64", "malformed-blob .github/workflows/ci.yml", fakeRepo{full: "acme/x", files: good, blobBodyOverride: `{"encoding":"utf-8","content":"name: ci"}`}, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFake(t)
+			f.add(c.repo)
+			if c.after != nil {
+				c.after(f)
+			}
+			code, out, _ := remoteRun(t, f, "acme/x")
+			if code != 2 {
+				t.Errorf("exit %d, want 2:\n%s", code, out)
+			}
+			mustHave(t, out, "UNREAD acme/x "+c.detail)
+		})
+	}
+}
+
+// Only a 404 on the organisation listing may fall back to the users listing; a
+// 401 or 403 is an answer about access and must neither fall back nor read as
+// an empty owner.
+func TestRemoteAccessDeniedListingNeitherFallsBackNorIsEmpty(t *testing.T) {
+	for _, st := range []int{401, 403} {
+		t.Run(strconv.Itoa(st), func(t *testing.T) {
+			f := newFake(t)
+			f.route("/orgs/acme/repos?type=all&per_page=100", st, `{"message":"denied"}`)
+			f.list("users", "acme", fakeRepo{full: "acme/a", files: map[string]string{".github/workflows/ci.yml": wfClean}})
+			f.add(fakeRepo{full: "acme/a", files: map[string]string{".github/workflows/ci.yml": wfClean}})
+			code, out, _ := remoteRun(t, f, "acme")
+			if code != 2 {
+				t.Errorf("exit %d, want 2:\n%s", code, out)
+			}
+			mustHave(t, out, "UNREAD acme "+strconv.Itoa(st))
+			if f.seen("/users/") || strings.Contains(out, "acme/a OK") {
+				t.Errorf("fell back to the users listing:\n%s", out)
+			}
+		})
+	}
+	// a 404 does fall back
+	f := newFake(t)
+	f.list("users", "bob", fakeRepo{full: "bob/a"})
+	f.add(fakeRepo{full: "bob/a", files: map[string]string{".github/workflows/ci.yml": wfClean}})
+	if code, out, _ := remoteRun(t, f, "bob"); code != 0 || !strings.Contains(out, "bob/a OK") {
+		t.Errorf("404 fallback: exit %d\n%s", code, out)
+	}
+}
