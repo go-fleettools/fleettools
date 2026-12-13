@@ -65,3 +65,37 @@ func TestR13ParenDepth(t *testing.T) {
 		t.Errorf("deep parens took %v", d)
 	}
 }
+
+// feed passes every character of l to a yamlState, as lexHashLike does, and
+// reports whether one of them started a block scalar header.
+func feed(s *yamlState, l string) (header bool) {
+	for i := range l {
+		if s.step(l, i) {
+			header = true
+		}
+	}
+	return header
+}
+
+func TestR13YAMLStateCountsFlowBrackets(t *testing.T) {
+	// A ] with no [ open does not count below zero: the [ after it is the
+	// first one, and a comma inside it ends a plain scalar.
+	var s yamlState
+	feed(&s, "] ")
+	if s.flow != 0 {
+		t.Fatalf("flow after a stray ]: %d, want 0", s.flow)
+	}
+	feed(&s, "[")
+	if s.flow != 1 {
+		t.Errorf("flow after [: %d, want 1", s.flow)
+	}
+	// A | inside a flow collection is no block scalar header.
+	var f yamlState
+	if feed(&f, "[a, |") {
+		t.Error("a | inside [ ] was read as a block scalar header")
+	}
+	var b yamlState
+	if !feed(&b, "k: |") {
+		t.Error("k: | was not read as a block scalar header")
+	}
+}
