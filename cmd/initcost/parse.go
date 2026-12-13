@@ -60,17 +60,14 @@ func parseLine(line string) (in Init, ok bool, err error) {
 		if !strings.Contains(line, " ms clock, ") {
 			return Init{}, false, nil
 		}
-		for i := 0; ; {
-			j := strings.Index(line[i:], "init ")
-			if j < 0 {
-				return Init{}, false, fmt.Errorf("inittrace marker without a readable record in %q", clip(line))
-			}
-			i += j
-			if in, ok, err := parseLine(line[i:]); ok && err == nil {
+		for rest := line; strings.Contains(rest, "init "); {
+			_, after, _ := strings.Cut(rest, "init ")
+			if in, ok, err := parseLine("init " + after); ok && err == nil {
 				return in, true, nil
 			}
-			i++
+			rest = after
 		}
+		return Init{}, false, fmt.Errorf("inittrace marker without a readable record in %q", clip(line))
 	}
 	f := strings.Fields(line)
 	if len(f) != 11 || f[3] != "ms," || f[5] != "ms" || f[6] != "clock," || f[8] != "bytes," || f[10] != "allocs" || !strings.HasPrefix(f[2], "@") {
