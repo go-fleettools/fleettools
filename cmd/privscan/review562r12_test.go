@@ -61,6 +61,12 @@ func TestTildeHomeEmptyAndRootHomeRewriteNothingSpurious(t *testing.T) {
 	if got := tildeHome("./x"); got != "./x" {
 		t.Errorf("empty HOME: tildeHome(./x) = %q, want it unchanged", got)
 	}
+	// An empty home cleans to "." — the path "." or "" must not become "~".
+	for _, p := range []string{".", "", "./", "x"} {
+		if got := tildeHome(p); got != p {
+			t.Errorf("empty HOME: tildeHome(%q) = %q, want it unchanged", p, got)
+		}
+	}
 	t.Setenv("HOME", "/")
 	for p, want := range map[string]string{"//etc/x": "//etc/x", "/etc/x": "/etc/x", "/": "/"} {
 		if got := tildeHome(p); got != want {
