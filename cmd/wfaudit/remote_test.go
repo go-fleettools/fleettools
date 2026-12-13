@@ -397,19 +397,108 @@ func TestRemotePaginationFollowsOnlyTheBase(t *testing.T) {
 	f.routes["/orgs/acme/repos?type=all&per_page=100"] = fakeResp{200, "[" + a.info() + "]", `<` + f.srv.URL + `/orgs/acme/repos?type=all&per_page=100&page=2>; rel="next"`}
 	f.routes["/orgs/acme/repos?type=all&per_page=100&page=2"] = fakeResp{200, "[" + b.info() + "]", `<https://evil.example/x>; rel="next"`}
 	code, out, errs := remoteRun(t, f, "acme")
-	if code != 0 {
-		t.Fatalf("exit %d: %q", code, errs)
+	if code != 2 {
+		t.Fatalf("exit %d, want 2 (an unfollowed next link is an incomplete listing): %q", code, errs)
 	}
-	mustHave(t, out, "acme/a OK", "acme/b OK")
+	mustHave(t, out, "acme/a OK", "acme/b OK", "UNREAD acme next-link-off-base")
+	if f.seen("/x") {
+		t.Errorf("the off-base link was requested")
+	}
 	r := &remote{o: remoteOpts{base: "http://127.0.0.1:1"}}
-	if got := r.nextPath(`<http://127.0.0.1:1/orgs/x/repos?page=2>; rel="next"`); got != "orgs/x/repos?page=2" {
-		t.Errorf("nextPath = %q", got)
+	if got, ok := r.nextPath(`<http://127.0.0.1:1/orgs/x/repos?page=2>; rel="next"`); got != "orgs/x/repos?page=2" || !ok {
+		t.Errorf("nextPath = %q %v", got, ok)
 	}
-	for _, l := range []string{`<https://evil.example/x>; rel="next"`, `<http://127.0.0.1:12/x>; rel="next"`, `<http://127.0.0.1:1/x>; rel="prev"`, ""} {
-		if got := r.nextPath(l); got != "" {
-			t.Errorf("nextPath(%q) = %q, want none", l, got)
+	for _, l := range []string{`<https://evil.example/x>; rel="next"`, `<http://127.0.0.1:12/x>; rel="next"`, `<https://127.0.0.1:1/x>; rel="next"`} {
+		if got, ok := r.nextPath(l); got != "" || ok {
+			t.Errorf("nextPath(%q) = %q %v, want refused", l, got, ok)
 		}
 	}
+	for _, l := range []string{`<http://127.0.0.1:1/x>; rel="prev"`, ""} {
+		if got, ok := r.nextPath(l); got != "" || !ok {
+			t.Errorf("nextPath(%q) = %q %v, want no next", l, got, ok)
+		}
+	}
+}
+
+// The spellings apibase accepts must still match the Link header GitHub sends.
+func TestRemoteNextLinkMatchesAcceptedBaseSpellings(t *testing.T) {
+	const link = `<https://api.github.com/organizations/1/repos?type=all&per_page=100&page=2>; rel="next"`
+	for _, base := range []string{"https://api.github.com:443", "https://API.github.com", "https://api.github.com/", "https://api.github.com"} {
+		r := &remote{o: remoteOpts{base: base}}
+		if got, ok := r.nextPath(link); !ok || got != "organizations/1/repos?type=all&per_page=100&page=2" {
+			t.Errorf("base %q: nextPath = %q %v", base, got, ok)
+		}
+	}
+	r := &remote{o: remoteOpts{base: "https://api.github.com:8443"}}
+	if _, ok := r.nextPath(link); ok {
+		t.Errorf("another port matched")
+	}
+	r = &remote{o: remoteOpts{base: "https://ghe.example/api/v3"}}
+	if got, ok := r.nextPath(`<https://ghe.example/api/v3/orgs/x/repos?page=2>; rel="next"`); !ok || got != "orgs/x/repos?page=2" {
+		t.Errorf("path base: %q %v", got, ok)
+	}
+	if _, ok := r.nextPath(`<https://ghe.example/api/v33/orgs/x/repos?page=2>; rel="next"`); ok {
+		t.Errorf("a sibling path matched the base path")
+	}
+}
+
+// Only a 404 on the FIRST page means the owner is a user.
+func TestRemoteOrgLaterPage404IsUnreadNotAFallback(t *testing.T) {
+	f := newFake(t)
+	a := fakeRepo{full: "acme/a", files: map[string]string{".github/workflows/ci.yml": wfClean}}
+	b := fakeRepo{full: "acme/pub", files: map[string]string{".github/workflows/ci.yml": wfClean}}
+	f.add(a)
+	f.add(b)
+	f.routes["/orgs/acme/repos?type=all&per_page=100"] = fakeResp{200, "[" + a.info() + "]", `<` + f.srv.URL + `/orgs/acme/repos?type=all&per_page=100&page=2>; rel="next"`}
+	f.list("users", "acme", b) // page 2 of the org is not routed: 404
+	code, out, _ := remoteRun(t, f, "acme")
+	if code != 2 {
+		t.Errorf("exit %d, want 2:\n%s", code, out)
+	}
+	mustHave(t, out, "acme/a OK", "UNREAD acme 404")
+	if f.seen("/users/") || strings.Contains(out, "acme/pub") {
+		t.Errorf("fell back to the users listing:\n%s", out)
+	}
+}
+
+func TestRemoteFullNameIsValidatedAndOwned(t *testing.T) {
+	f := newFake(t)
+	f.routes["/orgs/acme/repos?type=all&per_page=100"] = fakeResp{200, `[{"full_name":"acme/x\nacme/forged OK","default_branch":"main"},{"full_name":"other/z","default_branch":"main"},{"full_name":"acme/ok","default_branch":"main"}]`, ""}
+	f.add(fakeRepo{full: "other/z", files: map[string]string{".github/workflows/ci.yml": wfClean}})
+	f.add(fakeRepo{full: "acme/ok", files: map[string]string{".github/workflows/ci.yml": wfClean}})
+	code, out, _ := remoteRun(t, f, "acme")
+	if code != 2 {
+		t.Errorf("exit %d, want 2", code)
+	}
+	for _, l := range strings.Split(out, "\n") {
+		if l == "acme/forged OK" || l == "other/z OK" {
+			t.Errorf("accepted line %q:\n%s", l, out)
+		}
+	}
+	mustHave(t, out, "acme/ok OK", "UNREAD other/z invalid-full-name", "UNREAD acme/x?acme/forged OK invalid-full-name",
+		"TOTAL acme repos=3 ok=1 findings=0 (HIGH 0, MEDIUM 0, INFO 0) skipped-archived=0 skipped-fork=0 unread=2")
+	// a single repository whose answer names another repository
+	f2 := newFake(t)
+	f2.route("/repos/acme/a", 200, `{"full_name":"evil/a","default_branch":"main"}`)
+	if code, out, _ := remoteRun(t, f2, "acme/a"); code != 2 || !strings.Contains(out, "UNREAD acme/a malformed") {
+		t.Errorf("exit %d\n%s", code, out)
+	}
+}
+
+func TestRemoteUnparsableWorkflowDoesNotHideTheOthers(t *testing.T) {
+	f := newFake(t)
+	f.add(fakeRepo{full: "acme/a", files: map[string]string{
+		".github/workflows/a.yml": "a: [unclosed",
+		".github/workflows/z.yml": wfWrite,
+	}})
+	code, out, _ := remoteRun(t, f, "acme/a")
+	if code != 2 {
+		t.Errorf("exit %d, want 2", code)
+	}
+	if !strings.Contains(out, ".github/workflows/z.yml:") || !strings.Contains(out, "excessive-permissions") {
+		t.Errorf("z.yml was not audited:\n%s", out)
+	}
+	mustHave(t, out, "UNREAD acme/a unparsable .github/workflows/a.yml")
 }
 
 func TestRemoteRuleFilter(t *testing.T) {

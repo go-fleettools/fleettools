@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -174,6 +175,12 @@ func runRemote(out, errw io.Writer, o remoteOpts, args []string) int {
 		}
 		list, status := r.list(a)
 		for _, ri := range list {
+			if !validName(ri.FullName, a) {
+				name := clean(ri.FullName)
+				ownerOf[name] = a
+				results = append(results, repoResult{Repo: name, Status: "UNREAD", Detail: "invalid-full-name"})
+				continue
+			}
 			add(ri, a)
 		}
 		if status != "" {
@@ -221,7 +228,8 @@ func (r *remote) one(full string) (repoInfo, string) {
 		return repoInfo{}, status
 	}
 	var ri repoInfo
-	if err := json.Unmarshal(resp.Body, &ri); err != nil || ri.FullName == "" {
+	owner, _, _ := strings.Cut(full, "/")
+	if err := json.Unmarshal(resp.Body, &ri); err != nil || !validName(ri.FullName, owner) || !strings.EqualFold(ri.FullName, full) {
 		return repoInfo{}, "malformed"
 	}
 	return ri, ""
@@ -235,7 +243,8 @@ func (r *remote) list(owner string) ([]repoInfo, string) {
 	for _, p := range []string{"orgs/" + owner + "/repos?type=all&per_page=100", "users/" + owner + "/repos?per_page=100"} {
 		all = nil
 		next, status := p, ""
-		for pages := 0; next != ""; pages++ {
+		pages := 0
+		for ; next != ""; pages++ {
 			if pages >= maxListPages {
 				return all, "pages>" + strconv.Itoa(maxListPages)
 			}
@@ -248,9 +257,14 @@ func (r *remote) list(owner string) ([]repoInfo, string) {
 				return all, "malformed"
 			}
 			all = append(all, page...)
-			next = r.nextPath(resp.Header.Get("Link"))
+			var ok bool
+			if next, ok = r.nextPath(resp.Header.Get("Link")); !ok {
+				return all, "next-link-off-base"
+			}
 		}
-		if status == "404" && strings.HasPrefix(p, "orgs/") {
+		// Only a 404 on the FIRST page says the owner is a user: a 404 later
+		// is an incomplete organisation listing, never a fallback.
+		if status == "404" && pages == 0 && strings.HasPrefix(p, "orgs/") {
 			continue
 		}
 		return all, status
@@ -260,16 +274,51 @@ func (r *remote) list(owner string) ([]repoInfo, string) {
 
 // nextPath turns a Link rel="next" into a path under the base; a link to any
 // other host is dropped, so the token is never sent there.
-func (r *remote) nextPath(link string) string {
+// ok is false for a next link that is not under the base: it is not followed,
+// and the caller must say the listing is incomplete. Scheme, host and port are
+// compared parsed and lower-cased (the default port dropped), so the spellings
+// apibase accepts (":443", upper-case host) still match what GitHub sends.
+func (r *remote) nextPath(link string) (string, bool) {
 	m := nextRelRE.FindStringSubmatch(link)
 	if m == nil {
-		return ""
+		return "", true
 	}
-	base := strings.TrimRight(r.o.base, "/") + "/"
-	if !strings.HasPrefix(m[1], base) {
-		return ""
+	b, err1 := url.Parse(r.o.base)
+	l, err2 := url.Parse(m[1])
+	if err1 != nil || err2 != nil || !sameOrigin(b, l) {
+		return "", false
 	}
-	return strings.TrimPrefix(m[1], base)
+	prefix := strings.TrimRight(b.Path, "/") + "/"
+	if !strings.HasPrefix(l.Path, prefix) {
+		return "", false
+	}
+	p := strings.TrimPrefix(l.Path, prefix)
+	if l.RawQuery != "" {
+		p += "?" + l.RawQuery
+	}
+	return p, true
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) && hostPort(a) == hostPort(b)
+}
+
+func hostPort(u *url.URL) string {
+	port := u.Port()
+	if port == "" || (port == "443" && strings.EqualFold(u.Scheme, "https")) || (port == "80" && strings.EqualFold(u.Scheme, "http")) {
+		port = ""
+	}
+	return strings.ToLower(u.Hostname()) + ":" + port
+}
+
+// validName says full_name from the API is OWNER/REPO, well formed, and (when
+// owner is not "") belongs to that owner.
+func validName(full, owner string) bool {
+	o, rn, ok := strings.Cut(full, "/")
+	if !ok || !ghorg.ValidName(o) || !ghorg.ValidName(rn) {
+		return false
+	}
+	return owner == "" || strings.EqualFold(o, owner)
 }
 
 func (r *remote) audit(ri repoInfo) repoResult {
@@ -344,6 +393,7 @@ func (r *remote) audit(ri repoInfo) repoResult {
 		}
 	}
 	sort.Slice(wfs, func(i, j int) bool { return wfs[i].path < wfs[j].path })
+	var bad []string
 	for _, w := range wfs {
 		if resp, status = r.get("repos/" + ri.FullName + "/git/blobs/" + w.sha); status != "" {
 			res.Status, res.Detail = "UNREAD", status+" "+clean(w.path)
@@ -356,8 +406,9 @@ func (r *remote) audit(ri repoInfo) repoResult {
 		}
 		found, err := Audit(w.path, src)
 		if err != nil {
-			res.Status, res.Detail = "UNREAD", "unparsable "+clean(w.path)
-			return res
+			// this FILE is unread; the others are still audited, as main.go does
+			bad = append(bad, clean(w.path))
+			continue
 		}
 		for _, f := range found {
 			if r.o.rule == "" || f.Rule == r.o.rule {
@@ -368,6 +419,9 @@ func (r *remote) audit(ri repoInfo) repoResult {
 	res.Status = "OK"
 	if len(res.Findings) > 0 {
 		res.Status = "FINDINGS"
+	}
+	if len(bad) > 0 {
+		res.Status, res.Detail = "UNREAD", "unparsable "+strings.Join(bad, ", ")
 	}
 	return res
 }
@@ -468,19 +522,19 @@ func report(out, errw io.Writer, o remoteOpts, results []repoResult, ownerOf map
 	} else {
 		for _, rr := range results {
 			for _, f := range rr.Findings {
-				fmt.Fprintf(out, "%s@%s %s:%d %s %s %s\n", rr.Repo, rr.SHA[:7], clean(f.File), f.Line, f.Rule, f.Severity, clean(f.Message))
+				fmt.Fprintf(out, "%s@%s %s:%d %s %s %s\n", clean(rr.Repo), rr.SHA[:7], clean(f.File), f.Line, f.Rule, f.Severity, clean(f.Message))
 			}
 		}
 		for _, rr := range results {
 			switch rr.Status {
 			case "UNREAD":
-				fmt.Fprintf(out, "UNREAD %s %s\n", rr.Repo, rr.Detail)
+				fmt.Fprintf(out, "UNREAD %s %s\n", clean(rr.Repo), clean(rr.Detail))
 			case "SKIPPED":
-				fmt.Fprintf(out, "%s SKIPPED %s\n", rr.Repo, rr.Detail)
+				fmt.Fprintf(out, "%s SKIPPED %s\n", clean(rr.Repo), rr.Detail)
 			case "FINDINGS":
-				fmt.Fprintf(out, "%s FINDINGS %d\n", rr.Repo, len(rr.Findings))
+				fmt.Fprintf(out, "%s FINDINGS %d\n", clean(rr.Repo), len(rr.Findings))
 			default:
-				fmt.Fprintf(out, "%s OK\n", rr.Repo)
+				fmt.Fprintf(out, "%s OK\n", clean(rr.Repo))
 			}
 		}
 		for _, ow := range owners {
