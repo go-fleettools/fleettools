@@ -99,3 +99,22 @@ func TestR13YAMLStateCountsFlowBrackets(t *testing.T) {
 		t.Error("k: | was not read as a block scalar header")
 	}
 }
+
+func TestR13AMarkOpensANodeOnlyWhereTheGrammarSaysSo(t *testing.T) {
+	for _, c := range []struct {
+		src   string
+		opens bool
+	}{
+		{", ", false},    // block context: a comma starts a plain scalar
+		{"[a, ", true},   // flow context: a comma separates two nodes
+		{"[, ", true},    // the same, with nothing before it
+		{"k: ", true},    // the value of a key
+		{"a, b ", false}, // inside a plain scalar
+	} {
+		var s yamlState
+		feed(&s, c.src)
+		if got := s.opens(); got != c.opens {
+			t.Errorf("after %q a quote opens = %v, want %v", c.src, got, c.opens)
+		}
+	}
+}
