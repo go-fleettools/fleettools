@@ -126,9 +126,6 @@ func regexStart(l string, i int) bool {
 	if (l[j] == '+' || l[j] == '-') && j > 0 && l[j-1] == l[j] {
 		return false // a postfix ++ or -- ends an operand: the / divides
 	}
-	if l[j] == '<' {
-		return false // </x>: the / of a JSX closing tag, not a regular expression
-	}
 	if isIdent(l[j]) {
 		k := j
 		for k >= 0 && isIdent(l[k]) {
@@ -139,6 +136,7 @@ func regexStart(l string, i int) bool {
 		}
 		return regexKeywords[l[k+1:j+1]]
 	}
+	// No < here: the / of a JSX closing tag (</x>) is not a regular expression.
 	return strings.IndexByte("(,=:[!&|?{};+-*%>~^", l[j]) >= 0
 }
 
