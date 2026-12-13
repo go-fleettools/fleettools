@@ -15,6 +15,8 @@ func TestR9LexerReadsWhatTheReviewerHid(t *testing.T) {
 		{"of as a variable divides", "js", "let of = 4; a = of / 2; // 214 packages\n", "1:214 packages"},
 		{"new as a JSX attribute", "js", "const m = <Item new />; // 214 packages\n", "1:214 packages"},
 		{"for-of over a regex still reads it", "js", "for (const x of /a'b/g.exec(s)) // c3\n", "1:c3"},
+		{"a name ending in for is no for header", "js", "let xfor = 1, of = 4; a = of / 2; // c5\n", "1:c5"},
+		{"a name starting with for is no for header", "js", "let forx = 1, of = 4; a = of / 2; // c6\n", "1:c6"},
 		// 5. A // comment that ends in a backslash continues.
 		{"c line splice continues a comment", "c", "int x; // note \\\n214 packages\nint y;\n", "1:note \\|2:214 packages"},
 		{"c line splice ends with the backslash", "c", "int x; // note \\\n214 packages\nint y; // c4\n", "1:note \\|2:214 packages|3:c4"},
@@ -55,13 +57,64 @@ func TestR9ValidCodeIsNotRefused(t *testing.T) {
 // pass (finding 2).
 func TestR9AnFStringNotUnderstoodIsRefused(t *testing.T) {
 	for _, src := range []string{
-		"x = f\"{'\n",              // a field string that does not close on its line
-		"x = f\"{a\n y = 1\n",      // a field that never closes
-		"x = f\"abc\n",             // text that does not close
-		"x = f\"{'''a'''}\" # c\n", // a triple-quoted string in a field
+		"x = f\"{'\n",               // a field string that does not close on its line
+		"x = f\"{a\n y = 1\n",       // a field that never closes
+		"x = f\"abc\n",              // text that does not close
+		"x = f\"{'''a'''}\" # c\n",  // a triple-quoted string in a field
+		"x = f\"{f'''a'''}\" # c\n", // a triple-quoted f-string in a field
 	} {
 		if _, err := analyze(whole("a.py", src)); err == nil {
 			t.Errorf("%q: not refused", src)
 		}
+	}
+}
+
+// A candidate under testdata holds nothing and is not even read.
+func TestR9ACandidateUnderTestdataIsNotRead(t *testing.T) {
+	read := func(string) ([]byte, error) { t.Error("a file under testdata was read"); return nil, nil }
+	ok, err := declaredInAny([]byte("H:a/testdata/x_test.go\x00"), "H:", read, nil, "TestX")
+	if ok || err != nil {
+		t.Fatalf("got %v, %v", ok, err)
+	}
+}
+
+func TestR9ContinuationAndRawOpenEdges(t *testing.T) {
+	for _, c := range []struct {
+		s    string
+		want bool
+	}{{`a\\`, false}, {`a\\\`, true}, {`a\b`, false}, {`a\`, true}, {``, false}} {
+		if got := contEnd(c.s); got != c.want {
+			t.Errorf("contEnd(%q) = %v", c.s, got)
+		}
+	}
+	for _, l := range []string{`s = R"a b(x)a b"`, `s = R"abc`, `s = R"a)b(`, `s = R"0123456789abcdefgh(`} {
+		if d, _, ok := cxxRawOpen(l, indexQuote(l)); ok {
+			t.Errorf("%q opened a raw string with delimiter %q", l, d)
+		}
+	}
+}
+
+func indexQuote(l string) int {
+	for i := 0; i < len(l); i++ {
+		if l[i] == '"' {
+			return i
+		}
+	}
+	return -1
+}
+
+// A line continued inside an f-string text, a blank line in a block comment and
+// a quote that follows a failed scan on its line.
+func TestR9LineStatesCarryOver(t *testing.T) {
+	for _, c := range []struct{ name, kind, src, want string }{
+		{"f-string text continued by a backslash", "py", "x = f\"a \\\nb # no\" # yes\n", "2:yes"},
+		{"blank line in a block comment", "hcl", "/* a\n\n b */\n", "1:a|2:|3:b"},
+		{"escaped quote after an unclosed one", "c", "x = \"a\\\" // c8\n", "1:c8"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := texts(blocksOf(c.kind, []byte(c.src))); got != c.want {
+				t.Fatalf("got %q, want %q", got, c.want)
+			}
+		})
 	}
 }
