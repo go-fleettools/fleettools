@@ -91,7 +91,7 @@ func Rewrite(text string, known []string, env Env) Result {
 	// a line is rewritten as the reader sees it, the whole account at once; a line
 	// whose view agrees with the raw reading is left as written.
 	lines, vlines := strings.Split(text, "\n"), strings.Split(v, "\n")
-	if len(lines) != len(vlines) {
+	if !pairedLines(lines, vlines) {
 		return res
 	}
 	changed := false
@@ -112,6 +112,12 @@ func Rewrite(text string, known []string, env Env) Result {
 	}
 	return rewriteRaw(strings.Join(lines, "\n"), known, env)
 }
+
+// pairedLines reports whether the raw lines and the view's lines can be read
+// side by side. normView never adds or removes a line (TestR6ViewKeepsLines),
+// so a mismatch is a bug there; the fix then declines to splice rather than
+// index one against the other.
+func pairedLines(lines, vlines []string) bool { return len(lines) == len(vlines) }
 
 func rewriteRaw(text string, known []string, env Env) Result {
 	if strings.ContainsAny(text, "&") {

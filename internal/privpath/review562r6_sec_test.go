@@ -102,6 +102,23 @@ func TestR6RewriteDoesNotRepeatWhenViewsAgree(t *testing.T) {
 	}
 }
 
+func TestPairedLines(t *testing.T) {
+	for name, c := range map[string]struct {
+		a, b []string
+		want bool
+	}{
+		"same count":   {[]string{"a", "b"}, []string{"c", "d"}, true},
+		"view shorter": {[]string{"a", "b"}, []string{"c"}, false},
+		"view longer":  {[]string{"a"}, []string{"c", "d"}, false},
+		"both empty":   {nil, nil, true},
+		"one empty":    {nil, []string{"x"}, false},
+	} {
+		if got := pairedLines(c.a, c.b); got != c.want {
+			t.Errorf("%s: pairedLines = %v, want %v", name, got, c.want)
+		}
+	}
+}
+
 // spacedWords: no second word means the account ends where the pattern stopped,
 // and the words are the rest of the account when there is one.
 func TestSpacedWordsNoMatchStopsAtTheAccount(t *testing.T) {
