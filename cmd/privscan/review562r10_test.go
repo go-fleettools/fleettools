@@ -52,6 +52,76 @@ func TestR10FixLinesNeverPrintTheHomeAccount(t *testing.T) {
 	}
 }
 
+// ⛔ Round 10b (L-new-2): the three export lines that name OUT show it with the
+// home as ~, in each spelling of the same directory.
+func TestR10ExportLinesNeverPrintTheHomeAccount(t *testing.T) {
+	src := underHome(t, "see /Users/alicia/x\n")
+	home := filepath.Dir(src)
+	bad := filepath.Join(home, "bad.md")
+	if err := os.WriteFile(bad, []byte("report by Aliciana\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	spell := func(name string) string {
+		return home + string(filepath.Separator) + "." + string(filepath.Separator) + name
+	}
+	var out, errOut bytes.Buffer
+	if code := run([]string{"export", "--no-self", src, spell("out1.md")}, &out, &errOut); code != 0 {
+		t.Fatalf("export exit %d:\n%s%s", code, out.String(), errOut.String())
+	}
+	if code := run([]string{"export", "--no-self", src, spell("out1.md")}, &out, &errOut); code != 2 {
+		t.Fatalf("overwrite exit %d, want 2", code)
+	}
+	if code := run([]string{"export", "--no-self", "--name", "alicia", bad, spell("out2.md")}, &out, &errOut); code != 1 {
+		t.Fatalf("refusal exit %d", code)
+	}
+	all := out.String() + errOut.String()
+	for _, want := range []string{"wrote ~", "exists", "REFUSED"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("expected %q in:\n%s", want, all)
+		}
+	}
+	if strings.Contains(all, "bobbyxname") {
+		t.Errorf("the home account is in the output:\n%s", all)
+	}
+}
+
+// tildeHome compares cleaned paths: a doubled separator or a `.` component is the
+// same directory.
+func TestR10TildeHomeComparesCleanedPaths(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "bobbyxname")
+	t.Setenv("HOME", home)
+	sep := string(filepath.Separator)
+	for _, p := range []string{
+		home + sep + "x.md",
+		home + sep + sep + "x.md",
+		home + sep + "." + sep + "x.md",
+		home + sep + "sub" + sep + ".." + sep + "x.md",
+	} {
+		if got := tildeHome(p); got != "~"+sep+"x.md" {
+			t.Errorf("tildeHome(%q) = %q", p, got)
+		}
+	}
+	for _, p := range []string{home, home + "x" + sep + "y", filepath.Join(filepath.Dir(home), "other", "y")} {
+		if got := tildeHome(p); got != p {
+			t.Errorf("tildeHome(%q) = %q, want it unchanged", p, got)
+		}
+	}
+}
+
+// ⛔ Round 10b (D1): end to end, an account of two words reached through `..`
+// does not reach OUT.
+func TestR10ExportTwoWordAccountAfterClimb(t *testing.T) {
+	machine(t)
+	src := write(t, "src.md", "see /Users/alicia/../Jeanx Dupontx/notes/x.txt here\n")
+	dst := filepath.Join(t.TempDir(), "out.md")
+	var out, errOut bytes.Buffer
+	code := run([]string{"export", "--no-self", src, dst}, &out, &errOut)
+	b, _ := os.ReadFile(dst)
+	if code == 0 && (strings.Contains(string(b), "Dupontx") || strings.Contains(string(b), "Jeanx")) {
+		t.Errorf("exit 0 and OUT holds the account: %q", b)
+	}
+}
+
 // ⛔ Round 10 (L3): the export help says what happens, and OUT is never created.
 func TestR10ExportHelpMatchesBehaviour(t *testing.T) {
 	var out, errOut bytes.Buffer

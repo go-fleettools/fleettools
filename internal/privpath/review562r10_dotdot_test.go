@@ -53,6 +53,54 @@ func TestR10DotDotThroughAnotherRoot(t *testing.T) {
 	}
 }
 
+// ⛔ Round 10b (D1): an account of two words reached through `..` is read whole,
+// as the direct spelling is: both words are removed and both are identities.
+func TestR10TwoWordAccountAfterClimbIsReadWhole(t *testing.T) {
+	for name, in := range map[string]string{
+		"one-up-home":  "see /home/alicia/../Jeanx Dupontx/notes/x.txt here",
+		"one-up-users": "see /Users/alicia/../Jeanx Dupontx/notes/x.txt here",
+		"two-up":       "see /Users/alicia/../../Users/Jeanx Dupontx/notes/x.txt here",
+		"two-up-home":  "see /home/alicia/../../home/Jeanx Dupontx/notes/x.txt here",
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, refused := effect(t, in, "alicia", "jeanx", "dupontx")
+			if refused {
+				t.Errorf("a readable account must be rewritten, not refused: %q", out)
+			}
+			for _, w := range []string{"alicia", "Jeanx", "Dupontx"} {
+				if strings.Contains(out, w) {
+					t.Errorf("%q survives in %q", w, out)
+				}
+			}
+			ids := strings.Join(Identities(in), " ")
+			for _, w := range []string{"Jeanx", "Dupontx"} {
+				if !strings.Contains(ids, w) {
+					t.Errorf("%q is not an identity: %v", w, Identities(in))
+				}
+			}
+		})
+	}
+}
+
+// ⛔ Round 10b (L): after a climb to `/`, only the name in the account position is
+// an account; the other directories of the path are not hunted in prose.
+func TestR10ClimbToRootDoesNotHuntPlainDirectories(t *testing.T) {
+	in := "see /home/alicia/../../usr/share/doc/x\nwe share the doc today\n"
+	res := Rewrite(in, nil, Env{})
+	if !strings.Contains(res.Text, "we share the doc today") {
+		t.Errorf("prose was elided: %q", res.Text)
+	}
+	for _, id := range Identities(in) {
+		switch strings.ToLower(id) {
+		case "usr", "share", "doc":
+			t.Errorf("%q was taken for an account: %v", id, Identities(in))
+		}
+	}
+	if f := ScanKnown(res.Text, Identities(in)); len(f) != 0 {
+		t.Errorf("residual %v in %q", f, res.Text)
+	}
+}
+
 func TestR10TailWithoutEscapesLevels(t *testing.T) {
 	kept, accts := tailWithoutEscapes([]string{"..", "..", "home", "bobbyx", "x"})
 	if len(accts) != 1 || accts[0] != "bobbyx" || len(kept) != 1 || kept[0] != "x" {

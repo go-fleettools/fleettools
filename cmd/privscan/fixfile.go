@@ -44,9 +44,22 @@ func backupPath(path string) (string, error) {
 }
 
 // tildeHome shows the home directory as ~ so the path can be printed in a log.
+//
+// ⛔ Round 10: both paths are CLEANED first (filepath.Clean), so a doubled
+// separator or a `.` component names the same directory as the plain spelling.
+// A letter-case variant on a case-insensitive volume is NOT folded (NOT MEASURED).
 func tildeHome(p string) string {
-	if h, err := os.UserHomeDir(); err == nil && h != "" && strings.HasPrefix(p, h+string(filepath.Separator)) {
-		return "~" + p[len(h):]
+	h, err := os.UserHomeDir()
+	if err != nil || h == "" {
+		return p
+	}
+	c, hc := filepath.Clean(p), filepath.Clean(h)
+	if hc == string(filepath.Separator) {
+		return p
+	}
+	pre := hc + string(filepath.Separator)
+	if strings.HasPrefix(c, pre) {
+		return "~" + c[len(hc):]
 	}
 	return p
 }

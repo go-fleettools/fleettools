@@ -366,7 +366,26 @@ func homeScanRe(re *regexp.Regexp, text string) []homeHit {
 		h.end = end
 		h.head = text[l[0]:accEnd]
 		h.tail = text[tailS:tailE]
-		h.comps, h.escaped = tailWithoutEscapes(tailComponents(h.tail))
+		raw := tailComponents(h.tail)
+		var endsInAccount bool
+		h.comps, h.escaped, endsInAccount = tailLevels(raw)
+		if endsInAccount && tailE < len(text) && len(raw) > 0 {
+			// ⛔ Round 10: an account reached by climbing out of the home may be several
+			// words (`/Users/a/../Jean Dupont/x`); the tail pattern stops at the space,
+			// so the same multi-word reading as for a direct account applies here.
+			// The words and what follows them are read again as the rest of the tail.
+			lastComp := raw[len(raw)-1]
+			if as := tailE - len(lastComp); as >= tailS && text[as:tailE] == lastComp {
+				if ws, wEnd := spacedWords(text, []int{tailS, tailS, as, tailE}); len(ws) > 0 {
+					t := tr.FindStringIndex(text[wEnd:])
+					raw = append(raw, tailComponents(text[wEnd:wEnd+t[1]])...)
+					h.comps, h.escaped, _ = tailLevels(raw)
+					h.escaped = append(h.escaped, ws...)
+					end = wEnd + t[1]
+					h.end = end
+				}
+			}
+		}
 		if len(h.words) == 0 && len(h.escaped) == 0 && len(h.comps) > 0 && !genericAccounts[account] && !genericAccounts[strings.ToLower(account)] && domainLike(account) && !genericName(h.comps[0]) {
 			// `/home/CONTOSO/jdupont/…` (winbind): the first component is the
 			// account, the one before it is only the realm.
@@ -410,6 +429,13 @@ func domainLike(a string) bool {
 // component after it is that account, everything up to it is dropped, and the
 // rest is the kept tail. A `..` that stays inside the home is left as written.
 func tailWithoutEscapes(comps []string) (kept, accounts []string) {
+	kept, accounts, _ = tailLevels(comps)
+	return kept, accounts
+}
+
+// tailLevels is tailWithoutEscapes that also says whether the LAST component is
+// an account: the one place a multi-word account may continue past the tail.
+func tailLevels(comps []string) (kept, accounts []string, lastIsAccount bool) {
 	depth := 0
 	escaped := false
 	for _, c := range comps {
@@ -426,15 +452,18 @@ func tailWithoutEscapes(comps []string) (kept, accounts []string) {
 		}
 	}
 	if !escaped {
-		return comps, nil
+		return comps, nil, false
 	}
 	// level 0: inside a home; -1: in the home root (`/home`), the next name is an
 	// account; -2: at `/`, where POSIX 4.16 lets `..` refer to the root itself, so
 	// any number of further climbs stays here. At `/` a `home` or `Users` is the
-	// home root again; any other name is hunted (nothing at `/` is kept public,
-	// and the account may hide behind it: `/mnt/home/b`).
+	// home root again; any other name is dropped from the output (nothing at `/` is
+	// kept public, and the account may hide behind it: `/mnt/home/b`) but is NOT
+	// hunted: only the name in the account position is an account, so `share` and
+	// `doc` stay words of prose.
 	level := 0
-	for _, c := range comps {
+	for i, c := range comps {
+		lastIsAccount = false
 		switch {
 		case c == ".":
 		case c == "..":
@@ -444,19 +473,18 @@ func tailWithoutEscapes(comps []string) (kept, accounts []string) {
 				level--
 			}
 		case level == -2:
-			if !homeRootName(c) {
-				accounts = append(accounts, c)
-			} else {
+			if homeRootName(c) {
 				level = -1
 			}
 		case level == -1:
 			accounts = append(accounts, c)
 			level = 0
+			lastIsAccount = i == len(comps)-1
 		default:
 			kept = append(kept, c)
 		}
 	}
-	return kept, accounts
+	return kept, accounts, lastIsAccount
 }
 
 // homeRootName reports whether c is the POSIX directory that holds the homes.

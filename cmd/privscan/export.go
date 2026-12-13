@@ -224,7 +224,7 @@ func runExport(out, errOut io.Writer, o options, src, dst string) int {
 	// symlink or a hard link: SRC exists, so OUT does). A separate same-file test
 	// was removed as redundant: no input reached it that this check did not stop.
 	if _, err := os.Lstat(dst); err == nil {
-		fmt.Fprintf(errOut, "privscan export: %s exists; refusing to overwrite it\n", dst)
+		fmt.Fprintf(errOut, "privscan export: %s exists; refusing to overwrite it\n", tildeHome(dst))
 		return 2
 	}
 	if !validRepo(errOut, o) {
@@ -271,7 +271,7 @@ func runExport(out, errOut io.Writer, o options, src, dst string) int {
 	}
 	rest := privpath.ScanKnown(string(back), append(append([]string{}, known...), privpath.Identities(text)...))
 	if len(rest) > 0 {
-		fmt.Fprintf(errOut, "privscan export: REFUSED — %d home path or account match(es) remain in the rewrite; nothing was written to %s%s\n", len(rest), dst, discard())
+		fmt.Fprintf(errOut, "privscan export: REFUSED — %d home path or account match(es) remain in the rewrite; nothing was written to %s%s\n", len(rest), tildeHome(dst), discard())
 		for _, f := range rest {
 			fmt.Fprintf(errOut, "  %s\n", f.String())
 		}
@@ -286,7 +286,7 @@ func runExport(out, errOut io.Writer, o options, src, dst string) int {
 		fmt.Fprintf(errOut, "privscan export: cannot give the checked file its name (%s)%s\n", scrub(err), discard())
 		return 2
 	}
-	fmt.Fprintf(out, "privscan export: wrote %s (sha256 %s), %d replacement(s)\n", dst, hex.EncodeToString(sum[:]), res.Total())
+	fmt.Fprintf(out, "privscan export: wrote %s (sha256 %s), %d replacement(s)\n", tildeHome(dst), hex.EncodeToString(sum[:]), res.Total())
 	return 0
 }
 
