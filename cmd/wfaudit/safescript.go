@@ -24,8 +24,10 @@ import (
 // What is safe may still start a program that appends to the runner's env file
 // unseen (verdict.impure): a command outside the pure allowlist, a flag or
 // operand of a pure one that is not known, a standalone assignment to a name
-// that is not lower case (PATH, GOFLAGS, GIT_*, CC), or a write whose target is
-// not a literal workspace path.
+// that is not lower case (PATH, GOFLAGS, GIT_*, CC), or any write (a redirect
+// other than to /dev/null or the runner's output files, cp, mv, touch, mkdir,
+// curl, wget, tar, unzip): a path is judged by its spelling, and a committed
+// symlink can lead it to the files git and go read.
 var pureCommands = map[string]bool{
 	"echo": true, "printf": true, "cd": true, "pwd": true, "true": true, "false": true, ":": true,
 	"test": true, "[": true, "exit": true, "return": true, "shift": true, "set": true,
@@ -486,7 +488,18 @@ func (p *parser) redirect() bool {
 	}
 	target := p.toks[p.i].raw
 	p.i++
-	return redirOK(op, target)
+	if !redirOK(op, target) {
+		return false
+	}
+	// A redirect writes a file: only /dev/null and the runner's output files
+	// are known not to lead to configuration (see writers).
+	switch op {
+	case ">", ">>", ">|", "&>", "&>>":
+		if !devNull(target) && !outputFile(target) {
+			p.v.impure = true
+		}
+	}
+	return true
 }
 
 // command reads one simple (or reserved-word) command from p.i, which is on a
@@ -711,6 +724,12 @@ var specs = map[string]spec{
 	},
 }
 
+// writers are the commands that write files: tar and unzip also because an
+// archive can hold .git/config or any file git and go read.
+var writers = map[string]bool{
+	"cp": true, "mv": true, "touch": true, "mkdir": true, "curl": true, "wget": true, "tar": true, "unzip": true,
+}
+
 var (
 	tarModeRE = regexp.MustCompile(`^[xtzvjJfp]+$`)
 	globRE    = regexp.MustCompile(`[*?\[{~]`)
@@ -823,7 +842,10 @@ func (p *parser) check(name string, args []tok) bool {
 	}
 	// An archive can hold .git/config or any file git and go read: extraction
 	// is never pure.
-	if !shapeOK(sp, args) || name == "tar" || name == "unzip" {
+	// A write is never pure: okPath judges how a path is spelled, not where it
+	// leads, and a committed symlink (gocfg -> ~/.config/go) reaches the files
+	// git and go read. The auditor cannot see the tree, so it fails closed.
+	if !shapeOK(sp, args) || writers[name] {
 		p.v.impure = true
 	}
 	return true

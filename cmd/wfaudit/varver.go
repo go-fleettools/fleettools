@@ -102,6 +102,34 @@ type jobScan struct {
 	danger  int            // first step that can write any variable
 	exec    int            // first step that runs a program outside the pure allowlist
 	mention map[string]int // name -> first step whose script mentions it other than as a read
+	envs    map[string]int // env: name that is not lower-case -> first step it applies to
+}
+
+// noteEnv records the env: names of a scope that applies from step at.
+func (js *jobScan) noteEnv(n *yaml.Node, at int) {
+	names, bad := envNames(n)
+	if bad && at < js.danger {
+		js.danger = at
+	}
+	vals := map[string]*yaml.Node{}
+	if !bad {
+		if _, env := get(deref(n), "env"); env != nil {
+			env = deref(env)
+			for i := 0; i+1 < len(env.Content); i += 2 {
+				vals[deref(env.Content[i]).Value] = deref(env.Content[i+1])
+			}
+		}
+	}
+	for _, name := range names {
+		if versionPair(name, vals[name]) {
+			continue
+		}
+		if envHazard(name) {
+			if prev, ok := js.envs[name]; !ok || at < prev {
+				js.envs[name] = at
+			}
+		}
+	}
 }
 
 // plainShell is a shell command line that runs the script as it is: bash or sh
@@ -133,23 +161,62 @@ func startupVar(name string) bool {
 	return strings.HasPrefix(name, "BASH_FUNC_")
 }
 
-// envStartup reports whether a node's env: sets a start-up variable, or is not
-// a mapping that can be read.
-func envStartup(n *yaml.Node) bool {
+// envNames lists the names a node's env: sets, the way an alias is read (a key
+// that is an alias is the scalar it names). It reports bad when the env: is not
+// a mapping that can be read or a key is not a plain scalar.
+func envNames(n *yaml.Node) (names []string, bad bool) {
 	_, env := get(deref(n), "env")
 	if env == nil {
-		return false
+		return nil, false
 	}
 	env = deref(env)
 	if env == nil || env.Kind != yaml.MappingNode {
-		return true // not nil here: the guard above returned; a nil is only a refusal, never a crash
+		return nil, true // not nil here: the guard above returned; a nil is only a refusal, never a crash
 	}
 	for i := 0; i+1 < len(env.Content); i += 2 {
-		if startupVar(env.Content[i].Value) {
+		k := deref(env.Content[i])
+		if k == nil || k.Kind != yaml.ScalarNode {
+			return nil, true
+		}
+		names = append(names, k.Value)
+	}
+	return names, false
+}
+
+// envStartup reports whether a node's env: sets a start-up variable, or is not
+// a mapping that can be read.
+func envStartup(n *yaml.Node) bool {
+	names, bad := envNames(n)
+	if bad {
+		return true
+	}
+	for _, name := range names {
+		if startupVar(name) {
 			return true
 		}
 	}
 	return false
+}
+
+// envHazard is an env: name that is not lower-case: git, go, a shell or the
+// loader reads it and may run a program (GIT_EXTERNAL_DIFF, GOFLAGS=-toolexec,
+// GOENV, XDG_CONFIG_HOME...), and that program can append to $GITHUB_ENV. It is
+// the rule standalone() applies to a script's own assignments: no deny list.
+func envHazard(name string) bool {
+	return !lowerNameRE.MatchString(name)
+}
+
+var (
+	versionNameRE  = regexp.MustCompile(`^[A-Z][A-Z0-9]*(_[A-Z0-9]+)*_VERSION$`)
+	versionValueRE = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?(\+[0-9A-Za-z.]+)?$`)
+)
+
+// versionPair is an env: entry no program reads as a setting: a name ending in
+// _VERSION holding a plain semver literal. It is the shape the fixer pins, so
+// it must not make every upper-case version variable a hazard.
+func versionPair(name string, v *yaml.Node) bool {
+	return v != nil && v.Kind == yaml.ScalarNode && v.ShortTag() == "!!str" &&
+		versionNameRE.MatchString(name) && versionValueRE.MatchString(v.Value)
 }
 
 // deref follows aliases, so `- *step` is read as the step it names.
@@ -161,7 +228,7 @@ func deref(n *yaml.Node) *yaml.Node {
 }
 
 func newJobScan(root, job *yaml.Node, steps []*yaml.Node) *jobScan {
-	js := &jobScan{uses: never, danger: never, exec: never, mention: map[string]int{}}
+	js := &jobScan{uses: never, danger: never, exec: never, mention: map[string]int{}, envs: map[string]int{}}
 	type scanned struct {
 		names  map[string]bool
 		danger bool
@@ -177,6 +244,7 @@ func newJobScan(root, job *yaml.Node, steps []*yaml.Node) *jobScan {
 		if envStartup(scope) {
 			js.danger = 0
 		}
+		js.noteEnv(scope, 0)
 	}
 	for i, st := range steps {
 		st = deref(st)
@@ -195,6 +263,7 @@ func newJobScan(root, job *yaml.Node, steps []*yaml.Node) *jobScan {
 		if envStartup(st) && i < js.danger {
 			js.danger = i
 		}
+		js.noteEnv(st, i)
 		_, run := get(st, "run")
 		if run == nil {
 			continue
@@ -233,6 +302,13 @@ func newJobScan(root, job *yaml.Node, steps []*yaml.Node) *jobScan {
 func (js *jobScan) changes(name string, si int) bool {
 	if js.uses <= si || js.danger <= si || js.exec < si {
 		return true
+	}
+	// Any env: name that is not lower-case may make a command the allowlist calls
+	// pure run a program; the name being pinned is the one exception.
+	for n, at := range js.envs {
+		if at <= si && (n != name || startupVar(n)) {
+			return true
+		}
 	}
 	i, ok := js.mention[name]
 	return ok && i <= si

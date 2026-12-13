@@ -58,13 +58,22 @@ func TestSafeScript(t *testing.T) {
 	runs := []string{"PATH=$PWD:$PATH; ls", "make", "go test ./...", "sort --compress-program=x f", "tar --to-command=x -xf a",
 		"go install -toolexec x ./...", "git diff --output=f", "cp a \"$x\"",
 		"curl -oL x u", "tar -fx a", "curl -o", "unzip -d", "curl -o ../x u", "curl -o /etc/x u", "touch ../x", "mkdir a/../../b",
-		"cp $a b", "cp a* b", "sort $x", "sort {a,b}", "touch $f", `unzip "-q"`, "curl -o $x u", "cp ~/a b"}
+		"cp $a b", "cp a* b", "sort $x", "sort {a,b}", "touch $f", `unzip "-q"`, "curl -o $x u", "cp ~/a b",
+		// any write may land on a path that leads somewhere else (a committed symlink)
+		"echo hi > out.txt", "echo hi >> out.txt", "echo hi &> out.txt", "echo hi &>> out.txt", "echo hi >| out.txt",
+		"echo $V >> out.txt 2>&1", "cp a b", "mv a b", "touch a", "mkdir a", "wget u", "curl u", "tar -xf a", "unzip a"}
 	for _, s := range runs {
 		if !safeScript(s) {
 			t.Errorf("safeScript refused %q", s)
 		}
 		if !runsProgram(s) {
 			t.Errorf("runsProgram missed %q", s)
+		}
+	}
+	// the two targets a redirect may name without making the step impure
+	for _, s := range []string{"echo hi >/dev/null 2>&1", "echo v >> $GITHUB_OUTPUT", "echo hi 2>/dev/null"} {
+		if !safeScript(s) || runsProgram(s) {
+			t.Errorf("%q must stay safe and pure", s)
 		}
 	}
 	for _, s := range safe {
