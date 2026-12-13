@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -46,8 +47,32 @@ type wsConn struct {
 	c      net.Conn
 	br     *bufio.Reader
 	wmu    sync.Mutex
-	remain int64 // bytes left in the current data frame
-	closed bool
+	remain int64       // bytes left in the current data frame
+	inMsg  bool        // a fragmented data message is open (RFC 6455 §5.4); Read only
+	closed atomic.Bool // Read (the serve goroutine) and Close (the caller) both set it
+}
+
+// hdrReader lets at most left bytes through until open is called: the upgrade
+// response's header block is a server's, and net/textproto bounds nothing.
+type hdrReader struct {
+	r       io.Reader
+	left    int64
+	unbound bool
+}
+
+func (h *hdrReader) Read(p []byte) (int, error) {
+	if h.unbound {
+		return h.r.Read(p)
+	}
+	if h.left <= 0 {
+		return 0, fmt.Errorf("websocket: the upgrade response headers exceed %d bytes", wsMaxHdrBytes)
+	}
+	if int64(len(p)) > h.left {
+		p = p[:h.left]
+	}
+	n, err := h.r.Read(p)
+	h.left -= int64(n)
+	return n, err
 }
 
 // wsFrameHeader reads one frame header; it never allocates more than the
@@ -117,7 +142,7 @@ func (w *wsConn) Read(p []byte) (int, error) {
 		}
 		switch f.op {
 		case wsOpClose:
-			w.closed = true
+			w.closed.Store(true)
 			_ = w.writeFrame(wsOpClose, nil)
 			return 0, io.EOF
 		case wsOpPing, wsOpPong:
@@ -131,6 +156,12 @@ func (w *wsConn) Read(p []byte) (int, error) {
 				}
 			}
 		default:
+			// RFC 6455 §5.4: a message is one frame with FIN, or a start frame
+			// (text or binary) then continuations, the last with FIN.
+			if (f.op == wsOpContinue) != w.inMsg {
+				return 0, errors.New("websocket: fragments out of order")
+			}
+			w.inMsg = !f.fin
 			w.remain = f.length
 		}
 	}
@@ -201,11 +232,23 @@ func (w *wsConn) writeFrame(op byte, payload []byte) error {
 
 // Close sends a close frame (best effort) and closes the connection.
 func (w *wsConn) Close() error {
-	if !w.closed {
-		w.closed = true
+	if w.closed.CompareAndSwap(false, true) {
 		_ = w.writeFrame(wsOpClose, nil)
 	}
 	return w.c.Close()
+}
+
+// headerHasToken says whether a comma-separated header holds token, ignoring
+// case (RFC 6455 §4.1: the Connection header must include "Upgrade").
+func headerHasToken(h http.Header, name, token string) bool {
+	for _, v := range h.Values(name) {
+		for _, t := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(t), token) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // dialWS opens the websocket at u (ws or wss) with the "binary" subprotocol.
@@ -256,18 +299,20 @@ func dialWS(ctx context.Context, u *url.URL, origin string) (*wsConn, error) {
 		conn.Close()
 		return nil, fmt.Errorf("websocket: send the upgrade request: %w", err)
 	}
-	br := bufio.NewReaderSize(io.LimitReader(conn, 1<<62), 64<<10)
+	hr := &hdrReader{r: conn, left: wsMaxHdrBytes}
+	br := bufio.NewReaderSize(hr, 64<<10)
 	resp, err := http.ReadResponse(br, req)
 	if err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("websocket: read the upgrade response: %w", err)
 	}
+	hr.unbound = true // the frames that follow are bounded one by one
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		conn.Close()
 		return nil, fmt.Errorf("websocket: the console proxy refused the upgrade: HTTP %d", resp.StatusCode)
 	}
 	sum := sha1.Sum([]byte(key + wsGUID)) //nolint:gosec
-	if !strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") ||
+	if !strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") || !headerHasToken(resp.Header, "Connection", "upgrade") ||
 		resp.Header.Get("Sec-WebSocket-Accept") != base64.StdEncoding.EncodeToString(sum[:]) {
 		conn.Close()
 		return nil, errors.New("websocket: the upgrade response is not a valid websocket handshake")

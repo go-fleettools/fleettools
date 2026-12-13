@@ -20,22 +20,23 @@ import (
 //
 // Every size a server supplies is bounded before it allocates anything.
 const (
-	rfbMaxDim        = 8192
-	rfbMaxRects      = 16384   // rectangles in one FramebufferUpdate
-	rfbMaxCutText    = 1 << 20 // ServerCutText
-	rfbMaxColourMap  = 256     // SetColourMapEntries count
-	rfbMaxName       = 64 << 10
-	rfbMaxReason     = 4 << 10
-	rfbMaxSecTypes   = 255
-	rfbEncRaw        = 0
-	rfbEncCopyRect   = 1
-	rfbEncDesktopSz  = -223
-	rfbSecNone       = 1
-	rfbMsgFBUpdate   = 0
-	rfbMsgColourMap  = 1
-	rfbMsgBell       = 2
-	rfbMsgCutText    = 3
-	rfbClientVersion = "RFB 003.008\n"
+	rfbMaxDim         = 8192
+	rfbMaxRects       = 16384   // rectangles in one FramebufferUpdate
+	rfbMaxResizeBytes = 1 << 30 // screen buffers one connection's DesktopSize may allocate in all
+	rfbMaxCutText     = 1 << 20 // ServerCutText
+	rfbMaxColourMap   = 256     // SetColourMapEntries count
+	rfbMaxName        = 64 << 10
+	rfbMaxReason      = 4 << 10
+	rfbMaxSecTypes    = 255
+	rfbEncRaw         = 0
+	rfbEncCopyRect    = 1
+	rfbEncDesktopSz   = -223
+	rfbSecNone        = 1
+	rfbMsgFBUpdate    = 0
+	rfbMsgColourMap   = 1
+	rfbMsgBell        = 2
+	rfbMsgCutText     = 3
+	rfbClientVersion  = "RFB 003.008\n"
 )
 
 // errRFBFatal marks a refusal that a reconnect cannot cure.
@@ -76,6 +77,9 @@ type rfbSession struct {
 	fb   *framebuffer
 	name string
 	rowb []byte
+	// resized is the bytes of screen buffers DesktopSize has had allocated on
+	// this connection.
+	resized int64
 }
 
 func readU16(r io.Reader) (int, error) {
@@ -353,9 +357,17 @@ func (s *rfbSession) readUpdate() (int, error) {
 			if w == 0 || h == 0 || w > rfbMaxDim || h > rfbMaxDim {
 				return -1, fatalf("rfb: DesktopSize %dx%d outside 1..%d", w, h, rfbMaxDim)
 			}
+			// RFC 6143 §7.8.2 sends one new size per update; a second one in
+			// the same update only costs an allocation.
+			if res == 1 {
+				return -1, fatalf("rfb: more than one DesktopSize rectangle in one update")
+			}
 			s.fb.mu.Lock()
-			s.fb.resize(w, h)
+			err := s.resizeBudgeted(w, h)
 			s.fb.mu.Unlock()
+			if err != nil {
+				return -1, err
+			}
 			res = 1
 		case rfbEncRaw:
 			if err := s.readRaw(x, y, w, h); err != nil {
@@ -381,6 +393,22 @@ func (s *rfbSession) readUpdate() (int, error) {
 	s.fb.updates++
 	s.fb.mu.Unlock()
 	return res, nil
+}
+
+// resizeBudgeted applies a server's DesktopSize with the lock held. The same
+// size is no new buffer. Peak memory of a screen of the largest size: the
+// buffer, the copy a snapshot takes, and the frame writer's last frame (3 x 256
+// MiB), plus the old buffer while a resize replaces it (4 x in all). The
+// buffers a connection may allocate in total are bounded by rfbMaxResizeBytes.
+func (s *rfbSession) resizeBudgeted(w, h int) error {
+	if s.fb.img != nil && s.fb.img.Bounds().Dx() == w && s.fb.img.Bounds().Dy() == h {
+		return nil
+	}
+	if s.resized += int64(w) * int64(h) * 4; s.resized > rfbMaxResizeBytes {
+		return fatalf("rfb: the server resized the screen past %d bytes of buffers", int64(rfbMaxResizeBytes))
+	}
+	s.fb.resize(w, h)
+	return nil
 }
 
 func (s *rfbSession) inBounds(x, y, w, h int) bool {

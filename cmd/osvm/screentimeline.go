@@ -9,6 +9,7 @@ import (
 	"image"
 	"image/png"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
@@ -175,8 +176,15 @@ nothing of a Windows boot; this does.`,
 	return c
 }
 
+// connectScreen is connect with every answer bounded to maxAPIBody and one
+// request to requestTimeout (connectBounded also demands block storage, which a
+// screen capture does not use).
+func connectScreen(ctx context.Context, cloud string) (*clients, error) {
+	return connectWith(ctx, cloud, &http.Client{Transport: boundedTransport{http.DefaultTransport}, Timeout: requestTimeout})
+}
+
 func screenFindServer(ctx context.Context, c *clients, nameOrID string) (*servers.Server, error) {
-	ss, err := collect(ctx, servers.List(c.compute, servers.ListOpts{}), servers.ExtractServers)
+	ss, err := collectCapped(ctx, servers.List(c.compute, servers.ListOpts{}), servers.ExtractServers)
 	if err != nil {
 		return nil, err
 	}
@@ -289,7 +297,7 @@ func (fw *frameWriter) save(fb *framebuffer) error {
 }
 
 func screenTimeline(ctx context.Context, cloud string, o screenOpts, w io.Writer) error {
-	c, err := connect(ctx, cloud)
+	c, err := connectScreen(ctx, cloud)
 	if err != nil {
 		return err
 	}
@@ -335,7 +343,7 @@ func screenTimeline(ctx context.Context, cloud string, o screenOpts, w io.Writer
 		if got, gerr := servers.Get(ctx, c.compute, srv.ID).Extract(); gerr == nil {
 			if got.Status != status {
 				status = got.Status
-				fmt.Fprintf(w, "%s  [status %s]\n", at(), status)
+				fmt.Fprintf(w, "%s  [status %s]\n", at(), cleanText(status))
 			}
 			if got.Status == "ERROR" {
 				return fmt.Errorf("server ended in status ERROR: %s", got.Fault.Message)
@@ -380,7 +388,7 @@ func screenTimeline(ctx context.Context, cloud string, o screenOpts, w io.Writer
 				if gerr == nil {
 					if got.Status != status {
 						status = got.Status
-						fmt.Fprintf(w, "%s  [status %s]\n", at(), status)
+						fmt.Fprintf(w, "%s  [status %s]\n", at(), cleanText(status))
 					}
 					if got.Status == "ERROR" {
 						sc.close()
@@ -416,7 +424,7 @@ func screenTimeline(ctx context.Context, cloud string, o screenOpts, w io.Writer
 			if got, gerr := servers.Get(ctx, c.compute, srv.ID).Extract(); gerr == nil {
 				if got.Status != status {
 					status = got.Status
-					fmt.Fprintf(w, "%s  [status %s]\n", at(), status)
+					fmt.Fprintf(w, "%s  [status %s]\n", at(), cleanText(status))
 				}
 				if got.Status == "SHUTOFF" {
 					return nil
