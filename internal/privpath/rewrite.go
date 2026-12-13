@@ -146,11 +146,8 @@ func rereadLine(line string, names []string) string {
 		return line
 	}
 	m := viewMap(line)
-	spans := viewSpans(m.s, names)
-	if len(spans) == 0 {
-		return line
-	}
-	return m.splice(line, spans)
+	// No span: splice copies the line whole (TestR7SpliceWithoutSpansIsTheLine).
+	return m.splice(line, viewSpans(m.s, names))
 }
 
 func rewriteRaw(text string, known []string, env Env) Result {

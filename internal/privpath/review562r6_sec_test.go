@@ -1,6 +1,7 @@
 package privpath
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -200,18 +201,28 @@ func TestR6ScanIsLinear(t *testing.T) {
 		"names inside": func(n int) string { return "/Users/alicia/x " + strings.Repeat("alicia", n/6) },
 	}
 	for name, mk := range shapes {
-		var d [2]time.Duration
+		// Linearity is a COUNT, not a time: bytes and objects allocated are exact
+		// under any load, where a stopwatch is not (68 s under a loaded host).
+		var bytes, objs [2]uint64
 		for i, n := range []int{1 << 18, 1 << 20} {
 			text := mk(n)
-			start := time.Now()
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
 			ScanKnown(text, nil)
 			Rewrite(text, nil, Env{})
-			d[i] = time.Since(start)
+			runtime.ReadMemStats(&after)
+			bytes[i] = after.TotalAlloc - before.TotalAlloc
+			objs[i] = after.Mallocs - before.Mallocs
 		}
-		t.Logf("%-18s 256 KiB %v, 1 MiB %v (x%.1f)", name, d[0], d[1], float64(d[1])/float64(d[0]))
-		// 4x the input may cost 4x; 12x is the sign of a quadratic term.
-		if d[1] > 12*d[0] && d[1] > 2*time.Second {
-			t.Errorf("%s: 4x the input cost %.1fx the time (%v -> %v)", name, float64(d[1])/float64(d[0]), d[0], d[1])
+		t.Logf("%-18s 256 KiB %d B %d objs, 1 MiB %d B %d objs", name, bytes[0], objs[0], bytes[1], objs[1])
+		// 4x the input may cost 4x; 12x is the sign of a quadratic term. The
+		// floor keeps a tiny base from turning a constant into a ratio.
+		if bytes[1] > 12*bytes[0]+(1<<20) {
+			t.Errorf("%s: 4x the input allocated %d B -> %d B", name, bytes[0], bytes[1])
+		}
+		if objs[1] > 12*objs[0]+1024 {
+			t.Errorf("%s: 4x the input allocated %d -> %d objects", name, objs[0], objs[1])
 		}
 	}
 }
