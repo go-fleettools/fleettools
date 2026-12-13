@@ -161,11 +161,8 @@ func touchedBy(dir, base string, v vetFailure, cs []complaint) bool {
 	// The records of `--raw -z --no-renames` are pairs: a metadata token
 	// ":<old mode> <new mode> <old sha> <new sha> <status>", then the path. They are
 	// read by that structure, never by a leading ':' (a path may begin with one).
-	toks := strings.Split(list, "\x00")
-	if len(toks) > 0 && toks[len(toks)-1] == "" {
-		toks = toks[:len(toks)-1]
-	}
-	if len(toks)%2 != 0 {
+	toks, paired := rawTokens(list)
+	if !paired {
 		return true
 	}
 	cgoDocs := mayIncludeDocs(dir, base) || mayIncludeDocs(dir, "HEAD")
@@ -193,16 +190,26 @@ func touchedBy(dir, base string, v vetFailure, cs []complaint) bool {
 	return false
 }
 
+// rawTokens splits the output of `git diff --raw -z` into its tokens and reports
+// whether they pair up, as every record is a metadata token then a path. An odd
+// count is a record that is cut short: the caller must not read past it.
+func rawTokens(list string) ([]string, bool) {
+	toks := strings.Split(list, "\x00")
+	if len(toks) > 0 && toks[len(toks)-1] == "" {
+		toks = toks[:len(toks)-1]
+	}
+	return toks, len(toks)%2 == 0
+}
+
 // mayIncludeDocs reports whether a Go file of the tree at rev could make cgo read
 // a file by its name (`#include`, `#cgo`), or the tree cannot be searched: then no
 // file is documentation, whatever its extension.
 func mayIncludeDocs(dir, rev string) bool {
 	_, err := gitIn(dir, "grep", "-l", "-e", "#include", "-e", "#cgo", rev, "--", "*.go")
-	if err == nil {
-		return true
-	}
+	// Only git grep's exit 1, "searched and found nothing", answers no: a match
+	// (err == nil) and every other failure answer yes.
 	var ee *exec.ExitError
-	return !errors.As(err, &ee) || ee.ExitCode() != 1
+	return !(errors.As(err, &ee) && ee.ExitCode() == 1)
 }
 
 // regularMode reports whether a git object mode is a regular file, or none.
@@ -320,36 +327,30 @@ var printFile = func(w io.Writer, fset *token.FileSet, f *ast.File) error { retu
 // so that the printer prints the directives where they sit, attached to what they
 // sit against, and nothing else.
 func onlyDirectives(f *ast.File) {
-	keep := map[*ast.CommentGroup]bool{}
 	var groups []*ast.CommentGroup
 	for _, cg := range f.Comments {
 		if len(directives(&ast.File{Comments: []*ast.CommentGroup{cg}})) > 0 {
-			keep[cg] = true
 			groups = append(groups, cg)
 		}
 	}
+	// The printer prints the file's list by position, so a kept group needs no
+	// link to its node; the links are cleared so that none prints a plain comment.
 	f.Comments = groups
-	k := func(cg *ast.CommentGroup) *ast.CommentGroup {
-		if keep[cg] {
-			return cg
-		}
-		return nil
-	}
-	f.Doc = k(f.Doc)
+	f.Doc = nil
 	ast.Inspect(f, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.GenDecl:
-			n.Doc = k(n.Doc)
+			n.Doc = nil
 		case *ast.FuncDecl:
-			n.Doc = k(n.Doc)
+			n.Doc = nil
 		case *ast.ValueSpec:
-			n.Doc, n.Comment = k(n.Doc), k(n.Comment)
+			n.Doc, n.Comment = nil, nil
 		case *ast.TypeSpec:
-			n.Doc, n.Comment = k(n.Doc), k(n.Comment)
+			n.Doc, n.Comment = nil, nil
 		case *ast.ImportSpec:
-			n.Doc, n.Comment = k(n.Doc), k(n.Comment)
+			n.Doc, n.Comment = nil, nil
 		case *ast.Field:
-			n.Doc, n.Comment = k(n.Doc), k(n.Comment)
+			n.Doc, n.Comment = nil, nil
 		}
 		return true
 	})
