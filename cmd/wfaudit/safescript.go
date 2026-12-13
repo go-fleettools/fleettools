@@ -695,32 +695,27 @@ func setShape(a []tok) bool {
 }
 
 // spec is the shape of the arguments of a command that can start a program or
-// write a file: a literal flag matching flags, the flags that take a value, and
-// where its files go. A shape it does not recognise is impure, not unsafe.
+// write a file: a literal flag matching flags. A shape it does not recognise is
+// impure, not unsafe. The commands that write are impure whatever their paths
+// (see writers), so no spec follows where a file goes.
 type spec struct {
 	flags *regexp.Regexp
-	val   map[string]bool // flag -> its value must be a literal path (false: any word)
-	dest  int             // 1: the last word is a literal path; 2: every word is
-	dash  bool            // a path value may be `-`
 }
 
 var specs = map[string]spec{
 	"sort":  {flags: regexp.MustCompile(`^-[unrVfbdiMhgcs]+$|^--(unique|numeric-sort|reverse|version-sort|ignore-case|stable|check)$`)},
-	"cp":    {flags: regexp.MustCompile(`^-[rRfpavnu]+$`), dest: 1},
-	"mv":    {flags: regexp.MustCompile(`^-[fvnu]+$`), dest: 1},
-	"touch": {dest: 2},
-	"mkdir": {flags: regexp.MustCompile(`^-[pv]+$`), dest: 2},
+	"cp":    {flags: regexp.MustCompile(`^-[rRfpavnu]+$`)},
+	"mv":    {flags: regexp.MustCompile(`^-[fvnu]+$`)},
+	"touch": {},
+	"mkdir": {flags: regexp.MustCompile(`^-[pv]+$`)},
 	"tar": {
 		flags: regexp.MustCompile(`^-[xtzvjJfpC]+$|^--(strip-components=[0-9]+|gzip|bzip2|xz|extract|list|verbose|no-same-owner)$`),
-		val:   map[string]bool{"-C": true, "-f": false},
 	},
-	"unzip": {flags: regexp.MustCompile(`^-[qojnd]+$`), val: map[string]bool{"-d": true}},
+	"unzip": {flags: regexp.MustCompile(`^-[qojnd]+$`)},
 	"curl": {
 		flags: regexp.MustCompile(`^-[sSfLOvkIoH]+$|^--(fail|silent|show-error|location|remote-name|output)$`),
-		val:   map[string]bool{"-o": true, "--output": true, "-H": false},
-		dash:  true,
 	},
-	"wget": {flags: regexp.MustCompile(`^-[qcvnO]+$`), val: map[string]bool{"-O": true}, dash: true},
+	"wget": {flags: regexp.MustCompile(`^-[qcvnO]+$`)},
 	"go": {
 		flags: regexp.MustCompile(`^-(v|x|n|u|d|t|m|a|race|trimpath|work|json|tool|modcacherw|mod=(mod|readonly|vendor)|buildvcs=(true|false)|tags=[A-Za-z0-9_,.]+)$`),
 	},
@@ -742,26 +737,10 @@ var (
 	plainBraceRE = regexp.MustCompile(`\$\{[A-Za-z_][A-Za-z0-9_]*\}`)
 )
 
-// valKey is the key of a flag that takes a value: `-o`, `--output`, or the last
-// letter of a bundle (`-sSLo`). A value letter inside a bundle, not last, would
-// take the rest of the bundle as its value: that shape is not known.
-func valKey(sp spec, flag string) (string, bool) {
-	if len(flag) > 2 && flag[1] != '-' {
-		for _, c := range flag[1 : len(flag)-1] {
-			if _, ok := sp.val["-"+string(c)]; ok {
-				return "", false
-			}
-		}
-		return "-" + flag[len(flag)-1:], true
-	}
-	return flag, true
-}
-
-// shapeOK reports whether args fit sp: a flag is literal and listed, a word
-// before `--` cannot expand into a flag, and the files written are literal.
+// shapeOK reports whether args fit sp: a flag is literal and listed, and a word
+// before `--` cannot expand into a flag.
 func shapeOK(sp spec, args []tok) bool {
 	dd := false
-	last := -1
 	for k := 0; k < len(args); k++ {
 		w := args[k].raw
 		switch {
@@ -774,19 +753,6 @@ func shapeOK(sp spec, args []tok) bool {
 			if sp.flags == nil || !sp.flags.MatchString(w) {
 				return false
 			}
-			key, ok := valKey(sp, w)
-			if !ok {
-				return false
-			}
-			if path, takes := sp.val[key]; takes {
-				k++
-				if k >= len(args) {
-					return false
-				}
-				if path && !(sp.dash && args[k].raw == "-") && !okPath(args[k].raw) {
-					return false
-				}
-			}
 			continue
 		default:
 			c := firstLit(w)
@@ -794,12 +760,8 @@ func shapeOK(sp spec, args []tok) bool {
 				return false // an option or a name built by the shell
 			}
 		}
-		if sp.dest == 2 && !okPath(w) {
-			return false
-		}
-		last = k
 	}
-	return sp.dest != 1 || last < 0 || okPath(args[last].raw)
+	return true
 }
 
 func (p *parser) check(name string, args []tok) bool {
