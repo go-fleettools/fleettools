@@ -125,6 +125,7 @@ func (l *lexer) lex(sub bool) ([]tok, bool) {
 	lastEnd := -1 // end offset of the previous word, to bind `2>` to its digit
 	s := l.s
 	for l.i < len(s) {
+		scanSteps.Add(1)
 		c := s[l.i]
 		switch {
 		case isBlank(c):
@@ -333,6 +334,7 @@ func (l *lexer) word() bool {
 func (l *lexer) word0() bool {
 	s := l.s
 	for l.i < len(s) {
+		scanSteps.Add(1)
 		c := s[l.i]
 		switch {
 		case isBlank(c) || strings.IndexByte("\n;&|()<>", c) >= 0:
@@ -513,6 +515,7 @@ func (p *parser) command() bool {
 	var assigns []string
 	first := true // no word and no redirection yet: a reserved word is recognised
 	for p.i < len(p.toks) {
+		scanSteps.Add(1)
 		t := p.toks[p.i]
 		switch {
 		case t.kind == tOp:
@@ -568,6 +571,7 @@ func (p *parser) word(assigns []string, first bool) bool {
 	p.i++
 	var args []tok
 	for p.i < len(p.toks) && p.toks[p.i].kind != tOp {
+		scanSteps.Add(1)
 		if p.toks[p.i].kind == tRedir {
 			if ok := p.redirect(); !ok {
 				return false
@@ -742,6 +746,7 @@ var (
 func shapeOK(sp spec, args []tok) bool {
 	dd := false
 	for k := 0; k < len(args); k++ {
+		scanSteps.Add(1)
 		w := args[k].raw
 		switch {
 		case dd:

@@ -62,6 +62,11 @@ const never = int(^uint(0) >> 1)
 // of the variable path by this count, which unlike a clock is exact.
 var scriptScans atomic.Int64
 
+// scanSteps counts the units of work inside safeScript (lexer characters,
+// command tokens, arguments checked): a test bounds the cost of one script by
+// this count, which unlike a clock does not move with the load.
+var scanSteps atomic.Int64
+
 // scanScript returns the names a script mentions other than as a plain read,
 // and whether it can write variables behind the scan's back.
 func scanScript(script string) (map[string]bool, bool) {
@@ -85,7 +90,26 @@ func scanScript(script string) (map[string]bool, bool) {
 	// deq removes quotes and backslashes, so GO''VER-style splits of a danger
 	// word are read as the word.
 	unsafe := !safeScript(script)
+	// A name bash expands as code (PS4 under set -x: parameter, command and
+	// arithmetic expansion, bash manual "Bash Variables") or reads before a
+	// command runs is not a plain variable: writing it in the script can assign
+	// any name through a composed expansion, so a non-read mention is danger.
+	for n := range names {
+		if startupVar(n) || promptVar(n) {
+			unsafe = true
+		}
+	}
 	return names, dangerRE.MatchString(script) || dangerRE.MatchString(deq(script)) || strings.Contains(script, "${{") || unsafe
+}
+
+// promptVar is a variable bash expands like PS1 (bash manual, "Controlling the
+// Prompt"; PS4 is expanded before each xtrace line).
+func promptVar(name string) bool {
+	switch name {
+	case "PS0", "PS1", "PS2", "PS3", "PS4":
+		return true
+	}
+	return false
 }
 
 // scriptSets reports whether a run: script may change name: it mentions it

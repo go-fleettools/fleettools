@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 // Round 4 security review of #563 (head 98ad518). Not pushed.
@@ -30,20 +29,18 @@ func r4Pins(t *testing.T, wf string) []pin {
 // of the line, so the scan is quadratic in the line length and the 1 MiB bound
 // does not contain it.
 func TestR4SecDynamicTargetCostIsNotQuadratic(t *testing.T) {
-	cost := func(n int) time.Duration {
-		s := strings.Repeat("read ", n)
-		best := time.Duration(1 << 62)
-		for r := 0; r < 3; r++ {
-			t0 := time.Now()
-			scanScript(s)
-			if d := time.Since(t0); d < best {
-				best = d
-			}
-		}
-		return best
+	// The work is counted (scanSteps), not timed: a count does not move with
+	// the machine's load.
+	cost := func(n int) int64 {
+		before := scanSteps.Load()
+		scanScript(strings.Repeat("read ", n))
+		return scanSteps.Load() - before
 	}
 	a, b, c := cost(2000), cost(4000), cost(8000)
-	t.Logf("2000 words %v, 4000 words %v, 8000 words %v (1 MiB holds 209715)", a, b, c)
+	if a == 0 {
+		t.Fatal("scanSteps counted nothing: the test measures no work")
+	}
+	t.Logf("2000 words %d steps, 4000 words %d, 8000 words %d (1 MiB holds 209715)", a, b, c)
 	if float64(c) > 3*float64(b) || float64(b) > 3*float64(a) {
 		t.Errorf("cost grows faster than the input: x%.1f then x%.1f for 2x the words", float64(b)/float64(a), float64(c)/float64(b))
 	}
