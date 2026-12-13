@@ -234,6 +234,8 @@ var hiddenSecond = []struct{ name, cmd string }{
 	{"interpreter python", `python3 -c 'import os; os.system("gh"+"merge o/r 8 "+os.environ["F"])'`},
 	{"go run", `go run ./cmd/ghmerge o/r 8 $F`},
 	{"source of a written file", `echo 'ghmerge o/r 8 $F' > gm.sh; source ./gm.sh`},
+	{"source of a dynamic path", `source "$F"`},
+	{"dot of a device", `. /dev/stdin`},
 }
 
 func TestHiddenSecondRunIsRefused(t *testing.T) {
@@ -334,6 +336,7 @@ func TestWrapperProgramPosition(t *testing.T) {
 		{`env sh -c "$X"`, false},
 		{`env eval "$X"`, false},
 		{`env git log ghmerge`, false},
+		{`git log "$X" ghmerge`, false}, // not a wrapper: nothing to resolve
 		{`env "$X" ghmerge`, true},
 		{`env -i "$X" ghmerge o/r 8`, true},
 		{`env -i "$X" o/r 8`, false},
@@ -356,6 +359,69 @@ func TestWrapperProgramPosition(t *testing.T) {
 		if (err != nil) != c.bad {
 			t.Errorf("%q: err=%v, want refusal=%v", c.cmd, err, c.bad)
 		}
+	}
+}
+
+func firstCallWords(t *testing.T, cmd string) []word {
+	t.Helper()
+	f, err := parseShell(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ce *syntax.CallExpr
+	syntax.Walk(f, func(n syntax.Node) bool {
+		if x, ok := n.(*syntax.CallExpr); ok && ce == nil {
+			ce = x
+		}
+		return true
+	})
+	return resolveAll(ce)
+}
+
+// The words after a shell name that name a literal script, and no other.
+func TestShellRunsLiteralFile(t *testing.T) {
+	for _, c := range []struct {
+		cmd  string
+		want bool
+	}{
+		{`sh ./a.sh`, true},
+		{`sh -e ./a.sh`, true},
+		{`sh -ex ./a.sh`, true},
+		{`sh -e -u ./a.sh`, true},
+		{`sh --norc ./a.sh`, false},
+		{`sh -o pipefail ./a.sh`, false}, // o takes a value
+		{`sh - ./a.sh`, false},
+		{`sh -c ./a.sh`, false},
+		{`sh "$F"`, false},
+		{`sh -e`, false},
+		{`sh`, false},
+	} {
+		ws := firstCallWords(t, c.cmd)
+		if got := shellRunsLiteralFile(ws[1:]); got != c.want {
+			t.Errorf("%q: %v, want %v", c.cmd, got, c.want)
+		}
+	}
+}
+
+// brief -- CMD is judged by CMD: a data command that only names a gate is no
+// invocation, while a gated one is.
+func TestBriefDataIsNotAnInvocation(t *testing.T) {
+	invs, err := invocations(`brief -n 5 -- git grep ghmerge`)
+	if err != nil || len(invs) != 0 {
+		t.Errorf("data behind brief: %v %v", invs, err)
+	}
+	invs, err = invocations(`brief -n 5 -- ghmerge o/r 7`)
+	if err != nil || len(invs) != 1 {
+		t.Errorf("gated behind brief: %v %v", invs, err)
+	}
+}
+
+// An oversize ghissue call is refused by invocations itself: no evidence is in
+// it, so evidenceErr cannot be the one that stops it.
+func TestOversizeGhissueIsRefused(t *testing.T) {
+	filler := strings.Repeat("a;", (maxJudgedBytes+1)/2+1)
+	if _, _, err := GhissueBodyFile(filler + `ghissue o/r 7 comment --body-file x`); err == nil {
+		t.Error("oversize ghissue command: no refusal")
 	}
 }
 

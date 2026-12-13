@@ -207,6 +207,11 @@ func flagValue(command, name string, tools ...string) (vals []string, ok bool, e
 	if err != nil {
 		return nil, false, err
 	}
+	return flagValueIn(invs, name, tools...)
+}
+
+// flagValueIn is flagValue over invocations already listed.
+func flagValueIn(invs []invocation, name string, tools ...string) (vals []string, ok bool, err error) {
 	for _, iv := range invs {
 		if !contains(tools, iv.tool) {
 			continue
@@ -261,11 +266,11 @@ func ResolveBodyFile(path, cwd string) (string, error) {
 // is true when one of them is invoked at all. err is set when the command
 // cannot be resolved statically (see shell.go): the caller refuses.
 func ReviewURLs(command string) (urls []string, gate bool, err error) {
-	urls, gate, err = flagValue(command, "--review", "ghmerge", "ghrelease")
+	invs, err := invocations(command)
 	if err != nil {
 		return nil, false, err
 	}
-	invs, err := invocations(command)
+	urls, gate, err = flagValueIn(invs, "--review", "ghmerge", "ghrelease")
 	if err != nil {
 		return nil, false, err
 	}

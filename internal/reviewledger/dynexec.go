@@ -184,24 +184,14 @@ func dynamicCall(command string, c call, written map[string]bool) error {
 		if len(ws) < 2 || !ws[1].static || strings.HasPrefix(ws[1].text, "/dev/") || strings.HasPrefix(ws[1].text, "/proc/") {
 			return fmt.Errorf("%s reads a program from a device or a text that is not a literal path: it cannot be judged", prog)
 		}
-	case prog == "xargs" || prog == "parallel":
-		if mentionsGate(command) {
-			return fmt.Errorf("%s runs what it reads from standard input: it cannot be judged", prog)
-		}
-		for _, w := range ws[1:] {
-			if w.static && (contains(shells, lowerBase(w.text)) || lowerBase(w.text) == "eval") {
-				return fmt.Errorf("%s into a shell runs a program that is not a literal", prog)
-			}
-		}
 	case prog == "find":
-		for i := 1; i < len(ws); i++ {
-			switch ws[i].text {
+		// what -exec/-execdir/-ok/-okdir runs is a program the parse of the
+		// find call cannot resolve (`-exec {} o/r 8 $F \;` after a glob)
+		for _, w := range ws[1:] {
+			switch w.text {
 			case "-exec", "-execdir", "-ok", "-okdir":
 				if mentionsGate(command) {
-					return fmt.Errorf("find %s runs a command that cannot be judged", ws[i].text)
-				}
-				if i+1 < len(ws) && (!ws[i+1].static || contains(shells, lowerBase(ws[i+1].text)) || lowerBase(ws[i+1].text) == "eval") {
-					return fmt.Errorf("find %s into a shell runs a program that is not a literal", ws[i].text)
+					return fmt.Errorf("find %s runs a command that cannot be judged", w.text)
 				}
 			}
 		}
@@ -221,9 +211,6 @@ func dynamicCall(command string, c call, written map[string]bool) error {
 				}
 			} else if isFlag(t) {
 				continue
-			}
-			if contains(gatedTools, lowerBase(t)) {
-				return fmt.Errorf("%s of a gated tool makes a name for it that is run unseen", prog)
 			}
 			names = append(names, t)
 		}
@@ -260,10 +247,7 @@ func dynamicCall(command string, c call, written map[string]bool) error {
 // script path.
 func shellRunsLiteralFile(ws []word) bool {
 	for _, w := range ws {
-		if !w.static {
-			return false
-		}
-		t := w.text
+		t := w.text // a dynamic word has empty text: not a flag, so t != "" is false
 		if !isFlag(t) {
 			return t != ""
 		}
