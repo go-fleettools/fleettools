@@ -229,6 +229,24 @@ func pyPrefix(l string, i int) (prefixed, fstring bool) {
 	return false, false
 }
 
+// leadScans counts the scans of a line for the end of its leading blanks and
+// string prefix letters, which a test reads to hold the work to one per line.
+var leadScans int
+
+// leadEnd is the index where the blanks at the start of l, followed by string
+// prefix letters (r, u, b, f), end. A triple quote at or before it opens a
+// string that starts its line.
+func leadEnd(l string) int {
+	i := 0
+	for i < len(l) && (l[i] == ' ' || l[i] == '\t') {
+		i++
+	}
+	for i < len(l) && strings.IndexByte("rRuUbBfF", l[i]) >= 0 {
+		i++
+	}
+	return i
+}
+
 // hashOpts says what a #-comment language adds to the base rules: slashes is
 // // and /* */, anyHash a # anywhere outside a string, triple the multi-line
 // """ and ”' strings.
@@ -258,6 +276,7 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 		// later q of the line lies inside that scan, which found no closer, so it
 		// cannot close either: skipping the scan keeps the line linear.
 		var failed [2]bool
+		lead := -1     // see leadEnd; -1 before it is looked for
 		fcont := false // a backslash ends the line inside an f-string's text
 		if len(fs) > 0 && !fs[len(fs)-1].field {
 			str[n+1] = true
@@ -296,7 +315,13 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 				// bare string statement: Python's way of writing a comment, which
 				// the reader of the code takes as one (Python reference, "String
 				// literals" and PEP 257), so its text is read as comment text.
-				doc = strings.Trim(strings.TrimLeft(l[:i], " \t"), "rRuUbBfF") == ""
+				// The text before the quotes is blanks and then prefix letters only:
+				// the end of that run is looked for once per line.
+				if lead < 0 {
+					leadScans++
+					lead = leadEnd(l)
+				}
+				doc = i <= lead
 				i += 3
 				continue
 			}
@@ -347,7 +372,7 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 				}
 			}
 			switch {
-			case closed && !(l[i] == '\'' && i > 0 && isWord(l[i-1]) && !prefixed && !(o.triple && pyKeywords[wordBefore(l, i)])):
+			case closed && !((l[i] == '\'' || l[i] == '"' && !o.triple) && i > 0 && isWord(l[i-1]) && !prefixed && !(o.triple && pyKeywords[wordBefore(l, i)])):
 				i = end
 			case l[i] == '#' && (o.anyHash || i == 0 || l[i-1] == ' ' || l[i-1] == '\t'):
 				segs = append(segs, segment{n + 1, strings.TrimLeft(l[i:], "# \t")})

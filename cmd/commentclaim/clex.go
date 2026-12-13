@@ -46,7 +46,7 @@ type cLang struct {
 
 var cLangs = map[string]cLang{
 	"c":      {goRaw: true, strCont: true},
-	"cc":     {goRaw: true, strCont: true, cxxRaw: true, splice: true},
+	"cc":     {strCont: true, cxxRaw: true, splice: true},
 	"java":   {triple: true, tripleEsc: true},
 	"js":     {template: true, sq: true, regex: true, strCont: true, jsx: true},
 	"rust":   {nested: true, rustRaw: true, strSpan: true},
@@ -209,8 +209,14 @@ func regexStart(l string, i int, forAt *int) bool {
 	if l[j] == '}' && i+1 < len(l) && l[i+1] == '>' {
 		return false // the /> of a JSX element after {expr} or {...props}
 	}
-	if l[j] == '!' && j > 0 && (isIdent(l[j-1]) || l[j-1] == ')' || l[j-1] == ']') && !regexKeywords[wordBefore(l, j)] {
-		return false // a TypeScript non-null assertion (x! / y) ends an operand
+	if l[j] == '!' {
+		p := j // the first of the run of ! (a!! / b)
+		for p > 0 && l[p-1] == '!' {
+			p--
+		}
+		if p > 0 && (isIdent(l[p-1]) || l[p-1] == ')' || l[p-1] == ']') && !regexKeywords[wordBefore(l, p)] {
+			return false // a TypeScript non-null assertion (x! / y) ends an operand
+		}
 	}
 	// No < here: the / of a JSX closing tag (</x>) is not a regular expression.
 	return strings.IndexByte("(,=:[!&|?{};+-*%>~^", l[j]) >= 0
