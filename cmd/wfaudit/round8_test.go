@@ -116,3 +116,21 @@ func TestR8NonScalarEnvKeyIsRefused(t *testing.T) {
 		t.Fatalf("pinned past a non-scalar env key: %v\n%s", g, out.String())
 	}
 }
+
+// envNames itself reports a non-scalar key as unreadable (the later hazard
+// check would only see an empty name, so the guard is asserted at its source).
+func TestR8EnvNamesReportsNonScalarKey(t *testing.T) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte("env:\n  ? [A]\n  : x\n"), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if names, bad := envNames(doc.Content[0]); !bad || names != nil {
+		t.Fatalf("names=%v bad=%v, want nil,true", names, bad)
+	}
+	if err := yaml.Unmarshal([]byte("env:\n  A: x\n"), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if names, bad := envNames(doc.Content[0]); bad || len(names) != 1 || names[0] != "A" {
+		t.Fatalf("names=%v bad=%v", names, bad)
+	}
+}
