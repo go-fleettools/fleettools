@@ -82,3 +82,22 @@ func TestSpanRefusalGuards(t *testing.T) {
 		}
 	}
 }
+
+// A package named before go run cannot be the one go run takes: the span
+// between them would be reversed, so the refusal must say so by value (a
+// removed check would slice backwards and crash instead).
+func TestSpanRefusalNamesAPackageBeforeGoRun(t *testing.T) {
+	const pkg = "github.com/o/p/cmd/a@v1.0.0"
+	var got string
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("spanRefusal panicked: %v", r)
+			}
+		}()
+		got = spanRefusal("echo "+pkg+" ; go run", "run", []string{pkg}, nil)
+	}()
+	if !strings.Contains(got, "comes before go run") {
+		t.Errorf("spanRefusal = %q, want the comes-before-go-run refusal", got)
+	}
+}

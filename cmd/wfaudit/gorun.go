@@ -32,6 +32,9 @@ func goPinnedArgs(cmd string) (verb string, args []string) {
 		verb = w[i+1]
 		for j := i + 2; j < len(w); j++ {
 			a := strings.Trim(w[j], `"'`)
+			if len(w[j]) > 1 && w[j][0] == '\'' && strings.Contains(w[j], "$") {
+				a = w[j] // single-quoted: the shell expands nothing, so keep the quote and the text is no variable
+			}
 			if strings.HasPrefix(a, "-") {
 				if goRunValueFlags[a] {
 					j++
@@ -66,6 +69,7 @@ type goPinned struct {
 // goPinnedSteps returns each go run/go install carrying a `pkg@version` in a
 // run: script. A trailing backslash joins the next line to the command.
 func goPinnedSteps(script string) []goPinned {
+	scanSteps.Add(int64(len(script)))
 	var out []goPinned
 	var acc strings.Builder
 	start := 0

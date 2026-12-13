@@ -29,7 +29,9 @@ func spanRefusal(block, verb string, args, dropped []string) string {
 	if at < loc[0][1] {
 		return "the pinned package comes before go run"
 	}
-	between := strings.Fields(strings.ReplaceAll(block[loc[0][1]:at], "\\\n", " "))
+	// min: the span is never reversed, so a check removed above fails the
+	// refusal tests by value instead of crashing every caller.
+	between := strings.Fields(strings.ReplaceAll(block[min(loc[0][1], at):at], "\\\n", " "))
 	if strings.Join(between, " ") != strings.Join(dropped, " ") {
 		return "the text between go run and the package is not exactly the validated flags"
 	}

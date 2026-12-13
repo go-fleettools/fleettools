@@ -286,11 +286,14 @@ func coversWorkspace(path string) bool {
 
 // get returns the key and value nodes of a mapping entry, or nils.
 func get(m *yaml.Node, key string) (*yaml.Node, *yaml.Node) {
+	m = deref(m) // `defaults: *d` is the mapping it names
 	if m == nil || m.Kind != yaml.MappingNode {
 		return nil, nil
 	}
 	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
+		// An alias used as a key (`*n: v`) is the scalar it names; its own
+		// Value is only the anchor's name.
+		if k := deref(m.Content[i]); k != nil && k.Value == key {
 			return m.Content[i], m.Content[i+1]
 		}
 	}
