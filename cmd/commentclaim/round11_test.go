@@ -29,7 +29,17 @@ func TestR11Probes(t *testing.T) {
 		{"c++ backtick in a comment then block comment", "a.cc", "int x; // a ` b\n/* " + claim + " */\n", "refuse"},
 		{"go raw string still spans lines", "a.go", "package a\n\nvar s = `\n// " + claim + "\n`\n", "clean"},
 		// Finding 3: a quote after a word is not a string opener in YAML and shell.
-		{"shell inch mark", "a.sh", "echo 3\" board # " + claim + " \"x\"\n", "refuse"},
+		// Shell has no inch mark: a " always opens a string (POSIX 2.2 Quoting).
+		{"shell concat then quote in a comment", "a.sh", "echo a\"x \" # " + claim + " \"y\"\n", "refuse"},
+		{"shell concat with an expansion", "a.sh", "tag=v\"${VER}\" # " + claim + " \"pinned\"\n", "refuse"},
+		{"yaml plain scalar quote then quote in a comment", "a.yml", "k: a\"x \" # " + claim + " \"y\"\n", "refuse"},
+		{"hcl concat then quote in a comment", "a.tf", "x = a\"b \" // " + claim + " \"y\"\n", "refuse"},
+		{"yaml quoted scalar still hides a hash", "a.yml", "k: \"a # " + claim + "\"\n", "clean"},
+		{"yaml list quoted scalar still hides a hash", "a.yml", "- \"a # " + claim + "\"\n", "clean"},
+		{"ts if header then regex", "a.ts", "if (ok) /a'b/.test(s); // " + claim + " 'x'\n", "refuse"},
+		{"ts for-of name division after an earlier for", "a.ts", "for (const x of y) {} a = of / 2; // " + claim + "\n", "refuse"},
+		{"ts for await of regex", "a.ts", "for await (const x of /a'b/g.exec(s)) // " + claim + "\n", "refuse"},
+		{"ts paren division still divides", "a.ts", "a = (b) / 2; // " + claim + "\n", "refuse"},
 		{"yaml inch mark", "a.yml", "size: 3\" board # " + claim + " \"x\"\n", "refuse"},
 		{"shell string after an equals sign still hides a hash", "a.sh", "x=\"a # " + claim + "\"\n", "clean"},
 		// Finding 4: a run of ! is still a non-null assertion.
@@ -86,7 +96,7 @@ func TestR11DocstringStartsItsLine(t *testing.T) {
 func TestR11SegmentBomb(t *testing.T) {
 	old := debug.SetMemoryLimit(512 << 20)
 	defer debug.SetMemoryLimit(old)
-	src := []byte(strings.Repeat("/**/", maxFileForTest/4) + "\n")
+	src := []byte(strings.Repeat("/**/", maxFile/4) + "\n")
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
@@ -99,5 +109,3 @@ func TestR11SegmentBomb(t *testing.T) {
 		t.Fatalf("allocated %d bytes for %d bytes of input, bound %d", got, len(src), bound)
 	}
 }
-
-const maxFileForTest = 16 << 20

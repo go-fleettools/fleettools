@@ -182,7 +182,10 @@ func TestGitSource(t *testing.T) {
 		old := maxFile
 		maxFile = 4
 		defer func() { maxFile = old }()
-		if _, err := (gitSource{r.dir, base, base}).File("a.go"); err == nil || !strings.Contains(err.Error(), "bound") {
+		if _, err := (gitSource{r.dir, base, base}).File("a.go"); err == nil || !strings.Contains(err.Error(), "(4 bytes allowed)") {
+			// Only gitLimit's check of out.over writes this. When git exits
+			// before the cancel, cmd.Run reports the copy error, which also
+			// says "bound": the message of the check is the witness.
 			t.Fatalf("err = %v", err)
 		}
 	})

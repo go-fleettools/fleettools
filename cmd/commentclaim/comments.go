@@ -25,7 +25,8 @@ type block struct {
 // strings): // and /* */, "js", "rust", "java", "swift" and "kotlin" (the same comments,
 // each with its own string forms and, for the last three but Java, nested block
 // comments; see cLang),
-// "hash" (# after a blank), "py" (# anywhere outside a string, and triple-quoted
+// "hash" (# after a blank), "yaml" (the same, and a quote opens a string only
+// where a scalar starts), "py" (# anywhere outside a string, and triple-quoted
 // strings), "hcl" (# anywhere, // and /* */), "html" (<!-- --> and {{/* */}}), "md" (Markdown: every line is
 // text, and only the dependency-count rule reads it), or "" for a file that is
 // not read.
@@ -54,7 +55,9 @@ func kindOf(name string) string {
 		return "hcl"
 	case ".py":
 		return "py"
-	case ".yml", ".yaml", ".sh", ".bash", ".zsh", ".toml", ".rb", ".mk", ".bats":
+	case ".yml", ".yaml":
+		return "yaml"
+	case ".sh", ".bash", ".zsh", ".toml", ".rb", ".mk", ".bats":
 		return "hash"
 	case ".md":
 		return "md"
@@ -106,6 +109,8 @@ func blocksOf(kind string, src []byte) []block {
 	switch kind {
 	case "hash":
 		segs = lexHash(lines)
+	case "yaml":
+		segs, _, _ = lexHashLike(lines, hashOpts{yaml: true})
 	case "hcl":
 		segs = lexHCL(lines)
 	case "py":
@@ -249,8 +254,23 @@ func leadEnd(l string) int {
 
 // hashOpts says what a #-comment language adds to the base rules: slashes is
 // // and /* */, anyHash a # anywhere outside a string, triple the multi-line
-// """ and ”' strings.
-type hashOpts struct{ slashes, anyHash, triple bool }
+// """ and ”' strings, yaml that a quote opens a string only where a scalar
+// starts.
+type hashOpts struct{ slashes, anyHash, triple, yaml bool }
+
+// yamlQuoteOpens reports whether the quote at l[i] opens a quoted scalar. YAML 1.2
+// (7.3 Flow Scalar Styles, 7.3.3 Plain Style) lets a quote start a quoted scalar
+// only where a node starts: after nothing, a block indicator (- ? :) or a flow
+// indicator ([ { ,). Inside a plain scalar (size: 3" board) a quote is a
+// plain character. Shell and HCL have no such case, and a quote always opens
+// a string there (POSIX Shell Command Language 2.2 Quoting).
+func yamlQuoteOpens(l string, i int) bool {
+	j := i - 1
+	for j >= 0 && (l[j] == ' ' || l[j] == '\t') {
+		j--
+	}
+	return j < 0 || strings.IndexByte("-?:[{,", l[j]) >= 0
+}
 
 // lexHashLike returns the comment segments and the lines (1-based) that begin
 // inside a multi-line string. The third result, for a language with triple
@@ -356,7 +376,7 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 					continue
 				}
 			}
-			if q := quoteIndex(l[i]); q >= 0 && !failed[q] {
+			if q := quoteIndex(l[i]); q >= 0 && !failed[q] && !(o.yaml && !yamlQuoteOpens(l, i)) {
 				end, closed = skipQuoted(l, i)
 				failed[q] = !closed
 				if !closed && o.triple && (prefixed || i == 0 || !isWord(l[i-1]) || pyKeywords[wordBefore(l, i)]) {
@@ -372,7 +392,7 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 				}
 			}
 			switch {
-			case closed && !((l[i] == '\'' || l[i] == '"' && !o.triple) && i > 0 && isWord(l[i-1]) && !prefixed && !(o.triple && pyKeywords[wordBefore(l, i)])):
+			case closed && !(l[i] == '\'' && i > 0 && isWord(l[i-1]) && !prefixed && !(o.triple && pyKeywords[wordBefore(l, i)])):
 				i = end
 			case l[i] == '#' && (o.anyHash || i == 0 || l[i-1] == ' ' || l[i-1] == '\t'):
 				segs = append(segs, segment{n + 1, strings.TrimLeft(l[i:], "# \t")})

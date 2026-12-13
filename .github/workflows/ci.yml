@@ -126,6 +126,14 @@ jobs:
           ulimit -v 4194304
           GOMEMLIMIT=256MiB ./unarc.test -test.run 'DeclaredDictionary' -test.v
 
+      # The commentclaim segment bomb (16 MiB of empty block comments) runs under
+      # a hard address-space cap: R11_AS_MB sets RLIMIT_AS before any test runs,
+      # and the control test fails if the cap does not hold.
+      - name: commentclaim segment bomb under an address-space limit
+        run: |
+          go test -c -o commentclaim.test ./cmd/commentclaim
+          R11_AS_MB=2048 ./commentclaim.test -test.run 'TestR11SegmentBomb|TestR11AddressSpaceLimitHolds' -test.v
+
       # ⛔ THE WINDOWS HALF OF A PLATFORM SPLIT WAS COMPILED BY NOTHING.
       # cmd/brief has signal_unix.go and signal_windows.go because WaitStatus
       # is not portable -- and signal_unix.go's comment claimed "the tests this

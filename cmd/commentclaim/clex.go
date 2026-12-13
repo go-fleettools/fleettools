@@ -170,7 +170,12 @@ func charLit(l string, i int) (int, bool) {
 // forAt caches, for the line l, the index of its first for keyword: -2 before it
 // is looked for, -1 when there is none. A caller starts each line at -2, and the
 // line is then scanned once, however many of keywords it holds.
-func regexStart(l string, i int, forAt *int) bool {
+//
+// inFor says the innermost open ( is a for header, where of is a keyword, and
+// ctlClose is the index of the ) that closed the header of an if, while, for or
+// with: the statement after it starts with an operand, so a / there is a regex
+// (ECMAScript, IfStatement: if ( Expression ) Statement).
+func regexStart(l string, i int, forAt *int, inFor bool, ctlClose int) bool {
 	j := i - 1
 	for j >= 0 && (l[j] == ' ' || l[j] == '\t') {
 		j--
@@ -202,12 +207,15 @@ func regexStart(l string, i int, forAt *int) bool {
 				*forAt = indexWord(l, "for")
 			}
 			// A for before this of: the first for of the line ends at or before k.
-			return *forAt >= 0 && *forAt+len("for") <= k+1
+			return *forAt >= 0 && *forAt+len("for") <= k+1 && inFor
 		}
 		return true
 	}
 	if l[j] == '}' && i+1 < len(l) && l[i+1] == '>' {
 		return false // the /> of a JSX element after {expr} or {...props}
+	}
+	if l[j] == ')' && j == ctlClose {
+		return true
 	}
 	if l[j] == '!' {
 		p := j // the first of the run of ! (a!! / b)
@@ -229,6 +237,34 @@ var regexKeywords = map[string]bool{
 	"return": true, "typeof": true, "instanceof": true, "in": true, "of": true,
 	"new": true, "delete": true, "void": true, "throw": true, "case": true,
 	"do": true, "else": true, "yield": true, "await": true,
+}
+
+const (
+	parenFor = 1 // the ( of a for header
+	parenCtl = 2 // the ( of an if, while or with header
+)
+
+// parenKind says what the ( at l[i] opens: the header of a for (also for await),
+// of an if, while or with, or something else (0).
+func parenKind(l string, i int) byte {
+	for pass := 0; pass < 2; pass++ {
+		j := i
+		for j > 0 && (l[j-1] == ' ' || l[j-1] == '\t') {
+			j--
+		}
+		w := wordBefore(l, j)
+		switch {
+		case w == "await" && pass == 0:
+			i = j - len(w)
+			continue
+		case w == "for":
+			return parenFor
+		case w == "if", w == "while", w == "with":
+			return parenCtl
+		}
+		break
+	}
+	return 0
 }
 
 func isIdent(c byte) bool { return isWord(c) || c == '_' || c == '$' }
@@ -313,13 +349,14 @@ func skipRegex(l string, i int) (int, bool) {
 func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 	var segs []segment
 	str := map[int]bool{}
-	depth := 0       // block comments open
-	rawEnd := ""     // what closes the multi-line string we are in
-	rawEsc := ""     // the escape sequence in it, "" for none
-	contStr := false // the string we are in was continued by a backslash
-	inTmpl := false  // in the text of a JavaScript template
-	var tstack []int // per open ${: the { opened inside it and not yet closed
-	spliced := false // the line before was a // comment ending in a backslash
+	var parens []byte // the ( open in code: parenFor, parenCtl or 0, see parenKind
+	depth := 0        // block comments open
+	rawEnd := ""      // what closes the multi-line string we are in
+	rawEsc := ""      // the escape sequence in it, "" for none
+	contStr := false  // the string we are in was continued by a backslash
+	inTmpl := false   // in the text of a JavaScript template
+	var tstack []int  // per open ${: the { opened inside it and not yet closed
+	spliced := false  // the line before was a // comment ending in a backslash
 	for n, l := range lines {
 		if spliced {
 			segs = append(segs, segment{n + 1, strings.TrimLeft(l, "/ \t")})
@@ -335,7 +372,8 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 		// comment after it is read, and the scan stays linear. 0 is ", 1 is ' and
 		// 2 is a regular expression and 3 is a Swift #"…"# string.
 		var failed [4]bool
-		forAt := -2 // see regexStart
+		forAt := -2    // see regexStart
+		ctlClose := -1 // the index of the last ) that closed an if, while, for or with header
 		i := 0
 		for i < len(l) {
 			switch {
@@ -474,7 +512,7 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 					failed[1] = l[min(i+1, len(l)-1)] == '\\'
 					i++
 				}
-			case lg.regex && l[i] == '/' && !failed[2] && !strings.HasPrefix(l[i:], "//") && !strings.HasPrefix(l[i:], "/*") && regexStart(l, i, &forAt):
+			case lg.regex && l[i] == '/' && !failed[2] && !strings.HasPrefix(l[i:], "//") && !strings.HasPrefix(l[i:], "/*") && regexStart(l, i, &forAt, len(parens) > 0 && parens[len(parens)-1] == parenFor, ctlClose):
 				end, closed := skipRegex(l, i)
 				failed[2] = !closed
 				if closed {
@@ -492,6 +530,17 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 			case strings.HasPrefix(l[i:], "/*"):
 				depth = 1
 				i += 2
+			case lg.regex && l[i] == '(':
+				parens = append(parens, parenKind(l, i))
+				i++
+			case lg.regex && l[i] == ')':
+				if top := len(parens) - 1; top >= 0 {
+					if parens[top] != 0 {
+						ctlClose = i
+					}
+					parens = parens[:top]
+				}
+				i++
 			case lg.template && len(tstack) > 0 && l[i] == '{':
 				tstack[len(tstack)-1]++
 				i++
