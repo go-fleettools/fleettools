@@ -195,10 +195,10 @@ func TestDenyReadsGoListNotInittrace(t *testing.T) {
 		want int
 		text string
 	}{
-		{"regexp", 1, "denied package regexp is linked"},
-		{"regexp/...", 1, "denied package regexp/syntax is linked"},
+		{"regexp", 1, `denied package "regexp" is linked`},
+		{"regexp/...", 1, `denied package "regexp/syntax" is linked`},
 		{"net/http/...", 0, "initcost: ok"},
-		{"net/http,regexp", 1, "(--deny regexp)"},
+		{"net/http,regexp", 1, `(--deny "regexp")`},
 	} {
 		code, out, e := run(t, "check", "--baseline", base, "--rounds", "3", "--dir", dir, "--pkg", ".", "--deny", c.deny, bin)
 		if code != c.want || !strings.Contains(out, c.text) {
@@ -514,7 +514,7 @@ func TestMatchesAndDenyHits(t *testing.T) {
 		}
 	}
 	got := denyHits([]string{"b", "a", "a", "c"}, []string{"a", "b", "a"})
-	if len(got) != 2 || !strings.Contains(got[0], "package a ") || !strings.Contains(got[1], "package b ") {
+	if len(got) != 2 || !strings.Contains(got[0], `package "a" `) || !strings.Contains(got[1], `package "b" `) {
 		t.Errorf("hits %q", got)
 	}
 }
@@ -634,25 +634,32 @@ func TestParseStderrBounds(t *testing.T) {
 
 func TestAggregateMedianMissingRoundsAndOrder(t *testing.T) {
 	r := func(pkg string, clock float64, allocs uint64) Init { return Init{pkg, clock, allocs * 10, allocs} }
-	rows, total := aggregate([][]Init{
+	rows, total, err := aggregate([][]Init{
 		{r("a", 1, 5), r("b", 9, 1)},
-		{r("a", 3, 7)},                             // b absent: its minimum is 0
+		{r("a", 3, 7), r("b", 9, 3)},
 		{r("a", 2, 5), r("b", 9, 1), r("b", 1, 1)}, // b twice in a round is summed
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(rows) != 2 || rows[0].Pkg != "b" || rows[1].Pkg != "a" {
 		t.Fatalf("rows %+v", rows)
 	}
-	if b := rows[0]; b.Clock != 9.5 || b.Allocs != 2 || b.AllocsMin != 0 || !b.Varies() {
+	if b := rows[0]; b.Clock != 9 || b.Allocs != 3 || b.AllocsMin != 1 || !b.Varies() {
 		t.Errorf("b %+v", b)
 	}
 	if a := rows[1]; a.Clock != 2 || a.Allocs != 7 || a.AllocsMin != 5 || a.Bytes != 70 {
 		t.Errorf("a %+v", a)
 	}
-	if total.Allocs != 7 || total.AllocsMin != 6 || total.Clock != 10 {
+	if total.Allocs != 10 || total.AllocsMin != 6 || total.Clock != 12 {
 		t.Errorf("total %+v", total)
 	}
+	// A package in some rounds only is refused, never given a minimum of 0.
+	if _, _, err := aggregate([][]Init{{r("a", 1, 5), r("b", 9, 1)}, {r("a", 3, 7)}, {r("a", 2, 5)}}); err == nil || !strings.Contains(err.Error(), `"b" is in 1 of 3 rounds`) {
+		t.Errorf("a package missing from rounds: %v", err)
+	}
 	// equal clocks sort by name
-	rows, _ = aggregate([][]Init{{r("z", 1, 1), r("y", 1, 1)}})
+	rows, _, _ = aggregate([][]Init{{r("z", 1, 1), r("y", 1, 1)}})
 	if rows[0].Pkg != "y" {
 		t.Errorf("tie order %+v", rows)
 	}

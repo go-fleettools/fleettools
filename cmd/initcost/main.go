@@ -65,10 +65,18 @@ over its rounds (default 5): noise raises some rounds, a real rise raises
 all of them. Limit: a rise smaller than that noise (a few allocs, in those
 packages) is not seen. Clock is reported only; wall time is a startbench
 measurement, and allocations are not a time proxy. A package absent from the
-baseline that now allocates counts as a rise.
+baseline that now allocates counts as a rise. A package that has a trace line
+in some rounds but not in all is refused, never given a minimum of 0: the
+packages with init work do not change between runs of one binary, so one that
+comes and goes is a record torn by another write on stderr (the runtime writes a
+record in several writes, and a goroutine started by an earlier init can write
+between them). A line with the trace's marker (" ms clock, ") that is not a
+whole record is refused for the same reason.
 
-stdin of the binary is /dev/null and each run is bounded by --timeout. GODEBUG
-is merged with the environment's own. Give a PATH to the binary (./name): a
+stdin of the binary is /dev/null and each run is bounded by --timeout. The
+binary gets initcost's WHOLE environment (it is the program being measured, as
+the user runs it; secrets in the environment are visible to it as they would be
+to any program you start), with GODEBUG merged with the environment's own. Give a PATH to the binary (./name): a
 bare name is refused, because exec would look it up in PATH. Exit status: 0 ok,
 1 refused, 2 unreadable (no inittrace line, binary will not start, a non-Go
 binary, interrupted, usage).
@@ -369,8 +377,7 @@ func measure(ctx context.Context, bin string, args []string, o options) ([]Row, 
 		}
 		rounds = append(rounds, in)
 	}
-	rows, total := aggregate(rounds)
-	return rows, total, nil
+	return aggregate(rounds)
 }
 
 // hasMainInit says whether the trace holds the main package's own init line.
@@ -745,7 +752,7 @@ func denyHits(pkgs, deny []string) []string {
 		for _, d := range deny {
 			if matches(d, p) && !seen[p] {
 				seen[p] = true
-				hits = append(hits, fmt.Sprintf("denied package %s is linked (--deny %s)", p, d))
+				hits = append(hits, fmt.Sprintf("denied package %q is linked (--deny %q)", p, d))
 			}
 		}
 	}

@@ -54,21 +54,17 @@ func parseLine(line string) (in Init, ok bool, err error) {
 	// separate writes (runtime/proc.go doInit1), so another goroutine's write can
 	// split it, and a line that carries the marker but not the ending is half a
 	// record -- refused, never dropped.
-	marked := strings.Contains(line, " ms clock, ")
-	if !strings.HasSuffix(line, " allocs") {
-		if marked {
-			return Init{}, false, fmt.Errorf("inittrace marker without a complete record in %q", clip(line))
-		}
+	if !strings.Contains(line, " ms clock, ") {
 		return Init{}, false, nil
+	}
+	if !strings.HasSuffix(line, " allocs") {
+		return Init{}, false, fmt.Errorf("inittrace marker without a complete record in %q", clip(line))
 	}
 	if !strings.HasPrefix(line, "init ") {
 		// The runtime writes a package's trace line right after its init
 		// functions return, so an unterminated write of theirs on stderr is glued
-		// in front of it. A line with the trace's own marker is searched for the
-		// record; one with a marker and no record is refused, never dropped.
-		if !marked {
-			return Init{}, false, nil
-		}
+		// in front of it. The record is searched for; a marker and no record is
+		// refused, never dropped.
 		if i := gluedStart(line); i >= 0 {
 			if in, ok, err := parseLine(line[i:]); ok && err == nil {
 				return in, true, nil
@@ -201,7 +197,7 @@ type Row struct {
 	Pkg       string
 	Clock     float64 // median over the rounds that printed it
 	Allocs    uint64  // the maximum over the rounds: the value the gate reads
-	AllocsMin uint64  // the minimum over ALL rounds (absent counts as 0)
+	AllocsMin uint64  // the minimum over the rounds (every package is in every round)
 	Bytes     uint64  // the maximum over the rounds
 }
 
@@ -210,7 +206,12 @@ func (r Row) Varies() bool { return r.Allocs != r.AllocsMin }
 
 // aggregate folds the rounds into one row per package plus a total, rows
 // sorted by median clock, largest first (name breaks ties).
-func aggregate(rounds [][]Init) (rows []Row, total Row) {
+//
+// A package seen in some rounds but not in all is an error: the set of packages
+// with init work does not change between runs of one binary, so one that comes
+// and goes is a record torn by another write (or a binary that is not
+// deterministic), and a minimum taken over a missing round would be 0.
+func aggregate(rounds [][]Init) (rows []Row, total Row, err error) {
 	type acc struct {
 		clocks        []float64
 		max, min, byt uint64
@@ -250,12 +251,16 @@ func aggregate(rounds [][]Init) (rows []Row, total Row) {
 			a.seen++
 		}
 	}
+	var partial []string
 	for pkg, a := range per {
-		r := Row{Pkg: pkg, Clock: median(a.clocks), Allocs: a.max, AllocsMin: a.min, Bytes: a.byt}
 		if a.seen < len(rounds) {
-			r.AllocsMin = 0
+			partial = append(partial, fmt.Sprintf("%q is in %d of %d rounds", clip(pkg), a.seen, len(rounds)))
 		}
-		rows = append(rows, r)
+		rows = append(rows, Row{Pkg: pkg, Clock: median(a.clocks), Allocs: a.max, AllocsMin: a.min, Bytes: a.byt})
+	}
+	if len(partial) > 0 {
+		sort.Strings(partial)
+		return nil, Row{}, fmt.Errorf("the init trace differs between rounds (a record torn by another write on stderr, or a binary whose init work is not deterministic): %s", clip(strings.Join(partial, "; ")))
 	}
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].Clock != rows[j].Clock {
@@ -264,7 +269,7 @@ func aggregate(rounds [][]Init) (rows []Row, total Row) {
 		return rows[i].Pkg < rows[j].Pkg
 	})
 	total = Row{Pkg: "total", Clock: median(totalClock), Allocs: maxOf(tAllocs), AllocsMin: minOf(tAllocs), Bytes: maxOf(tBytes)}
-	return rows, total
+	return rows, total, nil
 }
 
 func median(v []float64) float64 {
