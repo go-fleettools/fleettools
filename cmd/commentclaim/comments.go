@@ -258,18 +258,100 @@ func leadEnd(l string) int {
 // starts.
 type hashOpts struct{ slashes, anyHash, triple, yaml bool }
 
-// yamlQuoteOpens reports whether the quote at l[i] opens a quoted scalar. YAML 1.2
+// yamlState says whether a quote opens a quoted scalar. YAML 1.2
 // (7.3 Flow Scalar Styles, 7.3.3 Plain Style) lets a quote start a quoted scalar
 // only where a node starts: after nothing, a block indicator (- ? :) or a flow
 // indicator ([ { ,). Inside a plain scalar (size: 3" board) a quote is a
 // plain character. Shell and HCL have no such case, and a quote always opens
 // a string there (POSIX Shell Command Language 2.2 Quoting).
-func yamlQuoteOpens(l string, i int) bool {
-	j := i - 1
-	for j >= 0 && (l[j] == ' ' || l[j] == '\t') {
-		j--
+//
+// The answer depends on what came before on the line, so it is a small state
+// machine (yamlState) that reads each character the lexer passes over: a quote
+// opens a scalar only at the start of a node, never inside a plain scalar
+// (7.3.3) and never in the content of a block scalar (8.1, the lines under a |
+// or > header). Where the grammar is in doubt the quote opens nothing, so the
+// text after it is read as a comment: a refusal, not a pass.
+type yamlState struct {
+	plain bool // inside a plain scalar: a quote is a character
+	prop  bool // inside a tag, an anchor or an alias, before its blank
+	flow  int  // [ and { open on this line
+}
+
+// opens reports whether a quote here starts a quoted scalar.
+func (s *yamlState) opens() bool { return !s.plain && !s.prop }
+
+// step reads the unquoted character l[i] and reports whether it starts the
+// header of a block scalar (| or >, with its indicators) that ends the line.
+func (s *yamlState) step(l string, i int) bool {
+	c := l[i]
+	if c == ' ' || c == '\t' {
+		s.prop = false
+		return false
 	}
-	return j < 0 || strings.IndexByte("-?:[{,", l[j]) >= 0
+	if s.prop {
+		return false
+	}
+	nb := i+1 >= len(l) || l[i+1] == ' ' || l[i+1] == '\t'
+	if s.plain {
+		switch {
+		case c == ':' && nb:
+			s.plain = false
+		case s.flow > 0 && c == ',':
+			s.plain = false
+		case s.flow > 0 && (c == ']' || c == '}'):
+			s.plain = false
+			s.flow--
+		}
+		return false
+	}
+	switch c {
+	case '-', '?', ':':
+		if nb {
+			return false
+		}
+	case '[', '{':
+		s.flow++
+		return false
+	case ']', '}':
+		if s.flow > 0 {
+			s.flow--
+		}
+		return false
+	case ',':
+		if s.flow > 0 {
+			return false
+		}
+	case '!', '&', '*':
+		s.prop = true
+		return false
+	case '|', '>':
+		if s.flow == 0 && blockHeaderRest(l[i+1:]) {
+			s.plain = true
+			return true
+		}
+	}
+	s.plain = true
+	return false
+}
+
+// blockHeaderRest reports whether s is what may follow the | or > of a block
+// scalar header: indentation and chomping indicators, then a comment or nothing.
+func blockHeaderRest(s string) bool {
+	i := 0
+	for i < len(s) && (s[i] == '+' || s[i] == '-' || (s[i] >= '0' && s[i] <= '9')) {
+		i++
+	}
+	t := strings.TrimLeft(s[i:], " \t")
+	return t == "" || t[0] == '#'
+}
+
+// indentOf is the number of leading blanks of l, and whether l is all blank.
+func indentOf(l string) (int, bool) {
+	n := 0
+	for n < len(l) && (l[n] == ' ' || l[n] == '\t') {
+		n++
+	}
+	return n, n == len(l)
 }
 
 // lexHashLike returns the comment segments and the lines (1-based) that begin
@@ -283,7 +365,9 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 	str := map[int]bool{}
 	inBlock := false
 	inTriple := ""
-	doc := false // the triple-quoted string we are in is a docstring
+	doc := false      // the triple-quoted string we are in is a docstring
+	yBlock := false   // YAML: the lines now read are the text of a block scalar
+	yBlockIndent := 0 // and the indentation of the line that opened it
 	var fs []fframe
 	for n, l := range lines {
 		if inTriple != "" {
@@ -296,6 +380,16 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 		// later q of the line lies inside that scan, which found no closer, so it
 		// cannot close either: skipping the scan keeps the line linear.
 		var failed [2]bool
+		var ys yamlState
+		if o.yaml && yBlock {
+			// The lines under a | or > header, and the blank ones between
+			// them, are the scalar's text: no quote in it opens anything.
+			if ind, blank := indentOf(l); blank || ind > yBlockIndent {
+				ys.plain = true
+			} else {
+				yBlock = false
+			}
+		}
 		lead := -1     // see leadEnd; -1 before it is looked for
 		fcont := false // a backslash ends the line inside an f-string's text
 		if len(fs) > 0 && !fs[len(fs)-1].field {
@@ -376,7 +470,7 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 					continue
 				}
 			}
-			if q := quoteIndex(l[i]); q >= 0 && !failed[q] && !(o.yaml && !yamlQuoteOpens(l, i)) {
+			if q := quoteIndex(l[i]); q >= 0 && !failed[q] && !(o.yaml && !ys.opens()) {
 				end, closed = skipQuoted(l, i)
 				failed[q] = !closed
 				if !closed && o.triple && (prefixed || i == 0 || !isWord(l[i-1]) || pyKeywords[wordBefore(l, i)]) {
@@ -392,8 +486,12 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 				}
 			}
 			switch {
-			case closed && !(l[i] == '\'' && i > 0 && isWord(l[i-1]) && !prefixed && !(o.triple && pyKeywords[wordBefore(l, i)])):
+			// An apostrophe after a word is a character in Python's prose-like
+			// positions only; a shell, TOML or HCL ' opens a string wherever it
+			// stands (POSIX 2.2.2 Single-Quotes), and YAML is read by yamlState.
+			case closed && !(o.triple && l[i] == '\'' && i > 0 && isWord(l[i-1]) && !prefixed && !pyKeywords[wordBefore(l, i)]):
 				i = end
+				ys.plain = false
 			case l[i] == '#' && (o.anyHash || i == 0 || l[i-1] == ' ' || l[i-1] == '\t'):
 				segs = append(segs, segment{n + 1, strings.TrimLeft(l[i:], "# \t")})
 				i = len(l)
@@ -404,6 +502,10 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 				inBlock = true
 				i += 2
 			default:
+				if o.yaml && ys.step(l, i) {
+					yBlock = true
+					yBlockIndent, _ = indentOf(l)
+				}
 				i++
 			}
 		}

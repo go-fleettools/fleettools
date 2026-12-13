@@ -1,0 +1,67 @@
+package main
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+// Round 13: the probes of the round-12 review (a quote that opens inside a
+// YAML plain or block scalar, a property named if, a shell ' after a word).
+// Every "refuse" is a comment the lexer must not let a quote hide.
+func TestR13ReviewProbes(t *testing.T) {
+	const claim = "this guard always refuses, no escape"
+	for _, c := range []struct{ name, file, src, want string }{
+		{"yaml plain echo colon", "a.yml", "run: echo \"Usage:\" # " + claim + " \"x\"\n", "refuse"},
+		{"yaml block scalar shell comma", "a.yml", "run: |\n  echo \"a, b,\" # " + claim + " \"x\"\n", "refuse"},
+		{"yaml block scalar dash", "a.yml", "run: |\n  ls \"--\" # " + claim + " \"x\"\n", "refuse"},
+		{"yaml block scalar bracket", "a.yml", "run: |\n  echo \"[\" # " + claim + " \"x\"\n", "refuse"},
+		{"yaml folded block scalar", "a.yml", "run: >-\n  echo \"x:\" # " + claim + " \"x\"\n", "refuse"},
+		{"yaml list block scalar", "a.yml", "- |\n  echo \"x:\" # " + claim + " \"x\"\n", "refuse"},
+		{"yaml block scalar after a blank line", "a.yml", "run: |\n\n  echo \"x:\" # " + claim + " \"x\"\n", "refuse"},
+		{"yaml plain colon no space", "a.yml", "k: url:\"b # " + claim + " \"c\"\n", "refuse"},
+		{"yaml plain comma", "a.yml", "k: a, \"b # " + claim + " \"c\"\n", "refuse"},
+		{"yaml plain after flow", "a.yml", "k: [a, b\"c # " + claim + " \"d\"]\n", "refuse"},
+		{"yaml block shell apostrophe comment", "a.yml", "run: |\n  echo \"x:\" # " + claim + ", it doesn't fail open\n", "refuse"},
+		{"yaml list item quoted", "a.yml", "- \"a # b\" # " + claim + "\n", "refuse"},
+		{"yaml key quoted", "a.yml", "\"k\": v # " + claim + "\n", "refuse"},
+		{"yaml flow seq", "a.yml", "k: [\"a\", \"b\"] # " + claim + " \"c\"\n", "refuse"},
+		{"yaml single doubled", "a.yml", "k: 'it''s' # " + claim + " 'x'\n", "refuse"},
+		{"yaml dq escape", "a.yml", "k: \"a\\\" b\" # " + claim + " \"x\"\n", "refuse"},
+		{"yaml quoted scalar after a block scalar ends", "a.yml", "a: |\n  x\nb: \"y # z\" # " + claim + "\n", "refuse"},
+		{"yaml tag quoted", "a.yml", "k: !!str \"a # " + claim + "\"\n", "clean"},
+		{"yaml anchor quoted", "a.yml", "k: &x \"a # " + claim + "\"\n", "clean"},
+		{"yaml quoted scalar hides a hash", "a.yml", "k: \"a # " + claim + "\"\n", "clean"},
+		{"yaml block scalar header comment", "a.yml", "k: | # " + claim + "\n  x\n", "refuse"},
+		{"sh cut -d space then apostrophe", "a.sh", "cut -d' ' -f1 # " + claim + ", it doesn't fail open\n", "refuse"},
+		{"sh -F comma", "a.sh", "awk -F', ' '{print}' # " + claim + "\n", "refuse"},
+		{"sh concat single", "a.sh", "echo a'x ' # " + claim + " 'y'\n", "refuse"},
+		{"bash cut", "a.bash", "x=$(cut -d' ' -f2) # " + claim + " 'q'\n", "refuse"},
+		{"sh single quote hides a hash", "a.sh", "echo 'a # " + claim + "'\n", "clean"},
+		{"toml", "a.toml", "k = \"a:\" # " + claim + " \"x\"\n", "refuse"},
+		{"ts property named if then division", "a.ts", "const r = o.if(a) / 2; // " + claim + " 'x'\n", "refuse"},
+		{"ts property named while then division", "a.ts", "const r = o.while(a) / 2; // " + claim + " 'x'\n", "refuse"},
+		{"ts optional-chain property named for", "a.ts", "const r = o?.for(a) / 2; // " + claim + " 'x'\n", "refuse"},
+		{"ts if then call then division", "a.ts", "if (a) b = c(d) / 2; // " + claim + " 'x'\n", "refuse"},
+		{"ts unbalanced close", "a.ts", ")) a = b / 2; // " + claim + " 'x'\n", "refuse"},
+		{"ts while header multi line", "a.ts", "while (a &&\n  b) /x'/.test(s); // " + claim + "\n", "refuse"},
+		{"ts paren in string", "a.ts", "if (\")\") a = b / 2; // " + claim + " 'x'\n", "refuse"},
+		{"ts for of in nested call", "a.ts", "for (const x of f(of / 2)) {} // " + claim + " 'x'\n", "refuse"},
+		{"js regex in if then code", "a.js", "if (x) /a'/.test(s) // " + claim + "\n", "refuse"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := verdict(t, c.file, c.src); got != c.want {
+				t.Errorf("got %s, want %s", got, c.want)
+			}
+		})
+	}
+}
+
+func TestR13ParenDepth(t *testing.T) {
+	src := strings.Repeat("if (", 1<<20) + "\n" + "a = b / 2; // this guard always refuses, no escape 'x'\n"
+	start := time.Now()
+	verdict(t, "a.ts", src)
+	if d := time.Since(start); d > 10*time.Second {
+		t.Errorf("deep parens took %v", d)
+	}
+}

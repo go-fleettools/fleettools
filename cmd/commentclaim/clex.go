@@ -254,6 +254,9 @@ func parenKind(l string, i int) byte {
 		}
 		w := wordBefore(l, j)
 		switch {
+		case w != "" && j-len(w) > 0 && l[j-len(w)-1] == '.':
+			// o.if(a) is a call of the property if, not a header (ECMAScript,
+			// MemberExpression . IdentifierName): the ) ends an operand.
 		case w == "await" && pass == 0:
 			i = j - len(w)
 			continue
