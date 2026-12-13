@@ -198,9 +198,6 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 			continue
 		}
 		lo, hi := w.Pos().Offset(), w.End().Offset()
-		if lo > hi || int(hi) > len(command) {
-			return nil, errors.New("a word of the command has no position: it cannot be judged")
-		}
 		src := outsideSubst(w, command, lo, hi)
 		if !mentionsTool(src) || harmlessMention(src, parent[w]) {
 			continue
@@ -229,9 +226,6 @@ func outsideSubst(w *syntax.Word, command string, lo, hi uint) string {
 		}
 		return true
 	})
-	if len(spans) == 0 {
-		return command[lo:hi]
-	}
 	var b strings.Builder
 	at := lo
 	for _, s := range spans {
@@ -300,9 +294,7 @@ func lowerBase(text string) string { return strings.ToLower(base(text)) }
 // for anything else, a shell or `eval` behind a wrapper included. viaXargs
 // reports that the tool's arguments may come from standard input.
 func entry(ws []word) (start int, viaXargs bool) {
-	if !ws[0].static {
-		return -1, false
-	}
+	// a dynamic word has no text, so it is neither a gated tool nor a wrapper
 	name := lowerBase(ws[0].text)
 	if contains(gatedTools, name) {
 		return 0, false

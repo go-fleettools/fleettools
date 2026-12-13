@@ -125,6 +125,61 @@ func TestMergeTargetOperatorsEndTheCall(t *testing.T) {
 	}
 }
 
+// A command only zsh parses is read through the zsh grammar, not refused.
+func TestZshOnlySyntaxIsRead(t *testing.T) {
+	urls, _, err := ReviewURLs(`() { ghmerge o/r 7 --review ` + composedURL + ` }`)
+	if err != nil || len(urls) != 1 {
+		t.Errorf("urls=%v err=%v, want one url", urls, err)
+	}
+}
+
+// The budget of parsed bytes is shared by nested texts: over it, a command that
+// names a gate is refused and one that does not is left alone.
+func TestParseBudget(t *testing.T) {
+	if _, err := calls(`sh -c 'true'; ghmerge o/r 7`, 0, &budget{10}); err == nil {
+		t.Error("over budget, naming a gate: no refusal")
+	}
+	if cs, err := calls(`echo hello, hello`, 0, &budget{10}); err != nil || cs != nil {
+		t.Errorf("over budget, naming nothing: calls=%v err=%v", cs, err)
+	}
+	if _, err := calls(`ghmerge o/r 7`, 0, &budget{len(`ghmerge o/r 7`)}); err != nil {
+		t.Errorf("exactly the budget: %v", err)
+	}
+}
+
+// A command over the per-command size is refused before it is parsed, even
+// when the shared budget would take it.
+func TestOversizeCommandIsRefusedUpFront(t *testing.T) {
+	filler := strings.Repeat("a;", (maxJudgedBytes+1)/2+1)
+	if _, _, err := ReviewURLs(filler + `ghmerge o/r 7 --review ` + composedURL); err == nil {
+		t.Error("oversize command naming a gate: no refusal")
+	}
+	if _, gate, err := ReviewURLs(filler); err != nil || gate {
+		t.Errorf("oversize command naming nothing: gate=%v err=%v", gate, err)
+	}
+}
+
+// A word that only CONTAINS a gated name is a file, not the tool.
+func TestWordContainingAGatedNameIsNotTheTool(t *testing.T) {
+	for _, c := range []string{`git add ghissue-body.md`, `git add cmd/ghmerge/main.go`, `go install example.com/x/ghmerge@latest`} {
+		if _, gate, err := ReviewURLs(c); err != nil || gate {
+			t.Errorf("%q: gate=%v err=%v, want untouched", c, gate, err)
+		}
+	}
+	if _, _, err := ReviewURLs(`git ghmerge o/r 7 --review ` + composedURL); err == nil {
+		t.Error("git ghmerge: a bare gated name as the argument of git is not a file")
+	}
+}
+
+func TestClip(t *testing.T) {
+	if got := clip(strings.Repeat("a", 60)); len(got) != 60 {
+		t.Errorf("60 bytes clipped to %d", len(got))
+	}
+	if got := clip(strings.Repeat("a", 61)); !strings.HasSuffix(got, "…") || len(got) >= 61+len("…") {
+		t.Errorf("61 bytes: %q", got)
+	}
+}
+
 // Item D: a flood is refused up front and costs a bounded allocation.
 func TestFloodIsBoundedInAllocation(t *testing.T) {
 	old := debug.SetMemoryLimit(512 << 20)
