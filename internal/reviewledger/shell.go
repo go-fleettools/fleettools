@@ -419,22 +419,30 @@ type invocation struct {
 // is not static while the command mentions a gated flag is an error: it may be
 // the gated tool.
 func invocations(command string) ([]invocation, error) {
+	_, out, err := parseCommand(command)
+	return out, err
+}
+
+// parseCommand is the ONE parse of a command: its calls and the gated
+// invocations among them. The calls go on to evidenceErr, which must not parse
+// the command again.
+func parseCommand(command string) ([]call, []invocation, error) {
 	if len(command) > maxJudgedBytes {
 		if mentionsGate(command) {
-			return nil, fmt.Errorf("the command is %d bytes, more than the %d that are judged: it names a gated tool or flag, so it is refused", len(command), maxJudgedBytes)
+			return nil, nil, fmt.Errorf("the command is %d bytes, more than the %d that are judged: it names a gated tool or flag, so it is refused", len(command), maxJudgedBytes)
 		}
-		return nil, nil
+		return nil, nil, nil
 	}
 	cs, err := calls(command, 0, &budget{maxParsedBytes})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var out []invocation
 	for _, c := range cs {
 		p := c.words[0]
 		if !p.static {
 			if mentionsGate(command) {
-				return nil, fmt.Errorf("the program name is %s: it cannot be resolved statically, so it cannot be told from %s", p.why, strings.Join(gatedTools, "/"))
+				return nil, nil, fmt.Errorf("the program name is %s: it cannot be resolved statically, so it cannot be told from %s", p.why, strings.Join(gatedTools, "/"))
 			}
 			continue
 		}
@@ -443,11 +451,11 @@ func invocations(command string) ([]invocation, error) {
 			continue
 		}
 		if viaXargs {
-			return nil, fmt.Errorf("%s runs under xargs: its arguments may come from standard input, so they cannot be judged", lowerBase(c.words[start].text))
+			return nil, nil, fmt.Errorf("%s runs under xargs: its arguments may come from standard input, so they cannot be judged", lowerBase(c.words[start].text))
 		}
 		out = append(out, invocation{tool: lowerBase(c.words[start].text), args: c.words[start+1:]})
 	}
-	return out, nil
+	return cs, out, nil
 }
 
 // resolve turns a Word into its literal text, or marks it dynamic.

@@ -34,18 +34,21 @@ func evidenceCount(s string) int {
 }
 
 // evidenceErr refuses a command whose review evidence is not all inside the
-// arguments of the gated invocations invs.
-func evidenceErr(command string, invs []invocation) error {
+// arguments of the gated invocations invs. cs are the calls of the ONE parse
+// that produced invs (parseCommand): the command is never parsed a second time
+// here, so there is no second parse error to place, and a command that cannot be
+// parsed was already refused by parseCommand before this is reached. When the
+// command is too long to be judged parseCommand returns no calls, which counts
+// no data evidence: such a command with evidence names a gate and is refused by
+// parseCommand first.
+func evidenceErr(command string, cs []call, invs []invocation) error {
 	total := evidenceCount(command)
 	// Cost only (equivalent to the `inside >= total` test below when total is
-	// 0): most commands carry no evidence, and this skips the parse.
+	// 0): most commands carry no evidence, and this skips the count of the calls.
 	if total == 0 {
 		return nil
 	}
-	inside, err := dataEvidence(command)
-	if err != nil {
-		return fmt.Errorf("the command carries review evidence (--review or a review-comment URL) and cannot be parsed to place it (%v): it is refused", err)
-	}
+	inside := dataEvidence(cs)
 	for _, iv := range invs {
 		parts := make([]string, len(iv.args))
 		for i, w := range iv.args {

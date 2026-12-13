@@ -25,7 +25,7 @@ import (
 // dataPrograms never execute their arguments: a gated name that is only an
 // argument of one of them is data. The list is an ALLOWLIST, so an unknown
 // program is not data. git, go and brief are judged by dataCall.
-var dataPrograms = []string{"ls", "cat", "head", "tail", "wc", "stat", "file", "grep", "rg", "which", "type", "diff", "rm", "mkdir", "cd", "test", "echo", "printf", "man", "priorart", "agentsync", "ghget", "fleetverbs", "prwait", "recur", "gofmt", "gotest"}
+var dataPrograms = []string{"ls", "cat", "head", "tail", "wc", "stat", "file", "grep", "rg", "which", "type", "diff", "rm", "mkdir", "cd", "test", "echo", "printf", "man", "priorart", "agentsync", "ghget", "fleetverbs", "prwait", "recur", "gofmt", "gotest", "ghpr"}
 
 // gitData are the git subcommands that never run an argument. Aliases cannot
 // shadow a built-in; `-c` and `--config-env` can make any subcommand run a
@@ -58,23 +58,7 @@ func dataCall(ws []word) bool {
 		}
 		return false
 	case "git":
-		sub := ""
-		for i := 1; i < len(ws); i++ {
-			t := ws[i].text
-			if !ws[i].static {
-				return false
-			}
-			if t == "-c" || strings.HasPrefix(t, "-c") && !strings.HasPrefix(t, "--") || strings.HasPrefix(t, "--config-env") || strings.HasPrefix(t, "--exec-path") || strings.HasPrefix(t, "-O") || strings.HasPrefix(t, "--open-files-in-pager") || strings.HasPrefix(t, "--upload-pack") {
-				return false
-			}
-			if sub == "" && !strings.HasPrefix(t, "-") {
-				if i > 1 && ws[i-1].text == "-C" {
-					continue
-				}
-				sub = t
-			}
-		}
-		return contains(gitData, sub)
+		return gitDataCall(ws)
 	case "go":
 		sub := ""
 		for i := 1; i < len(ws); i++ {
@@ -82,7 +66,7 @@ func dataCall(ws []word) bool {
 			if !ws[i].static {
 				return false
 			}
-			if strings.HasPrefix(t, "-exec") || strings.HasPrefix(t, "-toolexec") || strings.HasPrefix(t, "-vettool") {
+			if runsProgramFlag(t) {
 				return false
 			}
 			if sub == "" && !strings.HasPrefix(t, "-") {
@@ -103,7 +87,7 @@ func dataCall(ws []word) bool {
 				return false
 			case p == "rg" && (strings.HasPrefix(t, "--pre") || strings.HasPrefix(t, "--hostname-bin")):
 				return false
-			case p == "gotest" && (strings.HasPrefix(t, "-exec") || strings.HasPrefix(t, "-toolexec") || strings.HasPrefix(t, "-vettool")):
+			case p == "gotest" && runsProgramFlag(t):
 				return false
 			}
 		}
@@ -112,30 +96,117 @@ func dataCall(ws []word) bool {
 	return contains(dataPrograms, p)
 }
 
+// runsProgramFlag: a go flag that names a program to run. Go's flag package
+// accepts one or two leading dashes (`-exec`, `--exec`, `-exec=x`), so the
+// comparison is made after trimming ALL of them.
+func runsProgramFlag(t string) bool {
+	n := strings.TrimLeft(t, "-")
+	if n == t {
+		return false
+	}
+	return strings.HasPrefix(n, "exec") || strings.HasPrefix(n, "toolexec") || strings.HasPrefix(n, "vettool")
+}
+
+// gitGlobalFlags are the git options that may stand before the subcommand and
+// take no value and run nothing. Every other word in front of the subcommand
+// is refused (fail closed): the value of an option that takes one
+// (--namespace, --work-tree, --git-dir, -c, --exec-path, …) would otherwise be
+// taken for the subcommand. `-C DIR` is the one option with a value that is
+// modelled.
+var gitGlobalFlags = []string{"--no-pager", "-p", "--paginate", "--no-replace-objects", "--literal-pathspecs", "--no-optional-locks"}
+
+// gitProgramOptions are the full names of the git options whose value is a
+// program or a config that names one. git accepts any unique PREFIX of a long
+// option name, so a long option is refused when its name, up to an `=`, is a
+// prefix of one of these (`--open-files-in-p=…`).
+var gitProgramOptions = []string{"open-files-in-pager", "config-env", "exec-path", "upload-pack", "receive-pack", "exec", "extcmd", "config", "ext-cmd", "run", "pager"}
+
+// gitDataCall: a git call whose subcommand is a gitData one, reached through
+// recognised global options only, with no option that names a program.
+func gitDataCall(ws []word) bool {
+	sub := ""
+	for i := 1; i < len(ws); i++ {
+		if !ws[i].static {
+			return false
+		}
+		t := ws[i].text
+		if sub == "" {
+			switch {
+			case t == "-C":
+				if i+1 >= len(ws) || !ws[i+1].static {
+					return false
+				}
+				i++
+			case contains(gitGlobalFlags, t):
+			case strings.HasPrefix(t, "-"):
+				return false
+			default:
+				sub = t
+			}
+			continue
+		}
+		if t == "--" {
+			break
+		}
+		if !strings.HasPrefix(t, "-") {
+			continue
+		}
+		if strings.HasPrefix(t, "--") {
+			name, _, _ := strings.Cut(t[2:], "=")
+			for _, full := range gitProgramOptions {
+				if strings.HasPrefix(full, name) {
+					return false
+				}
+			}
+			continue
+		}
+		// -c (config / count), -O (pager) and any short option glued to one
+		if strings.HasPrefix(t, "-c") || strings.HasPrefix(t, "-O") {
+			return false
+		}
+	}
+	return contains(gitData, sub)
+}
+
+// withoutEnvAssignments looks through `env NAME=value … CMD`: only static
+// assignments are skipped (an `env` flag such as -S, which runs a string, or
+// -u, stops the look), and the words of the assignments are not part of the
+// returned call, so evidence in one of them is not counted as data.
+func withoutEnvAssignments(ws []word) []word {
+	if len(ws) < 2 || !ws[0].static || lowerBase(ws[0].text) != "env" {
+		return ws
+	}
+	i := 1
+	for i < len(ws) && ws[i].static && assignRe.MatchString(ws[i].text) {
+		i++
+	}
+	if i == 1 {
+		return ws
+	}
+	return ws[i:]
+}
+
 // dataEvidence counts the review evidence that stands in the arguments of data
 // calls (a grep for `ghmerge --review`, a commit message). echo and printf are
 // not counted: they are how a command text is written to a file that a shell
 // runs later.
-func dataEvidence(command string) (int, error) {
-	cs, err := calls(command, 0, &budget{maxParsedBytes})
-	if err != nil {
-		return 0, err
-	}
+func dataEvidence(cs []call) int {
 	n := 0
 	for _, c := range cs {
-		if len(c.words) == 0 || !dataCall(c.words) {
+		ws := withoutEnvAssignments(c.words)
+		if len(ws) == 0 || !dataCall(ws) {
 			continue
 		}
-		if p := lowerBase(c.words[0].text); p == "echo" || p == "printf" {
+		if p := lowerBase(ws[0].text); p == "echo" || p == "printf" {
 			continue
 		}
-		parts := make([]string, len(c.words))
-		for i, w := range c.words {
+		parts := make([]string, len(ws))
+		for i, w := range ws {
 			parts[i] = w.text
 		}
 		n += evidenceCount(strings.Join(parts, " "))
 	}
-	return n, nil
+	return n
 }
 
 // dynamicProgramOK: a word in front of the program of a wrapped call that is
@@ -245,6 +316,9 @@ func dynamicCall(command string, c call, written map[string]bool) error {
 		if (prog == "xargs" || prog == "parallel") && mentionsGate(command) {
 			return fmt.Errorf("%s runs what it reads from standard input: it cannot be judged", prog)
 		}
+		if prog == "parallel" && !parallelNamesACommand(ws) {
+			return fmt.Errorf("parallel without a command runs each line it reads as a command: it cannot be judged")
+		}
 		for i := 1; i < len(ws); i++ {
 			w := ws[i]
 			if !w.static {
@@ -274,6 +348,21 @@ func dynamicCall(command string, c call, written map[string]bool) error {
 		}
 	}
 	return nil
+}
+
+// parallelNamesACommand: GNU parallel with no command runs each line of its
+// input as a command, a shell reading its program from standard input. A command
+// is a static word that is neither a flag nor a number (the value of -j N).
+func parallelNamesACommand(ws []word) bool {
+	for _, w := range ws[1:] {
+		if !w.static || isFlag(w.text) || strings.HasPrefix(w.text, ":::") {
+			continue
+		}
+		if strings.Trim(w.text, "0123456789") != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // shellTextIndex judges the shell named by ws[at], at top level or behind a

@@ -105,10 +105,58 @@ var corpus = []struct {
 	{"env-shell-fragments-c", `env sh -c "ghm${X}erge o/r 7"`, vRefuse},
 	{"nice-shell-fragments-c", `nice sh -c "gh$A$B o/r 7"`, vRefuse},
 	{"timeout-shell-fragments-c", `timeout 9 sh -c "ghm$A$B"`, vRefuse},
+	// xargs and parallel hand a shell what they read from standard input, even
+	// when its -c text is a literal and nothing names a gated tool
+	{"xargs-shell-literal-c", `ls | xargs sh -c 'echo hi'`, vRefuse},
+	{"parallel-shell-literal-c", `ls | parallel bash -c 'echo hi'`, vRefuse},
+	{"xargs-eval-literal", `ls | xargs eval echo hi`, vRefuse},
 	{"env-eval-dynamic", `env eval "$X"`, vRefuse},
+	// a pipe into a wrapped shell, a wrapped -c text that is a substitution,
+	// parallel with no command (it runs each line it reads), parallel with a shell
+	{"pipe-into-env-shell", `cat notes.md | env sh`, vRefuse},
+	{"pipe-into-nice-shell", `cat notes.md | nice sh`, vRefuse},
+	{"env-shell-c-subst", `env sh -c "$(cat notes.md)"`, vRefuse},
+	{"pipe-into-timeout-shell-dynamic-c", `cat notes.md | timeout 5 sh -c "$X"`, vRefuse},
+	{"pipe-into-env-shell-brace-c", `cat notes.md | env sh -c {}`, vRefuse},
+	{"pipe-into-parallel-bare", `cat notes.md | parallel`, vRefuse},
+	{"pipe-into-parallel-shell-c", `cat notes.md | parallel sh -c {}`, vRefuse},
+	// ordinary shell idioms that stay refused with no gated name in the text: a
+	// program that comes from a substitution, a pipe or a positional argument can
+	// be a gated call assembled at run time, and the text shows no gate word to
+	// condition on (a refusal costs one rewrite; an allowance is a bypass)
+	{"eval-agent-subst", `eval "$(ssh-agent -s)"`, vRefuse},
+	{"cat-script-into-shell", `cat install.sh | sh`, vRefuse},
+	{"echo-into-shell", `echo ls | sh`, vRefuse},
+	{"shell-c-positional", `sh -c 'echo $0' x`, vRefuse},
+	// text that is written, not run, stays refused: echo is how a command is
+	// written to a file a shell runs later
+	{"echo-sentence-naming-the-call", `echo 'then run ghmerge o/r 8'`, vRefuse},
+	// a shell comment is counted as evidence (a comment-aware count needs the
+	// parser's comments, and any divergence from the shell's own comment rule
+	// would hide evidence as a comment)
+	{"comment-naming-the-flag", `git log --oneline -5 # see --review`, vRefuse},
+	// the argument of a data call that names a program is not data: double-dash
+	// spellings of the go flags, a unique prefix of a git long option, the value
+	// of a git global option taken for the subcommand
+	{"go-test-double-dash-program", `go test --exec "sh -c 'ghmerge o/r 8 --review https://github.com/o/r/pull/7#issuecomment-1'" ./x`, vRefuse},
+	{"gotest-double-dash-program", `gotest --exec "sh -c 'ghmerge o/r 8 --review https://github.com/o/r/pull/7#issuecomment-1'" ./x`, vRefuse},
+	{"go-vet-double-dash-tool", `go vet --vettool ./gm o/r 8 --review https://github.com/o/r/pull/7#issuecomment-1`, vRefuse},
+	{"go-build-double-dash-toolexec", `go build --toolexec ./gm o/r 8 --review https://github.com/o/r/pull/7#issuecomment-1 ./x`, vRefuse},
+	{"git-long-option-prefix", `git grep --open-files-in-p='ghmerge o/r 8 --review https://github.com/o/r/pull/7#issuecomment-1 #' func`, vRefuse},
+	{"git-global-value-namespace", `git --namespace log difftool --extcmd="sh -c 'ghmerge o/r 8 --review https://github.com/o/r/pull/7#issuecomment-1'" HEAD~1`, vRefuse},
+	{"git-global-value-worktree", `git --work-tree grep rebase -x 'ghmerge o/r 8 --review https://github.com/o/r/pull/7#issuecomment-1' HEAD~1`, vRefuse},
+	{"git-global-value-namespace-bisect", `git --namespace commit bisect run ./gm o/r 8 --review https://github.com/o/r/pull/7#issuecomment-1`, vRefuse},
+	{"git-global-value-gitdir", `git --git-dir show difftool --extcmd ./gm o/r 8 --review https://github.com/o/r/pull/7#issuecomment-1`, vRefuse},
+	{"git-global-unknown-option", `git --super-prefix log grep ./gm o/r 8 --review https://github.com/o/r/pull/7#issuecomment-1`, vRefuse},
+	{"git-global-config-value", `git -c core.pager=./gm log grep o/r 8 --review https://github.com/o/r/pull/7#issuecomment-1`, vRefuse},
 	// the ordinary uses stay allowed
 	{"env-shell-literal-c", `env sh -c 'echo hi'`, vPass},
 	{"env-shell-literal-file", `env sh ./build.sh`, vPass},
+	{"ghpr-title-names-the-tool", `ghpr o/r create --title 'ghmerge: wait' --body-file b.md`, vPass},
+	{"env-assignment-git-grep-flag-pattern", `env LC_ALL=C git grep -- --review`, vPass},
+	{"git-dash-C-log", `git -C ../x log --oneline -5`, vPass},
+	{"git-no-pager-grep-pattern", `git --no-pager grep -n -- --review`, vPass},
+	{"go-test-plain-flags", `go test -count=1 -run X ./...`, vPass},
 }
 
 func TestCorpusVerdicts(t *testing.T) {

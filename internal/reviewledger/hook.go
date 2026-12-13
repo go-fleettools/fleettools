@@ -266,7 +266,7 @@ func ResolveBodyFile(path, cwd string) (string, error) {
 // is true when one of them is invoked at all. err is set when the command
 // cannot be resolved statically (see shell.go): the caller refuses.
 func ReviewURLs(command string) (urls []string, gate bool, err error) {
-	invs, err := invocations(command)
+	cs, invs, err := parseCommand(command)
 	if err != nil {
 		return nil, false, err
 	}
@@ -274,7 +274,7 @@ func ReviewURLs(command string) (urls []string, gate bool, err error) {
 	if err != nil {
 		return nil, false, err
 	}
-	if err := evidenceErr(command, invs); err != nil {
+	if err := evidenceErr(command, cs, invs); err != nil {
 		return nil, false, err
 	}
 	return urls, gate, nil
