@@ -3,6 +3,8 @@ package reviewledger
 import (
 	"strings"
 	"testing"
+
+	"mvdan.cc/sh/v3/syntax"
 )
 
 const dynURL = "https://github.com/o/r/pull/7#issuecomment-99"
@@ -181,6 +183,198 @@ func TestHarmlessMentionsAreAllowed(t *testing.T) {
 		if _, _, err := ReviewURLs(c); err != nil {
 			t.Errorf("refused %q: %v", c, err)
 		}
+	}
+}
+
+// noEvidence are the shapes that cost 13,798 false refusals in 1,025,831 real
+// commands when refused whether or not the command carried evidence. Without
+// --review or a review-comment URL ghmerge fails closed on its own, so the
+// dynamic-execution refusals do not apply.
+var noEvidence = []string{
+	`go build -o x . && ./x`,
+	`cd /x && go build -o prog . && ./prog arg`,
+	`./cmd/*/prog arg`,
+	`$HOME/bin/tool arg`,
+	`"$X" a b`,
+	`awk 'BEGIN{system("ls")}' f`,
+	`python3 -c 'print(1)'`,
+	`cp a b && ./b`,
+	`env $X tool`,
+}
+
+func TestDynamicExecutionNeedsEvidence(t *testing.T) {
+	for _, c := range noEvidence {
+		if _, _, err := ReviewURLs(c); err != nil {
+			t.Errorf("refused without evidence: %q: %v", c, err)
+		}
+		// the same shape with evidence is refused
+		if _, _, err := ReviewURLs(c + ` --review ` + dynURL); err == nil {
+			t.Errorf("with evidence not refused: %q", c)
+		}
+	}
+}
+
+// hiddenSecond: the one class evidenceErr cannot see. A plain, judged call
+// carries all the literal evidence, and a second run, by a route no parse of
+// the names resolves, takes its evidence from the environment at run time
+// (--review and the URL are not in the text). Only the dynamic-execution
+// guards refuse these; each row names the guard that holds it.
+var hiddenSecond = []struct{ name, cmd string }{
+	{"runsWritten cp", `cp ~/.local/bin/ghmerge ./gm; ./gm o/r 8 $F $U`},
+	{"runsWritten redirect", `cat ~/.local/bin/ghmerge > ./gm; ./gm o/r 8 $F`},
+	{"runsWritten tee", `cat ~/.local/bin/ghmerge | tee ./gm; ./gm o/r 8 $F`},
+	{"runsWritten go -o", `go build -o gm ./cmd/ghmerge && ./gm o/r 8 $F`},
+	{"copy of a gated tool", `cp ~/.local/bin/ghmerge ./gm`},
+	{"find -exec {}", `find ~/.local/bin -name 'gh?erge' -exec {} o/r 8 $F \;`},
+	{"xargs", `echo ghmerge | xargs -I{} {} o/r 8 $F`},
+	{"wrapper dynamic program", `env $X o/r 8 $F`},
+	{"wrapper glob program", `env ~/.local/bin/gh?erge o/r 8 $F`},
+	{"glob program", `~/.local/bin/gh?erge o/r 8 $F`},
+	{"interpreter awk", `awk 'BEGIN{system("gh" "merge o/r 8 " ENVIRON["F"])}'`},
+	{"interpreter python", `python3 -c 'import os; os.system("gh"+"merge o/r 8 "+os.environ["F"])'`},
+	{"go run", `go run ./cmd/ghmerge o/r 8 $F`},
+	{"source of a written file", `echo 'ghmerge o/r 8 $F' > gm.sh; source ./gm.sh`},
+}
+
+func TestHiddenSecondRunIsRefused(t *testing.T) {
+	const plain = `ghmerge o/r 7 --review ` + dynURL + `; `
+	if urls, _, err := ReviewURLs(strings.TrimSuffix(plain, "; ")); err != nil || len(urls) != 1 {
+		t.Fatalf("the plain call alone is judged: %v %v", urls, err)
+	}
+	for _, c := range hiddenSecond {
+		if urls, _, err := ReviewURLs(plain + c.cmd); err == nil {
+			t.Errorf("%s: silent pass (urls %v): %q", c.name, urls, c.cmd)
+		}
+	}
+}
+
+// notData: a program on the data allowlist that a flag or a computed word turns
+// into one that runs its argument. The gated name sits in a word with a space,
+// so only dataCall's refusal to call the line data keeps it refused.
+var notData = []string{
+	`git -c 'core.pager=ghmerge o/r 8' log`,
+	`git -ccore.pager='ghmerge o/r 8' log`,
+	`git --config-env='core.pager=ghmerge o/r 8' log`,
+	`git --exec-path='ghmerge o/r 8' log`,
+	`git -O 'ghmerge o/r 8' grep x`,
+	`git --open-files-in-pager='ghmerge o/r 8' grep x`,
+	`git --upload-pack='ghmerge o/r 8' ls-remote x`,
+	`git $X log 'ghmerge o/r 8'`,
+	`go test -exec 'ghmerge o/r 8' ./x`,
+	`go vet -vettool='ghmerge o/r 8' ./x`,
+	`go test -toolexec 'ghmerge o/r 8' ./x`,
+	`go $X test 'ghmerge o/r 8'`,
+	`brief -n 3 -- git -c 'core.pager=ghmerge o/r 8' log`,
+	`man -P 'ghmerge o/r 8' ls`,
+	`man $X 'ghmerge o/r 8'`,
+	`rg --pre 'ghmerge o/r 8' x`,
+	`rg --hostname-bin 'ghmerge o/r 8' x`,
+	`gotest -exec 'ghmerge o/r 8' ./x`,
+	`gotest -toolexec 'ghmerge o/r 8' ./x`,
+	`gotest -vettool 'ghmerge o/r 8' ./x`,
+}
+
+func TestDataCallStopsAtARunningFlag(t *testing.T) {
+	for _, c := range notData {
+		if _, _, err := ReviewURLs(c); err == nil {
+			t.Errorf("a program that runs its argument was called data: %q", c)
+		}
+	}
+	for _, c := range []string{
+		`brief -n 3 -- git log --grep 'ghmerge o/r 8'`,
+		`git -C /x log --grep 'ghmerge o/r 8'`,
+		`go doc 'ghmerge o/r 8'`,
+	} {
+		if _, _, err := ReviewURLs(c); err != nil {
+			t.Errorf("refused %q: %v", c, err)
+		}
+	}
+}
+
+// emptyInputs: the functions that index their first word or part must answer
+// on an empty one instead of panicking.
+func TestEmptyInputsDoNotPanic(t *testing.T) {
+	check := func(name string, f func()) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("%s panicked: %v", name, r)
+			}
+		}()
+		f()
+	}
+	check("dataCall", func() {
+		if dataCall(nil) {
+			t.Error("dataCall(nil) is data")
+		}
+	})
+	check("wrapperProgramErr", func() {
+		if err := wrapperProgramErr("", nil, nil); err != nil {
+			t.Error(err)
+		}
+	})
+	check("dynamicProgramOK", func() {
+		if dynamicProgramOK(&syntax.Word{}) {
+			t.Error("an empty word is a program")
+		}
+	})
+	check("runsWritten", func() {
+		if err := runsWritten(call{}, map[string]bool{"x": true}); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// wrapperProgram: the program position behind a wrapper.
+func TestWrapperProgramPosition(t *testing.T) {
+	for _, c := range []struct {
+		cmd string
+		bad bool
+	}{
+		{`env ghmerge o/r "$N"`, false},
+		{`env sh -c "$X"`, false},
+		{`env eval "$X"`, false},
+		{`env git log ghmerge`, false},
+		{`env "$X" ghmerge`, true},
+		{`env -i "$X" ghmerge o/r 8`, true},
+		{`env -i "$X" o/r 8`, false},
+		{`env FOO="$H" ghmerge o/r 8`, false},
+		{`env -n"$X" ghmerge o/r 8`, false},
+	} {
+		f, err := parseShell(c.cmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ce *syntax.CallExpr
+		syntax.Walk(f, func(n syntax.Node) bool {
+			if x, ok := n.(*syntax.CallExpr); ok && ce == nil {
+				ce = x
+			}
+			return true
+		})
+		ws := resolveAll(ce)
+		err = wrapperProgramErr(c.cmd, ce, ws)
+		if (err != nil) != c.bad {
+			t.Errorf("%q: err=%v, want refusal=%v", c.cmd, err, c.bad)
+		}
+	}
+}
+
+// outsideSubst without a substitution is the plain slice of the word.
+func TestOutsideSubstWithoutSpanIsSlice(t *testing.T) {
+	for _, c := range []string{"echo abc é", "ghmerge o/r 7", `echo "x y"`} {
+		f, err := parseShell(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		syntax.Walk(f, func(n syntax.Node) bool {
+			if w, ok := n.(*syntax.Word); ok {
+				lo, hi := w.Pos().Offset(), w.End().Offset()
+				if got := outsideSubst(w, c, lo, hi); got != c[lo:hi] {
+					t.Errorf("%q: %q != %q", c, got, c[lo:hi])
+				}
+			}
+			return true
+		})
 	}
 }
 

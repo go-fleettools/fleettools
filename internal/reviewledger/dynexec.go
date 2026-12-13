@@ -45,7 +45,7 @@ var assignRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
 // dataCall reports whether the call is a program known not to execute its
 // arguments. `brief -n N -- CMD` is judged by CMD.
 func dataCall(ws []word) bool {
-	if len(ws) == 0 || !ws[0].static {
+	if len(ws) == 0 {
 		return false
 	}
 	p := lowerBase(ws[0].text)
@@ -117,10 +117,8 @@ func dataCall(ws []word) bool {
 // not counted: they are how a command text is written to a file that a shell
 // runs later.
 func dataEvidence(command string) int {
-	cs, err := calls(command, 0, &budget{maxParsedBytes})
-	if err != nil {
-		return 0
-	}
+	// On error calls returns nil, so n stays 0: no separate error branch.
+	cs, _ := calls(command, 0, &budget{maxParsedBytes})
 	n := 0
 	for _, c := range cs {
 		if len(c.words) == 0 || !dataCall(c.words) {
@@ -151,7 +149,7 @@ func dynamicProgramOK(w *syntax.Word) bool {
 // wrapperProgramErr refuses a non-static word in program position behind a
 // wrapper (`env ${G}e`, `nice gh{merge,}`), exactly as at top level.
 func wrapperProgramErr(command string, ce *syntax.CallExpr, ws []word) error {
-	if len(ws) == 0 || !ws[0].static || !contains(wrappers, lowerBase(ws[0].text)) {
+	if len(ws) == 0 || !contains(wrappers, lowerBase(ws[0].text)) {
 		return nil
 	}
 	for i := 1; i < len(ws); i++ {

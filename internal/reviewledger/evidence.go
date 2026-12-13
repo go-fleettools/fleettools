@@ -37,6 +37,8 @@ func evidenceCount(s string) int {
 // arguments of the gated invocations invs.
 func evidenceErr(command string, invs []invocation) error {
 	total := evidenceCount(command)
+	// Cost only (equivalent to the `inside >= total` test below when total is
+	// 0): most commands carry no evidence, and this skips the parse.
 	if total == 0 {
 		return nil
 	}

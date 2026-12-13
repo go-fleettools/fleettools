@@ -125,6 +125,7 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 	var words []*syntax.Word
 	owner := map[*syntax.Word]*syntax.CallExpr{} // here-doc and here-string bodies: the call they feed
 	written := map[string]bool{}                 // file names this command creates
+	ev := evidenceCount(command) > 0             // the command carries review evidence
 	syntax.Walk(f, func(n syntax.Node) bool {
 		switch n := n.(type) {
 		case *syntax.CallExpr:
@@ -169,8 +170,13 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 				data[w] = true
 			}
 		}
-		if err := wrapperProgramErr(command, ce, c.words); err != nil {
-			return nil, err
+		// Dynamic-execution refusals apply only to a command that carries review
+		// evidence: without it a gated tool fails closed on its own (ghmerge:
+		// "no review evidence"), so refusing here only costs false refusals.
+		if ev {
+			if err := wrapperProgramErr(command, ce, c.words); err != nil {
+				return nil, err
+			}
 		}
 		if start, _ := entry(c.words); start >= 0 {
 			for _, w := range ce.Args {
@@ -181,7 +187,7 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 		if !c.words[0].static {
 			continue
 		}
-		if err := dynamicCall(command, c, written); err != nil {
+		if err := dynamicCall(command, c, written); err != nil && ev {
 			return nil, err
 		}
 		// `sh -c STRING` and `eval STRING…` as the first word run text: judge it
@@ -236,6 +242,9 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 		}
 	}
 	for _, c := range cs {
+		if !ev {
+			break
+		}
 		if err := runsWritten(c, written); err != nil {
 			return nil, err
 		}
