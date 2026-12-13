@@ -440,7 +440,7 @@ func fstringStep(fs *[]fframe, l string, i, line int, segs *[]segment, fcont *bo
 	case c == ':' && top.paren == 0:
 		top.spec = true
 	case c == '"' || c == '\'':
-		if prefixed, f := pyPrefix(l, i); prefixed && f && !strings.HasPrefix(l[i:], strings.Repeat(string(c), 3)) {
+		if _, f := pyPrefix(l, i); f && !strings.HasPrefix(l[i:], strings.Repeat(string(c), 3)) {
 			*fs = append(*fs, fframe{q: c})
 			return i + 1
 		}
