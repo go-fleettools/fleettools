@@ -7,7 +7,8 @@ import (
 )
 
 func fakeInline(login, body string) map[string]any {
-	return map[string]any{"body": body, "html_url": "https://x/i/1", "user": map[string]string{"login": login}}
+	return map[string]any{"body": body, "html_url": "https://x/i/1", "user": map[string]string{"login": login},
+		"node_id": "NI-" + login, "created_at": "2026-12-12T10:00:00Z", "updated_at": "2026-12-12T10:00:00Z"}
 }
 
 // Round 5: an inline review comment (#discussion_r) is evidence ghmerge reads, so

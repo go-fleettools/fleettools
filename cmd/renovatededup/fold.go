@@ -162,7 +162,9 @@ func cleanCell(cell string) string {
 func negativeWord(text string) bool {
 	for _, l := range splitLines(text) {
 		scanWork.Add(int64(len(l)) + 1)
-		if reApprovalLine.MatchString(l) {
+		// Emphasis and blanks around an approving machine line are tolerated
+		// (round 12): "**Verdict: MERGE-OK**" is the line, bold.
+		if reApprovalLine.MatchString(l) || reApprovalLine.MatchString(strings.Trim(l, "*_~` \t\r")) {
 			continue
 		}
 		if reNegative.MatchString(l) {
@@ -178,32 +180,66 @@ func negativeVeto(body string) bool {
 	return negativeWord(body) || negativeWord(foldText(body))
 }
 
-// aboutAnotherCommit reports whether body names a full 40-hex SHA that is not the
-// head and names the head in no form: no hex run of the raw or the folded text is
-// the head, extends it, or is a prefix of 4 or more digits of it. A run of digits
-// (a comment id, a run id, a byte count) names nothing.
+// aboutAnotherCommit reports whether body is a verdict about an OLDER head of the
+// pull request and about the head in no form.
 //
-// Round 11: citing another full SHA is not enough, or any DEFECT could be waved
-// off by pasting one. The SHA must be PROVABLY an older head of this pull request
-// (older reports true for it: a commit of the pull request, or a head it had
-// before a force push). With no older predicate nothing is provable and the body
-// is read as being about the head.
+// Round 12: a mention is not a binding. pulls/N/commits lists every commit of the
+// pull request, so a DEFECT that merely CITES an earlier commit ("introduced in
+// <sha>, still present") would be waved off. A body is about another commit only
+// when its verdict is BOUND to it: the first line is the verdict line
+// "Reviewer-agent: <id> — WORD on <sha>", or the body holds "Verdict: WORD at <sha>"
+// lines, and EVERY binding of the body names a full 40-hex SHA that is provably an
+// older head (older reports true: a commit of the pull request, or a head it had
+// before a force push). A verdict line with no binding, or bound to anything else,
+// is about the head. With no older predicate nothing is provable. No hex run of the
+// raw or the folded text may be the head, extend it, or be a prefix of 4 or more
+// digits of it; a run of digits (a comment id, a run id) names nothing.
 func aboutAnotherCommit(body, head string, olderOpt ...func(string) bool) bool {
 	older := func(string) bool { return false }
 	if len(olderOpt) > 0 && olderOpt[0] != nil {
 		older = olderOpt[0]
 	}
-	other := false
 	for _, text := range []string{strings.ToLower(body), strings.ToLower(foldText(body))} {
 		scanWork.Add(int64(len(text)))
 		for _, run := range reHexRuns.FindAllString(text, -1) {
 			if run == head || (len(run) >= 4 && (strings.HasPrefix(head, run) || strings.HasPrefix(run, head))) {
 				return false
 			}
-			if len(run) == 40 && older(run) {
-				other = true
-			}
 		}
 	}
-	return other
+	bound := verdictBindings(body)
+	if len(bound) == 0 {
+		return false
+	}
+	for _, sha := range bound {
+		if len(sha) != 40 || !older(sha) {
+			return false
+		}
+	}
+	return true
+}
+
+// verdictBindings lists what each verdict of body is bound to, lower-case: the
+// SHA of the first line when it is exactly the verdict line, and the SHA of each
+// "Verdict: WORD at <sha>" line, or "" for a verdict line that binds nothing.
+func verdictBindings(body string) []string {
+	var out []string
+	lead := ""
+	first, _, _ := strings.Cut(body, "\n")
+	if m := reVerdictLine.FindStringSubmatch(strings.TrimRight(first, " \t\r")); m != nil {
+		lead = strings.ToLower(m[2])
+		out = append(out, lead)
+	} else if t := strings.TrimRight(first, " \t\r"); reHexSHA.MatchString(strings.ToLower(t)) {
+		lead = strings.ToLower(t) // the merge gate's format: the commit alone on line 1
+	}
+	for _, raw := range verdictRests(body) {
+		_, sha := splitVerdict(raw)
+		if sha == "" {
+			// The summary format repeats the verdict on a line of its own; it
+			// belongs to the summary whose first line is bound.
+			sha = lead
+		}
+		out = append(out, sha)
+	}
+	return out
 }

@@ -11,7 +11,7 @@ var r2Flags = []string{"--orgs", "acme", "--max", "5", "--review-from-comments"}
 
 func fakeReview(login, state, commit, body string) map[string]any {
 	return map[string]any{"body": body, "html_url": "https://x/r/" + login + state, "state": state, "commit_id": commit,
-		"user": map[string]string{"login": login}}
+		"node_id": "NR-" + login + state, "user": map[string]string{"login": login}}
 }
 
 // A review is read as well as a comment, but it can only veto: its body is

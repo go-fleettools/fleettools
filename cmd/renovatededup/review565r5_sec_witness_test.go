@@ -41,8 +41,8 @@ func TestR5W2Edges(t *testing.T) {
 	}{
 		"disagreeing approving words (reviewgate refuses)": {headSHA + "\nVerdict: MERGE\nVerdict: SOUND\n", blocks},
 		"gitsafe per-agent line, approving":                {"Reviewer-agent: opus-1 (claude-opus-4)\n" + headSHA + "\nVerdict: MERGE-OK\n", notAboutHead},
-		"gitsafe per-agent line, older head":               {"Reviewer-agent: opus-1 (claude-opus-4)\n" + secOldSHA + "\nVerdict: MERGE-OK at " + secOldSHA + "\n", notAboutHead},
-		"approval with a trailing space":                   {"Reviewer-agent: a — MERGE-OK on " + headSHA + " \n", blocks},
+		"gitsafe per-agent line, older head":               {"Reviewer-agent: opus-1 (claude-opus-4)\n" + secOldSHA + "\nVerdict: MERGE-OK at " + secOldSHA + "\n", aboutOlder},
+		"approval with a trailing space":                   {"Reviewer-agent: a — MERGE-OK on " + headSHA + " \n", approves}, // round 12: trailing blanks are tolerated
 		"zero-width before a DEFECT line 1, no Verdict":    {zw + "Reviewer-agent: a — DEFECT on " + headSHA + "\n", blocks}, // round 8: folded, so a veto
 		"zero-width before a DEFECT line 1, with Verdict":  {zw + "Reviewer-agent: a — DEFECT on " + headSHA + "\nVerdict: DEFECT\n", blocks},
 		"zero-width inside the approving word":             {"Reviewer-agent: a — MERGE" + zw + "-OK on " + headSHA + "\n", blocks},

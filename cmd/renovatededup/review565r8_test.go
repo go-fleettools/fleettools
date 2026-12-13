@@ -91,17 +91,17 @@ func TestR8HeadIsMatchedOnTheFoldedText(t *testing.T) {
 			t.Errorf("%s: read as not about the head", name)
 		}
 	}
-	if got := gateVeto("Verdict: DEFECT at "+secOldSHA, headSHA, oldEverything); got != notAboutHead {
-		t.Errorf("a body naming another commit: %d, want notAboutHead", got)
+	if got := gateVeto("Verdict: DEFECT at "+secOldSHA, headSHA, oldEverything); got != aboutOlder {
+		t.Errorf("a body bound to another commit: %d, want aboutOlder", got)
 	}
-	// The other SHA is found in the folded text too.
-	if got := gateVeto("Verdict: DEFECT at "+secOldSHA[:10]+"&#x200b;"+secOldSHA[10:], headSHA, oldEverything); got != notAboutHead {
-		t.Errorf("another commit split by an entity: %d, want notAboutHead", got)
+	// Round 12: a binding hidden behind an entity is no binding, so it vetoes.
+	if got := gateVeto("Verdict: DEFECT at "+secOldSHA[:10]+"&#x200b;"+secOldSHA[10:], headSHA, oldEverything); got != blocks {
+		t.Errorf("another commit split by an entity: %d, want blocks", got)
 	}
-	// Oversize: only the raw rule applies, so no head means not about it.
+	// Oversize: an unbound verdict is a veto.
 	big := "Verdict: DEFECT\n" + strings.Repeat("x", maxReviewBody)
-	if got := gateVeto(big, headSHA); got != notAboutHead {
-		t.Errorf("an oversize body without the head: %d, want notAboutHead", got)
+	if got := gateVeto(big, headSHA); got != blocks {
+		t.Errorf("an oversize body without the head: %d, want blocks", got)
 	}
 }
 
@@ -182,8 +182,11 @@ func TestR8DigitRunsNameNoCommit(t *testing.T) {
 	if aboutAnotherCommit("Verdict: DEFECT "+secOldSHA+"0", headSHA) {
 		t.Errorf("41 hex digits are no commit")
 	}
-	if !aboutAnotherCommit("Verdict: DEFECT "+secOldSHA, headSHA, oldEverything) {
-		t.Errorf("40 hex digits that are provably an older head are another commit")
+	if !aboutAnotherCommit("Verdict: DEFECT at "+secOldSHA, headSHA, oldEverything) {
+		t.Errorf("a verdict bound to a provably older head is about another commit")
+	}
+	if aboutAnotherCommit("Verdict: DEFECT "+secOldSHA, headSHA, oldEverything) {
+		t.Errorf("round 12: a bare citation of an older head binds nothing")
 	}
 	// Round 11: an unknown 40-hex run proves nothing, so it is not another commit.
 	if aboutAnotherCommit("Verdict: DEFECT "+secOldSHA, headSHA) {
@@ -234,7 +237,7 @@ func TestR8SweepSurvivors(t *testing.T) {
 		t.Errorf("an oversize body behind a blank line: %d, want blocks", got)
 	}
 	// merge.go agentLineBlocks: an oversize body is not folded; only the raw rule applies.
-	if got := verdictOf("x\n"+pad+"\nReviewer-agent: a — DEFECT on "+headSHA[:5]+"\n", headSHA); got != notAboutHead {
-		t.Errorf("an oversize body naming 5 digits: %d, want notAboutHead", got)
+	if got := verdictOf("x\n"+pad+"\nReviewer-agent: a — DEFECT on "+headSHA[:5]+"\n", headSHA); got != blocks {
+		t.Errorf("an oversize body naming 5 digits: %d, want blocks", got)
 	}
 }

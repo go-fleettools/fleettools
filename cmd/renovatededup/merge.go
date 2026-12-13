@@ -84,19 +84,23 @@ later "Verdict:" line or a review body. The LATEST such approval that no veto
 overrules is passed as ghmerge --review <its html_url> (ghmerge then reads its
 own "Verdict:" line and SHA in the body, and refuses what it cannot read).
 
-An approving comment is still read WHOLE, and so is every other body, to VETO,
-whatever the order and whatever the layout: nothing is forgiven for being quoted,
-fenced, tabulated or about an older round. A veto comes from three readings.
-1. A negative word FROM THIS LIST (closed, not "any"; case-insensitive):
+THE GRAMMAR (round 12). Approval is STRUCTURED and nothing else approves; no word
+list decides it. A comment of the account is an approval of the head only when
+its line 1 is exactly "Reviewer-agent: <id> — <MERGE|MERGE-OK|SOUND|APPROVE> on
+<the full head sha>" (trailing blanks tolerated) and its body holds no "Verdict:"
+line that does not approve, is bound to another commit or disagrees (reading 2
+below, which tolerates bold, list and heading markers and whitespace). The rest
+of an approving body is still read for a veto, never to approve: a word of the
+frozen list refuses it ("fails closed" included, it fails closed).
+EVERY other comment, review body or inline comment of the account VETOES, unless
+it is BOUND to an older head (below) or empty: a verdict, a DEFECT in any spelling,
+a look-alike character, any prose. The word list below is frozen and only labels
+what is refused; no word is ever added to it:
    ` + negativeListText + `
-   on any line of the raw body, or of the folded body, that is not exactly an
-   approving machine line "Verdict: <MERGE|MERGE-OK|SOUND|APPROVE>[ at <hex>]".
-   The fold makes the text read as GitHub renders it: entities and backslash
-   escapes resolved, NFKC, typographic apostrophes and quotes mapped to ASCII,
-   zero-width, format and invisible characters dropped, look-alike Cyrillic and
-   Greek letters mapped, emphasis, strike-through and code marks (* _ ~ and the
-   backtick) removed, HTML tags and comment markers removed. A word that is not on
-   the list, in another language, or in image or link text is NOT read.
+   (read on the raw and the folded body; the fold maps entities, escapes, NFKC,
+   typographic quotes, zero-width characters, look-alike letters, emphasis marks and
+   HTML tags the way GitHub renders them.)
+Readings that veto, besides the structure:
 2. ghmerge's own grammar (gitsafe reviewgate, mirrored because its parser is
    unexported): a "Verdict:" line (bold, list and heading markers, trailing
    blanks and "WORD at <sha>" accepted; fenced, indented and HTML-comment lines
@@ -107,26 +111,30 @@ fenced, tabulated or about an older round. A veto comes from three readings.
    it names the head (a hex run of 4 or more digits that is a prefix of it or extends
    it) or names no commit of 7 or more digits; gitsafe's per-agent line
    "Reviewer-agent: <id> (<model>)" is an identity, not a verdict.
-A body is about ANOTHER commit, and escapes readings 1 and 2, only when it names a
-full 40-hex SHA that is provably an OLDER HEAD OF THIS PULL REQUEST (a commit listed
-by pulls/N/commits, or a head before a force push read from the issue events) and
-names the head in no form (a run of digits such as a comment id names nothing); a
-body citing only another SHA that is not provably older vetoes. A body over 262144 bytes (GitHub's limit is 65536
+A body is about ANOTHER commit, and is then neither an approval nor a veto, only
+when its verdict is BOUND to it ("Verdict: WORD at <sha>" lines, or the line 1
+"Reviewer-agent: <id> — WORD on <sha>"), EVERY binding is a full 40-hex SHA that
+is provably an OLDER HEAD OF THIS PULL REQUEST (a commit listed by pulls/N/commits,
+or a head before a force push read from the issue events), and the body names the
+head in no form. A bare mention never exempts: a DEFECT that cites an earlier commit
+of the pull request still vetoes. A body over 262144 bytes (GitHub's limit is 65536
 characters) is not read: it vetoes when it starts with "Reviewer-agent:" or names
 the head. Inline review comments of the account and a CHANGES_REQUESTED review on the
 head veto too; a review body is read for a veto only and never approves.
 
-Only the token's own account counts (anyone else's is ignored). An approval counts
-only if REST created_at equals updated_at and GraphQL IssueComment.lastEditedAt is
-null (REST stops at the second; at most 5 GraphQL queries per pull request, newest
-first, none when a veto stands): an edited approval is ignored, and an unreadable
-answer is an error (UNREAD), never an approval. An edited DEFECT still vetoes, and
-so does an edited comment of the account that neither approves nor blocks (updated_at
-differs from created_at, or none): what it said before is unknown. A comment deleted
-outright leaves no evidence and cannot be detected.
-Lists are paged by offset, so when more than one page is needed they are read again
-until two passes name the same items (at most 4 passes, else UNREAD); an answer that
-is JSON null is UNREAD, not an empty list.
+Only the token's own account counts (anyone else's is ignored). An EDITED comment of
+the account vetoes, whatever it says now (an edited DEFECT turned into an approval
+included): REST created_at differing from updated_at, or none, for issue comments and
+inline comments, and GraphQL lastEditedAt not null for every issue comment, review and
+inline comment that stands (REST stops at the second; at most 40 GraphQL queries per
+pull request, more is UNREAD; none when a veto stands). An unreadable answer is an
+error (UNREAD), never an approval. A comment deleted outright leaves no evidence and
+cannot be detected.
+Lists follow the server's Link rel="next" header, and a page of fewer than 100 items
+with a rel="next" is UNREAD (the reader and the server disagree). Lists are paged by
+offset, so when more than one page is needed they are read again until two passes
+name the same items (at most 4 passes, else UNREAD); an answer that is JSON null is
+UNREAD, not an empty list.
 Pages are read up to 100000 items, past which the PR is UNREAD.
 No approval: NO-REVIEW <repo>#<n> with the reason (and the vetoing URL),
 not merged, exit 2 after the rest, counted as "no review" in the summary.
@@ -380,6 +388,11 @@ const (
 	// approves: the first line is exactly the format, names the full head SHA and
 	// says an approving word.
 	approves
+	// aboutOlder: the verdict is BOUND to a full SHA that is provably an older head
+	// of the pull request, and the body names the head in no form (round 12). It is
+	// the only comment of the account that is neither read as being about the head
+	// nor a veto; it is still vetoing when it was edited (reviewURL).
+	aboutOlder
 )
 
 // isApproval says whether body is an approving review summary of exactly head.
@@ -414,7 +427,7 @@ func verdictOf(body, head string, older ...func(string) bool) reviewVerdict {
 		return notAboutHead
 	}
 	line, _, _ := strings.Cut(body, "\n")
-	line = strings.TrimSuffix(line, "\r")
+	line = strings.TrimRight(line, " \t\r")
 	if strings.HasPrefix(line, reviewerPrefix) {
 		if len(body) > maxReviewBody {
 			return blocks
@@ -424,7 +437,10 @@ func verdictOf(body, head string, older ...func(string) bool) reviewVerdict {
 			// body (reviewgate.verdict): a Verdict line that does not approve, is
 			// bound to another commit or disagrees with another approving word
 			// refuses the whole body, so it must not be cited.
-			if v == approves && (gateVeto(body, head, older...) == blocks || agentLineBlocks(body, head)) {
+			// Round 12: the approval is the structured line 1 and nothing else; the
+			// body is read for a veto, never to approve: a prose word may refuse an
+			// approval ("fails closed" does), which fails closed.
+			if v == approves && (structuredVeto(body, head, older...) == blocks || agentLineBlocks(body, head) || negativeVeto(body)) {
 				return blocks
 			}
 			return v
@@ -433,7 +449,7 @@ func verdictOf(body, head string, older ...func(string) bool) reviewVerdict {
 		// A verdict line behind a blank line, a space or a byte-order mark is not
 		// the format (it never approves) but it is still a verdict attempt.
 		first, _, _ := strings.Cut(strings.TrimLeft(body, "\xef\xbb\xbf \t\r\n"), "\n")
-		first = strings.TrimSuffix(first, "\r")
+		first = strings.TrimRight(first, " \t\r")
 		if strings.HasPrefix(first, reviewerPrefix) && (len(body) > maxReviewBody || lineVerdict(first, head) == blocks) {
 			return blocks
 		}
@@ -512,6 +528,21 @@ func lineVerdict(line, head string) reviewVerdict {
 // line; only a full 40-hex SHA other than the head makes a body about another
 // commit (aboutAnotherCommit), never a run of digits.
 func gateVeto(body, head string, older ...func(string) bool) reviewVerdict {
+	if v := structuredVeto(body, head, older...); v != notAboutHead {
+		return v
+	}
+	// The word list is FROZEN (round 12): it only labels a comment that is not an
+	// approval, which reviewURL vetoes anyway; no word is ever added to it.
+	if negativeVeto(body) {
+		return blocks
+	}
+	return notAboutHead
+}
+
+// structuredVeto is the part of gateVeto that reads structure and no prose: the
+// size bound, the binding to an older head (aboutOlder), and the "Verdict:" lines
+// of verdictRests. It returns blocks, aboutOlder or notAboutHead.
+func structuredVeto(body, head string, older ...func(string) bool) reviewVerdict {
 	// A body over the bound cannot come from GitHub: a veto, unread (and the
 	// scans below are therefore linear in at most maxReviewBody bytes).
 	if len(body) > maxReviewBody {
@@ -531,7 +562,7 @@ func gateVeto(body, head string, older ...func(string) bool) reviewVerdict {
 	// body is read as being about the head (fail closed): a run of digits names no
 	// commit (round 8).
 	if aboutAnotherCommit(body, head, older...) {
-		return notAboutHead
+		return aboutOlder
 	}
 	first := ""
 	for _, raw := range verdictRests(body) {
@@ -544,13 +575,6 @@ func gateVeto(body, head string, older ...func(string) bool) reviewVerdict {
 			return blocks
 		}
 		first = word
-	}
-	// The veto is asymmetric to the approval (round 8): any negative word anywhere
-	// in the raw or the folded body, other than on an exact approving machine
-	// line, vetoes. Nothing is forgiven for being quoted, fenced, tabulated or
-	// dated.
-	if negativeVeto(body) {
-		return blocks
 	}
 	return notAboutHead
 }
@@ -664,9 +688,17 @@ type approvalCandidate struct{ url, node string }
 
 // maxEditChecks bounds the GraphQL queries (a separate rate budget) one pull
 // request costs: only the newest approvals are asked about.
-const maxEditChecks = 5
+const maxEditChecks = 40
 
-const editQuery = `query($id: ID!) { node(id: $id) { __typename ... on IssueComment { lastEditedAt } } }`
+// editCheck is a comment, review or inline comment of the account that stands
+// and must be asked about through GraphQL.
+type editCheck struct{ url, node, kind string }
+
+const editQuery = `query($id: ID!) { node(id: $id) { __typename ... on Comment { lastEditedAt } } }`
+
+// editableNode is what GraphQL calls the three kinds of text the account writes
+// on a pull request.
+var editableNode = map[string]bool{"IssueComment": true, "PullRequestReview": true, "PullRequestReviewComment": true}
 
 // commentEdited asks GraphQL (IssueComment.lastEditedAt, DateTime, null until
 // the body is edited: https://docs.github.com/en/graphql/reference/issues) whether
@@ -698,7 +730,7 @@ func (s *mergeState) commentEdited(node string) (bool, error) {
 	switch {
 	case len(ans.Errors) > 0:
 		return false, fmt.Errorf("GraphQL lastEditedAt of %s: the answer holds errors", node)
-	case n == nil || n.Typename != "IssueComment" || n.LastEditedAt == nil:
+	case n == nil || !editableNode[n.Typename] || n.LastEditedAt == nil:
 		return false, fmt.Errorf("GraphQL lastEditedAt of %s: the answer does not hold the field", node)
 	}
 	return string(n.LastEditedAt) != "null", nil
@@ -706,14 +738,18 @@ func (s *mergeState) commentEdited(node string) (bool, error) {
 
 // prComment is an inline review comment (GET pulls/N/comments).
 type prComment struct {
-	Body    string        `json:"body"`
-	HTMLURL string        `json:"html_url"`
-	User    *reviewAuthor `json:"user"`
+	Body      string        `json:"body"`
+	HTMLURL   string        `json:"html_url"`
+	NodeID    string        `json:"node_id"`
+	CreatedAt string        `json:"created_at"`
+	UpdatedAt string        `json:"updated_at"`
+	User      *reviewAuthor `json:"user"`
 }
 
 type prReview struct {
 	Body     string        `json:"body"`
 	HTMLURL  string        `json:"html_url"`
+	NodeID   string        `json:"node_id"`
 	State    string        `json:"state"`
 	CommitID string        `json:"commit_id"`
 	User     *reviewAuthor `json:"user"`
@@ -760,19 +796,38 @@ func sameIDs[T any](a, b []T, id func(T) string) bool {
 	return true
 }
 
+// hasNextLink says whether a Link header (RFC 8288) holds a rel="next" relation.
+func hasNextLink(h http.Header) bool {
+	for _, v := range h.Values("Link") {
+		for _, part := range strings.Split(v, ",") {
+			for _, param := range strings.Split(part, ";")[1:] {
+				param = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(param), `"`, ""))
+				if param == "rel=next" || strings.HasPrefix(param, "rel=") && strings.Contains(" "+strings.TrimPrefix(param, "rel=")+" ", " next ") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // readPages reads one pass over every page of a list.
 func readPages[T any](s *mergeState, base, what string, id func(T) string) ([]T, int, error) {
 	var all []T
 	var prevFirst string
 	for page := 1; page <= maxReviewPages; page++ {
 		var items []T
-		status, err := (&state{a: s.a}).get(base+strconv.Itoa(page), &items)
+		resp, err := s.a.Do(http.MethodGet, base+strconv.Itoa(page), nil)
 		if err != nil {
 			return nil, page, err
 		}
-		if status != http.StatusOK {
-			return nil, page, fmt.Errorf("GET %s: HTTP %d", what, status)
+		if resp.Status != http.StatusOK {
+			return nil, page, fmt.Errorf("GET %s: HTTP %d", what, resp.Status)
 		}
+		if err := json.Unmarshal(resp.Body, &items); err != nil {
+			return nil, page, fmt.Errorf("GET %s: answer is not what was asked for: %v", base+strconv.Itoa(page), err)
+		}
+		next := hasNextLink(resp.Header)
 		if items == nil {
 			return nil, page, fmt.Errorf("GET %s: the answer is not a list (null): UNREAD", what)
 		}
@@ -783,7 +838,13 @@ func readPages[T any](s *mergeState, base, what string, id func(T) string) ([]T,
 			prevFirst = id(items[0])
 		}
 		all = append(all, items...)
+		// Round 12: the server's own Link rel="next" is the authority on whether a
+		// page is the last, not the page length. A short page that has a next page
+		// is a server and a reader that disagree: UNREAD, never "the end".
 		if len(items) < 100 {
+			if next {
+				return nil, page, fmt.Errorf("GET %s: page %d is short (%d items) but the Link header has rel=\"next\": UNREAD", what, page, len(items))
+			}
 			return all, page, nil
 		}
 	}
@@ -799,6 +860,7 @@ func readPages[T any](s *mergeState, base, what string, id func(T) string) ([]T,
 func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string, err error) {
 	var found, vetoURL, vetoKind string
 	var candidates []approvalCandidate
+	var checks []editCheck
 	veto := func(u, kind string) {
 		if vetoURL == "" {
 			if u == "" {
@@ -818,30 +880,32 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string
 			if c.User == nil || !strings.EqualFold(c.User.Login, s.me) {
 				return
 			}
-			switch verdictOf(c.Body, head, older) {
-			case approves:
-				// `user` names who CREATED the comment; whoever can write to the
-				// repository can edit the body afterwards. An edited approval, or
-				// one whose timestamps were not read, is not evidence of what the
-				// account wrote.
-				// REST timestamps stop at the second, so an edit made in the
-				// second of the posting is invisible to them: the candidate is
-				// settled below against GraphQL's lastEditedAt.
-				if c.HTMLURL != "" && c.CreatedAt != "" && c.CreatedAt == c.UpdatedAt {
-					candidates = append(candidates, approvalCandidate{url: c.HTMLURL, node: c.NodeID})
-				}
-			case blocks:
+			// Round 12, fail closed: `user` names who CREATED the comment, and whoever
+			// can write to the repository can edit the body afterwards, so an EDITED
+			// comment of the account vetoes whatever it says now (an edited DEFECT
+			// turned into an approval included). REST timestamps stop at the second:
+			// an edit in the second of the posting is settled below against GraphQL's
+			// lastEditedAt. Only the exact approval of the head is a candidate; the
+			// only other comment tolerated is one BOUND to a provably older head.
+			// Anything else, a verdict or prose, vetoes: no word list decides.
+			v := verdictOf(c.Body, head, older)
+			edited := c.CreatedAt == "" || c.CreatedAt != c.UpdatedAt
+			switch {
+			case v == blocks:
 				veto(c.HTMLURL, "comment")
-			default:
-				// A comment of the account that reads as harmless prose but was
-				// edited (or whose timestamps were not read) may have been a veto
-				// before: whoever can write to the repository can rewrite it. What
-				// it said is unknown, so it vetoes. (An edit within the second of
-				// the posting is invisible to REST; status comments are not asked
-				// about through GraphQL one by one.)
-				if c.CreatedAt == "" || c.CreatedAt != c.UpdatedAt {
-					veto(c.HTMLURL, "edited comment")
+			case edited:
+				veto(c.HTMLURL, "edited comment")
+			case v == approves:
+				if c.HTMLURL == "" {
+					veto(c.HTMLURL, "comment without a url")
+					return
 				}
+				candidates = append(candidates, approvalCandidate{url: c.HTMLURL, node: c.NodeID})
+				checks = append(checks, editCheck{url: c.HTMLURL, node: c.NodeID, kind: "edited comment"})
+			case v == aboutOlder:
+				checks = append(checks, editCheck{url: c.HTMLURL, node: c.NodeID, kind: "edited comment"})
+			case strings.TrimSpace(c.Body) != "":
+				veto(c.HTMLURL, "comment that is neither the approval of the head nor bound to an older head")
 			}
 		})
 	if err != nil {
@@ -854,9 +918,18 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string
 				return
 			}
 			// A review body can be edited and carries no updated_at, so it never
-			// approves; it can only veto, by its text or by its state.
-			if verdictOf(r.Body, head, older) == blocks || (strings.EqualFold(r.State, "CHANGES_REQUESTED") && strings.EqualFold(r.CommitID, head)) {
+			// approves; it can only veto, by its text, by its state, or because
+			// GraphQL says it was edited (round 12). A body that is neither the
+			// approval of the head nor bound to an older head vetoes.
+			v := verdictOf(r.Body, head, older)
+			switch {
+			case v == blocks || (strings.EqualFold(r.State, "CHANGES_REQUESTED") && strings.EqualFold(r.CommitID, head)):
 				veto(r.HTMLURL, "review")
+			case strings.TrimSpace(r.Body) == "":
+			case v == approves || v == aboutOlder:
+				checks = append(checks, editCheck{url: r.HTMLURL, node: r.NodeID, kind: "edited review"})
+			default:
+				veto(r.HTMLURL, "review that is neither the approval of the head nor bound to an older head")
 			}
 		})
 	if err != nil {
@@ -871,25 +944,48 @@ func (s *mergeState) reviewURL(repo string, n int, head string) (url, why string
 			if c.User == nil || !strings.EqualFold(c.User.Login, s.me) {
 				return
 			}
-			if verdictOf(c.Body, head, older) == blocks {
+			// Round 12: an inline comment of the account is read like an issue comment:
+			// an edit (REST created_at/updated_at, or GraphQL for the same second)
+			// vetoes, and so does anything but the approval of the head or a verdict
+			// bound to an older head.
+			v := verdictOf(c.Body, head, older)
+			switch {
+			case v == blocks:
 				veto(c.HTMLURL, "inline comment")
+			case c.CreatedAt == "" || c.CreatedAt != c.UpdatedAt:
+				veto(c.HTMLURL, "edited inline comment")
+			case strings.TrimSpace(c.Body) == "":
+			case v == approves || v == aboutOlder:
+				checks = append(checks, editCheck{url: c.HTMLURL, node: c.NodeID, kind: "edited inline comment"})
+			default:
+				veto(c.HTMLURL, "inline comment that is neither the approval of the head nor bound to an older head")
 			}
 		})
 	if err != nil {
 		return "", "", err
 	}
 	if vetoURL == "" {
-		// Newest first: the latest approval that was never edited is the one.
-		for i := len(candidates) - 1; i >= 0 && i >= len(candidates)-maxEditChecks; i-- {
-			edited, err := s.commentEdited(candidates[i].node)
+		// Every comment of the account that is still standing must be unedited
+		// (GraphQL lastEditedAt, round 12): an edited one vetoes, it is not skipped
+		// in favour of an older approval. More of them than maxEditChecks cannot be
+		// settled within the GraphQL budget, so the pull request is UNREAD.
+		if len(checks) > maxEditChecks {
+			return "", "", fmt.Errorf("%d comments of the account to check for edits (more than %d): UNREAD", len(checks), maxEditChecks)
+		}
+		for _, c := range checks {
+			edited, err := s.commentEdited(c.node)
 			if err != nil {
 				return "", "", err
 			}
-			if !edited {
-				found = candidates[i].url
+			if edited {
+				veto(c.url, c.kind)
 				break
 			}
 		}
+	}
+	if vetoURL == "" && len(candidates) > 0 {
+		// The newest approval is the one.
+		found = candidates[len(candidates)-1].url
 	}
 	switch {
 	case vetoURL != "":

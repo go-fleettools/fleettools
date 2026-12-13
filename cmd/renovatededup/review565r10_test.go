@@ -34,11 +34,13 @@ func TestR10AnUneditedApprovalIsAskedAboutOnceAndMerges(t *testing.T) {
 	}
 }
 
-func TestR10TheNewestUneditedApprovalIsUsed(t *testing.T) {
+// Round 12: an edited comment of the account vetoes, whatever it says now; an
+// older unedited approval does not take its place.
+func TestR10AnEditedApprovalBesideAnOlderOneVetoes(t *testing.T) {
 	w := reviewWorld(summary(headSHA, "a", "MERGE-OK"), summary(headSHA, "b", "MERGE-OK"))
 	w.gqlEdited = map[string]string{"N1": "2026-12-12T18:00:00Z"}
 	code, out, _ := w.drive(t, r10Args...)
-	if code != 0 || reviewArg(w) != "https://x/c/0" || !slices.Equal(w.gqlCalls, []string{"N1", "N0"}) {
+	if code != 2 || w.merged() != 0 || !strings.Contains(out, "edited comment") {
 		t.Fatalf("exit %d, review %q, asked %v\n%s", code, reviewArg(w), w.gqlCalls, out)
 	}
 }
@@ -91,22 +93,22 @@ func TestR10ARestEditedApprovalCostsNoQuery(t *testing.T) {
 	}
 }
 
-// Only the newest maxEditChecks approvals are asked about; an older unedited one
-// behind that many edited ones is not reached, which refuses.
+// At most maxEditChecks comments of the account are asked about; one more is
+// UNREAD (the edit of the unchecked one cannot be excluded), and asks nothing.
 func TestR10TheQueriesPerPullRequestAreBounded(t *testing.T) {
 	var bodies []string
-	edited := map[string]string{}
 	for i := 0; i <= maxEditChecks; i++ {
 		bodies = append(bodies, summary(headSHA, "a", "MERGE-OK"))
-		if i > 0 {
-			edited["N"+string(rune('0'+i))] = "2026-12-12T18:00:00Z"
-		}
 	}
 	w := reviewWorld(bodies...)
-	w.gqlEdited = edited
-	code, _, _ := w.drive(t, r10Args...)
-	if code != 2 || w.merged() != 0 || len(w.gqlCalls) != maxEditChecks {
-		t.Fatalf("exit %d, merged %d, %d queries (want %d)", code, w.merged(), len(w.gqlCalls), maxEditChecks)
+	code, out, _ := w.drive(t, r10Args...)
+	if code == 0 || w.merged() != 0 || len(w.gqlCalls) != 0 || !strings.Contains(out, "UNREAD") {
+		t.Fatalf("exit %d, merged %d, %d queries\n%s", code, w.merged(), len(w.gqlCalls), out)
+	}
+	w = reviewWorld(bodies[:maxEditChecks]...)
+	code, out, _ = w.drive(t, r10Args...)
+	if code != 0 || w.merged() != 1 || len(w.gqlCalls) != maxEditChecks {
+		t.Fatalf("at the bound: exit %d, merged %d, %d queries (want %d)\n%s", code, w.merged(), len(w.gqlCalls), maxEditChecks, out)
 	}
 }
 

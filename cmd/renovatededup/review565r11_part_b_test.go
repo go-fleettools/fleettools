@@ -19,8 +19,8 @@ func TestR11OnlyAProvablyOlderHeadIsAnotherCommit(t *testing.T) {
 	if got := verdictOf(body, headSHA); got != blocks {
 		t.Errorf("an unknown SHA: %d, want blocks", got)
 	}
-	if got := verdictOf(body, headSHA, func(s string) bool { return s == secOldSHA }); got != notAboutHead {
-		t.Errorf("a proven older head: %d, want notAboutHead", got)
+	if got := verdictOf(body, headSHA, func(s string) bool { return s == secOldSHA }); got != aboutOlder {
+		t.Errorf("a proven older head: %d, want aboutOlder", got)
 	}
 	if got := verdictOf(body, headSHA, func(string) bool { return false }); got != blocks {
 		t.Errorf("an unproven SHA: %d, want blocks", got)
@@ -99,11 +99,13 @@ func TestR11SameCountDifferentIDsDoNotAgree(t *testing.T) {
 // A comment of the account that was edited after posting vetoes; an untouched
 // one does not.
 func TestR11EditedHarmlessCommentVetoesButAnUntouchedOneDoesNot(t *testing.T) {
-	w := reviewWorld(summary(headSHA, "a", "MERGE-OK"), "thanks")
+	w := reviewWorld(summary(headSHA, "a", "MERGE-OK"), summary(secOldSHA, "b", "DEFECT"))
+	w.prCommitSHAs = []string{secOldSHA}
 	if code, out, _ := w.drive(t, r10Args...); code != 0 {
 		t.Fatalf("untouched: exit %d\n%s", code, out)
 	}
-	w = reviewWorld(summary(headSHA, "a", "MERGE-OK"), "thanks")
+	w = reviewWorld(summary(headSHA, "a", "MERGE-OK"), summary(secOldSHA, "b", "DEFECT"))
+	w.prCommitSHAs = []string{secOldSHA}
 	w.commentEdits = map[int]string{1: "t1"}
 	if code, out, _ := w.drive(t, r10Args...); code == 0 || !strings.Contains(out, "edited comment") {
 		t.Fatalf("edited: exit %d\n%s", code, out)

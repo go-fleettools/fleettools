@@ -30,6 +30,7 @@ func reviewArg(w *mergeWorld) string {
 
 func TestAnApprovingSummaryOfTheHeadIsPassedToGhmerge(t *testing.T) {
 	w := reviewWorld("chatter", summary(headSHA, "agent opus", "MERGE-OK"))
+	w.commentAuthors = map[int]string{0: "stranger"} // round 12: the account's own chatter vetoes
 	code, out, errs := w.drive(t, "--orgs", "acme", "--max", "5", "--review-from-comments")
 	if code != 0 || reviewArg(w) != "https://x/c/1" || !strings.Contains(out, "acme/a#7  MERGED") {
 		t.Fatalf("exit %d, review %q\n%s\n%s", code, reviewArg(w), out, errs)
@@ -65,6 +66,7 @@ func TestAnyNegativeVerdictOnTheHeadVetoes(t *testing.T) {
 	other := "fedcba9876543210fedcba9876543210fedcba98"
 	w = reviewWorld(summary(headSHA, "a", "MERGE-OK"), summary(other, "b", "DEFECT"), "chatter")
 	w.prCommitSHAs = []string{other} // round 11: "another commit" must be provably an older head
+	w.commentAuthors = map[int]string{2: "stranger"}
 	if code, out, _ := w.drive(t, args...); code != 0 || reviewArg(w) != "https://x/c/0" {
 		t.Fatalf("other-head defect vetoed: exit %d, review %q\n%s", code, reviewArg(w), out)
 	}
@@ -207,17 +209,18 @@ func TestWithoutTheFlagGhmergeGetsNoReviewArgument(t *testing.T) {
 	}
 }
 
-func TestAnEditedApprovalIsIgnoredButAnEditedDefectStillVetoes(t *testing.T) {
+// Round 12: an edited comment of the account vetoes, whatever it says now.
+func TestAnEditedCommentOfTheAccountVetoesWhateverItSays(t *testing.T) {
 	args := []string{"--orgs", "acme", "--max", "5", "--review-from-comments"}
 	w := reviewWorld(summary(headSHA, "a", "MERGE-OK"))
 	w.commentEdits = map[int]string{0: "t1"}
 	if code, out, _ := w.drive(t, args...); code != 2 || w.merged() != 0 || !strings.Contains(out, "NO-REVIEW") {
 		t.Fatalf("edited approval: exit %d, merged %d\n%s", code, w.merged(), out)
 	}
-	// An unedited approval beside an edited one is still found.
+	// An unedited approval beside an edited one does not take its place.
 	w = reviewWorld(summary(headSHA, "a", "MERGE-OK"), summary(headSHA, "b", "MERGE-OK"))
 	w.commentEdits = map[int]string{1: "t1"}
-	if code, out, _ := w.drive(t, args...); code != 0 || reviewArg(w) != "https://x/c/0" {
+	if code, out, _ := w.drive(t, args...); code != 2 || w.merged() != 0 {
 		t.Fatalf("exit %d, review %q\n%s", code, reviewArg(w), out)
 	}
 	w = reviewWorld(summary(headSHA, "a", "MERGE-OK"), summary(headSHA, "b", "DEFECT"))
@@ -247,8 +250,9 @@ func TestAMalformedVerdictLineVetoesTheHeadItNames(t *testing.T) {
 			t.Errorf("%s: %q is %d, want blocks", name, line, got)
 		}
 	}
-	// A malformed line about ANOTHER commit does not veto this head.
-	if got := verdictOf("Reviewer-agent: opus - DEFECT on "+secOldSHA+"\n", headSHA, oldEverything); got != notAboutHead {
+	// Round 12: a malformed line is bound to nothing, so it vetoes even when it
+	// cites an older commit; only a verdict that parses and names one is exempt.
+	if got := verdictOf("Reviewer-agent: opus - DEFECT on "+secOldSHA+"\n", headSHA, oldEverything); got != blocks {
 		t.Errorf("a malformed verdict on another commit: %d", got)
 	}
 	// An abbreviation of the head: negative vetoes, approving is not an approval.
@@ -324,7 +328,7 @@ func TestCommentsArePaginatedAndTheCapIsFailClosed(t *testing.T) {
 	flood := func(n int) []string {
 		cs := make([]string, n)
 		for i := range cs {
-			cs[i] = "+1"
+			cs[i] = "" // round 12: any non-empty comment of the account vetoes
 		}
 		return cs
 	}

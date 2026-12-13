@@ -20,7 +20,7 @@ func TestTheMergeGateFormatCanOnlyVeto(t *testing.T) {
 		"one negative among approving lines": {headSHA + "\nVerdict: MERGE-OK\nVerdict: DEFECT\n", blocks},
 		"an upper-case sha":                  {strings.ToUpper(headSHA) + "\nVerdict: DEFECT\n", blocks},
 		"approving never approves":           {headSHA + "\nVerdict: MERGE-OK\nReviewed-by: a\n", notAboutHead},
-		"another commit":                     {secOldSHA + "\nVerdict: DEFECT\n", notAboutHead},
+		"another commit":                     {secOldSHA + "\nVerdict: DEFECT\n", aboutOlder},
 		"the sha in prose, as ghmerge reads": {"head " + headSHA + "\nVerdict: DEFECT\n", blocks},
 		"no verdict line":                    {headSHA + "\nReviewed-by: a\n", notAboutHead},
 		// Round 8 decision: a verdict that names no commit at all (or only an
