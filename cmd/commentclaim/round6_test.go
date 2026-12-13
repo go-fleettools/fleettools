@@ -25,6 +25,9 @@ func TestR6LexerReadsTheGrammarOfEachLanguage(t *testing.T) {
 		{"swift triple string still closes plainly", "swift", "let s = \"\"\"\nx\n\"\"\" // c11\n", "3:c11"},
 		// JavaScript.
 		{"js division after postfix ++", "js", "a = i++ / 2 // it's c1\n", "1:it's c1"},
+		{"js division after a word at column 0", "js", "a / 2 // it's c1\n", "1:it's c1"},
+		{"js regex at column 0", "js", "/it's/.test(s) // c1\n", "1:c1"},
+		{"js regex after a space at column 0", "js", " /it's/.test(s) // c1\n", "1:c1"},
 		{"js division after postfix --", "js", "a = i-- / 2 // it's c1\n", "1:it's c1"},
 		{"js regex after a prefix operator", "js", "a = + /x\\/y/.test(s) // c2\n", "1:c2"},
 		{"js backtick in a string in a template", "js", "x = `a${ \"`\" }b` // c3\n", "1:c3"},
@@ -77,6 +80,9 @@ func TestR6AnUnterminatedFileIsRefused(t *testing.T) {
 		{"a.js", "x = `${1}`\n"},
 		{"a.py", "x = '''a\n"},
 		{"a.sh", "echo `\n"},
+		{"a.sh", "# see /* here\n"},
+		{"a.py", "# see /* here\n"},
+		{"a.md", "a /* b\n"},
 		{"a.swift", "let s = #\"\"\"\nx\n\"\"\"#\n"},
 	} {
 		if _, err := analyze(whole(c.file, c.src)); err != nil {
