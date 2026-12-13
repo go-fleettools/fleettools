@@ -32,10 +32,10 @@ func (f finding) String() string {
 // The same sweep, with every hit read by hand, took out the rest of what was
 // prose and not promise. "nobody can", "nothing can", "no one can" and "no way
 // to" were in 28 of 111 hits and all 28 described a problem ("a gate nobody can
-// keep green", "there was no way to say"), so they are out, and "impossible"
-// counts only as "is impossible". "always" is skipped when a neighbour makes it
-// history or a hedge ("has always", "almost always", "not always", "always
-// have"). Comments in a _test.go file are not judged for claims, since the file
+// keep green", "there was no way to say"), so they are out, and the word for
+// impossibility counts only after is, are or be. The word for every time is
+// skipped when a neighbour makes it history or a hedge (a preceding has, had,
+// was, almost, nearly or not, or a following has or have). Comments in a _test.go file are not judged for claims, since the file
 // is the test that holds them; a count of packages is still judged there.
 var (
 	strongRe = regexp.MustCompile(`(?i)\b(?:(?:is|are|be|becomes?) impossible|no escape|guarantee[sd]?|by construction|without exception|fail(?:s|ed)? the build|break(?:s)? the build|no way around)\b`)
@@ -217,7 +217,7 @@ func judgeClaims(file string, b block, added map[int]bool, trailerText string, h
 		if ok {
 			held = true
 		} else {
-			missing = append(missing, finding{file, claims[0].line, "held-by-missing", n, "no such test in the head tree"})
+			missing = append(missing, finding{file, b.segs[0].line, "held-by-missing", n, "no such test in the head tree"})
 		}
 	}
 	if held {

@@ -57,6 +57,18 @@ func TestParseDiffContextLines(t *testing.T) {
 	}
 }
 
+func TestGroup(t *testing.T) {
+	if got := group(nil, 1); got != "" {
+		t.Errorf("group(nil) = %q", got)
+	}
+	if got := group([]string{"a", "b"}, 1); got != "b" {
+		t.Errorf("group = %q", got)
+	}
+	if got := group([]string{"a"}, 2); got != "" {
+		t.Errorf("group short = %q", got)
+	}
+}
+
 func TestParseDiffErrors(t *testing.T) {
 	for _, d := range []string{"+++ b/a\n@@ -x +y @@\n", "+++ \"b/a\n"} {
 		if _, err := parseDiff([]byte(d)); err == nil {
@@ -159,6 +171,10 @@ func TestGitSource(t *testing.T) {
 		}
 		if ok, err := (gitSource{r.dir, base, base}).HasTest("not an identifier"); ok || err != nil {
 			t.Errorf("HasTest on a non-identifier = %v, %v", ok, err)
+		}
+		// An unbalanced group is an invalid regex: only the identifier guard keeps git from erroring.
+		if ok, err := (gitSource{r.dir, base, base}).HasTest("TestHeld("); ok || err != nil {
+			t.Errorf("HasTest on a regex metacharacter = %v, %v", ok, err)
 		}
 		if ok, err := (gitSource{r.dir, base, base}).HasTest("TestAbsent"); ok || err != nil {
 			t.Errorf("HasTest on an absent name = %v, %v", ok, err)

@@ -130,15 +130,24 @@ func parseDiff(out []byte) (map[string]map[int]bool, error) {
 			if m == nil {
 				return nil, fmt.Errorf("unreadable hunk header: %s", l)
 			}
-			oldN = atoiOr1(m[1])
-			next, _ = strconv.Atoi(m[2])
-			newN = atoiOr1(m[3])
+			oldN = atoiOr1(group(m, 1))
+			next, _ = strconv.Atoi(group(m, 2))
+			newN = atoiOr1(group(m, 3))
 			if cur != "" && added[cur] == nil {
 				added[cur] = map[int]bool{}
 			}
 		}
 	}
 	return added, nil
+}
+
+// group is submatch i, or "" when there is no match to read it from, so that a
+// guard on the match is held by what the parser does and not by a panic.
+func group(m []string, i int) string {
+	if i >= len(m) {
+		return ""
+	}
+	return m[i]
 }
 
 // atoiOr1 is the hunk count, which git omits when it is 1.
