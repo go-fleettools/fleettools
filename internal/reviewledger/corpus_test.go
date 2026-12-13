@@ -149,7 +149,17 @@ var corpus = []struct {
 	{"git-global-value-gitdir", `git --git-dir show difftool --extcmd ./gm o/r 8 --review https://github.com/o/r/pull/7#issuecomment-1`, vRefuse},
 	{"git-global-unknown-option", `git --super-prefix log grep ./gm o/r 8 --review https://github.com/o/r/pull/7#issuecomment-1`, vRefuse},
 	{"git-global-config-value", `git -c core.pager=./gm log grep o/r 8 --review https://github.com/o/r/pull/7#issuecomment-1`, vRefuse},
+	// a short option glued to its value, a -C whose directory is not static, env
+	// with no assignment (it runs the next word, so the call is not a data call),
+	// parallel whose only non-flag word is a number (a job count, not a command)
+	{"git-grep-pager-glued", `git grep -O./gm o/r 8 --review https://github.com/o/r/pull/7#issuecomment-1`, vRefuse},
+	{"git-log-config-glued", `git log -c ./gm o/r 8 --review https://github.com/o/r/pull/7#issuecomment-1`, vRefuse},
+	{"git-dash-C-dynamic-dir", `git -C "$D" grep -- --review`, vRefuse},
+	{"env-without-assignment-git-grep", `env git grep -- --review`, vRefuse},
+	{"pipe-into-parallel-job-count", `cat notes.md | parallel -j 4`, vRefuse},
 	// the ordinary uses stay allowed
+	{"go-doc-word-starting-exec", `go doc exec -- --review`, vPass},
+	{"rg-pattern-looks-like-assignment", `rg 'A=ghmerge --review' notes.md`, vPass},
 	{"env-shell-literal-c", `env sh -c 'echo hi'`, vPass},
 	{"env-shell-literal-file", `env sh ./build.sh`, vPass},
 	{"ghpr-title-names-the-tool", `ghpr o/r create --title 'ghmerge: wait' --body-file b.md`, vPass},
