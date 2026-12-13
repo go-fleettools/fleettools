@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gophercloud/gophercloud/v2"
 	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/remoteconsoles"
 	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/servers"
 	"github.com/spf13/cobra"
@@ -317,16 +318,37 @@ func screenTimeline(ctx context.Context, cloud string, o screenOpts, w io.Writer
 	defer cancel()
 
 	fb := &framebuffer{}
+	status := ""
+	tick := time.NewTicker(o.interval)
+	defer tick.Stop()
 	sc, err := openScreen(ctx, c, srv.ID, fb)
+	// Nova answers 409 "Instance ... is not ready" while the server is still in
+	// BUILD — and the first seconds of a boot are what this command is for, so it
+	// waits for the console instead of failing (measured 2026-12-13 on a server
+	// GARM had just created). Any other refusal ends the command.
+	for err != nil && gophercloud.ResponseCodeIs(err, 409) {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+		}
+		if got, gerr := servers.Get(ctx, c.compute, srv.ID).Extract(); gerr == nil {
+			if got.Status != status {
+				status = got.Status
+				fmt.Fprintf(w, "%s  [status %s]\n", at(), status)
+			}
+			if got.Status == "ERROR" {
+				return fmt.Errorf("server ended in status ERROR: %s", got.Fault.Message)
+			}
+		}
+		sc, err = openScreen(ctx, c, srv.ID, fb)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil
 		}
 		return err
 	}
-	status := ""
-	tick := time.NewTicker(o.interval)
-	defer tick.Stop()
 	for {
 		done := make(chan error, 1)
 		first := make(chan struct{}, 1)

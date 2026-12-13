@@ -169,6 +169,9 @@ type fakeConsoleCloud struct {
 	script   func(t *testing.T, n int, s *fakeWSServer)
 	noURL    bool
 	denyWS   bool
+	// notReady is how many console requests still answer 409 "is not ready"
+	// (a server in BUILD) before one succeeds.
+	notReady atomic.Int32
 	// postDelay and getDelay slow the console request and the status read;
 	// consoleURL, when set, is the console URL Nova returns.
 	postDelay, getDelay time.Duration
@@ -192,6 +195,11 @@ func newFakeConsole(t *testing.T) *fakeConsoleCloud {
 			if fc.noURL {
 				w.WriteHeader(400)
 				fmt.Fprint(w, `{"badRequest":{"message":"no console","code":400}}`)
+				return
+			}
+			if fc.notReady.Add(-1) >= 0 {
+				w.WriteHeader(409)
+				fmt.Fprint(w, `{"conflictingRequest":{"code":409,"message":"Instance s1 is not ready"}}`)
 				return
 			}
 			select {
@@ -339,6 +347,45 @@ func TestScreenTimelineFramesResizeCopyRectAndReconnect(t *testing.T) {
 	w, h, px = readPNG(t, files[1])
 	if w != 16 || h != 16 || px(8, 8) != [3]byte{0, 0, 255} {
 		t.Errorf("second frame %dx%d %v", w, h, px(8, 8))
+	}
+}
+
+// A server GARM has just created is in BUILD and Nova refuses its console with
+// 409: the command waits for it (measured 2026-12-13) and stops on ERROR.
+func TestScreenTimelineWaitsWhileTheServerBuilds(t *testing.T) {
+	fc := newFakeConsole(t)
+	fc.status.Store("BUILD")
+	fc.notReady.Store(2)
+	fc.script = func(t *testing.T, n int, s *fakeWSServer) {
+		rfbHello(t, s, []byte{1}, 8, 8)
+		s.sendStream(update(rawRect(0, 0, 8, 8, 1, 2, 3)))
+		time.Sleep(300 * time.Millisecond)
+	}
+	out, err := run(cloudArg, "screen-timeline", "--server=vm", "--interval=20ms", "--timeout=250ms", "--out="+t.TempDir())
+	if err != nil || !strings.Contains(out, "[status BUILD]") || !strings.Contains(out, " 8x8\n") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if got := fc.tokens.Load(); got != 1 {
+		t.Errorf("tokens %d, want 1 after two 409", got)
+	}
+
+	fc = newFakeConsole(t)
+	fc.status.Store("ERROR")
+	fc.notReady.Store(1000)
+	if _, err := run(cloudArg, "screen-timeline", "--server=vm", "--interval=20ms", "--timeout=2s", "--out="+t.TempDir()); err == nil || !strings.Contains(err.Error(), "status ERROR") {
+		t.Fatalf("a server in ERROR while its console is refused: %v", err)
+	}
+
+	fc = newFakeConsole(t)
+	fc.notReady.Store(1000)
+	if out, err := run(cloudArg, "screen-timeline", "--server=vm", "--interval=20ms", "--timeout=100ms", "--out="+t.TempDir()); err != nil {
+		t.Fatalf("--timeout while waiting must end cleanly: %v\n%s", err, out)
+	}
+
+	fc = newFakeConsole(t)
+	fc.noURL = true
+	if _, err := run(cloudArg, "screen-timeline", "--server=vm", "--interval=20ms", "--timeout=2s", "--out="+t.TempDir()); err == nil || !strings.Contains(err.Error(), "noVNC console") {
+		t.Fatalf("a 400 must not be waited on: %v", err)
 	}
 }
 
