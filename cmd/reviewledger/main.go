@@ -138,6 +138,20 @@ func RootCmd() *cobra.Command {
 			}
 			return deny(cli.Out(cmd), "NOT judged: hook payload unreadable: "+perr.Error())
 		}
+		// A payload that does not say which tool ran what is not judged, and
+		// says so, under ANY event: if the harness renames a field, the gate
+		// must not open without a word.
+		// A named lifecycle event (Stop, SessionStart...) that carries neither a
+		// tool nor a command is not a tool call: nothing to judge, nothing missing.
+		lifecycle := in.EventName != "" && in.EventName != "PreToolUse" && in.EventName != "PostToolUse" &&
+			in.ToolName == "" && in.ToolInput.Command == ""
+		if why := missing(in); why != "" && !lifecycle {
+			fmt.Fprintf(cli.Err(cmd), "reviewledger: NOT judged: %s\n", why)
+			if in.EventName == "PostToolUse" { // gates nothing: the missing record refuses the merge
+				return nil
+			}
+			return deny(cli.Out(cmd), "NOT judged: "+why)
+		}
 		switch in.EventName {
 		case "PostToolUse":
 			return post(cmd, in)
@@ -147,7 +161,12 @@ func RootCmd() *cobra.Command {
 		// An event this hook does not know (`null`, `{}`, a missing or
 		// misspelt hook_event_name) gates nothing by itself, but a gated Bash
 		// command under it must not pass in silence.
-		if urls, _ := rl.ReviewURLs(in.ToolInput.Command); in.ToolName == "Bash" && len(urls) > 0 {
+		urls, _, uerr := rl.ReviewURLs(in.ToolInput.Command)
+		if in.ToolName == "Bash" && uerr != nil {
+			fmt.Fprintf(cli.Err(cmd), "reviewledger: NOT judged: %v\n", uerr)
+			return deny(cli.Out(cmd), "NOT judged: "+uerr.Error())
+		}
+		if in.ToolName == "Bash" && len(urls) > 0 {
 			fmt.Fprintf(cli.Err(cmd), "reviewledger: NOT judged: unknown hook event %q\n", in.EventName)
 			return deny(cli.Out(cmd), fmt.Sprintf("NOT judged: unknown hook event %q on a command that names --review", in.EventName))
 		}
@@ -190,7 +209,11 @@ func post(cmd *cobra.Command, in rl.HookInput) error {
 	if in.ToolName != "Bash" {
 		return nil
 	}
-	path, ok := rl.GhissueBodyFile(in.ToolInput.Command)
+	path, ok, perr := rl.GhissueBodyFile(in.ToolInput.Command)
+	if perr != nil {
+		fmt.Fprintf(errw, "reviewledger: NOT recorded: %v\n", perr)
+		return nil
+	}
 	if !ok {
 		return nil
 	}
@@ -299,7 +322,10 @@ func pre(cmd *cobra.Command, in rl.HookInput) error {
 		return nil
 	}
 	// Not gated, or gated without --review (ghmerge's own rule): no URLs.
-	urls, _ := rl.ReviewURLs(in.ToolInput.Command)
+	urls, _, uerr := rl.ReviewURLs(in.ToolInput.Command)
+	if uerr != nil {
+		return deny(cli.Out(cmd), "NOT judged: "+uerr.Error())
+	}
 	if len(urls) == 0 {
 		return nil
 	}
@@ -313,6 +339,23 @@ func pre(cmd *cobra.Command, in rl.HookInput) error {
 		}
 	}
 	return nil
+}
+
+// missing names what a payload lacks for its command to be judged, "" when it
+// holds a Bash command or names another tool. A tool_name that is Bash in
+// another spelling, or another tool that carries a command, is not guessed.
+func missing(in rl.HookInput) string {
+	switch {
+	case in.ToolName == "":
+		return "the hook payload has no tool_name (absent, empty or renamed): no command can be judged"
+	case in.ToolName == "Bash" && in.ToolInput.Command == "":
+		return `the hook payload has no tool_input.command (absent, empty or renamed) for tool_name "Bash"`
+	case in.ToolName != "Bash" && strings.EqualFold(in.ToolName, "bash"):
+		return fmt.Sprintf(`tool_name %q is not "Bash" but reads like it: renamed? no command is judged`, in.ToolName)
+	case in.ToolName != "Bash" && in.ToolInput.Command != "":
+		return fmt.Sprintf(`tool_name %q is not "Bash" but the payload carries a tool_input.command`, in.ToolName)
+	}
+	return ""
 }
 
 // deny writes the PreToolUse refusal. It is also how a run that could not

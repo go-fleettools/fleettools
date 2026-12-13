@@ -214,7 +214,8 @@ func preJSON(t *testing.T, tool, command, agent string) string {
 func TestGateSkips(t *testing.T) {
 	bad := fakeFetch{err: errors.New("net")}
 	for name, c := range map[string]struct{ tool, command string }{
-		"not Bash":         {"Read", "ghmerge o/r 7 --review " + url},
+		// A non-Bash tool that carries a command is no longer skipped: it is
+		// refused (#588), see TestPayloadWithoutToolOrCommandFailsClosed.
 		"not gated":        {"Bash", "ls --review " + url},
 		"no review flag":   {"Bash", "ghmerge o/r 7"},
 		"review not given": {"Bash", "ghrelease o/r --review"},

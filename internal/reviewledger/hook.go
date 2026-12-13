@@ -130,50 +130,49 @@ var (
 // what it cannot place, naming the cause, because a gate that does not know
 // WHICH pull request is merged cannot say a review is for it.
 func MergeTarget(command string) (repo string, number int, err error) {
-	toks := strings.Fields(command)
-	at := -1
-	for i, t := range toks {
-		if contains([]string{"ghmerge", "ghrelease"}, base(unquote(t))) {
-			if at >= 0 {
-				return "", 0, errors.New("the command line names more than one ghmerge/ghrelease: run one per call so that its pull request is unambiguous")
-			}
-			at = i
+	invs, err := invocations(command)
+	if err != nil {
+		return "", 0, err
+	}
+	var merges []invocation
+	for _, iv := range invs {
+		if iv.tool == "ghmerge" || iv.tool == "ghrelease" {
+			merges = append(merges, iv)
 		}
 	}
-	if at < 0 {
+	if len(merges) > 1 {
+		return "", 0, errors.New("the command line names more than one ghmerge/ghrelease: run one per call so that its pull request is unambiguous")
+	}
+	if len(merges) == 0 {
 		return "", 0, errors.New("no ghmerge/ghrelease on the command line")
 	}
+	// The words are the shell's own: a quoted value with spaces is ONE word, so
+	// it cannot supply the positionals. A word the shell would compute is
+	// refused wherever it stands before the positionals are complete.
+	args := merges[0].args
 	var pos []string
-	for j := at + 1; j < len(toks) && len(pos) < 2; j++ {
-		t := unquote(toks[j])
-		switch {
-		case strings.HasPrefix(t, "-"):
+	for j := 0; j < len(args) && len(pos) < 2; j++ {
+		if !args[j].static {
+			return "", 0, errNotStatic(merges[0].tool, "a word", args[j])
+		}
+		t := args[j].text
+		if strings.HasPrefix(t, "-") {
 			name, _, has := strings.Cut(t, "=")
 			switch {
 			case contains(valueFlags, name):
-				// A value that opens a quote it does not close spans several
-				// words, whose tail would be read as the positionals.
-				val := ""
-				if has {
-					_, val, _ = strings.Cut(toks[j], "=")
-				} else if j+1 < len(toks) {
-					val = toks[j+1]
-				}
-				if _, whole := split(val); !whole {
-					return "", 0, fmt.Errorf("the value of %s opens a quote it does not close on the same word: write it without spaces, so that the pull request can be told", name)
-				}
 				if !has {
 					j++
+					if j < len(args) && !args[j].static {
+						return "", 0, errNotStatic(merges[0].tool, "the value of "+name, args[j])
+					}
 				}
 			case contains(boolFlags, name):
 			default:
 				return "", 0, fmt.Errorf("flag %s is not one reviewledger knows, so it cannot tell whether it takes a value: name the pull request before the flags", name)
 			}
-		case strings.ContainsAny(t, "&|;()<>`$"):
-			return "", 0, errors.New("the command ends before it names owner/repo and the pull request number")
-		default:
-			pos = append(pos, t)
+			continue
 		}
+		pos = append(pos, t)
 	}
 	if len(pos) == 0 || !ownerRepo.MatchString(pos[0]) {
 		return "", 0, errors.New("the command does not name owner/repo before the pull request number: write `ghmerge owner/repo N`, so that the review can be tied to that pull request")
@@ -195,40 +194,32 @@ func MergeTarget(command string) (repo string, number int, err error) {
 
 func base(tok string) string { return tok[strings.LastIndexByte(tok, '/')+1:] }
 
-func unquote(s string) string { return strings.Trim(s, `"'`) }
-
-// split reports a flag value unless it opens a quote it does not close on the
-// same token (a path with a space), which is never guessed.
-func split(s string) (string, bool) {
-	if s != "" && (s[0] == '"' || s[0] == '\'') && (len(s) < 2 || s[len(s)-1] != s[0]) {
-		return "", false
+// flagValue finds `--name value` or `--name=value` among the words of every
+// call of one of tools. ok is false when no tool is called. A word of such a
+// call that the shell would compute is an error: it could be the flag, or its
+// value, and nothing here can tell.
+func flagValue(command, name string, tools ...string) (vals []string, ok bool, err error) {
+	invs, err := invocations(command)
+	if err != nil {
+		return nil, false, err
 	}
-	return unquote(s), true
-}
-
-// flagValue finds `--name value` or `--name=value` in the tokens after the
-// first one whose basename is one of tools. ok is false when no tool matches.
-func flagValue(command, name string, tools ...string) (vals []string, ok bool) {
-	toks := strings.Fields(command)
-	for i, t := range toks {
-		if !contains(tools, base(unquote(t))) {
+	for _, iv := range invs {
+		if !contains(tools, iv.tool) {
 			continue
 		}
 		ok = true
-		for j := i + 1; j < len(toks); j++ {
+		for j, w := range iv.args {
 			switch {
-			case toks[j] == name && j+1 < len(toks):
-				if v, good := split(toks[j+1]); good {
-					vals = append(vals, v)
-				}
-			case strings.HasPrefix(toks[j], name+"="):
-				if v, good := split(strings.TrimPrefix(toks[j], name+"=")); good {
-					vals = append(vals, v)
-				}
+			case !w.static:
+				return nil, false, errNotStatic(iv.tool, "a word", w)
+			case w.text == name && j+1 < len(iv.args):
+				vals = append(vals, iv.args[j+1].text)
+			case strings.HasPrefix(w.text, name+"="):
+				vals = append(vals, strings.TrimPrefix(w.text, name+"="))
 			}
 		}
 	}
-	return vals, ok
+	return vals, ok, nil
 }
 
 func contains(s []string, v string) bool {
@@ -241,12 +232,12 @@ func contains(s []string, v string) bool {
 }
 
 // GhissueBodyFile returns the --body-file of a command invoking ghissue.
-func GhissueBodyFile(command string) (path string, ok bool) {
-	vals, ok := flagValue(command, "--body-file", "ghissue")
-	if !ok || len(vals) != 1 {
-		return "", false
+func GhissueBodyFile(command string) (path string, ok bool, err error) {
+	vals, ok, err := flagValue(command, "--body-file", "ghissue")
+	if err != nil || !ok || len(vals) != 1 {
+		return "", false, err
 	}
-	return vals[0], true
+	return vals[0], true, nil
 }
 
 // ResolveBodyFile places a --body-file path: a relative one is read from the
@@ -263,8 +254,9 @@ func ResolveBodyFile(path, cwd string) (string, error) {
 }
 
 // ReviewURLs returns the --review values of a ghmerge/ghrelease command; gate
-// is true when one of them is invoked at all.
-func ReviewURLs(command string) (urls []string, gate bool) {
+// is true when one of them is invoked at all. err is set when the command
+// cannot be resolved statically (see shell.go): the caller refuses.
+func ReviewURLs(command string) (urls []string, gate bool, err error) {
 	return flagValue(command, "--review", "ghmerge", "ghrelease")
 }
 

@@ -26,10 +26,12 @@
 // refuses whatever it cannot read.
 //
 // KNOWN LIMITS (documented, not coded): the threat model is an honest agent on
-// the documented shortest path. Not covered: shell spellings that defeat the
-// whitespace tokeniser (subshell parentheses, empty-quote splicing, variable
-// indirection), a record minted from text that was only echoed, and deliberate
-// forgery. Also not covered: the record names who POSTED, not who reviewed, so
+// the documented shortest path. The command is judged from a real shell syntax
+// tree (mvdan.cc/sh, see shell.go): quoting, subshells, wrappers and sh -c are
+// resolved, and a word the shell would compute (parameter, substitution, glob,
+// $'...') is refused by name. A payload without tool_name or command is
+// refused too. Not covered: a record minted from text that was only echoed, and
+// deliberate forgery. Also not covered: the record names who POSTED, not who reviewed, so
 // a reviewer-typed subagent that only relays a file written by the implementer
 // yields a passing record.
 //

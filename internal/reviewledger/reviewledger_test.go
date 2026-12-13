@@ -188,29 +188,33 @@ func TestParseCommentURL(t *testing.T) {
 }
 
 func TestCommandParsing(t *testing.T) {
-	if p, ok := GhissueBodyFile(`cd x && ghissue o/r 7 comment --body-file /a/b.md`); !ok || p != "/a/b.md" {
-		t.Fatal(p, ok)
+	if p, ok, err := GhissueBodyFile(`cd x && ghissue o/r 7 comment --body-file /a/b.md`); err != nil || !ok || p != "/a/b.md" {
+		t.Fatal(p, ok, err)
 	}
-	if p, ok := GhissueBodyFile(`~/.local/bin/ghissue o/r 7 comment --body-file="/a b"`); ok {
-		t.Fatalf("a path with a space must not be guessed: %q", p)
+	if p, ok, err := GhissueBodyFile(`~/.local/bin/ghissue o/r 7 comment --body-file="/a b"`); err != nil || !ok || p != "/a b" {
+		t.Fatalf("a quoted path is resolved by the parser: %q %v %v", p, ok, err)
 	}
-	if _, ok := GhissueBodyFile(`ghmerge --body-file x`); ok {
+	if _, ok, _ := GhissueBodyFile(`ghmerge --body-file x`); ok {
 		t.Fatal("not ghissue")
 	}
-	u, g := ReviewURLs(`ghmerge o/r 7 --review ` + url)
-	if !g || len(u) != 1 || u[0] != url {
-		t.Fatal(u, g)
+	if _, _, err := GhissueBodyFile(`ghissue o/r 7 comment --body-file "$F"`); err == nil {
+		t.Fatal("a dynamic body file must be refused")
 	}
-	// Deliberately over-inclusive: `sh -c "ghmerge --review U"` must be gated,
-	// and a mention without --review yields no URL, so nothing is refused.
-	if u, g := ReviewURLs(`sh -c "ghmerge o/r 7 --review ` + url + `"`); !g || len(u) != 1 {
-		t.Fatal(u, g)
+	u, g, err := ReviewURLs(`ghmerge o/r 7 --review ` + url)
+	if err != nil || !g || len(u) != 1 || u[0] != url {
+		t.Fatal(u, g, err)
 	}
-	if u, _ := ReviewURLs(`echo ghmerge`); len(u) != 0 {
+	if u, g, err := ReviewURLs(`sh -c "ghmerge o/r 7 --review ` + url + `"`); err != nil || !g || len(u) != 1 {
+		t.Fatal(u, g, err)
+	}
+	if u, _, _ := ReviewURLs(`echo ghmerge`); len(u) != 0 {
 		t.Fatal(u)
 	}
-	if u, g := ReviewURLs(`ghrelease --review=` + url + ` v1`); !g || len(u) != 1 {
-		t.Fatal(u, g)
+	if u, g, err := ReviewURLs(`ghrelease --review=` + url + ` v1`); err != nil || !g || len(u) != 1 {
+		t.Fatal(u, g, err)
+	}
+	if _, _, err := ReviewURLs(`ghmerge o/r 7 --review "$U"`); err == nil {
+		t.Fatal("a dynamic review URL must be refused")
 	}
 }
 

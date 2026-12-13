@@ -50,8 +50,8 @@ func TestReviewOfAnotherPullRequestIsRefused(t *testing.T) {
 		"flag before":          {"ghmerge --wait 5m o/r 9 --review " + url, "merges o/r#9"},
 		"two invocations":      {"ghmerge o/r 7 --review " + url + " && ghmerge o/r 8 --review " + url, "more than one"},
 		"unknown flag":         {"ghmerge --frobnicate o/r 7 --review " + url, "frobnicate"},
-		"quoted value, spaced": {`ghmerge --issues-waiver "see o/r 7" o/r 8 --review ` + url, "does not close"},
-		"quoted value, equals": {`ghmerge --issues-waiver="see o/r 7" o/r 8 --review ` + url, "does not close"},
+		"quoted value, spaced": {`ghmerge --issues-waiver "see o/r 7" o/r 8 --review ` + url, "merges o/r#8"},
+		"quoted value, equals": {`ghmerge --issues-waiver="see o/r 7" o/r 8 --review ` + url, "merges o/r#8"},
 	} {
 		out := gate(t, c.command)
 		if !strings.Contains(out, `"permissionDecision":"deny"`) || !strings.Contains(out, c.want) {
@@ -94,7 +94,6 @@ func TestUnknownEventRefusesAGatedCommand(t *testing.T) {
 		}
 	}
 	for name, in := range map[string]string{
-		"null": "null", "empty object": "{}",
 		"ungated": `{"hook_event_name":"Other","tool_name":"Bash","tool_input":{"command":"ls"}}`,
 	} {
 		out, e := run(t, in, "--hook")
