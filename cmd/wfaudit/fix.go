@@ -99,6 +99,7 @@ type gitKey struct {
 func newTreeScan(steps []*yaml.Node) *treeScan {
 	ts := &treeScan{steps: steps, why: make([]string, len(steps)+1), checkouts: make([]int, len(steps)+1), gitAt: map[gitKey]int{}, moves: map[*yaml.Node]bool{}}
 	for i, st := range steps {
+		scanSteps.Add(1)
 		ts.why[i+1], ts.checkouts[i+1] = ts.why[i], ts.checkouts[i]
 		if ts.why[i] != "" {
 			continue
@@ -124,6 +125,7 @@ func newTreeScan(steps []*yaml.Node) *treeScan {
 // refusal is the answer for the pin at line `line` (0-based) of step si's
 // script run.
 func (ts *treeScan) refusal(si int, run string, line int) string {
+	scanSteps.Add(1)
 	if ts.why[si] != "" {
 		return ts.why[si]
 	}
@@ -160,9 +162,11 @@ func (ts *treeScan) gitBefore(si int, run string, line int) bool {
 	if !ok {
 		lines := strings.Split(run, "\n")
 		at = -1
+		scanSteps.Add(int64(len(run)))
 		if gitMoves(run) {
 			lo, hi := 0, len(lines) // smallest n with gitMoves(first n lines)
 			for lo < hi {
+				scanSteps.Add(int64(len(run)))
 				mid := (lo + hi) / 2
 				if gitMoves(strings.Join(lines[:mid], "\n")) {
 					hi = mid
@@ -181,6 +185,7 @@ func (ts *treeScan) gitBefore(si int, run string, line int) bool {
 func (ts *treeScan) movesOf(r *yaml.Node) bool {
 	m, ok := ts.moves[r]
 	if !ok {
+		scanSteps.Add(int64(len(r.Value)))
 		m = gitMoves(r.Value)
 		ts.moves[r] = m
 	}
@@ -216,6 +221,7 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 			return nil, nil, err
 		}
 		srcs[f] = src
+		scanSteps.Add(int64(len(src)))             // split and parsed once per file
 		flines := strings.Split(string(src), "\n") // once per file
 		var doc yaml.Node
 		if err := yaml.Unmarshal(src, &doc); err != nil {
@@ -238,6 +244,7 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 			var ts *treeScan
 			pinned := map[*yaml.Node][]goPinned{} // aliased steps share a node: parse it once
 			for si, st := range steps.Content {
+				scanSteps.Add(1)
 				_, run := get(st, "run")
 				if run == nil || run.Kind != yaml.ScalarNode {
 					continue
@@ -249,6 +256,7 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 					pinned[run] = ps
 				}
 				for _, p := range ps {
+					scanSteps.Add(1)
 					why := jobWhy
 					if why == "" {
 						if ts == nil {
@@ -273,6 +281,7 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 					first := len(out)
 					cmdWhy := ""
 					for _, a := range p.Args {
+						scanSteps.Add(1)
 						pkg, ver, ok := splitPin(a)
 						if !ok {
 							continue

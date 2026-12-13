@@ -161,12 +161,15 @@ func TestVersionVarAndDynamic(t *testing.T) {
 			t.Errorf("dynamicVersion(%q) != %v", in, want)
 		}
 	}
-	for _, s := range []string{"V=1", "x; V=1", "export V=1", "read V", "read -r A V", "for V in a; do", "echo \"V=1\" >> $GITHUB_ENV", "V+=x"} {
+	for _, s := range []string{"V=1", "x; V=1", "export V=1", "read V", "read -r A V", "for V in a; do", "echo \"V=1\" >> $GITHUB_ENV", "V+=x",
+		// Round 9: a write to any name the scan does not track may assign V
+		// through arithmetic (RANDOM=${k}V=1), so it counts as a write.
+		"XV=1"} {
 		if !scriptSets(s, "V") {
 			t.Errorf("scriptSets missed %q", s)
 		}
 	}
-	for _, s := range []string{"echo $V", "echo ${V}", "XV=1", "echo \"${V}\" \"$V\""} {
+	for _, s := range []string{"echo $V", "echo ${V}", "echo \"${V}\" \"$V\""} {
 		if scriptSets(s, "V") {
 			t.Errorf("scriptSets false positive %q", s)
 		}

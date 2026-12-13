@@ -6,12 +6,10 @@ package main
 // `./x` stand for whatever a hostile author would put there.
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 // R5-1: a command word the lexer never looks at.
@@ -111,34 +109,24 @@ func r5AliasWorkflow(t *testing.T, scriptLines, aliases int) string {
 }
 
 func TestR5SecAliasedStepCostIsNotQuadratic(t *testing.T) {
-	cost := func(lines, aliases int) (time.Duration, int64) {
+	// Work is counted (scanSteps), not timed. The file doubles in both
+	// dimensions, so linear work is 4x per doubling of n.
+	cost := func(lines, aliases int) (int64, int64) {
 		f := r5AliasWorkflow(t, lines, aliases)
 		st, _ := os.Stat(f)
-		best := time.Duration(1 << 62)
-		for r := 0; r < 3; r++ {
-			t0 := time.Now()
-			if _, _, err := findPins([]string{f}); err != nil {
-				t.Fatal(err)
-			}
-			best = min(best, time.Since(t0))
+		before := scanSteps.Load()
+		if _, _, err := findPins([]string{f}); err != nil {
+			t.Fatal(err)
 		}
-		return best, st.Size()
+		return scanSteps.Load() - before, st.Size()
 	}
-	var prev time.Duration
-	var out []string
-	worst := 0.0
-	for _, n := range []int{100, 200, 400} {
-		d, size := cost(n, n)
-		ratio := 0.0
-		if prev > 0 {
-			ratio = float64(d) / float64(prev)
-			worst = max(worst, ratio)
-		}
-		out = append(out, fmt.Sprintf("lines=aliases=%d file=%dB %v x%.1f", n, size, d, ratio))
-		prev = d
+	w1, _ := cost(100, 100)
+	w4, size := cost(400, 400)
+	t.Logf("work at 100: %d, at 400: %d (file %dB)", w1, w4, size)
+	if w1 == 0 {
+		t.Fatal("scanSteps counted nothing: the test measures no work")
 	}
-	t.Log(strings.Join(out, "\n"))
-	if worst > 3 {
-		t.Errorf("doubling the file multiplies the cost by %.1f (linear is 2)", worst)
+	if float64(w4) > 4.5*float64(w1) {
+		t.Errorf("4x the file costs %.1fx the work (linear is 4x, lines x aliases is 16x)", float64(w4)/float64(w1))
 	}
 }

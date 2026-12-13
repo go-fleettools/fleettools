@@ -256,6 +256,21 @@ func TestR7SecCostAtTheBound(t *testing.T) {
 		}
 		return scanSteps.Load() - before
 	})
+	lit := "go install " + secPkg + "@v1.0.0"
+	linear("findPins on literal pins", func(div int) int64 {
+		n := (maxWorkflowBytes/div - 400) / (len(lit) + 11)
+		lines := make([]string, n)
+		for i := range lines {
+			lines[i] = lit
+		}
+		f := r7File(t, r7Head("")+r7Block(lines...))
+		before := scanSteps.Load()
+		pins, _, err := findPins([]string{f})
+		if err != nil || len(pins) != n {
+			t.Errorf("findPins: %d pins of %d, err=%v", len(pins), n, err)
+		}
+		return scanSteps.Load() - before
+	})
 	for name, gen := range map[string]func(n int) string{
 		"parens":     func(n int) string { return strings.Repeat("(", n) },
 		"subst":      func(n int) string { return strings.Repeat("$(", n/2) },

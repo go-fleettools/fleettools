@@ -71,8 +71,10 @@ var assignWordRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*\+?=`)
 const maxLexDepth = 8
 
 // verdict collects what a script does beyond being safe: impure is a command
-// that may run a program able to write the runner's env file unseen.
-type verdict struct{ impure bool }
+// that may run a program able to write the runner's env file unseen; writes is
+// a standalone assignment to a name that is not lower-case, which the variable
+// scan treats as danger (scanScript).
+type verdict struct{ impure, writes bool }
 
 type lexer struct {
 	s     string
@@ -536,13 +538,17 @@ func (p *parser) command() bool {
 	return p.standalone(assigns)
 }
 
-// standalone: assignments with no command. A lower-case name is a variable the
-// scan reads; any other (PATH, GOFLAGS, GIT_*, CC...) changes what a program
-// started later does.
+// standalone: assignments with no command. A lower-case name is a variable
+// the scan reads. Any other is a write the scan does not track: PATH, GOFLAGS,
+// GIT_* and CC change what a program started later does, and bash evaluates a
+// value assigned to RANDOM or another integer-typed variable as arithmetic,
+// which can assign a name composed of fragments (`RANDOM=${k}VER=9`). The
+// property is "a write to a name the scan does not track", not a name list.
 func (p *parser) standalone(assigns []string) bool {
 	for _, a := range assigns {
 		name, _, _ := strings.Cut(a, "=")
 		if !lowerNameRE.MatchString(strings.TrimSuffix(name, "+")) {
+			p.v.writes = true
 			p.v.impure = true
 		}
 	}

@@ -90,7 +90,8 @@ func scanScript(script string) (map[string]bool, bool) {
 	// an indirect expansion, a nameref or a word it cannot read is danger.
 	// deq removes quotes and backslashes, so GO''VER-style splits of a danger
 	// word are read as the word.
-	unsafe := !safeScript(script)
+	safe, verdict := scanVerdict(script)
+	unsafe := !safe || verdict.writes
 	// A name bash expands as code (PS4 under set -x: parameter, command and
 	// arithmetic expansion, bash manual "Bash Variables") or reads before a
 	// command runs is not a plain variable: writing it in the script can assign
@@ -272,6 +273,7 @@ func newJobScan(root, job *yaml.Node, steps []*yaml.Node) *jobScan {
 		js.noteEnv(scope, 0)
 	}
 	for i, st := range steps {
+		scanSteps.Add(1)
 		st = deref(st)
 		if st == nil || st.Kind != yaml.MappingNode {
 			if i < js.danger {

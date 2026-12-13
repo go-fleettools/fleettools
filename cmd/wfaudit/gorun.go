@@ -69,6 +69,7 @@ type goPinned struct {
 // goPinnedSteps returns each go run/go install carrying a `pkg@version` in a
 // run: script. A trailing backslash joins the next line to the command.
 func goPinnedSteps(script string) []goPinned {
+	scanSteps.Add(int64(len(script)))
 	var out []goPinned
 	var acc strings.Builder
 	start := 0

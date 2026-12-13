@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 // Security re-review of PR #563 at 036337c6720e4998d17e73f3f47067614d3ac7c0.
@@ -216,20 +215,16 @@ func TestR2SecSideModuleNamesAreUnique(t *testing.T) {
 // steps for every pin (treeRefusal) and re-splits the whole file for every
 // job, and nothing bounds the file: the cost must not be quadratic.
 func TestR2SecCostOnAHostileWorkflowIsNotQuadratic(t *testing.T) {
-	best := func(wf string) time.Duration {
+	// The work is counted (scanSteps), not timed: a count does not move with
+	// the load of the machine.
+	best := func(wf string) int64 {
 		dir := fixtureRepo(t, wf)
 		f := filepath.Join(dir, ".github", "workflows", "ci.yml")
-		d := time.Duration(1 << 62)
-		for r := 0; r < 3; r++ {
-			t0 := time.Now()
-			if _, _, err := findPins([]string{f}); err != nil {
-				t.Fatal(err)
-			}
-			if e := time.Since(t0); e < d {
-				d = e
-			}
+		before := scanSteps.Load()
+		if _, _, err := findPins([]string{f}); err != nil {
+			t.Fatal(err)
 		}
-		return d
+		return scanSteps.Load() - before
 	}
 	shapes := map[string]func(n int) string{
 		"one pin per step": func(n int) string {
@@ -261,9 +256,12 @@ func TestR2SecCostOnAHostileWorkflowIsNotQuadratic(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			const n = 1000
 			d1, d2, d4 := best(mk(n)), best(mk(2*n)), best(mk(4*n))
-			t.Logf("%d: %v, %d: %v, %d: %v (linear = 2x per doubling, quadratic = 4x); file of %d bytes at %d", n, d1, 2*n, d2, 4*n, d4, len(mk(4*n)), 4*n)
-			if float64(d4) > 10*float64(d1) {
-				t.Errorf("4x the input costs %.1fx (%v -> %v): quadratic, and no bound on the file", float64(d4)/float64(d1), d1, d4)
+			t.Logf("work at %d: %d, %d: %d, %d: %d (linear = 4x for 4x the input)", n, d1, 2*n, d2, 4*n, d4)
+			if d1 == 0 {
+				t.Fatal("scanSteps counted nothing: the test measures no work")
+			}
+			if float64(d4) > 4.5*float64(d1) {
+				t.Errorf("4x the input costs %.1fx the work (%d -> %d): quadratic, and no bound on the file", float64(d4)/float64(d1), d1, d4)
 			}
 		})
 	}
