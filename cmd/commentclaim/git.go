@@ -144,10 +144,8 @@ func parseDiff(out []byte) (map[string]map[int]bool, error) {
 // group is submatch i, or "" when there is no match to read it from, so that a
 // guard on the match is held by what the parser does and not by a panic.
 func group(m []string, i int) string {
-	if i >= len(m) {
-		return ""
-	}
-	return m[i]
+	// Padding makes the index total, so there is no bounds guard to delete.
+	return append(m[:len(m):len(m)], "", "", "", "")[i]
 }
 
 // atoiOr1 is the hunk count, which git omits when it is 1.
