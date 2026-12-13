@@ -42,7 +42,10 @@ func evidenceErr(command string, invs []invocation) error {
 	if total == 0 {
 		return nil
 	}
-	inside := dataEvidence(command)
+	inside, err := dataEvidence(command)
+	if err != nil {
+		return fmt.Errorf("the command carries review evidence (--review or a review-comment URL) and cannot be parsed to place it (%v): it is refused", err)
+	}
 	for _, iv := range invs {
 		parts := make([]string, len(iv.args))
 		for i, w := range iv.args {

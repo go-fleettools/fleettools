@@ -203,35 +203,12 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 		prog := lowerBase(c.words[0].text)
 		switch {
 		case contains(shells, prog):
-			ci := -1
-			for i := 1; i < len(c.words); i++ {
-				if t := c.words[i].text; c.words[i].static && strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.Contains(t, "c") {
-					ci = i
-					break
-				}
+			j, err := shellTextIndex(prog, c.words, 0)
+			if err != nil {
+				return nil, err
 			}
-			if ci < 0 {
-				// `sh script.sh`: a literal path of a file this command does not
-				// write (runsWritten) is as far as the text goes, as for `source`.
-				// Standard input (no path, -s, an option that takes a value,
-				// anything computed) is refused. Measured on 1M real commands:
-				// refusing every one cost 1,000+ false refusals.
-				if shellRunsLiteralFile(c.words[1:]) {
-					continue
-				}
-				return nil, fmt.Errorf("%s runs without -c text: its program comes from standard input or a file that is not a literal path of this command", prog)
-			}
-			j := ci + 1
-			if j < len(c.words) && c.words[j].static && c.words[j].text == "--" {
-				j++
-			}
-			switch {
-			case j >= len(c.words):
-				return nil, fmt.Errorf("%s -c has no text", prog)
-			case !c.words[j].static:
-				return nil, fmt.Errorf("the text given to %s -c is %s: it cannot be resolved statically", prog, c.words[j].why)
-			case len(c.words) > j+1:
-				return nil, fmt.Errorf("%s -c takes positional arguments: the program is not the literal alone", prog)
+			if j < 0 {
+				continue
 			}
 			ok[ce.Args[j]] = true
 			nested = append(nested, c.words[j].text)

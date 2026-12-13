@@ -1,6 +1,7 @@
 package reviewledger
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -8,8 +9,14 @@ import (
 // calls with its error), and the command is refused whole by calls itself.
 func TestDataEvidenceOnAParseError(t *testing.T) {
 	const bad = `ghmerge o/r 7 --review ` + dynURL + ` "unclosed`
-	if n := dataEvidence(bad); n != 0 {
-		t.Errorf("dataEvidence of an unparsable command = %d, want 0", n)
+	n, derr := dataEvidence(bad)
+	if n != 0 || derr == nil {
+		t.Errorf("dataEvidence of an unparsable command = %d, %v, want 0 and the parse error", n, derr)
+	}
+	// evidenceErr names the parse failure in its refusal.
+	err := evidenceErr(bad, nil)
+	if err == nil || !strings.Contains(err.Error(), "cannot be parsed to place it") || !strings.Contains(err.Error(), derr.Error()) {
+		t.Errorf("evidenceErr of an unparsable command with evidence = %v, want a refusal naming the parse error %q", err, derr)
 	}
 	if _, _, err := ReviewURLs(bad); err == nil {
 		t.Error("an unparsable command naming a gate is not refused")

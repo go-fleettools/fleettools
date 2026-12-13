@@ -116,10 +116,10 @@ func dataCall(ws []word) bool {
 // calls (a grep for `ghmerge --review`, a commit message). echo and printf are
 // not counted: they are how a command text is written to a file that a shell
 // runs later.
-func dataEvidence(command string) int {
+func dataEvidence(command string) (int, error) {
 	cs, err := calls(command, 0, &budget{maxParsedBytes})
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	n := 0
 	for _, c := range cs {
@@ -135,7 +135,7 @@ func dataEvidence(command string) int {
 		}
 		n += evidenceCount(strings.Join(parts, " "))
 	}
-	return n
+	return n, nil
 }
 
 // dynamicProgramOK: a word in front of the program of a wrapped call that is
@@ -245,13 +245,73 @@ func dynamicCall(command string, c call, written map[string]bool) error {
 		if (prog == "xargs" || prog == "parallel") && mentionsGate(command) {
 			return fmt.Errorf("%s runs what it reads from standard input: it cannot be judged", prog)
 		}
-		for _, w := range ws[1:] {
-			if w.static && (contains(shells, lowerBase(w.text)) || lowerBase(w.text) == "eval") && (prog == "xargs" || prog == "parallel" || mentionsGate(command)) {
+		for i := 1; i < len(ws); i++ {
+			w := ws[i]
+			if !w.static {
+				continue
+			}
+			n := lowerBase(w.text)
+			isShell := contains(shells, n)
+			if !isShell && n != "eval" {
+				continue
+			}
+			if prog == "xargs" || prog == "parallel" || mentionsGate(command) {
 				return fmt.Errorf("a shell behind %s runs a program that cannot be judged", prog)
 			}
+			// the same judgement as at top level (stdin program, dynamic -c text)
+			if isShell {
+				if _, err := shellTextIndex(n, ws, i); err != nil {
+					return fmt.Errorf("a shell behind %s: %w", prog, err)
+				}
+				break
+			}
+			for _, a := range ws[i+1:] {
+				if !a.static {
+					return fmt.Errorf("eval behind %s of %s: it cannot be resolved statically", prog, a.why)
+				}
+			}
+			break
 		}
 	}
 	return nil
+}
+
+// shellTextIndex judges the shell named by ws[at], at top level or behind a
+// wrapper, in one home. It returns the index in ws of the -c text, or -1 for a
+// shell that runs a literal script path; it refuses a shell whose program comes
+// from standard input, or whose -c text is not a plain literal.
+func shellTextIndex(prog string, ws []word, at int) (int, error) {
+	ci := -1
+	for i := at + 1; i < len(ws); i++ {
+		if t := ws[i].text; ws[i].static && strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.Contains(t, "c") {
+			ci = i
+			break
+		}
+	}
+	if ci < 0 {
+		// `sh script.sh`: a literal path of a file this command does not
+		// write (runsWritten) is as far as the text goes, as for `source`.
+		// Standard input (no path, -s, an option that takes a value,
+		// anything computed) is refused. Measured on 1M real commands:
+		// refusing every one cost 1,000+ false refusals.
+		if shellRunsLiteralFile(ws[at+1:]) {
+			return -1, nil
+		}
+		return -1, fmt.Errorf("%s runs without -c text: its program comes from standard input or a file that is not a literal path of this command", prog)
+	}
+	j := ci + 1
+	if j < len(ws) && ws[j].static && ws[j].text == "--" {
+		j++
+	}
+	switch {
+	case j >= len(ws):
+		return -1, fmt.Errorf("%s -c has no text", prog)
+	case !ws[j].static:
+		return -1, fmt.Errorf("the text given to %s -c is %s: it cannot be resolved statically", prog, ws[j].why)
+	case len(ws) > j+1:
+		return -1, fmt.Errorf("%s -c takes positional arguments: the program is not the literal alone", prog)
+	}
+	return j, nil
 }
 
 // shellRunsLiteralFile: the words after a shell name are plain option letters

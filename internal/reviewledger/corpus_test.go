@@ -94,6 +94,21 @@ var corpus = []struct {
 	{"xargs-literal-mention", `echo ghmerge | xargs ls`, vRefuse},
 	{"parallel-literal-mention", `echo ghmerge | parallel ls`, vRefuse},
 	{"dynamic-dash-program-behind-env", `env -n"$X" ghmerge o/r 8`, vRefuse},
+	// a shell behind a wrapper is judged as at top level, with no gated name in
+	// the text: a program from standard input, a -c text that is an expansion
+	{"env-shell-stdin", `env sh`, vRefuse},
+	{"nice-shell-stdin", `nice bash -e`, vRefuse},
+	{"timeout-shell-stdin", `timeout 9 sh`, vRefuse},
+	{"env-shell-dynamic-c", `env sh -c "$X"`, vRefuse},
+	{"nice-shell-dynamic-c", `nice sh -c "$A$B"`, vRefuse},
+	{"timeout-shell-dynamic-c", `timeout 9 bash -c "${X}"`, vRefuse},
+	{"env-shell-fragments-c", `env sh -c "ghm${X}erge o/r 7"`, vRefuse},
+	{"nice-shell-fragments-c", `nice sh -c "gh$A$B o/r 7"`, vRefuse},
+	{"timeout-shell-fragments-c", `timeout 9 sh -c "ghm$A$B"`, vRefuse},
+	{"env-eval-dynamic", `env eval "$X"`, vRefuse},
+	// the ordinary uses stay allowed
+	{"env-shell-literal-c", `env sh -c 'echo hi'`, vPass},
+	{"env-shell-literal-file", `env sh ./build.sh`, vPass},
 }
 
 func TestCorpusVerdicts(t *testing.T) {
