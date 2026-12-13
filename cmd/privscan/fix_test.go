@@ -273,7 +273,7 @@ func TestFixOnACleanFileSaysCleanAndKeepsNoBackup(t *testing.T) {
 	if code := run([]string{"--no-self", "--fix", p}, &out, &errOut); code != 0 {
 		t.Fatalf("exit %d stderr=%s", code, errOut.String())
 	}
-	if !strings.Contains(out.String(), p+": clean") {
+	if !strings.Contains(out.String(), tildeHome(p)+": clean") {
 		t.Errorf("no clean verdict:\n%s", out.String())
 	}
 	bp, _ := backupPath(p)
