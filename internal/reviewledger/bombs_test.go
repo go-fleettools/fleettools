@@ -46,7 +46,17 @@ func TestBombs(t *testing.T) {
 		var before, ms runtime.MemStats
 		runtime.ReadMemStats(&before)
 		st := time.Now()
-		urls, _, err := ReviewURLs(c.cmd)
+		var urls []string
+		var err error
+		func() {
+			// a crash on a hostile input is a failed assertion naming it
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("%s: ReviewURLs panicked: %v", c.name, r)
+				}
+			}()
+			urls, _, err = ReviewURLs(c.cmd)
+		}()
 		el := time.Since(st)
 		runtime.ReadMemStats(&ms)
 		alloc := (ms.TotalAlloc - before.TotalAlloc) >> 20
