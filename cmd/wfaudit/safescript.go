@@ -130,6 +130,11 @@ func (l *lexer) lex(sub bool) ([]tok, bool) {
 		case isBlank(c):
 			l.i++
 		case c == '\\' && l.i+1 < len(s) && s[l.i+1] == '\n':
+			// bash joins the lines before it reads `((`: a continuation next to
+			// `(`, `)` or `$` can turn a subshell into arithmetic. Not modelled.
+			if (l.i > 0 && strings.IndexByte("()$", s[l.i-1]) >= 0) || (l.i+2 < len(s) && strings.IndexByte("()$", s[l.i+2]) >= 0) {
+				return nil, false
+			}
 			l.i += 2
 		case c == '\n':
 			toks = append(toks, tok{tOp, "\n"})
@@ -821,8 +826,10 @@ func (p *parser) check(name string, args []tok) bool {
 		return testShape(args[:len(args)-1])
 	case name == "cd":
 		// cd with no argument, `-`, or a path outside the workspace reaches
-		// $HOME or the config directories git and go read.
-		if len(args) != 1 || !okPath(args[0].raw) {
+		// $HOME or the config directories git and go read; a directory inside
+		// it may be a copy of .git or a tree whose config the auditor never
+		// saw. Only the checkout root itself is pure.
+		if len(args) != 1 || args[0].raw != "." {
 			p.v.impure = true
 		}
 		return true

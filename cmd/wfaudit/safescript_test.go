@@ -25,12 +25,12 @@ func TestOkPathRefusals(t *testing.T) {
 		}
 	}
 	// cd reaches $HOME, and a tool config there, unless it names a workspace path
-	for _, s := range []string{"cd", "cd -", "cd /", "cd ..", "cd ~", "cd $HOME", "cd a b", "cd .git", "tar -xf a.tar", "unzip a.zip", "tar xf a.tar -C out"} {
+	for _, s := range []string{"cd", "cd -", "cd /", "cd ..", "cd ~", "cd $HOME", "cd a b", "cd .git", "cd a", "cd out/x", "cd a && go install p@$V", "cp -r .git g && cd g && git diff", "tar -xf a.tar", "unzip a.zip", "tar xf a.tar -C out"} {
 		if !safeScript(s) || !runsProgram(s) {
 			t.Errorf("%q must be safe but not pure", s)
 		}
 	}
-	for _, s := range []string{"cd a", "cd .", "cd out/x", "cd a && go install p@$V"} {
+	for _, s := range []string{"cd .", "cd . && go install p@$V"} {
 		if !safeScript(s) || runsProgram(s) {
 			t.Errorf("%q must be safe and pure", s)
 		}
@@ -79,6 +79,12 @@ func TestSafeScript(t *testing.T) {
 	for _, s := range safe {
 		if !safeScript(s) {
 			t.Errorf("safeScript refused %q", s)
+		}
+	}
+	// a continuation next to ( ) or $ is joined by bash before it reads `((`
+	for _, s := range []string{"(\\\n(echo))", ": $(\\\n(echo))", "echo $\\\n(( V=9 ))", "(echo\\\n)", "( \\\n(echo))"} {
+		if safeScript(s) {
+			t.Errorf("safeScript accepted %q", s)
 		}
 	}
 	unsafe := []string{
