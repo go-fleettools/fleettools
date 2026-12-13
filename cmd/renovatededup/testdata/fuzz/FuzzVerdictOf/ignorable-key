@@ -1,0 +1,2 @@
+go test fuzz v1
+string("Ver⁥dict: MERGE-OK\nDE\U000e0080FECT\n")

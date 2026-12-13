@@ -1,0 +1,2 @@
+go test fuzz v1
+string("Final verdict: MERGE-OK\ncannot be given: DEFECT\n")

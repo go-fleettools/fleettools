@@ -7,9 +7,10 @@
 // It re-scans the organisations live, edits the first config file Renovate
 // reads, and writes through the REST API with the fleet's token file: a branch
 // from the default branch's head, the file on that branch, a pull request. It
-// never writes to the default branch, never deletes a file (Renovate's
-// requireConfig defaults to "required": a repository without a config file is
-// skipped), and never rewrites JSON5.
+// never writes to the default branch, never deletes a file (whether a
+// repository without a config file is still processed depends on the
+// requireConfig the organisation sets, which this tool does not read), and
+// never rewrites JSON5.
 //
 // One PR costs three writes, and GitHub allows 500 content-generating requests
 // an hour, so the ceiling is about 160 PRs an hour. Writes are serial and at
@@ -55,8 +56,9 @@ those entries from the first config file Renovate reads, and nothing else: a
 file that held only that extends keeps its $schema or becomes {}; in a file with
 other settings the entry (or the extends key, once empty) is removed and every
 other key, value, order and byte of formatting is kept. The file is NEVER
-deleted (Renovate's requireConfig defaults to "required"), and JSON5 is skipped
-and reported, never rewritten.
+deleted (deleting it could change how Renovate treats the repository, under
+whatever requireConfig the organisation sets: this command does not read it),
+and JSON5 is skipped and reported, never rewritten.
 
 Per repository, through the REST API with the token file (never gh):
   branch ` + branch + ` from the default branch's head,
