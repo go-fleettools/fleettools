@@ -79,7 +79,7 @@ func serverVolumes(ctx context.Context, cloud, server string, w io.Writer) error
 // as typed, so "/?#" would reach another endpoint, and a wildcard, a space or a
 // control character is never part of an id.
 func checkID(what, id string) error {
-	if strings.ContainsAny(id, "/?#*[]%\\") || strings.IndexFunc(id, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/?#*[]%\\") || strings.IndexFunc(id, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
 		return fmt.Errorf("%s %q is not an id", what, id)
 	}
 	return nil
