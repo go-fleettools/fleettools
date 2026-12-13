@@ -158,6 +158,7 @@ var corpus = []struct {
 	{"env-without-assignment-git-grep", `env git grep -- --review`, vRefuse},
 	{"pipe-into-parallel-job-count", `cat notes.md | parallel -j 4`, vRefuse},
 	// the ordinary uses stay allowed
+	{"parallel-names-a-plain-command", `ls | parallel -j 4 gzip`, vPass},
 	{"go-doc-word-starting-exec", `go doc exec -- --review`, vPass},
 	{"rg-pattern-looks-like-assignment", `rg 'A=ghmerge --review' notes.md`, vPass},
 	{"env-shell-literal-c", `env sh -c 'echo hi'`, vPass},
