@@ -41,7 +41,9 @@ func TestVolumeAttachRefusesACreateAnswerThatIsNotTheRequest(t *testing.T) {
 func TestVolumeAttachRefusesAnExistingVolumeWithABadID(t *testing.T) {
 	v := newVAFake(t)
 	v.answer(200, `{"volumes":[{"id":"a/b","name":"data-4","size":200,"status":"available","attachments":[]}]}`,
-		func(r *http.Request) bool { return r.Method == "GET" && (r.URL.Path == "/volume/v3/p1/volumes/detail" || r.URL.Path == "/volume/v3/p1/volumes") })
+		func(r *http.Request) bool {
+			return r.Method == "GET" && (r.URL.Path == "/volume/v3/p1/volumes/detail" || r.URL.Path == "/volume/v3/p1/volumes")
+		})
 	seen := v.paths()
 	_, err := run(vaSecArgs...)
 	if err == nil || !strings.Contains(err.Error(), "is not an id") {
