@@ -58,6 +58,32 @@ func TestDialWSRefusesOversizedResponseHeaders(t *testing.T) {
 	}
 }
 
+// The header bound ends with the header block: frames past it still flow.
+func TestDialWSHeaderBoundDoesNotLimitTheFrames(t *testing.T) {
+	const frame = 1 << 10
+	n := 3*wsMaxHdrBytes/frame + 1
+	u := wsRawServer(t, func(c net.Conn, r *http.Request) {
+		_, _ = io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
+			"Sec-WebSocket-Accept: "+wsAccept(r)+"\r\nSec-WebSocket-Protocol: binary\r\n\r\n")
+		pay := bytes.Repeat([]byte{'x'}, frame)
+		for i := 0; i < n; i++ {
+			if _, err := c.Write(srvFrame(wsOpBinary, true, pay)); err != nil {
+				return
+			}
+		}
+		_, _ = c.Write(srvFrame(wsOpClose, true, nil))
+	})
+	w, err := dialCatch(t, context.Background(), u, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	got, err := io.ReadAll(w)
+	if err != nil || len(got) != n*frame {
+		t.Fatalf("read %d of %d bytes, err %v", len(got), n*frame, err)
+	}
+}
+
 // RFC 6455 §4.1: the response must carry Connection: Upgrade, as a token of a
 // list, in any case.
 func TestDialWSChecksTheConnectionHeader(t *testing.T) {
