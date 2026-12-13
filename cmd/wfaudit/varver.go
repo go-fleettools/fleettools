@@ -71,6 +71,7 @@ var scanSteps atomic.Int64
 // and whether it can write variables behind the scan's back.
 func scanScript(script string) (map[string]bool, bool) {
 	scriptScans.Add(1)
+	scanSteps.Add(int64(len(script))) // the identifier and danger passes read every byte
 	var names map[string]bool
 	for _, m := range identRE.FindAllStringIndex(script, -1) {
 		s, e := m[0], m[1]

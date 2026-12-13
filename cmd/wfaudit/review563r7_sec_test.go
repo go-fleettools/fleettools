@@ -227,32 +227,53 @@ func TestR7SecAliasBombIsNotExpanded(t *testing.T) {
 // A file at the size bound made of variable pins, and hostile scripts at the
 // bound: the cost must stay near linear.
 func TestR7SecCostAtTheBound(t *testing.T) {
-	line := "go install " + secPkg + "@$V"
-	n := (maxWorkflowBytes - 400) / (len(line) + 11)
-	lines := make([]string, n)
-	for i := range lines {
-		lines[i] = line
+	// The cost is counted, not timed: scanSteps counts the bytes each script pass
+	// reads and the units of work of the parser, which does not move with the
+	// machine's load (a loaded runner measured 14 s for 0.8 s of work). A linear
+	// scan does 4x the work for 4x the input; 4.5x leaves room for the constant
+	// parts and nothing for a quadratic one.
+	linear := func(name string, run func(div int) (work int64)) {
+		small, full := run(4), run(1)
+		t.Logf("%s: work %d at N, %d at 4N (x%.2f)", name, small, full, float64(full)/float64(small))
+		if small == 0 {
+			t.Errorf("%s: no work counted at N: the test measures nothing", name)
+		} else if float64(full) > 4.5*float64(small) {
+			t.Errorf("%s: work grows x%.2f for 4x the input", name, float64(full)/float64(small))
+		}
 	}
-	f := r7File(t, r7Head("")+r7Block(lines...))
-	r7Within(t, 60*time.Second, fmt.Sprintf("findPins on %d variable pins", n), func() {
+	line := "go install " + secPkg + "@$V"
+	linear("findPins on variable pins", func(div int) int64 {
+		n := (maxWorkflowBytes/div - 400) / (len(line) + 11)
+		lines := make([]string, n)
+		for i := range lines {
+			lines[i] = line
+		}
+		f := r7File(t, r7Head("")+r7Block(lines...))
+		before := scanSteps.Load()
 		pins, _, err := findPins([]string{f})
-		t.Logf("%d pins, err=%v", len(pins), err)
+		if err != nil || len(pins) != n {
+			t.Errorf("findPins: %d pins of %d, err=%v", len(pins), n, err)
+		}
+		return scanSteps.Load() - before
 	})
-	for name, s := range map[string]string{
-		"parens":     strings.Repeat("(", maxWorkflowBytes),
-		"subst":      strings.Repeat("$(", maxWorkflowBytes/2),
-		"backticks":  strings.Repeat("`a` ", maxWorkflowBytes/4),
-		"braces":     strings.Repeat("${a} ", maxWorkflowBytes/5),
-		"openbrace":  strings.Repeat("${a ", maxWorkflowBytes/4),
-		"quotes":     strings.Repeat(`"$(echo "$(echo "a")")" `, maxWorkflowBytes/24),
-		"procsubst":  strings.Repeat("cat <(cat <(cat <(cat <(echo))))\n", maxWorkflowBytes/33),
-		"redirs":     strings.Repeat("echo 2>&1 >a <b\n", maxWorkflowBytes/16),
-		"semicolons": strings.Repeat(";", maxWorkflowBytes),
-		"tar":        "tar " + strings.Repeat("x ", maxWorkflowBytes/2),
+	for name, gen := range map[string]func(n int) string{
+		"parens":     func(n int) string { return strings.Repeat("(", n) },
+		"subst":      func(n int) string { return strings.Repeat("$(", n/2) },
+		"backticks":  func(n int) string { return strings.Repeat("`a` ", n/4) },
+		"braces":     func(n int) string { return strings.Repeat("${a} ", n/5) },
+		"openbrace":  func(n int) string { return strings.Repeat("${a ", n/4) },
+		"quotes":     func(n int) string { return strings.Repeat(`"$(echo "$(echo "a")")" `, n/24) },
+		"procsubst":  func(n int) string { return strings.Repeat("cat <(cat <(cat <(cat <(echo))))\n", n/33) },
+		"redirs":     func(n int) string { return strings.Repeat("echo 2>&1 >a <b\n", n/16) },
+		"semicolons": func(n int) string { return strings.Repeat(";", n) },
+		"tar":        func(n int) string { return "tar " + strings.Repeat("x ", n/2) },
 	} {
-		r7Within(t, 20*time.Second, "scanScript "+name, func() {
+		linear("scanScript "+name, func(div int) int64 {
+			s := gen(maxWorkflowBytes / div)
+			before := scanSteps.Load()
 			scanScript(s)
 			runsProgram(s)
+			return scanSteps.Load() - before
 		})
 	}
 }
