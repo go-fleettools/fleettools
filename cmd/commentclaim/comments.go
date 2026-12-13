@@ -151,11 +151,22 @@ func sameLine(segs []segment) []segment {
 		}
 		s := segs[i]
 		if j > i+1 {
-			parts := make([]string, 0, j-i)
+			// One Builder sized once: a []string of the parts would hold 16 bytes
+			// per comment beside the segments, and a 16 MiB minified file of empty
+			// comments is millions of them.
+			n := j - i - 1
 			for _, p := range segs[i:j] {
-				parts = append(parts, p.text)
+				n += len(p.text)
 			}
-			s.text = strings.Join(parts, " ")
+			var b strings.Builder
+			b.Grow(n)
+			for k, p := range segs[i:j] {
+				if k > 0 {
+					b.WriteByte(' ')
+				}
+				b.WriteString(p.text)
+			}
+			s.text = b.String()
 		}
 		out = append(out, s)
 		i = j

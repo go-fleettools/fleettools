@@ -360,8 +360,21 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 	inTmpl := false   // in the text of a JavaScript template
 	var tstack []int  // per open ${: the { opened inside it and not yet closed
 	spliced := false  // the line before was a // comment ending in a backslash
+	// pend counts the empty block comments that followed the last segment on its
+	// line. sameLine joins the segments of a line with one space each, so each
+	// owes the last segment one space; keeping a count and not a segment each
+	// holds a 16 MiB file of /**/ to a few bytes and not 24 bytes per comment
+	// (round 13, CI run 49118878056 ran out of its 2 GiB address space there).
+	pend := 0
+	flush := func() {
+		if pend > 0 {
+			segs[len(segs)-1].text += strings.Repeat(" ", pend)
+			pend = 0
+		}
+	}
 	for n, l := range lines {
 		if spliced {
+			flush()
 			segs = append(segs, segment{n + 1, strings.TrimLeft(l, "/ \t")})
 			spliced = contEnd(l)
 			continue
@@ -385,7 +398,12 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 				for j < len(l) && !strings.HasPrefix(l[j:], "*/") && !(lg.nested && strings.HasPrefix(l[j:], "/*")) {
 					j++
 				}
-				segs = append(segs, segment{n + 1, strings.Trim(l[i:j], "* \t")})
+				if text := strings.Trim(l[i:j], "* \t"); text == "" && len(segs) > 0 && segs[len(segs)-1].line == n+1 {
+					pend++
+				} else {
+					flush()
+					segs = append(segs, segment{n + 1, text})
+				}
 				switch {
 				case j == len(l):
 					i = j
@@ -524,6 +542,7 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 					i++
 				}
 			case strings.HasPrefix(l[i:], "//"):
+				flush()
 				segs = append(segs, segment{n + 1, strings.TrimLeft(l[i+2:], "/ \t")})
 				// A backslash at the end of the line splices the next one into the
 				// comment in C and C++ ([lex.phases] 2). Go has no such phase: the
@@ -560,9 +579,11 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 			}
 		}
 		if depth > 0 && len(l) == 0 {
+			flush()
 			segs = append(segs, segment{n + 1, ""})
 		}
 	}
+	flush()
 	open := ""
 	switch {
 	case depth > 0:
