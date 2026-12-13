@@ -132,7 +132,7 @@ func TestSweep(t *testing.T) {
 	r.commit("one")
 	r.write("a.go", "package a\n// It always fails.\n// Fine.\n")
 	r.commit("two")
-	r.write("a.go", "package a\n// It always fails.\n// Fine.\n// all four, of which three\n// gone\n")
+	r.write("a.go", "package a\n// It always fails.\n// Fine.\n// of which three, and only two\n// gone\n")
 	r.commit("three")
 
 	code, out, _ := drive("--repo", r.dir, "--last", "10")

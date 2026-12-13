@@ -32,14 +32,17 @@ HTML and Hugo ({{/* */}}, <!-- -->). Other files are not read, except Markdown
 for the dependency-count rule below.
 
 A claim is a comment line ADDED by the diff (a changed line counts as added)
-holding one of: always, impossible, no escape, guarantee,
+holding one of: always, "is impossible", no escape, guarantee,
 by construction, without exception, "fails the build", "breaks the build",
-nothing/no one/nobody can, "no way to". Never and cannot are not claims: they
-describe inputs far more often than they promise. The weaker words
+"no way around". Never, cannot, "nobody can" and "no way to" are not claims:
+they describe inputs and problems far more often than they promise. "Always"
+is skipped when a neighbour makes it history or a hedge ("has always", "almost
+always", "not always"). Comments in a _test.go file are not judged for claims:
+the file is the test that holds them. The weaker words
 all, every, none, entire and exactly count only beside a word that says something
 is enforced (enforce, prevent, forbid, ensure). A comment that states two or more
-different counts ("four lanes ... three are external") is a claim too: a count
-is a promise about a list.
+different counts ("of which three are external", "only two are") is a claim too:
+a count is a promise about a list.
 
 A second rule reads Markdown too: a line that states a package or dependency
 count with its number ("214 packages", "12 dependencies", "205 are the standard

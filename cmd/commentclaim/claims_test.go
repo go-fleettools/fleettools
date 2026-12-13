@@ -126,7 +126,7 @@ func TestHolders(t *testing.T) {
 		{"two names, one exists", claim + ", held by TestA, held by TestB\n", map[string]bool{"TestA": true}, nil, "held-by-missing"},
 		{"weak word beside an enforcement verb", "// every entry is enforced\n", nil, nil, "scoped-absolute"},
 		{"weak word alone", "// every entry is a string\n", nil, nil, ""},
-		{"counts", "// all four lanes, of which three are external\n", nil, nil, "count-units"},
+		{"counts", "// of which three are external and only two are slow\n", nil, nil, "count-units"},
 		{"one count", "// three are external\n", nil, nil, ""},
 		{"the same count twice", "// three are external, all three are slow\n", nil, nil, ""},
 	}
@@ -187,6 +187,15 @@ func TestAnalyzeErrors(t *testing.T) {
 	}
 }
 
+// A _test.go file is the holder of what its comments say; a package count in it
+// is still judged.
+func TestTestFilesAreNotJudgedForClaims(t *testing.T) {
+	fs, err := analyze(whole("a_test.go", "// this always fails\n// 214 packages\n"))
+	if err != nil || rules(fs) != "dep-count" {
+		t.Fatalf("%v %v", fs, err)
+	}
+}
+
 // A test name looked up twice is asked of the source once.
 func TestTestLookupIsCached(t *testing.T) {
 	f := whole("a.go", "// always, held by TestX\n// impossible, held by TestX\n\n// always, held by TestX\n")
@@ -212,10 +221,20 @@ func TestClaimsOf(t *testing.T) {
 		{"It never defaults, guarded", "", ""},
 		{"ALWAYS clean", "ALWAYS", "absolute"},
 		{"this can't happen", "", ""},
-		{"nobody can open it", "nobody can", "absolute"},
+		{"nobody can open it", "", ""},
+		{"a gate nothing can keep green", "", ""},
+		{"there was no way to say", "", ""},
+		{"there is no way around it", "no way around", "absolute"},
 		{"NO ESCAPE", "NO ESCAPE", "absolute"},
 		{"a missing key fails the build", "fails the build", "absolute"},
-		{"nobody can see it", "nobody can", "absolute"},
+		{"this is impossible", "is impossible", "absolute"},
+		{"made it impossible to tell", "", ""},
+		{"has always spelled", "", ""},
+		{"almost always", "", ""},
+		{"not always its own field", "", ""},
+		{"as commands always have", "", ""},
+		{"always", "always", "absolute"},
+		{"it has always, then always fails", "always", "absolute"},
 		{"all inputs are enforced", "all", "scoped-absolute"},
 		{"every then is enforced", "every", "scoped-absolute"},
 		{"only then is enforced", "", ""},

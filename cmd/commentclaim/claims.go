@@ -28,11 +28,23 @@ func (f finding) String() string {
 // more often than they promise, and a sweep of 200 commits flagged 161 while
 // they were strong and 132 while they were scoped. The cost of that choice is
 // a missed claim in a comment such as "the owner writes here, nobody else".
+//
+// The same sweep, with every hit read by hand, took out the rest of what was
+// prose and not promise. "nobody can", "nothing can", "no one can" and "no way
+// to" were in 28 of 111 hits and all 28 described a problem ("a gate nobody can
+// keep green", "there was no way to say"), so they are out, and "impossible"
+// counts only as "is impossible". "always" is skipped when a neighbour makes it
+// history or a hedge ("has always", "almost always", "not always", "always
+// have"). Comments in a _test.go file are not judged for claims, since the file
+// is the test that holds them; a count of packages is still judged there.
 var (
-	strongRe = regexp.MustCompile(`(?i)\b(always|impossible|no escape|guarantee[sd]?|by construction|without exception|fail(?:s|ed)? the build|break(?:s)? the build|nothing can|no one can|nobody can|no way (?:to|for|around))\b`)
+	strongRe = regexp.MustCompile(`(?i)\b(?:(?:is|are|be|becomes?) impossible|no escape|guarantee[sd]?|by construction|without exception|fail(?:s|ed)? the build|break(?:s)? the build|no way around)\b`)
+	alwaysRe = regexp.MustCompile(`(?i)\b(?:(\w+)\s+)?(always)\b(?:\s+(\w+))?`)
+	notClaim = regexp.MustCompile(`(?i)^(?:almost|nearly|not|has|have|had|was|were)$`)
+	haveRe   = regexp.MustCompile(`(?i)^(?:has|have)$`)
 	weakRe   = regexp.MustCompile(`(?i)\b(all|every|none|entire|exactly)\b`)
 	enforce  = regexp.MustCompile(`(?i)\b(enforc\w*|prevent\w*|forbid\w*|ensur\w*)\b`)
-	cardRe   = regexp.MustCompile(`(?i)\b(?:(?:of which|exactly|only|just|all) (two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)|(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve) (?:is|are|were|was|of))\b`)
+	cardRe   = regexp.MustCompile(`(?i)\b(?:(?:of which|exactly|only|just) (two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)|(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve) (?:is|are))\b`)
 
 	heldRe     = regexp.MustCompile(`(?i)\bheld by:?\s+([A-Za-z_]\w*)`)
 	trailerRe  = regexp.MustCompile(`(?im)^held-by:\s*([A-Za-z_]\w*)`)
@@ -45,6 +57,11 @@ var (
 func claimsOf(text string) (word, rule string) {
 	if m := strongRe.FindString(text); m != "" {
 		return m, "absolute"
+	}
+	for _, m := range alwaysRe.FindAllStringSubmatch(text, -1) {
+		if !notClaim.MatchString(m[1]) && !haveRe.MatchString(m[3]) {
+			return m[2], "absolute"
+		}
 	}
 	if w := weakRe.FindString(text); w != "" && enforce.MatchString(text) {
 		return w, "scoped-absolute"
@@ -127,7 +144,7 @@ func analyze(src source) ([]finding, error) {
 // judge is the verdict on one comment block.
 func judge(file, kind string, b block, added map[int]bool, trailerText string, has func(string) (bool, error)) ([]finding, error) {
 	dep := depCount(file, b, added)
-	if kind == "md" {
+	if kind == "md" || strings.HasSuffix(file, "_test.go") {
 		return dep, nil
 	}
 	fs, err := judgeClaims(file, b, added, trailerText, has)
