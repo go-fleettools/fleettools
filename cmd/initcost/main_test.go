@@ -564,12 +564,13 @@ func TestParseLine(t *testing.T) {
 			t.Errorf("%q: %+v %v %v, want %+v", line, got, ok, err, want)
 		}
 	}
-	for _, line := range []string{"", "hello", "init: failed", "init x @1 ms, 1 ms clock, 1 bytes, 1 allocs extra"} {
+	for _, line := range []string{"", "hello", "init: failed"} {
 		if _, ok, err := parseLine(line); ok || err != nil {
 			t.Errorf("%q: ok %v err %v, want ignored", line, ok, err)
 		}
 	}
 	bad := []string{
+		"init x @1 ms, 1 ms clock, 1 bytes, 1 allocs extra", // marker, no ending: half a record
 		"init x @1 ms, 1 ms clock, 1 bytes allocs",
 		"init x @1 ms, 1 ms clock, 1 bytes, 1 junk allocs",
 		"init x 1 ms, 1 ms clock, 1 bytes, 1 allocs",
@@ -697,6 +698,10 @@ func FuzzParseLine(f *testing.F) {
 		in, ok, err := parseLine(s)
 		if ok && err != nil {
 			t.Fatalf("ok with an error")
+		}
+		// A line carrying the trace's marker is never dropped silently.
+		if !ok && err == nil && strings.Contains(s, " ms clock, ") {
+			t.Fatalf("marker line dropped silently: %q", s)
 		}
 		if ok && (math.IsNaN(in.Clock) || math.IsInf(in.Clock, 0) || in.Clock < 0 || in.Bytes > maxCount || in.Allocs > maxCount || in.Pkg == "") {
 			t.Fatalf("accepted %+v from %q", in, s)

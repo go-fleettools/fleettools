@@ -133,8 +133,9 @@ func TestR7GodebugNameFoldsWhereTheOSDoes(t *testing.T) {
 	}
 }
 
-// With every stop signal ignored at start, signalCtx subscribes to nothing: a
-// signal does not cancel it, and stop does.
+// With every stop signal ignored at start, signalCtx subscribes to nothing, so
+// the context is live at birth and only stop cancels it. (No signal is sent:
+// a signal to a process that is not subscribed would kill the test binary.)
 func TestR7SignalCtxAllIgnoredIsPlainCancel(t *testing.T) {
 	old := sigIgnored
 	defer func() { sigIgnored = old }()

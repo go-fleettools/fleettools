@@ -42,14 +42,23 @@ type Init struct {
 // allocated and "# allocs" the number of heap allocations.
 //
 // The record may follow an unterminated write of the init functions on the same
-// line. A line that does not look like one (no " allocs" suffix, or neither the
-// "init " prefix nor the " ms clock, " marker)
+// line. A line that does not look like one (it has neither the " ms clock, "
+// marker, nor both the "init " prefix and the " allocs" suffix; a marker without
+// the suffix is half a record split by another write and is an error)
 // is somebody else's output and is ignored: ok is false and err nil. A line
 // that DOES look like one and cannot be read -- wrong shape, a negative, NaN
 // or overflowing number -- is an error, because a package silently dropped
 // from the gate is a rise nobody sees.
 func parseLine(line string) (in Init, ok bool, err error) {
+	// The marker is tested BEFORE the shape: the runtime writes a record in six
+	// separate writes (runtime/proc.go doInit1), so another goroutine's write can
+	// split it, and a line that carries the marker but not the ending is half a
+	// record -- refused, never dropped.
+	marked := strings.Contains(line, " ms clock, ")
 	if !strings.HasSuffix(line, " allocs") {
+		if marked {
+			return Init{}, false, fmt.Errorf("inittrace marker without a complete record in %q", clip(line))
+		}
 		return Init{}, false, nil
 	}
 	if !strings.HasPrefix(line, "init ") {
@@ -57,15 +66,13 @@ func parseLine(line string) (in Init, ok bool, err error) {
 		// functions return, so an unterminated write of theirs on stderr is glued
 		// in front of it. A line with the trace's own marker is searched for the
 		// record; one with a marker and no record is refused, never dropped.
-		if !strings.Contains(line, " ms clock, ") {
+		if !marked {
 			return Init{}, false, nil
 		}
-		for rest := line; strings.Contains(rest, "init "); {
-			_, after, _ := strings.Cut(rest, "init ")
-			if in, ok, err := parseLine("init " + after); ok && err == nil {
+		if i := gluedStart(line); i >= 0 {
+			if in, ok, err := parseLine(line[i:]); ok && err == nil {
 				return in, true, nil
 			}
-			rest = after
 		}
 		return Init{}, false, fmt.Errorf("inittrace marker without a readable record in %q", clip(line))
 	}
@@ -97,6 +104,25 @@ func parseLine(line string) (in Init, ok bool, err error) {
 		return Init{}, false, fmt.Errorf("allocs in %q: %v", clip(line), err)
 	}
 	return Init{Pkg: f[1], Clock: clock, Bytes: b, Allocs: a}, true, nil
+}
+
+// gluedStart returns the index of the "init " that opens the record at the end
+// of line, or -1. The record is "init PKG @T ms, C ms clock, ..." and PKG holds
+// no space, so the record is located from the LAST marker by stepping back over
+// four spaces (C, "ms,", "@T", PKG): one candidate, linear in the line.
+func gluedStart(line string) int {
+	end := strings.LastIndex(line, " ms clock, ") // the caller saw the marker
+	for k := 0; k < 4; k++ {
+		end = strings.LastIndexByte(line[:end], ' ')
+		if end < 0 {
+			return -1
+		}
+	}
+	// line[end+1:] starts at PKG; "init " must sit right before it.
+	if !strings.HasSuffix(line[:end+1], "init ") {
+		return -1
+	}
+	return end + 1 - len("init ")
 }
 
 func clip(s string) string {
