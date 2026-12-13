@@ -38,6 +38,21 @@ func TestR8InterleavedRecordIsRefused(t *testing.T) {
 	}
 }
 
+// The ending is its own refusal, with its own words: a marker line without it
+// is half a record, whether or not it opens with "init ".
+func TestR8MarkerWithoutEndingNamesTheCause(t *testing.T) {
+	for _, line := range []string{
+		"init foo @1 ms, 0.500 ms clock, 100 bytes, 9999 allocsx",
+		"init foo @1 ms, 0.500 ms clock, 100 bytes, 9999",
+		"log init foo @1 ms, 0.500 ms clock, 100 bytes, 9999",
+	} {
+		_, ok, err := parseLine(line)
+		if ok || err == nil || !strings.Contains(err.Error(), "without a complete record") {
+			t.Errorf("%q: ok %v err %v", line, ok, err)
+		}
+	}
+}
+
 func TestR8InterleavedRecordFailsCheck(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "b.json")
 	if err := writeBaseline(base, baseline{TotalAllocs: 13, Packages: map[string]uint64{"foo": 3, "bar": 10}}); err != nil {

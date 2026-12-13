@@ -108,13 +108,11 @@ func parseLine(line string) (in Init, ok bool, err error) {
 // four spaces (C, "ms,", "@T", PKG): one candidate, linear in the line.
 func gluedStart(line string) int {
 	end := strings.LastIndex(line, " ms clock, ") // the caller saw the marker
-	for k := 0; k < 4; k++ {
+	for k := 0; k < 4 && end >= 0; k++ {
 		end = strings.LastIndexByte(line[:end], ' ')
-		if end < 0 {
-			return -1
-		}
 	}
-	// line[end+1:] starts at PKG; "init " must sit right before it.
+	// line[end+1:] starts at PKG; "init " must sit right before it. With fewer
+	// than four spaces end is -1 and line[:0] holds no "init ".
 	if !strings.HasSuffix(line[:end+1], "init ") {
 		return -1
 	}
