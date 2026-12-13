@@ -40,7 +40,6 @@ func TestR6KnownGaps(t *testing.T) {
 	for name, text := range map[string]string{
 		"markdown emphasis, star": "/Users/*alicia*/thesis.tex",
 		"markdown emphasis, bar":  "/Users/_alicia_/thesis.tex",
-		"inline html":             "/Users/<b>alicia</b>/thesis.tex",
 		"html comment":            "/Users/<!-- -->alicia/thesis.tex",
 		"hex escape":              `\x2fUsers\x2falicia\x2fthesis.tex`,
 		"box-drawing slash":       "╱Users╱alicia╱thesis.tex",
@@ -102,17 +101,18 @@ func TestR6RewriteDoesNotRepeatWhenViewsAgree(t *testing.T) {
 	}
 }
 
-// A view that does not have the text's lines cannot be paired with it: the raw
-// rewrite stands. The control, a view with the same lines, does splice.
-func TestR6RewriteViewNeedsPairedLines(t *testing.T) {
-	text := "/Users/a&#108;icia/x\nend"
-	res := rewriteRaw(text, nil, Env{})
-	paired := rewriteView(text, "/Users/alicia/x\nend", res, nil, Env{})
-	if paired.Text == res.Text {
-		t.Fatalf("control: a paired view must change %q, got the raw rewrite", res.Text)
+// Lines are re-read one by one, so a line the view cannot change stands as written
+// and the lines around a re-read one are untouched.
+func TestR6RewriteViewReadsLinesOneByOne(t *testing.T) {
+	text := "AT&amp;T\n/Users/a&#108;icia/x\nend &lt;b&gt;"
+	res := Rewrite(text, nil, Env{})
+	for _, keep := range []string{"AT&amp;T\n", "\nend &lt;b&gt;"} {
+		if !strings.Contains(res.Text, keep) {
+			t.Errorf("Rewrite lost %q around the re-read line: %q", keep, res.Text)
+		}
 	}
-	if got := rewriteView(text, "/Users/alicia/x\nend\nextra", res, nil, Env{}); got.Text != res.Text {
-		t.Errorf("a longer view spliced %q over the raw rewrite %q", got.Text, res.Text)
+	if strings.Contains(res.Text, "licia") {
+		t.Errorf("the account survived: %q", res.Text)
 	}
 }
 

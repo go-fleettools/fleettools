@@ -81,37 +81,27 @@ type piece struct {
 // relative to the clone; anything else under home → ~/….
 func Rewrite(text string, known []string, env Env) Result {
 	res := rewriteRaw(text, known, env)
-	v := normView(text)
-	if v == text {
+	if normView(text) == text {
 		return res
 	}
-	return rewriteView(text, v, res, known, env)
+	return rewriteView(text, res, known, env)
 }
 
-// rewriteView takes the raw rewrite res of text and the reader's view v of it
-// (they differ), and rewrites again the lines whose home path the reader sees
-// differently. normView never adds or removes a line (TestR6ViewKeepsLines);
-// were it to, the lines could not be paired and res stands.
-func rewriteView(text, v string, res Result, known []string, env Env) Result {
-	// ⛔ Round 6: a line whose home path the reader sees differently from the raw
-	// pattern (an escape INSIDE the account: `/Users/a&#108;icia`) was rewritten
-	// up to the escape and certified by a re-scan that no longer saw the name. Such
-	// a line is rewritten as the reader sees it, the whole account at once; a line
-	// whose view agrees with the raw reading is left as written.
-	lines, vlines := strings.Split(text, "\n"), strings.Split(v, "\n")
-	if len(lines) != len(vlines) {
-		return res
-	}
+// rewriteView rewrites again the lines whose view shows an account the raw
+// rewrite did not see: it puts the account, as the reader sees it, in the place of
+// the raw bytes it was written with, and leaves every other byte as written.
+//
+// ⛔ Round 7: round 6 replaced the WHOLE line by its view. That decoded the
+// unrelated escapes of the line (`&lt;script&gt;`, `q=a%26b`), folded its Cyrillic
+// and dropped its emphasis. And it skipped an account already seen once as plain
+// text, so `/Users/alicia/x and /Users/a&#108;icia/y` kept its second path.
+func rewriteView(text string, res Result, known []string, env Env) Result {
+	names := huntedNames(text, known)
+	lines := strings.Split(text, "\n")
 	changed := false
-	for i := range lines {
-		if vlines[i] != lines[i] && len(viewOnlyHomes(rewritePath, lines[i], vlines[i])) > 0 {
-			lines[i] = vlines[i]
-			changed = true
-		}
-	}
-	for _, f := range ScanKnown(res.Text, append(append([]string{}, known...), Identities(text)...)) {
-		if i := f.Line - 1; i >= 0 && i < len(lines) && vlines[i] != lines[i] {
-			lines[i] = vlines[i]
+	for i, l := range lines {
+		if out := rereadLine(l, names); out != l {
+			lines[i] = out
 			changed = true
 		}
 	}
@@ -119,6 +109,48 @@ func rewriteView(text, v string, res Result, known []string, env Env) Result {
 		return res
 	}
 	return rewriteRaw(strings.Join(lines, "\n"), known, env)
+}
+
+// huntedNames are the names rewriteRaw hunts bare, lower case.
+func huntedNames(text string, known []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(k string) {
+		if k = strings.ToLower(k); k != "" && !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	for _, k := range known {
+		if !genericAccounts[k] && len(k) >= minBareAccount {
+			add(k)
+		}
+	}
+	for _, k := range Identities(text) {
+		add(k)
+	}
+	return out
+}
+
+// rereadLine returns line with every home path head and every hunted name, as the
+// reader sees them, written in the view's spelling.
+func rereadLine(line string, names []string) string {
+	if normView(line) == line {
+		return line
+	}
+	if len(line) > mapLimit {
+		// Too long to map: the view of the line stands for the line, when it holds a hit.
+		if v := normView(line); len(viewSpans(v, names)) > 0 {
+			return v
+		}
+		return line
+	}
+	m := viewMap(line)
+	spans := viewSpans(m.s, names)
+	if len(spans) == 0 {
+		return line
+	}
+	return m.splice(line, spans)
 }
 
 func rewriteRaw(text string, known []string, env Env) Result {

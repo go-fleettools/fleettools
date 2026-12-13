@@ -240,7 +240,7 @@ func FuzzRewrite(f *testing.F) {
 		l := strings.ToLower(text)
 		if !strings.Contains(l, "/users") && !strings.Contains(l, "/home") &&
 			!strings.Contains(l, "users") && !strings.Contains(text, `\`) &&
-			(name == "" || genericAccounts[name] || len(name) < minBareAccount || !strings.Contains(text, name)) {
+			(name == "" || genericAccounts[name] || len(name) < minBareAccount || !strings.Contains(l, strings.ToLower(name))) {
 			if res.Text != text {
 				t.Fatalf("changed a text with nothing private: %q -> %q", text, res.Text)
 			}

@@ -57,6 +57,10 @@ func readBounded(p string) ([]byte, error) {
 		return nil, err
 	} else if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", p)
+	} else if fi.Size() > maxInput {
+		// Refused BEFORE the first byte is read: the bound is on what the process
+		// holds, not on what it accepts after holding it.
+		return nil, fmt.Errorf("%s is larger than %d bytes", p, maxInput)
 	}
 	b, err := readAll(io.LimitReader(f, maxInput+1))
 	if err != nil {

@@ -144,6 +144,8 @@ var confusables = map[rune]rune{
 	// Greek (the capitals are lower-cased first) and the Latin alpha.
 	'α': 'a', 'ο': 'o', 'ι': 'i', 'ν': 'v', 'ρ': 'p', 'υ': 'u', 'κ': 'k',
 	'χ': 'x', 'ε': 'e', 'ɑ': 'a', 'ɡ': 'g',
+	// Round 7: letters of the root (`/Useгs/`, `/hօme/`, `/Սsers/`) and Armenian.
+	'г': 'r', 'օ': 'o', 'ս': 'u', 'ո': 'n',
 }
 
 // isWordRune reports whether r continues a word: a letter, a digit, an

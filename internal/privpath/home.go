@@ -175,13 +175,20 @@ func homeScan(text string) []homeHit { return homeScanRe(homePath, text) }
 // the first piece of such an account was certified by a re-scan that found the
 // rest unrecognisable.
 func viewOnlyHomes(re *regexp.Regexp, line, vline string) []homeHit {
-	raw := map[string]bool{}
+	// ⛔ Round 7: counted, not a set. `/Users/alicia/x and /Users/a&#108;icia/y`
+	// holds the account twice in the view and once in the raw line: the second
+	// occurrence is the one the escape hides, and a set would pass it.
+	raw := map[string]int{}
 	for _, h := range homeScanRe(re, line) {
-		raw[h.account] = true
+		raw[h.account]++
 	}
 	var out []homeHit
 	for _, h := range homeScanRe(re, vline) {
-		if raw[h.account] || (genericAccounts[h.account] && len(h.escaped) == 0) {
+		if genericAccounts[h.account] && len(h.escaped) == 0 {
+			continue
+		}
+		if raw[h.account] > 0 {
+			raw[h.account]--
 			continue
 		}
 		out = append(out, h)
@@ -348,12 +355,32 @@ var (
 	namedEnt = regexp.MustCompile(`&(?:sol|bsol|lowbar|hyphen|dash|period|commat|nbsp|shy|Tab|plus|ast|midast);`)
 	// anyNamedEnt is every other `&name;`, decoded by html.UnescapeString
 	// (`&eacute;` in an account is part of the account).
-	anyNamedEnt = regexp.MustCompile(`&[A-Za-z][A-Za-z0-9]{1,31};`)
+	anyNamedEnt = regexp.MustCompile(`&[A-Za-z][A-Za-z0-9]{1,31};?`)
 	pctRun      = regexp.MustCompile(`(?:%[0-9A-Fa-f]{2})+`)
 	uEsc        = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
-	emphasis    = regexp.MustCompile(`([\p{L}\p{N}])\*{1,3}([\p{L}\p{N}])`)
+	emphasis    = regexp.MustCompile(`([\p{L}\p{N}_])\*+([\p{L}\p{N}_])`)
 	plusJoin    = regexp.MustCompile(`(\p{L})\+(\p{L})`)
+	// pct25 is a run of encoded percent signs: `%252F` read to a fixpoint is `%2F`
+	// whatever the depth, in one linear pass (round 7: the loop stopped at three).
+	pct25 = regexp.MustCompile(`%(?:25)+`)
+	// prefixNoise is what a reader skips between the root of a home path and its
+	// account: `.` components, quotes, a code-span or list opener, a tab. The
+	// account is the next letter. prefixLink is a markdown link in that place.
+	prefixNoise = regexp.MustCompile(`(` + homePrefix + `)((?:\.[/\\]{1,8}|[\t"'` + "`" + `{\[(<])+)([\p{L}\p{N}])`)
+	prefixLink  = regexp.MustCompile(`(` + homePrefix + `)\[([^\]\n]{1,64})\]\([^)\n]{0,256}\)`)
 )
+
+// prefixNoiseValue and prefixLinkValue keep the root and the account the reader
+// reads, and drop what stands between.
+func prefixNoiseValue(s string) string {
+	m := prefixNoise.FindStringSubmatch(s)
+	return m[1] + m[3]
+}
+
+func prefixLinkValue(s string) string {
+	m := prefixLink.FindStringSubmatch(s)
+	return m[1] + m[2]
+}
 
 var namedEntValue = map[string]string{
 	"&sol;": "/", "&bsol;": `\`, "&lowbar;": "_", "&hyphen;": "-", "&dash;": "-",
@@ -375,41 +402,69 @@ func decodeRune(n uint64, orig string) string {
 // named HTML references, percent escapes (also doubly encoded: `%252F`) and the
 // JSON `\uXXXX`.
 func decodeEscapes(v string) string {
-	v = numEnt.ReplaceAllStringFunc(v, func(s string) string {
-		m := numEnt.FindStringSubmatch(s)
-		var n uint64
-		var err error
-		if m[1] != "" {
-			n, err = strconv.ParseUint(m[1], 16, 32)
-		} else {
-			n, err = strconv.ParseUint(m[2], 10, 32)
-		}
-		_ = err // out of range: ParseUint gives its largest value, which decodeRune refuses
-		return decodeRune(n, s)
-	})
+	v = numEnt.ReplaceAllStringFunc(v, numEntValue)
 	v = namedEnt.ReplaceAllStringFunc(v, func(s string) string { return namedEntValue[s] })
-	v = anyNamedEnt.ReplaceAllStringFunc(v, func(s string) string {
-		d := html.UnescapeString(s)
-		if d == s || strings.ContainsAny(d, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x7f") || len(d) > len(s) {
-			return s // unknown, or a control (a decoded newline would move every line)
-		}
-		return d
-	})
-	for i := 0; i < 3 && strings.Contains(v, "%25"); i++ {
-		v = strings.ReplaceAll(v, "%25", "%")
+	v = anyNamedEnt.ReplaceAllStringFunc(v, anyNamedValue)
+	if strings.Contains(v, "%25") {
+		v = pct25.ReplaceAllString(v, "%")
 	}
-	v = pctRun.ReplaceAllStringFunc(v, func(s string) string {
-		d, err := url.PathUnescape(s)
-		if err != nil || strings.ContainsAny(d, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x7f") {
-			return s
+	v = pctRun.ReplaceAllStringFunc(v, pctValue)
+	return uEsc.ReplaceAllStringFunc(v, uEscValue)
+}
+
+func numEntValue(s string) string {
+	m := numEnt.FindStringSubmatch(s)
+	var n uint64
+	var err error
+	if m[1] != "" {
+		n, err = strconv.ParseUint(m[1], 16, 32)
+	} else {
+		n, err = strconv.ParseUint(m[2], 10, 32)
+	}
+	_ = err // out of range: ParseUint gives its largest value, which decodeRune refuses
+	return decodeRune(n, s)
+}
+
+func anyNamedValue(s string) string {
+	d := html.UnescapeString(s)
+	if d == s || strings.ContainsAny(d, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x7f") || len(d) > len(s) {
+		return s // unknown, or a control (a decoded newline would move every line)
+	}
+	return d
+}
+
+func pctValue(s string) string {
+	d, err := url.PathUnescape(s)
+	if err != nil || strings.ContainsAny(d, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x7f") {
+		return s
+	}
+	return d
+}
+
+func uEscValue(s string) string {
+	// Four hex digits always parse; a surrogate is refused by decodeRune.
+	n, _ := strconv.ParseUint(s[2:], 16, 32)
+	return decodeRune(n, s)
+}
+
+// viewRune is the per-character step of normView.
+func viewRune(r rune) rune {
+	if ignorable(r) {
+		return -1
+	}
+	switch r {
+	case 0x2215, 0x2044, 0x29F8: // division slash, fraction slash, big solidus
+		return '/'
+	case 0x2216, 0x29F5: // set minus, reverse solidus operator
+		return '\\'
+	}
+	if c, ok := confusables[unicode.ToLower(r)]; ok {
+		if unicode.IsUpper(r) {
+			return unicode.ToUpper(c)
 		}
-		return d
-	})
-	return uEsc.ReplaceAllStringFunc(v, func(s string) string {
-		// Four hex digits always parse; a surrogate is refused by decodeRune.
-		n, _ := strconv.ParseUint(s[2:], 16, 32)
-		return decodeRune(n, s)
-	})
+		return c
+	}
+	return r
 }
 
 // normView is the text as a reader sees it: the escapes a path is written with in
@@ -420,32 +475,30 @@ func decodeEscapes(v string) string {
 func normView(text string) string {
 	// Plain ASCII holding no escape is its own view: do not copy a text the size of
 	// the input four times to learn it.
-	if !strings.ContainsAny(text, `%&\*+`) && isASCII(text) {
+	// The prefix stages need one of their marks: a text with none is not matched
+	// against them (a regex pass over a big line allocates its state).
+	if !strings.ContainsAny(text, `%&\*+`) && isASCII(text) &&
+		(!strings.ContainsAny(text, ".\t\"'`{[(<") || (!prefixNoise.MatchString(text) && !prefixLink.MatchString(text))) {
 		return text
 	}
 	v := decodeEscapes(text)
-	v = mdEscape.ReplaceAllString(v, "$1$2")
-	v = emphasis.ReplaceAllString(v, "$1$2")
+	// ⛔ Round 7: a mark consumes the letter after it, so two in a row (`a*l*icia`,
+	// `ali\_\_cia`) were half stripped. Strip to a fixpoint: every pass that changes
+	// the text shortens it.
+	for {
+		n := mdEscape.ReplaceAllString(v, "$1$2")
+		n = mdDrop.ReplaceAllString(n, "$1")
+		n = emphasis.ReplaceAllString(n, "$1$2")
+		if n == v {
+			break
+		}
+		v = n
+	}
 	v = plusJoin.ReplaceAllString(v, "$1 $2")
-	v = strings.Map(func(r rune) rune {
-		if ignorable(r) {
-			return -1
-		}
-		switch r {
-		case 0x2215, 0x2044, 0x29F8: // division slash, fraction slash, big solidus
-			return '/'
-		case 0x2216, 0x29F5: // set minus, reverse solidus operator
-			return '\\'
-		}
-		if c, ok := confusables[unicode.ToLower(r)]; ok {
-			if unicode.IsUpper(r) {
-				return unicode.ToUpper(c)
-			}
-			return c
-		}
-		return r
-	}, v)
-	return norm.NFKC.String(v)
+	v = strings.Map(viewRune, v)
+	v = norm.NFKC.String(v)
+	v = prefixNoise.ReplaceAllStringFunc(v, prefixNoiseValue)
+	return prefixLink.ReplaceAllStringFunc(v, prefixLinkValue)
 }
 
 func isASCII(s string) bool {
@@ -457,7 +510,14 @@ func isASCII(s string) bool {
 	return true
 }
 
-var mdEscape = regexp.MustCompile(`([\p{L}\p{N}])\\([_. -])`)
+// mdEscape is a backslash escape of an ASCII punctuation mark (CommonMark 2.4),
+// the slash and the backslash excepted: they are path separators. The mark before
+// it may itself be punctuation, an escape just stripped.
+var mdEscape = regexp.MustCompile(`([\p{L}\p{N}_.-])\\([_. -])`)
+
+// mdDrop is the escape of any other punctuation mark (`a\!licia`, `a\*licia`): no
+// account holds it, so the reader's view drops it, and the account reads whole.
+var mdDrop = regexp.MustCompile("([\\p{L}\\p{N}_.-])\\\\[!-,:-@\\[\\]-^`{-~]")
 
 // views returns text and, when it differs, its normalised view.
 func views(text string) []string {
