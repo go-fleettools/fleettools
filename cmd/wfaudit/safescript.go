@@ -281,6 +281,9 @@ func (l *lexer) backtick() bool {
 // command substitutions) are not among the operators.
 var braceBodyRE = regexp.MustCompile(`^[#]?[A-Za-z_][A-Za-z0-9_]*([:]?[-+?=%#/^,][^$` + "`" + `"'\\{}()\[\]!]*)?$|^[0-9@*#?$!-]$`)
 
+// assignExpRE finds the assigning forms `${NAME=w}` and `${NAME:=w}`.
+var assignExpRE = regexp.MustCompile(`^#?([A-Za-z_][A-Za-z0-9_]*):?=`)
+
 // expansion reads what follows a `$` (l.i is on it).
 func (l *lexer) expansion() bool {
 	start := l.i
@@ -304,6 +307,13 @@ func (l *lexer) expansion0() bool {
 		body, rest, closed := strings.Cut(s[l.i+2:], "}")
 		if !closed || !braceBodyRE.MatchString(body) {
 			return false // ${!x}, ${x[..]}, ${x@P}, ${{ }} and anything nested
+		}
+		// ${NAME=word} and ${NAME:=word} are the only assigning forms of
+		// POSIX 2.6.2 Parameter Expansion: they write NAME like `NAME=word`
+		// does, with the same verdict (see standalone).
+		if m := assignExpRE.FindStringSubmatch(body); m != nil && !lowerNameRE.MatchString(m[1]) {
+			l.v.writes = true
+			l.v.impure = true
 		}
 		l.i = len(s) - len(rest)
 		return true
