@@ -22,6 +22,24 @@ func TestMentionWithoutLiteralEvidenceIsRefused(t *testing.T) {
 	}
 }
 
+// ordinaryMentions: five everyday uses of a gated tool's name (11 of the 24
+// false refusals at d84955e). Each must stay allowed, one row apiece.
+func TestOrdinaryMentionsAreAllowed(t *testing.T) {
+	for _, c := range []struct{ name, cmd string }{
+		{"git grep", `git grep -n ghmerge`},
+		{"git log --grep", `git log --grep ghmerge`},
+		{"man", `man ghmerge`},
+		{"go version -m", `go version -m ~/.local/bin/ghmerge`},
+		{"commit message", `git commit -m "ghmerge: refuse a copy of the tool"`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if _, _, err := ReviewURLs(c.cmd); err != nil {
+				t.Errorf("refused %q: %v", c.cmd, err)
+			}
+		})
+	}
+}
+
 // parallelAfterAPlainCall: a second run through parallel after a judged call.
 func TestParallelHiddenSecondRunIsRefused(t *testing.T) {
 	const plain = `ghmerge o/r 7 --review ` + dynURL + `; `
