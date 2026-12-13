@@ -102,3 +102,17 @@ func TestR8AliasedEnvKeyIsNotInvisible(t *testing.T) {
 		})
 	}
 }
+
+// A key that is not a scalar cannot be named, so it cannot be judged: refuse.
+func TestR8NonScalarEnvKeyIsRefused(t *testing.T) {
+	wf := "name: ci\non: push\nenv:\n  V: v1.0.0\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v7\n      - run: echo hi\n        env:\n          ? [BASH_ENV]\n          : x\n      - run: go install github.com/o/p/cmd/tool@${V}\n"
+	dir := fixtureRepo(t, wf)
+	var calls []call
+	var out bytes.Buffer
+	if _, _, err := fixRepo(&out, dir, "github.com/o/r", fakeGo(&calls)); err != nil {
+		t.Fatal(err)
+	}
+	if g := getCalls(calls); len(g) != 0 {
+		t.Fatalf("pinned past a non-scalar env key: %v\n%s", g, out.String())
+	}
+}
