@@ -4,8 +4,12 @@
 package main
 
 import (
+	"bytes"
 	"strings"
 	"testing"
+
+	rl "github.com/go-fleettools/fleettools/internal/reviewledger"
+	"github.com/go-hamadryad/hamadryad/cobra"
 )
 
 // #587: the shell, not whitespace, decides what the words of a command are. A
@@ -110,5 +114,46 @@ func TestPayloadWithoutToolOrCommandFailsClosed(t *testing.T) {
 		if out, e := run(t, payload(t, in), "--hook"); out != "" || e != "" {
 			t.Errorf("%s: out %q err %q", name, out, e)
 		}
+	}
+}
+
+// An unknown event with a Bash command whose gated words the shell would
+// compute is refused: the command cannot be judged, whatever the event.
+func TestUnknownEventWithADynamicGatedCommandIsRefused(t *testing.T) {
+	setup(t, fakeFetch{})
+	in := map[string]any{"hook_event_name": "Other", "tool_name": "Bash", "tool_input": map[string]string{"command": `ghmerge "$R" 8 --review ` + url}}
+	out, e := run(t, payload(t, in), "--hook")
+	if !strings.Contains(out, `"permissionDecision":"deny"`) || !strings.Contains(out, "parameter expansion") || !strings.Contains(e, "NOT judged") {
+		t.Errorf("out %q err %q", out, e)
+	}
+}
+
+// A ghissue comment whose --body-file the shell would compute is not recorded,
+// and says so.
+func TestPostWithADynamicBodyFileSaysItRecordedNothing(t *testing.T) {
+	setup(t, fakeFetch{})
+	out, e := run(t, hookJSON(t, "Bash", `ghissue o/r 7 comment --body-file "$F"`, url), "--hook")
+	if out != "" || !strings.Contains(e, "NOT recorded") || ledgerExists(t) {
+		t.Errorf("out %q err %q", out, e)
+	}
+}
+
+// pre and post themselves judge only Bash: another tool is returned from
+// before its command is read, even when main would not have sent it here.
+func TestPreAndPostIgnoreAnotherTool(t *testing.T) {
+	setup(t, fakeFetch{})
+	var in rl.HookInput
+	in.ToolName = "Read"
+	in.ToolInput.Command = "ghmerge o/r 8 --review " + url
+	var o, e bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&o)
+	cmd.SetErr(&e)
+	if err := pre(cmd, in); err != nil || o.Len() != 0 {
+		t.Errorf("pre: %v %q", err, o.String())
+	}
+	in.ToolInput.Command = `ghissue o/r 7 comment --body-file "$F"`
+	if err := post(cmd, in); err != nil || e.Len() != 0 {
+		t.Errorf("post: %v %q", err, e.String())
 	}
 }
