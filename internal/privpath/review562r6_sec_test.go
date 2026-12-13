@@ -87,6 +87,45 @@ func TestR6FixLeavesAgreeingLines(t *testing.T) {
 	}
 }
 
+// A text whose escapes change nothing about the account is rewritten ONCE: the
+// second pass of Rewrite exists only for lines the reader sees differently, and
+// its output would be the same bytes, so the guard is observable only as cost.
+func TestR6RewriteDoesNotRepeatWhenViewsAgree(t *testing.T) {
+	text := "AT&amp;T &#47;\n" + strings.Repeat("see /Users/alicia/thesis.tex\n", 200)
+	if normView(text) == text {
+		t.Fatal("the text must differ from its view, or the guard is not reached")
+	}
+	raw := testing.AllocsPerRun(5, func() { rewriteRaw(text, nil, Env{}) })
+	full := testing.AllocsPerRun(5, func() { Rewrite(text, nil, Env{}) })
+	if full >= raw*2 {
+		t.Errorf("Rewrite allocates %v against %v for one pass: it rewrote twice", full, raw)
+	}
+}
+
+// spacedWords: no second word means the account ends where the pattern stopped,
+// and the words are the rest of the account when there is one.
+func TestSpacedWordsNoMatchStopsAtTheAccount(t *testing.T) {
+	for name, c := range map[string]struct {
+		text  string
+		words []string
+	}{
+		"lowercase prose after a Unix account": {"/Users/alicia went home", nil},
+		"capitalised words after the account":  {"/Users/Alicia Dupont/x", []string{"Dupont"}},
+	} {
+		l := homePath.FindStringSubmatchIndex(c.text)
+		if l == nil {
+			t.Fatalf("%s: no home path in %q", name, c.text)
+		}
+		words, end := spacedWords(c.text, l)
+		if len(words) != len(c.words) || (len(words) > 0 && words[0] != c.words[0]) {
+			t.Errorf("%s: words %q, want %q", name, words, c.words)
+		}
+		if c.words == nil && end != l[3] {
+			t.Errorf("%s: end %d, want the account's end %d", name, end, l[3])
+		}
+	}
+}
+
 // fixResidual is what cmd/privscan's scanFile does: rewrite, then re-scan with
 // the identities from before.
 func fixResidual(text string) (string, []Finding) {
