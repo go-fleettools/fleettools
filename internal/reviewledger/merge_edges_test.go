@@ -14,6 +14,23 @@ func TestMergeTargetNamesNothingWhenNoMergeIsInvoked(t *testing.T) {
 	}
 }
 
+// `brief` without a `--` has no command to judge: it is not a data call.
+func TestDataCallBriefWithoutSeparatorIsNotData(t *testing.T) {
+	st := func(s ...string) []word {
+		var ws []word
+		for _, x := range s {
+			ws = append(ws, word{text: x, static: true})
+		}
+		return ws
+	}
+	if dataCall(st("brief", "-n", "5", "git", "grep", "x")) {
+		t.Fatal("brief with no -- was taken for a data call")
+	}
+	if !dataCall(st("brief", "-n", "5", "--", "git", "grep", "x")) {
+		t.Fatal("brief -- git grep was not taken for a data call")
+	}
+}
+
 // GhissueBodyFile answers only for exactly one --body-file.
 func TestGhissueBodyFileNeedsExactlyOneValue(t *testing.T) {
 	cases := []struct {
