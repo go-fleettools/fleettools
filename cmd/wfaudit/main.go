@@ -4,6 +4,7 @@
 //	wfaudit DIR...        # each DIR a checkout, or a directory of checkouts
 //	wfaudit -api DIR...   # also ask GitHub what a job with no permissions gets
 //	wfaudit -fail DIR...  # exit 1 if anything at MEDIUM or above is found
+//	wfaudit --repos OWNER[/REPO]...  # the same audit over the REST API, no clone
 //
 // Five rules, after GitHub Security Lab's "Keeping your GitHub Actions and
 // workflows secure" series and the audits of the same names in zizmor:
@@ -42,8 +43,8 @@
 // workflow. A tool that parses YAML cannot fail that way, and its tests say
 // what each rule must and must not match.
 //
-// It reads working trees; it makes no API call unless -api is given, and then
-// one per repository.
+// A DIR scan makes no API call unless -api is given, and then one per
+// repository. --repos reads GitHub instead of a disk: see remote.go.
 package main
 
 import (
@@ -58,6 +59,7 @@ import (
 
 	"github.com/go-fleettools/fleettools/internal/cli"
 	"github.com/go-fleettools/fleettools/internal/fleet"
+	"github.com/go-fleettools/fleettools/internal/ghclient"
 	"github.com/spf13/cobra"
 )
 
@@ -82,7 +84,28 @@ run on the default branch: pull requests skip deploy jobs.
 
 Exit status: 0 nothing above INFO, or --fail was not given; 1 a MEDIUM or HIGH
 finding with --fail; 2 a workflow could not be read, or no .github/workflows was
-found at all — a scan that read nothing must not look like a clean bill.`
+found at all — a scan that read nothing must not look like a clean bill.
+
+Remote audit, no clone: wfaudit --repos OWNER[/REPO]... audits through the REST
+API with the token FILE (--token-file, default ~/.github-token; never an
+environment variable). An argument is an organisation or user (every
+repository it owns) or one owner/repo; they can be mixed. Per repository: one
+branches call (the default-branch head SHA), one recursive git-trees call, one
+blob per .github/workflows/*.y{a,}ml. Output, in this order:
+
+  owner/repo@<sha7> <path>:<line> <rule> <severity> <message>   one per finding
+  owner/repo OK | FINDINGS n | SKIPPED archived|fork            one per repository
+  UNREAD owner/repo <status>                                    cannot be read
+  TOTAL <owner> repos=.. ok=.. findings=.. skipped-.. unread=.. one per owner
+
+Archived repositories and forks are skipped and counted; --include-forks reads
+forks. A repository that answers 401, 403, 404, a rate limit or anything else
+is UNREAD, never absent, and the exit status is then 2. --rule NAME keeps one
+rule; --json prints the same as one JSON document. Requests are paced, and the
+run stops, listing what it did not read as UNREAD, when the hourly budget falls
+to --reserve calls (default the fleet's). At most 200 workflow files of at
+most 1 MiB are read per repository; beyond that it is UNREAD, naming the bound.
+Exit status: 0 read, 1 a MEDIUM or HIGH finding with --fail, 2 anything UNREAD.`
 
 func main() {
 	fleet.WarnIfStale(os.Stderr)
@@ -96,11 +119,22 @@ func RootCmd() *cobra.Command { return command(defaultTokenPermission) }
 // tests must not reach GitHub, and that injection is the only reason run keeps
 // a signature of its own.
 func command(tokenPerm func(dir string) (string, error)) *cobra.Command {
-	var api, failOn, fix, commit bool
+	var api, failOn, fix, commit, repos bool
 	var trailers []string
+	var ro remoteOpts
 	c := cli.New("wfaudit [flags] DIR...", "What a workflow job can reach", longHelp)
 	c.Flags().SetInterspersed(true) // every operand is a directory: flags may follow it
 	c.RunE = func(cmd *cobra.Command, args []string) error {
+		if repos {
+			if fix || commit || api || len(trailers) > 0 {
+				return cli.FromStatus(usageError(cli.Err(cmd), "--repos cannot be combined with --fix, --commit, --trailer or --api"))
+			}
+			ro.failOn = failOn
+			return cli.FromStatus(runRemote(cli.Out(cmd), cli.Err(cmd), ro, args))
+		}
+		if ro.rule != "" || ro.includeForks || ro.asJSON || ro.tokenFile != "" {
+			return cli.FromStatus(usageError(cli.Err(cmd), "--rule, --include-forks, --json and --token-file need --repos"))
+		}
 		if fix {
 			return cli.FromStatus(runFix(cli.Out(cmd), cli.Err(cmd), fixOpts{commit, trailers}, args))
 		}
@@ -117,6 +151,13 @@ func command(tokenPerm func(dir string) (string, error)) *cobra.Command {
 	f.BoolVar(&api, "api", false,
 		"ask GitHub each repository's default token permission (one call per repository)")
 	f.BoolVar(&failOn, "fail", false, "exit 1 when a MEDIUM or HIGH finding is reported")
+	f.BoolVar(&repos, "repos", false, "the operands are OWNER (every repository of an organisation or user) or OWNER/REPO, audited through the REST API with no clone")
+	f.StringVar(&ro.rule, "rule", "", "with --repos: keep only the findings of this rule")
+	f.BoolVar(&ro.includeForks, "include-forks", false, "with --repos: read forks too (skipped by default, as archived repositories always are)")
+	f.BoolVar(&ro.asJSON, "json", false, "with --repos: print one JSON document instead of lines")
+	f.StringVar(&ro.tokenFile, "token-file", "", "with --repos: file holding the token (default ~/.github-token, owner-only)")
+	f.StringVar(&ro.base, "api-base", ghclient.APIBase, "with --repos: API base URL (https://api.github.com, or a loopback http test server)")
+	f.IntVar(&ro.reserve, "reserve", fleet.DefaultReserve, "with --repos: stop when the hourly budget has this many calls left or fewer")
 	return c
 }
 
