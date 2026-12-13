@@ -76,7 +76,7 @@ var osExit = os.Exit
 func main() {
 	fleet.WarnIfStale(os.Stderr)
 	if err := RootCmd().Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, "osvm:", err)
+		fmt.Fprintln(os.Stderr, "osvm:", cleanText(err.Error()))
 		osExit(1)
 	}
 }

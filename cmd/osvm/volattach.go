@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 	"time"
 
@@ -63,8 +64,10 @@ func volumeAttachCmd(cloud *string) *cobra.Command {
 			"server named by --id AND --server. Without --confirm it prints exactly what would be created and attached\n" +
 			"and sends nothing (it still reads the server, the volume names and the quota).\n\n" +
 			"Refused: a server that is not ACTIVE, an id/name mismatch, a size above the free volume quota (gigabytes\n" +
-			"and volumes). Idempotent by --name: a volume of that name that exists is printed (with its device when it\n" +
-			"is already attached to this server) and nothing is created or attached; several of the name are refused.\n" +
+			"and volumes). Idempotent by --name: a volume of that name that exists is judged. Attached to this server with the\n" +
+			"right size: printed with its device, exit 0. Available with no attachment (the state kept after a failed\n" +
+			"run) and the right size: the attach is finished. Anything else (another server, another size, creating,\n" +
+			"error) and several of the name are refused. --timeout bounds every request and each wait.\n" +
 			"Run it once per server with distinct --name values.\n\n" +
 			"Cinder create a volume: https://docs.openstack.org/api-ref/block-storage/v3/#create-a-volume\n" +
 			"Nova attach a volume: https://docs.openstack.org/api-ref/compute/#attach-a-volume-to-an-instance",
@@ -76,7 +79,11 @@ func volumeAttachCmd(cloud *string) *cobra.Command {
 			if err := o.validate(); err != nil {
 				return err
 			}
-			return volumeAttach(cmd.Context(), *cloud, o, cmd.OutOrStdout(), cmd.ErrOrStderr())
+			// errors carry no control character of an API answer: they end on the terminal
+			if err := volumeAttach(cmd.Context(), *cloud, o, cmd.OutOrStdout(), cmd.ErrOrStderr()); err != nil {
+				return errors.New(cleanText(err.Error()))
+			}
+			return nil
 		},
 	}
 	f := c.Flags()
@@ -93,6 +100,11 @@ func volumeAttachCmd(cloud *string) *cobra.Command {
 // quotaRoom refuses a size the project's volume quota cannot hold; -1 is
 // unlimited.
 func quotaRoom(u quotasets.QuotaUsageSet, size int) error {
+	for name, q := range map[string]quotasets.QuotaUsage{"gigabytes": u.Gigabytes, "volumes": u.Volumes} {
+		if q.InUse < 0 || q.Reserved < 0 || q.Limit < -1 {
+			return fmt.Errorf("the %s quota answer cannot be true (in use %d, reserved %d, limit %d): refusing", name, q.InUse, q.Reserved, q.Limit)
+		}
+	}
 	if l := u.Gigabytes.Limit; l >= 0 {
 		if free := l - u.Gigabytes.InUse - u.Gigabytes.Reserved; size > free {
 			return fmt.Errorf("--size-gb %d exceeds the free volume quota: %d GB free (limit %d, in use %d, reserved %d)", size, free, l, u.Gigabytes.InUse, u.Gigabytes.Reserved)
@@ -104,6 +116,17 @@ func quotaRoom(u quotasets.QuotaUsageSet, size int) error {
 	return nil
 }
 
+var deviceRE = regexp.MustCompile(`^/dev/[A-Za-z0-9_./-]{1,64}$`)
+
+// checkDevice refuses a device that is not a path under /dev: it is printed on
+// a line a caller parses.
+func checkDevice(vol, dev string) (string, error) {
+	if !deviceRE.MatchString(dev) {
+		return "", fmt.Errorf("the device %q of volume %s is not a device path: refusing to print it", dev, vol)
+	}
+	return dev, nil
+}
+
 // deviceOf reads the device Nova reports for volume vol on the server.
 func deviceOf(ctx context.Context, c *clients, srv, vol string) (string, error) {
 	as, err := collect(ctx, volumeattach.List(c.compute, srv), volumeattach.ExtractVolumeAttachments)
@@ -112,7 +135,7 @@ func deviceOf(ctx context.Context, c *clients, srv, vol string) (string, error) 
 	}
 	for _, a := range as {
 		if a.VolumeID == vol {
-			return a.Device, nil
+			return checkDevice(vol, a.Device)
 		}
 	}
 	return "", fmt.Errorf("Nova lists no attachment of volume %s on server %s", vol, srv)
@@ -123,6 +146,8 @@ func volumeAttach(ctx context.Context, cloud string, o volAttachOpts, w, ew io.W
 	if err != nil {
 		return err
 	}
+	// --timeout bounds every request, not only the waits between them.
+	c.provider.HTTPClient.Timeout = o.Timeout
 	srv, err := servers.Get(ctx, c.compute, o.ID).Extract()
 	if err != nil {
 		return fmt.Errorf("server %s: %w", o.ID, err)
@@ -141,15 +166,7 @@ func volumeAttach(ctx context.Context, cloud string, o volAttachOpts, w, ew io.W
 		return err
 	}
 	if v != nil {
-		fmt.Fprintf(w, "volume %q already exists: id=%s size=%dGiB status=%s; not creating another\n", o.Name, v.ID, v.Size, v.Status)
-		for _, a := range v.Attachments {
-			if a.ServerID == srv.ID {
-				fmt.Fprintf(w, "already attached to server %s id=%s device=%s\n", srv.Name, srv.ID, a.Device)
-			} else {
-				fmt.Fprintf(w, "attached to another server: id=%s device=%s\n", a.ServerID, a.Device)
-			}
-		}
-		return nil
+		return existingVolume(ctx, c, srv, v, o, w, ew)
 	}
 	q, err := quotasets.GetUsage(ctx, c.volume, projectID(c.provider)).Extract()
 	if err != nil {
@@ -171,35 +188,103 @@ func volumeAttach(ctx context.Context, cloud string, o volAttachOpts, w, ew io.W
 	if err != nil {
 		return fmt.Errorf("create volume %q: %w", o.Name, err)
 	}
+	if err := checkID("the created volume id", nv.ID); err != nil {
+		return err
+	}
+	if nv.Name != o.Name || nv.Size != o.SizeGB {
+		return keptVolume(ew, nv.ID, fmt.Errorf("Cinder answered volume %s named %q of %d GiB, not %q of %d GiB asked: refusing to attach it", nv.ID, nv.Name, nv.Size, o.Name, o.SizeGB))
+	}
 	fmt.Fprintf(w, "volume created: id=%s name=%q size=%dGiB\n", nv.ID, o.Name, o.SizeGB)
-	if _, err := findVolume(ctx, c, o.Name); err != nil {
-		fmt.Fprintf(ew, "volume-attach: created volume %s; duplicate check failed: %v\n", nv.ID, err)
+	if got, err := findVolume(ctx, c, o.Name); err != nil || got == nil || got.ID != nv.ID {
+		if err == nil {
+			err = fmt.Errorf("the listing of volumes named %q does not show the volume just created", o.Name)
+		}
+		fmt.Fprintf(ew, "volume-attach: created volume %s; duplicate check failed: %s\n", nv.ID, cleanText(err.Error()))
 		return fmt.Errorf("created volume %s: %w", nv.ID, err)
 	}
-	status := func(ctx context.Context) (string, error) {
-		g, err := volumes.Get(ctx, c.volume, nv.ID).Extract()
+	if err := waitFor(ctx, o, "volume "+nv.ID, "available", volStatus(c, nv.ID, false)); err != nil {
+		return keptVolume(ew, nv.ID, err)
+	}
+	return finishAttach(ctx, c, srv, nv.ID, o, w, ew)
+}
+
+// volStatus reads a volume's status. With rollback, "available" is a failure:
+// it is read after the attach request was accepted, when Nova has reserved the
+// volume and Cinder sets it back to "available" if the compute host fails.
+func volStatus(c *clients, id string, rollback bool) func(context.Context) (string, error) {
+	return func(ctx context.Context) (string, error) {
+		g, err := volumes.Get(ctx, c.volume, id).Extract()
 		if err != nil {
 			return "", err
 		}
+		if rollback && g.Status == "available" {
+			return "error (rolled back to available: the attach did not complete)", nil
+		}
 		return g.Status, nil
 	}
-	kept := func(err error) error {
-		fmt.Fprintf(ew, "volume-attach incomplete: volume %s is kept; nothing was deleted\n", nv.ID)
+}
+
+// waitFor is waitStatus bounded by --timeout in time, not only in polls.
+func waitFor(ctx context.Context, o volAttachOpts, what, want string, get func(context.Context) (string, error)) error {
+	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
+	defer cancel()
+	return waitStatus(ctx, what, o.Timeout, want, get)
+}
+
+func keptVolume(ew io.Writer, id string, err error) error {
+	fmt.Fprintf(ew, "volume-attach incomplete: volume %s is kept; nothing was deleted\n", id)
+	return err
+}
+
+// finishAttach attaches the available volume, waits for in-use and prints the
+// device Nova reports.
+func finishAttach(ctx context.Context, c *clients, srv *servers.Server, vol string, o volAttachOpts, w, ew io.Writer) error {
+	if _, err := volumeattach.Create(ctx, c.compute, srv.ID, volumeattach.CreateOpts{VolumeID: vol}).Extract(); err != nil {
+		return keptVolume(ew, vol, fmt.Errorf("attach volume %s to server %s: %w", vol, srv.Name, err))
+	}
+	if err := waitFor(ctx, o, "volume "+vol, "in-use", volStatus(c, vol, true)); err != nil {
+		return keptVolume(ew, vol, err)
+	}
+	dev, err := deviceOf(ctx, c, srv.ID, vol)
+	if err != nil {
+		return keptVolume(ew, vol, err)
+	}
+	fmt.Fprintf(w, "attached: volume=%s name=%q size=%dGiB server=%s id=%s device=%s\n", vol, o.Name, o.SizeGB, srv.Name, srv.ID, dev)
+	return nil
+}
+
+// existingVolume judges the volume that already bears the name: exit 0 only
+// when this server has it (or when the kept, available volume is attached now);
+// every other state is refused, because the server would have no disk.
+func existingVolume(ctx context.Context, c *clients, srv *servers.Server, v *volumes.Volume, o volAttachOpts, w, ew io.Writer) error {
+	if err := checkID("the existing volume id", v.ID); err != nil {
 		return err
 	}
-	if err := waitStatus(ctx, "volume "+nv.ID, o.Timeout, "available", status); err != nil {
-		return kept(err)
+	fmt.Fprintf(w, "volume %q already exists: id=%s size=%dGiB status=%s; not creating another\n", o.Name, v.ID, v.Size, q(v.Status))
+	if v.Size != o.SizeGB {
+		return fmt.Errorf("volume %s is %d GiB, not the %d GiB asked: refusing", v.ID, v.Size, o.SizeGB)
 	}
-	if _, err := volumeattach.Create(ctx, c.compute, srv.ID, volumeattach.CreateOpts{VolumeID: nv.ID}).Extract(); err != nil {
-		return kept(fmt.Errorf("attach volume %s to server %s: %w", nv.ID, srv.Name, err))
+	device := ""
+	for _, a := range v.Attachments {
+		if a.ServerID != srv.ID {
+			return fmt.Errorf("volume %s is attached to another server (id=%s device=%s): refusing", v.ID, q(a.ServerID), q(a.Device))
+		}
+		device = a.Device
 	}
-	if err := waitStatus(ctx, "volume "+nv.ID, o.Timeout, "in-use", status); err != nil {
-		return kept(err)
+	switch {
+	case v.Status == "in-use" && len(v.Attachments) > 0:
+		if _, err := checkDevice(v.ID, device); err != nil {
+			return err
+		}
+		fmt.Fprintf(w, "already attached to server %s id=%s device=%s\n", q(srv.Name), srv.ID, device)
+		return nil
+	case v.Status == "available" && len(v.Attachments) == 0:
+		fmt.Fprintf(w, "plan: attach the existing volume %s to server %s id=%s status=%s\n", v.ID, srv.Name, srv.ID, srv.Status)
+		if !o.Confirm {
+			fmt.Fprintln(w, "dry run: nothing sent; pass --confirm to act")
+			return nil
+		}
+		return finishAttach(ctx, c, srv, v.ID, o, w, ew)
 	}
-	dev, err := deviceOf(ctx, c, srv.ID, nv.ID)
-	if err != nil {
-		return kept(err)
-	}
-	fmt.Fprintf(w, "attached: volume=%s name=%q size=%dGiB server=%s id=%s device=%s\n", nv.ID, o.Name, o.SizeGB, srv.Name, srv.ID, dev)
-	return nil
+	return fmt.Errorf("volume %s is %q and not attached to server %s: refusing", v.ID, v.Status, srv.Name)
 }

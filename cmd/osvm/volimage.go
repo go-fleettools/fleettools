@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gophercloud/gophercloud/v2/openstack/blockstorage/v3/snapshots"
 	"github.com/gophercloud/gophercloud/v2/openstack/blockstorage/v3/volumes"
 	"github.com/gophercloud/gophercloud/v2/openstack/image/v2/images"
+	"github.com/gophercloud/gophercloud/v2/pagination"
 	"github.com/spf13/cobra"
 )
 
@@ -69,6 +71,59 @@ func (t boundedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return resp, err
 }
 
+// requestTimeout is the default bound of one request of a bounded client.
+const requestTimeout = 5 * time.Minute
+
+// maxListPages bounds the pages a listing may follow: a service that serves a
+// next link for ever must end in a refusal, not in an endless run.
+const maxListPages = 50
+
+// collectCapped is collect that refuses past maxListPages pages.
+func collectCapped[T any](ctx context.Context, p pagination.Pager, extract func(pagination.Page) ([]T, error)) ([]T, error) {
+	var all []T
+	pages := 0
+	err := p.EachPage(ctx, func(_ context.Context, pg pagination.Page) (bool, error) {
+		if pages++; pages > maxListPages {
+			return false, fmt.Errorf("the listing has more than %d pages: refusing to follow it further", maxListPages)
+		}
+		items, err := extract(pg)
+		if err != nil {
+			return false, err
+		}
+		all = append(all, items...)
+		return true, nil
+	})
+	return all, err
+}
+
+// cleanText makes an API-controlled text safe to print: a control character
+// (a line break, an escape sequence) is shown escaped, never acted on.
+func cleanText(s string) string {
+	if strings.IndexFunc(s, isControlRune) < 0 {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if isControlRune(r) {
+			fmt.Fprintf(&b, "\\u%04x", r)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func isControlRune(r rune) bool { return r < 0x20 || (r >= 0x7f && r <= 0x9f) }
+
+// q renders an API value on a line a caller parses: unchanged when it is one
+// plain token, quoted otherwise, so it cannot forge a field or a line.
+func q(s string) string {
+	if s != "" && strings.IndexFunc(s, func(r rune) bool { return r <= ' ' || r == '"' || r == '\\' || r >= 0x7f }) < 0 {
+		return s
+	}
+	return strconv.Quote(s)
+}
+
 // connectBounded is connect with every answer bounded to maxAPIBody.
 func connectBounded(ctx context.Context, cloud string) (*clients, error) {
 	c, err := connect(ctx, cloud)
@@ -83,6 +138,8 @@ func connectBounded(ctx context.Context, cloud string) (*clients, error) {
 		next = http.DefaultTransport
 	}
 	c.provider.HTTPClient.Transport = boundedTransport{next}
+	// a request that never answers must not hang the command forever
+	c.provider.HTTPClient.Timeout = requestTimeout
 	return c, nil
 }
 
@@ -109,6 +166,9 @@ func transient(err error) bool {
 // maxTransient in a row; a 4xx, an oversized answer or a cancelled context
 // fails at once.
 func waitStatus(ctx context.Context, what string, timeout time.Duration, want string, get func(context.Context) (string, error)) error {
+	// the bound holds for every request too, not only between the looks
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	deadline := volNow().Add(timeout)
 	last := "unknown"
 	fails := 0
@@ -171,7 +231,7 @@ func volumeFromImageCmd(cloud *string) *cobra.Command {
 // refuses when several are: Cinder allows duplicate names, and guessing would
 // wait on (or hand back) the wrong one. The name filter is also applied here.
 func findVolume(ctx context.Context, c *clients, name string) (*volumes.Volume, error) {
-	vs, err := collect(ctx, volumes.List(c.volume, volumes.ListOpts{Name: name}), volumes.ExtractVolumes)
+	vs, err := collectCapped(ctx, volumes.List(c.volume, volumes.ListOpts{Name: name}), volumes.ExtractVolumes)
 	if err != nil {
 		return nil, fmt.Errorf("look up volume %q: %w", name, err)
 	}
@@ -191,7 +251,7 @@ func findVolume(ctx context.Context, c *clients, name string) (*volumes.Volume, 
 
 // findSnapshot is findVolume for the snapshots of one volume.
 func findSnapshot(ctx context.Context, c *clients, volume, name string) (*snapshots.Snapshot, error) {
-	ss, err := collect(ctx, snapshots.List(c.volume, snapshots.ListOpts{Name: name, VolumeID: volume}), snapshots.ExtractSnapshots)
+	ss, err := collectCapped(ctx, snapshots.List(c.volume, snapshots.ListOpts{Name: name, VolumeID: volume}), snapshots.ExtractSnapshots)
 	if err != nil {
 		return nil, fmt.Errorf("look up snapshot %q of volume %s: %w", name, volume, err)
 	}
