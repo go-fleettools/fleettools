@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 )
 
 func TestPlatformReason(t *testing.T) {
@@ -809,5 +810,32 @@ func TestAShallowCloneIsSaidShallowNotAbsentOrigin(t *testing.T) {
 	git(t, plain, "update-ref", "-d", "refs/remotes/origin/main")
 	if _, err := pushBase(plain); err == nil || !strings.Contains(err.Error(), "no origin/HEAD") {
 		t.Fatalf("pushBase without origin = %v", err)
+	}
+}
+
+// gitIn is bounded in time and in output: a git that runs on, or prints on, is cut.
+func TestGitInIsBounded(t *testing.T) {
+	dir := newClone(t, false)
+	write(t, dir, "big.txt", strings.Repeat("x", 4096))
+	git(t, dir, "add", "-A")
+	git(t, dir, "commit", "-q", "-m", "big")
+
+	if _, err := gitIn(dir, "show", "HEAD:big.txt"); err != nil {
+		t.Errorf("output under the cap refused: %v", err)
+	}
+	old := gitMaxOut
+	gitMaxOut = 100
+	_, err := gitIn(dir, "show", "HEAD:big.txt")
+	gitMaxOut = old
+	if err == nil {
+		t.Error("output over the cap was not refused")
+	}
+
+	oldT := gitTimeout
+	gitTimeout = time.Nanosecond
+	_, err = gitIn(dir, "status")
+	gitTimeout = oldT
+	if err == nil {
+		t.Error("a git that outlived its time was not cut")
 	}
 }
