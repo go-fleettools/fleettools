@@ -340,7 +340,10 @@ func harmlessMention(src string, data, emits bool) bool {
 	if i := strings.LastIndexByte(name, '='); i >= 0 {
 		name = name[i+1:]
 	}
-	return !contains(gatedTools, name)
+	if !contains(gatedTools, name) {
+		return true
+	}
+	return false
 }
 
 // emitsText reports whether the call writes its arguments (or its here-document

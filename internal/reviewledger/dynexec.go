@@ -45,7 +45,7 @@ var assignRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
 // dataCall reports whether the call is a program known not to execute its
 // arguments. `brief -n N -- CMD` is judged by CMD.
 func dataCall(ws []word) bool {
-	if len(ws) == 0 {
+	if len(ws) == 0 || !ws[0].static {
 		return false
 	}
 	p := lowerBase(ws[0].text)
@@ -117,8 +117,10 @@ func dataCall(ws []word) bool {
 // not counted: they are how a command text is written to a file that a shell
 // runs later.
 func dataEvidence(command string) int {
-	// On error calls returns nil, so n stays 0: no separate error branch.
-	cs, _ := calls(command, 0, &budget{maxParsedBytes})
+	cs, err := calls(command, 0, &budget{maxParsedBytes})
+	if err != nil {
+		return 0
+	}
 	n := 0
 	for _, c := range cs {
 		if len(c.words) == 0 || !dataCall(c.words) {
@@ -153,7 +155,7 @@ func dynamicProgramOK(w *syntax.Word) bool {
 // wrapperProgramErr refuses a non-static word in program position behind a
 // wrapper (`env ${G}e`, `nice gh{merge,}`), exactly as at top level.
 func wrapperProgramErr(command string, ce *syntax.CallExpr, ws []word) error {
-	if len(ws) == 0 || !contains(wrappers, lowerBase(ws[0].text)) {
+	if len(ws) == 0 || !ws[0].static || !contains(wrappers, lowerBase(ws[0].text)) {
 		return nil
 	}
 	for i := 1; i < len(ws); i++ {
@@ -187,15 +189,6 @@ func dynamicCall(command string, c call, written map[string]bool) error {
 	case prog == "source" || prog == ".":
 		if len(ws) < 2 || !ws[1].static || strings.HasPrefix(ws[1].text, "/dev/") || strings.HasPrefix(ws[1].text, "/proc/") {
 			return fmt.Errorf("%s reads a program from a device or a text that is not a literal path: it cannot be judged", prog)
-		}
-	case prog == "xargs" || prog == "parallel":
-		if mentionsGate(command) {
-			return fmt.Errorf("%s runs what it reads from standard input: it cannot be judged", prog)
-		}
-		for _, w := range ws[1:] {
-			if w.static && (contains(shells, lowerBase(w.text)) || lowerBase(w.text) == "eval") {
-				return fmt.Errorf("%s into a shell runs a program that is not a literal", prog)
-			}
 		}
 	case prog == "find":
 		// what -exec/-execdir/-ok/-okdir runs is a program the parse of the
@@ -249,8 +242,11 @@ func dynamicCall(command string, c call, written map[string]bool) error {
 			return fmt.Errorf("%s runs a program text that cannot be judged", prog)
 		}
 	case contains(wrappers, prog):
+		if (prog == "xargs" || prog == "parallel") && mentionsGate(command) {
+			return fmt.Errorf("%s runs what it reads from standard input: it cannot be judged", prog)
+		}
 		for _, w := range ws[1:] {
-			if w.static && (contains(shells, lowerBase(w.text)) || lowerBase(w.text) == "eval") && (prog == "xargs" || mentionsGate(command)) {
+			if w.static && (contains(shells, lowerBase(w.text)) || lowerBase(w.text) == "eval") && (prog == "xargs" || prog == "parallel" || mentionsGate(command)) {
 				return fmt.Errorf("a shell behind %s runs a program that cannot be judged", prog)
 			}
 		}
