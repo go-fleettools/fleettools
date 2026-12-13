@@ -239,12 +239,20 @@ func indexWord(s, w string) int {
 			return -1
 		}
 		i := from + k
-		if (i == 0 || !isIdent(s[i-1])) && (i+len(w) == len(s) || !isIdent(s[i+len(w)])) {
+		if hasWord(s, i, w) {
 			return i
 		}
 		from = i + 1
 	}
 	return -1
+}
+
+// hasWord reports whether s[i:] starts with the whole identifier w.
+func hasWord(s string, i int, w string) bool {
+	if s[i:i+len(w)] == w && (i == 0 || !isIdent(s[i-1])) && (i+len(w) == len(s) || !isIdent(s[i+len(w)])) {
+		return true
+	}
+	return false
 }
 
 // wordBefore is the identifier that ends just before l[i], or "".

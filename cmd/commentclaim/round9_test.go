@@ -28,7 +28,7 @@ func TestR9LexerReadsWhatTheReviewerHid(t *testing.T) {
 		{"ts non-null assertion then a division", "js", "const r = total! / count; // it's 214 packages\n", "1:it's 214 packages"},
 		{"ts non-null assertion after a call", "js", "const r = f()! / count; // it's 214 packages\n", "1:it's 214 packages"},
 		{"a negation then a regex is still one", "js", "ok = !/a'b/.test(s); // c13\n", "1:c13"},
-		{"c line splice ends with the backslash", "cc","int x; // note \\\n214 packages\nint y; // c4\n", "1:note \\|2:214 packages|3:c4"},
+		{"c line splice ends with the backslash", "cc", "int x; // note \\\n214 packages\nint y; // c4\n", "1:note \\|2:214 packages|3:c4"},
 		// 6. Raw string prefixes.
 		{"rust cr raw string", "rust", "let s = cr#\"a\"b\"#;\n// 214 packages\nlet t = \"x\";\n", "2:214 packages"},
 		{"an identifier with an underscore before R is no raw string", "cc", "f(MY_R\"(\"); // 214 packages\nint z = g(\")\");\n", "1:214 packages"},
