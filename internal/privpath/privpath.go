@@ -514,6 +514,19 @@ func ScanKnown(text string, known []string) []Finding {
 				})
 			}
 		}
+		// ⛔ Round 8 (D1): a brace list after a home root that braceList cannot
+		// read is refused, not guessed at: `/Users/{alicia, bobbyx` left bobbyx in
+		// the text, unknown to Identities, and the gate was silent.
+		vl := line
+		if i < len(viewLines) {
+			vl = viewLines[i]
+		}
+		if opens := braceOpens(line); len(opens) > braceRead(vl) {
+			homeF = append(homeF, Finding{
+				Line: i + 1, Col: opens[0][0] + 1, Match: line[opens[0][0]:opens[0][1]], Kind: "home path",
+				Why: "a brace list of accounts after a home root that cannot be read: refusing rather than guessing",
+			})
+		}
 		for _, h := range homeScan(line) {
 			if genericAccounts[h.account] && len(h.escaped) == 0 {
 				continue

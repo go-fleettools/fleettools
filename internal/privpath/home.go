@@ -47,15 +47,44 @@ func homeAll(text string) [][]int { return homeAllRe(homePath, text) }
 // homeAllRe is homeAll with the pattern chosen: homePath for the gate, rewritePath
 // (a wider tail alphabet) for the fix.
 func homeAllRe(re *regexp.Regexp, text string) [][]int {
-	all := re.FindAllStringSubmatchIndex(text, -1)
-	out := all[:0]
-	for _, l := range all {
-		if !homeOK(text, l) {
+	var out [][]int
+	for pos := 0; pos <= len(text); {
+		l := re.FindStringSubmatchIndex(text[pos:])
+		if l == nil {
+			break
+		}
+		for k := range l {
+			if l[k] >= 0 {
+				l[k] += pos
+			}
+		}
+		if letterDrive(text, l[0]) {
+			// `file:///Users/x`: the `e:` is the end of a word, not a drive.
+			// Look again from the colon on, where the path begins.
+			pos = l[0] + 2
 			continue
 		}
-		out = append(out, l)
+		pos = l[1]
+		if l[1] == l[0] {
+			pos++
+		}
+		if homeOK(text, l) {
+			out = append(out, l)
+		}
 	}
 	return out
+}
+
+// letterDrive reports whether the match at i opens with a drive letter that
+// follows another letter (`file:`, `http:`): that is a scheme, not a drive (N1).
+func letterDrive(text string, i int) bool {
+	// A scheme is followed by `//`; `host:/home/x` (scp) is not one, and its last
+	// letter is kept as the drive it has always been read as.
+	if i+3 >= len(text) || text[i+1] != ':' || text[i+2] != '/' || text[i+3] != '/' || i == 0 {
+		return false
+	}
+	r, _ := utf8.DecodeLastRuneInString(text[:i])
+	return unicode.IsLetter(r)
 }
 
 // homeOK judges the prefix a pattern accepted too freely: a lower-case `/users/`
@@ -70,6 +99,9 @@ func homeOK(text string, l []int) bool {
 		// lower case, forward slashes only
 		if l[0] > 0 {
 			c, _ := utf8.DecodeLastRuneInString(text[:l[0]])
+			if c == ':' && strings.HasSuffix(strings.ToLower(text[:l[0]]), "file:") && i >= 3 {
+				return true // `file:///users/x`: a local path (N1)
+			}
 			if unicode.IsLetter(c) || unicode.IsDigit(c) || strings.ContainsRune("/\\._-:%", c) {
 				return false
 			}
@@ -150,12 +182,89 @@ func spacedWords(text string, l []int) (words []string, end int) {
 	return strings.Fields(rest[m[2]:m[3]]), l[3] + m[3]
 }
 
-// braceRest is the rest of a brace list after its first account, as the view
-// reads it: `,bob,carol}`, or just `}` for a list of one. braceAcct picks the accounts out of it.
+// braceAcct is one account of a brace list, anchored where it is tried.
+// braceOpen finds a `{` that opens a list right after a home root, in the raw
+// line, with the account that follows it (group 1) when there is one.
 var (
-	braceRest = regexp.MustCompile(`^(?:,[\p{L}\p{N}][\p{L}\p{M}\p{N}._@~-]*)*\}`)
-	braceAcct = regexp.MustCompile(`,([\p{L}\p{N}][\p{L}\p{M}\p{N}._@~-]*)`)
+	braceAcct = regexp.MustCompile(`^[\p{L}\p{N}](?:[\p{L}\p{M}\p{N}._@~` + invisible + `-])*`)
+	braceOpen = regexp.MustCompile(homePrefix + `(?:\.[/\\]{1,8}|[\t"'` + "`" + `\[(<{])*\{[ \t{]*(` + homeAcct + `)?`)
 )
+
+// braceList reads the rest of a brace list after its first account, as the view
+// reads it (the opening braces are dropped there): `,bob,carol}`, `, bob}`,
+// `,{bob,carol}}`, or just `}` for a list of one. It returns the bytes up to the
+// last closing brace of the list and the accounts after the first.
+//
+// ⛔ Round 8 (D1): the first version took only `,acct` with no space and no
+// nesting; `{alicia, bobbyx}` left bobbyx in the text and the gate silent. A
+// separator is any run of spaces, tabs, commas and braces; a closing brace ends
+// the list unless the run goes on with a comma or an opening brace.
+func braceList(s string) (n int, accts []string) {
+	var pend []string
+	end := 0
+	for pos := 0; pos < len(s); {
+		j, last, more := pos, -1, false
+		for j < len(s) && strings.IndexByte(" \t,{}", s[j]) >= 0 {
+			switch s[j] {
+			case '}':
+				last, more = j, false
+			case ',', '{':
+				more = true
+			}
+			j++
+		}
+		if j == pos || (last < 0 && !more) {
+			break // no separator, or only blanks: the list is over
+		}
+		if last >= 0 {
+			n, accts = last+1, append([]string(nil), pend...)
+			if !more {
+				break
+			}
+		}
+		a := braceAcct.FindString(s[j:])
+		if a == "" {
+			break
+		}
+		pend = append(pend, trimAccount(a))
+		pos = j + len(a)
+		if n == 0 {
+			// No closing brace yet: an unclosed list still names these accounts, and
+			// hunting them is the safe reading (`{alicia, bobbyx/notes`).
+			end, accts = pos, append([]string(nil), pend...)
+		}
+	}
+	if n == 0 {
+		n = end
+	}
+	return n, accts
+}
+
+// braceOpens counts the lists of a raw line that the reader would see opening
+// after a home root, with an account that is not generic or none at all: each
+// must be read by braceList, or the line is refused (D1).
+func braceOpens(line string) [][2]int {
+	var out [][2]int
+	for _, l := range braceOpen.FindAllStringSubmatchIndex(line, -1) {
+		// No account after the brace (`{{ .User }}`, a template): nothing to hunt.
+		if l[2] < 0 || genericAccounts[strings.ToLower(trimAccount(line[l[2]:l[3]]))] {
+			continue
+		}
+		out = append(out, [2]int{l[0], l[1]})
+	}
+	return out
+}
+
+// braceRead counts the lists homeScan read in line (a view), by their first account.
+func braceRead(line string) int {
+	k := 0
+	for _, h := range homeScan(line) {
+		if h.listLen > 0 && !genericAccounts[strings.ToLower(h.listFirst)] {
+			k++
+		}
+	}
+	return k
+}
 
 // homeHit is one home path with everything the gate, the fix and the identities
 // need to agree on.
@@ -166,6 +275,7 @@ type homeHit struct {
 	account    string   // the first word of the account
 	words      []string // the following words of a spaced account
 	more       []string // the other accounts of a brace list `{a,b}` (#581)
+	listFirst  string   // the first token of the brace list, before any promotion
 	listLen    int      // bytes from the end of head to the closing brace, or 0
 	escaped    []string // accounts reached by climbing out of the home with `..`
 	comps      []string // tail components, for Names
@@ -235,14 +345,22 @@ func homeScanRe(re *regexp.Regexp, text string) []homeHit {
 			// the list reaches here as `alicia,bob}`: every account in it is hunted
 			// and the head covers the whole list, so no account is left and nothing
 			// of the list is left half-written.
-			if m := braceRest.FindStringIndex(text[l[3]:]); m != nil {
-				list := text[l[3] : l[3]+m[1]]
-				for _, a := range braceAcct.FindAllStringSubmatch(list, -1) {
-					h.more = append(h.more, a[1])
+			if n, accts := braceList(text[l[3]:]); n > 0 {
+				h.more = accts
+				h.listLen = n
+				h.listFirst = account
+				if genericAccounts[strings.ToLower(account)] {
+					// `{user, alicia}`: the list is private for its other accounts.
+					for k, a := range accts {
+						if !genericAccounts[strings.ToLower(a)] {
+							h.account = a
+							h.more = append(append([]string(nil), accts[:k]...), accts[k+1:]...)
+							break
+						}
+					}
 				}
-				h.listLen = m[1]
-				t := tr.FindStringIndex(text[l[3]+m[1]:])
-				end, tailS, tailE = l[3]+m[1]+t[1], l[3]+m[1], l[3]+m[1]+t[1]
+				t := tr.FindStringIndex(text[l[3]+n:])
+				end, tailS, tailE = l[3]+n+t[1], l[3]+n, l[3]+n+t[1]
 			}
 		}
 		h.end = end
