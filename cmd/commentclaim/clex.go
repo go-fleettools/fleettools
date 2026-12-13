@@ -246,7 +246,9 @@ const (
 
 // parenKind says what the ( at l[i] opens: the header of a for (also for await),
 // of an if, while or with, or something else (0).
-func parenKind(l string, i int) byte {
+//
+// prevDot says that the code line before l ended in a member dot (o.<newline>if).
+func parenKind(l string, i int, prevDot bool) byte {
 	for pass := 0; pass < 2; pass++ {
 		j := i
 		for j > 0 && (l[j-1] == ' ' || l[j-1] == '\t') {
@@ -254,9 +256,10 @@ func parenKind(l string, i int) byte {
 		}
 		w := wordBefore(l, j)
 		switch {
-		case w != "" && j-len(w) > 0 && l[j-len(w)-1] == '.':
+		case w != "" && afterMemberDot(l, j-len(w), prevDot):
 			// o.if(a) is a call of the property if, not a header (ECMAScript,
-			// MemberExpression . IdentifierName): the ) ends an operand.
+			// MemberExpression . IdentifierName, and the blanks the grammar allows
+			// around the dot, and a private name #if): the ) ends an operand.
 		case w == "await" && pass == 0:
 			i = j - len(w)
 			continue
@@ -268,6 +271,39 @@ func parenKind(l string, i int) byte {
 		break
 	}
 	return 0
+}
+
+// afterMemberDot reports whether the word that starts at l[s] is the name in a
+// member access: a . (and a # of a private name) comes before it, past blanks, or
+// the line before ended in one (prevDot). A . that ends a numeric literal (1.) is
+// no member access.
+func afterMemberDot(l string, s int, prevDot bool) bool {
+	k := s
+	if k > 0 && l[k-1] == '#' {
+		k--
+	}
+	for k > 0 && (l[k-1] == ' ' || l[k-1] == '\t') {
+		k--
+	}
+	if k == 0 {
+		return prevDot
+	}
+	return l[k-1] == '.' && !numericDot(l, k-1)
+}
+
+// numericDot reports whether the . at l[d] follows a numeric literal (1.).
+func numericDot(l string, d int) bool {
+	s := d
+	for s > 0 && isIdent(l[s-1]) {
+		s--
+	}
+	return s < d && l[s] >= '0' && l[s] <= '9'
+}
+
+// endsInMemberDot reports whether the code line l ends in a member dot.
+func endsInMemberDot(l string) bool {
+	t := strings.TrimRight(l, " \t")
+	return strings.HasSuffix(t, ".") && !numericDot(t, len(t)-1)
 }
 
 func isIdent(c byte) bool { return isWord(c) || c == '_' || c == '$' }
@@ -350,7 +386,7 @@ func skipRegex(l string, i int) (int, bool) {
 // that ends inside one was not understood, and a caller must not take its
 // segments for the comments of the file.
 func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
-	var segs []segment
+	var segs segList
 	str := map[int]bool{}
 	var parens []byte // the ( open in code: parenFor, parenCtl or 0, see parenKind
 	depth := 0        // block comments open
@@ -366,16 +402,17 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 	// holds a 16 MiB file of /**/ to a few bytes and not 24 bytes per comment
 	// (round 13, CI run 49118878056 ran out of its 2 GiB address space there).
 	pend := 0
+	prevDot := false // the code line before ended in a member dot, see parenKind
 	flush := func() {
 		if pend > 0 {
-			segs[len(segs)-1].text += strings.Repeat(" ", pend)
+			segs.last().text += strings.Repeat(" ", pend)
 			pend = 0
 		}
 	}
 	for n, l := range lines {
 		if spliced {
 			flush()
-			segs = append(segs, segment{n + 1, strings.TrimLeft(l, "/ \t")})
+			segs.add(segment{n + 1, strings.TrimLeft(l, "/ \t")})
 			spliced = contEnd(l)
 			continue
 		}
@@ -398,11 +435,11 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 				for j < len(l) && !strings.HasPrefix(l[j:], "*/") && !(lg.nested && strings.HasPrefix(l[j:], "/*")) {
 					j++
 				}
-				if text := strings.Trim(l[i:j], "* \t"); text == "" && len(segs) > 0 && segs[len(segs)-1].line == n+1 {
+				if text := strings.Trim(l[i:j], "* \t"); text == "" && segs.n > 0 && segs.last().line == n+1 {
 					pend++
 				} else {
 					flush()
-					segs = append(segs, segment{n + 1, text})
+					segs.add(segment{n + 1, text})
 				}
 				switch {
 				case j == len(l):
@@ -543,7 +580,7 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 				}
 			case strings.HasPrefix(l[i:], "//"):
 				flush()
-				segs = append(segs, segment{n + 1, strings.TrimLeft(l[i+2:], "/ \t")})
+				segs.add(segment{n + 1, strings.TrimLeft(l[i+2:], "/ \t")})
 				// A backslash at the end of the line splices the next one into the
 				// comment in C and C++ ([lex.phases] 2). Go has no such phase: the
 				// next line of a Go file is code.
@@ -553,7 +590,7 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 				depth = 1
 				i += 2
 			case lg.regex && l[i] == '(':
-				parens = append(parens, parenKind(l, i))
+				parens = append(parens, parenKind(l, i, prevDot))
 				i++
 			case lg.regex && l[i] == ')':
 				if top := len(parens) - 1; top >= 0 {
@@ -580,7 +617,10 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 		}
 		if depth > 0 && len(l) == 0 {
 			flush()
-			segs = append(segs, segment{n + 1, ""})
+			segs.add(segment{n + 1, ""})
+		}
+		if t := strings.TrimSpace(l); t != "" && !strings.HasPrefix(t, "//") {
+			prevDot = depth == 0 && rawEnd == "" && !inTmpl && endsInMemberDot(l)
 		}
 	}
 	flush()
@@ -593,5 +633,5 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 	case inTmpl || len(tstack) > 0:
 		open = "a template literal"
 	}
-	return segs, str, open
+	return segs.all(), str, open
 }

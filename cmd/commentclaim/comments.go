@@ -14,6 +14,58 @@ type segment struct {
 	text string
 }
 
+// segList collects the segments of a file in chunks, and hands them over as one
+// slice of exactly their number. A slice grown by append leaves each old array
+// behind as garbage, a quarter of the new one at a time for a large slice, and a
+// 16 MiB file of one-line comments (millions of segments) then took the whole
+// address space of the process before the collector could return it (round 14,
+// the `//a` and `#a` bombs under the 2 GiB cap of CI): the chunks are never
+// copied and the one copy at the end is the size of the result.
+type segList struct {
+	chunks [][]segment
+	n      int
+}
+
+// segChunk is the most segments a chunk holds (1.5 MiB).
+const segChunk = 1 << 16
+
+// add appends s.
+func (l *segList) add(s segment) {
+	c := len(l.chunks) - 1
+	if c < 0 || len(l.chunks[c]) == cap(l.chunks[c]) {
+		size := 16
+		if c >= 0 {
+			size = min(2*cap(l.chunks[c]), segChunk)
+		}
+		l.chunks = append(l.chunks, make([]segment, 0, size))
+		c++
+	}
+	l.chunks[c] = append(l.chunks[c], s)
+	l.n++
+}
+
+// last is the segment added last; the list must not be empty.
+func (l *segList) last() *segment {
+	c := l.chunks[len(l.chunks)-1]
+	return &c[len(c)-1]
+}
+
+// all is the segments in order, in one slice (nil when there are none).
+func (l *segList) all() []segment {
+	switch len(l.chunks) {
+	case 0:
+		return nil
+	case 1:
+		return l.chunks[0]
+	}
+	out := make([]segment, 0, l.n)
+	for i, c := range l.chunks {
+		out = append(out, c...)
+		l.chunks[i] = nil // each chunk is garbage as soon as it is copied
+	}
+	return out
+}
+
 // A block is a run of segments on consecutive lines: one comment as a reader
 // sees it, however it is spelled.
 type block struct {
@@ -33,7 +85,9 @@ type block struct {
 func kindOf(name string) string {
 	base := path.Base(name)
 	switch base {
-	case "Makefile", "Dockerfile", "Justfile":
+	case "Makefile", "Justfile":
+		return "make"
+	case "Dockerfile":
 		return "hash"
 	}
 	switch strings.ToLower(path.Ext(base)) {
@@ -57,7 +111,9 @@ func kindOf(name string) string {
 		return "py"
 	case ".yml", ".yaml":
 		return "yaml"
-	case ".sh", ".bash", ".zsh", ".toml", ".rb", ".mk", ".bats":
+	case ".mk":
+		return "make"
+	case ".sh", ".bash", ".zsh", ".toml", ".rb", ".bats":
 		return "hash"
 	case ".md":
 		return "md"
@@ -109,6 +165,11 @@ func blocksOf(kind string, src []byte) []block {
 	switch kind {
 	case "hash":
 		segs = lexHash(lines)
+	case "make":
+		// A make or just file: a quote does not protect a # (GNU make 3.7,
+		// "Comments"; the text after # is a comment wherever it stands), so an
+		// apostrophe after a word is a character and not a string that hides it.
+		segs, _, _ = lexHashLike(lines, hashOpts{apos: true})
 	case "yaml":
 		segs, _, _ = lexHashLike(lines, hashOpts{yaml: true})
 	case "hcl":
@@ -118,32 +179,37 @@ func blocksOf(kind string, src []byte) []block {
 	case "html":
 		segs = lexHTML(lines)
 	case "md":
+		var all segList
 		for n, l := range lines {
 			if t := strings.TrimSpace(l); t != "" {
-				segs = append(segs, segment{n + 1, t})
+				all.add(segment{n + 1, t})
 			}
 		}
+		segs = all.all()
 	}
+	// The blocks are windows on the one merged slice, not copies of it: a file of
+	// millions of one-line comments holds its segments once (round 14, 16 MiB of
+	// //a lines held them four times and ran out of a 2 GiB address space).
+	merged := sameLine(segs)
 	var out []block
-	for _, s := range sameLine(segs) {
-		n := len(out)
-		if n > 0 {
-			last := out[n-1].segs[len(out[n-1].segs)-1]
-			if s.line == last.line+1 {
-				out[n-1].segs = append(out[n-1].segs, s)
-				continue
-			}
+	for a := 0; a < len(merged); {
+		b := a + 1
+		for b < len(merged) && merged[b].line == merged[b-1].line+1 {
+			b++
 		}
-		out = append(out, block{segs: []segment{s}})
+		out = append(out, block{segs: merged[a:b:b]})
+		a = b
 	}
 	return out
 }
 
 // sameLine merges the segments that share a source line into one, joining each
 // run once: appending to a growing string per segment copies it every time, which
-// is quadratic on a line (minified code) holding millions of comments.
+// is quadratic on a line (minified code) holding millions of comments. It reuses
+// the array of segs (the write index never passes the read one), which the caller
+// must not read again.
 func sameLine(segs []segment) []segment {
-	var out []segment
+	out := segs[:0]
 	for i := 0; i < len(segs); {
 		j := i + 1
 		for j < len(segs) && segs[j].line == segs[i].line {
@@ -267,7 +333,10 @@ func leadEnd(l string) int {
 // // and /* */, anyHash a # anywhere outside a string, triple the multi-line
 // """ and ”' strings, yaml that a quote opens a string only where a scalar
 // starts.
-type hashOpts struct{ slashes, anyHash, triple, yaml bool }
+//
+// apos says that a ' after a word is always a character (make: a quote protects
+// no #).
+type hashOpts struct{ slashes, anyHash, triple, yaml, apos bool }
 
 // yamlState says whether a quote opens a quoted scalar. YAML 1.2
 // (7.3 Flow Scalar Styles, 7.3.3 Plain Style) lets a quote start a quoted scalar
@@ -284,6 +353,7 @@ type hashOpts struct{ slashes, anyHash, triple, yaml bool }
 // text after it is read as a comment: a refusal, not a pass.
 type yamlState struct {
 	plain bool // inside a plain scalar: a quote is a character
+	block bool // the line is text of a block scalar, which a ": " does not end
 	prop  bool // inside a tag, an anchor or an alias, before its blank
 	flow  int  // [ and { open on this line
 }
@@ -305,7 +375,7 @@ func (s *yamlState) step(l string, i int) bool {
 	nb := i+1 >= len(l) || l[i+1] == ' ' || l[i+1] == '\t'
 	if s.plain {
 		switch {
-		case c == ':' && nb:
+		case c == ':' && nb && !s.block:
 			s.plain = false
 		case s.flow > 0 && c == ',':
 			s.plain = false
@@ -356,6 +426,27 @@ func blockHeaderRest(s string) bool {
 	return t == "" || t[0] == '#'
 }
 
+// nodeIndent is the indentation of the node whose block scalar the header at the
+// end of l opens (YAML 1.2, 8.1.1.1: the content is indented more than its
+// parent node). After "- " entries it is the column of the key that follows
+// them (- run: |), and the column of the last "-" when the scalar is the entry
+// itself (- |).
+func nodeIndent(l string) int {
+	p, _ := indentOf(l)
+	dash := p
+	for p+1 < len(l) && l[p] == '-' && (l[p+1] == ' ' || l[p+1] == '\t') {
+		dash = p
+		p++
+		for p < len(l) && (l[p] == ' ' || l[p] == '\t') {
+			p++
+		}
+	}
+	if p < len(l) && (l[p] == '|' || l[p] == '>') {
+		return dash
+	}
+	return p
+}
+
 // indentOf is the number of leading blanks of l, and whether l is all blank.
 func indentOf(l string) (int, bool) {
 	n := 0
@@ -372,7 +463,7 @@ func indentOf(l string) (int, bool) {
 // other single-line form, and a backslash at the end of the line continues it).
 func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 	problem := ""
-	var segs []segment
+	var segs segList
 	str := map[int]bool{}
 	inBlock := false
 	inTriple := ""
@@ -384,7 +475,7 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 		if inTriple != "" {
 			str[n+1] = true
 			if doc && len(l) == 0 {
-				segs = append(segs, segment{n + 1, ""})
+				segs.add(segment{n + 1, ""})
 			}
 		}
 		// failed[q] is set when a q opened and never closed on this line. Every
@@ -396,7 +487,7 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 			// The lines under a | or > header, and the blank ones between
 			// them, are the scalar's text: no quote in it opens anything.
 			if ind, blank := indentOf(l); blank || ind > yBlockIndent {
-				ys.plain = true
+				ys.plain, ys.block = true, true
 			} else {
 				yBlock = false
 			}
@@ -415,7 +506,7 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 				end := indexTriple(l[i:], inTriple)
 				if end < 0 {
 					if doc {
-						segs = append(segs, segment{n + 1, strings.TrimSpace(l[i:])})
+						segs.add(segment{n + 1, strings.TrimSpace(l[i:])})
 					}
 					if len(inTriple) == 1 && !contEnd(l[i:]) {
 						// A string continued by a backslash that neither closes nor
@@ -428,7 +519,7 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 					break
 				}
 				if doc {
-					segs = append(segs, segment{n + 1, strings.TrimSpace(l[i : i+end])})
+					segs.add(segment{n + 1, strings.TrimSpace(l[i : i+end])})
 				}
 				i += end + len(inTriple)
 				inTriple = ""
@@ -453,10 +544,10 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 			if inBlock {
 				end := strings.Index(l[i:], "*/")
 				if end < 0 {
-					segs = append(segs, segment{n + 1, strings.Trim(l[i:], "* \t")})
+					segs.add(segment{n + 1, strings.Trim(l[i:], "* \t")})
 					break
 				}
-				segs = append(segs, segment{n + 1, strings.Trim(l[i:i+end], "* \t")})
+				segs.add(segment{n + 1, strings.Trim(l[i:i+end], "* \t")})
 				i += end + 2
 				inBlock = false
 				continue
@@ -500,14 +591,14 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 			// An apostrophe after a word is a character in Python's prose-like
 			// positions only; a shell, TOML or HCL ' opens a string wherever it
 			// stands (POSIX 2.2.2 Single-Quotes), and YAML is read by yamlState.
-			case closed && !(o.triple && l[i] == '\'' && i > 0 && isWord(l[i-1]) && !prefixed && !pyKeywords[wordBefore(l, i)]):
+			case closed && !(l[i] == '\'' && i > 0 && isWord(l[i-1]) && !prefixed && (o.apos || o.triple && !pyKeywords[wordBefore(l, i)])):
 				i = end
 				ys.plain = false
 			case l[i] == '#' && (o.anyHash || i == 0 || l[i-1] == ' ' || l[i-1] == '\t'):
-				segs = append(segs, segment{n + 1, strings.TrimLeft(l[i:], "# \t")})
+				segs.add(segment{n + 1, strings.TrimLeft(l[i:], "# \t")})
 				i = len(l)
 			case o.slashes && strings.HasPrefix(l[i:], "//"):
-				segs = append(segs, segment{n + 1, strings.TrimLeft(l[i+2:], "/ \t")})
+				segs.add(segment{n + 1, strings.TrimLeft(l[i+2:], "/ \t")})
 				i = len(l)
 			case o.slashes && strings.HasPrefix(l[i:], "/*"):
 				inBlock = true
@@ -515,13 +606,13 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 			default:
 				if o.yaml && ys.step(l, i) {
 					yBlock = true
-					yBlockIndent, _ = indentOf(l)
+					yBlockIndent = nodeIndent(l)
 				}
 				i++
 			}
 		}
 		if inBlock && len(l) == 0 {
-			segs = append(segs, segment{n + 1, ""})
+			segs.add(segment{n + 1, ""})
 		}
 		if len(fs) > 0 && !fs[len(fs)-1].field && !fcont {
 			// The text of an f-string that neither closes nor continues.
@@ -537,7 +628,7 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 	if inTriple != "" && problem == "" {
 		problem = "the file ends inside a multi-line string"
 	}
-	return segs, str, problem
+	return segs.all(), str, problem
 }
 
 // pyKeywords are the words after which a string can start with no space.
@@ -564,7 +655,7 @@ type fframe struct {
 // so a field is read as code and the text around it as text; {{ and }} are
 // literal braces. A string in a field that does not close on its line, or a
 // triple-quoted one, is not understood and sets problem.
-func fstringStep(fs *[]fframe, l string, i, line int, segs *[]segment, fcont *bool, problem *string) int {
+func fstringStep(fs *[]fframe, l string, i, line int, segs *segList, fcont *bool, problem *string) int {
 	top := &(*fs)[len(*fs)-1]
 	c := l[i]
 	if !top.field {
@@ -590,7 +681,7 @@ func fstringStep(fs *[]fframe, l string, i, line int, segs *[]segment, fcont *bo
 		*fs = append(*fs, fframe{field: true})
 	case top.spec:
 	case c == '#':
-		*segs = append(*segs, segment{line, strings.TrimLeft(l[i:], "# \t")})
+		segs.add(segment{line, strings.TrimLeft(l[i:], "# \t")})
 		return len(l)
 	case c == '(' || c == '[':
 		top.paren++
@@ -655,7 +746,7 @@ var (
 // lexHTML reads <!-- --> and Hugo or Go template {{/* */}} comments, which may
 // span lines.
 func lexHTML(lines []string) []segment {
-	var segs []segment
+	var segs segList
 	var closer *regexp.Regexp
 	for n, l := range lines {
 		i := 0
@@ -673,13 +764,13 @@ func lexHTML(lines []string) []segment {
 			}
 			loc := closer.FindStringIndex(l[i:])
 			if loc == nil {
-				segs = append(segs, segment{n + 1, strings.TrimSpace(l[i:])})
+				segs.add(segment{n + 1, strings.TrimSpace(l[i:])})
 				break
 			}
-			segs = append(segs, segment{n + 1, strings.TrimSpace(l[i : i+loc[0]])})
+			segs.add(segment{n + 1, strings.TrimSpace(l[i : i+loc[0]])})
 			i += loc[1]
 			closer = nil
 		}
 	}
-	return segs
+	return segs.all()
 }

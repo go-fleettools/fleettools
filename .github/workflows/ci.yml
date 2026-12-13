@@ -126,9 +126,11 @@ jobs:
           ulimit -v 4194304
           GOMEMLIMIT=256MiB ./unarc.test -test.run 'DeclaredDictionary' -test.v
 
-      # The commentclaim segment bomb (16 MiB of empty block comments) runs under
-      # a hard address-space cap: R11_AS_MB sets RLIMIT_AS before any test runs,
-      # and the control test fails if the cap does not hold.
+      # The commentclaim segment bombs (16 MiB of empty block comments, and of
+      # one-character comments on one line, per line, // lines and YAML # lines:
+      # TestR11SegmentBomb and TestR11SegmentBombShapes) run under a hard
+      # address-space cap: R11_AS_MB sets RLIMIT_AS before any test runs, and the
+      # control test fails if the cap does not hold.
       - name: commentclaim segment bomb under an address-space limit
         run: |
           go test -c -o commentclaim.test ./cmd/commentclaim

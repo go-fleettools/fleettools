@@ -94,11 +94,11 @@ func TestR11DocstringStartsItsLine(t *testing.T) {
 // A file of 16 MiB of empty block comments, the largest the reader takes, is read
 // to a bounded result: one block, and allocation within a multiple of the input.
 func TestR11SegmentBomb(t *testing.T) {
-	// 256 MiB, not 512: the segments (96 MiB) grow by doubling and leave their old
-	// arrays as garbage; with the collector held off until 512 MiB the process
-	// reached the 2048 MiB address-space cap of CI (run 49118878056, "out of
-	// memory: cannot allocate 100663296-byte block, 284786688 in use"). The live
-	// data is about 200 MiB, so 256 forces the collection and holds the bound.
+	// 256 MiB, not 512: with the collector held off until 512 MiB a file of many
+	// comments reached the 2048 MiB address-space cap of CI (run 49118878056,
+	// "out of memory: cannot allocate 100663296-byte block, 284786688 in use").
+	// This input makes one segment (the empty comments are counted, see pend in
+	// lexCLang); TestR11SegmentBombShapes feeds the shapes that make millions.
 	old := debug.SetMemoryLimit(256 << 20)
 	defer debug.SetMemoryLimit(old)
 	src := []byte(strings.Repeat("/**/", maxFile/4) + "\n")

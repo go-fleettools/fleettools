@@ -21,7 +21,7 @@ func texts(bs []block) string {
 
 func TestKindOf(t *testing.T) {
 	cases := map[string]string{
-		"a/b.go": "c", "x.TS": "js", "a.jsx": "js", "a.cjs": "js", "a.rs": "rust", "a.swift": "swift", "a.kt": "kotlin", "A.java": "java", "ci.yml": "yaml", "Makefile": "hash", "d/Dockerfile": "hash",
+		"a/b.go": "c", "x.TS": "js", "a.jsx": "js", "a.cjs": "js", "a.rs": "rust", "a.swift": "swift", "a.kt": "kotlin", "A.java": "java", "ci.yml": "yaml", "Makefile": "make", "d/Dockerfile": "hash",
 		"x.sh": "hash", "index.html": "html", "t.gohtml": "html", "README.md": "md", "x.txt": "", "noext": "",
 	}
 	for in, want := range cases {
