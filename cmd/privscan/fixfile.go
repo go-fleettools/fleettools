@@ -57,9 +57,19 @@ func tildeHome(p string) string {
 	if hc == string(filepath.Separator) {
 		return p // a home of "/" would turn every absolute path into ~/...
 	}
+	h = hc // the fallback below reads the CLEANED home too
 	pre := hc + string(filepath.Separator)
 	if strings.HasPrefix(c, pre) {
 		return "~" + c[len(hc):]
+	}
+	if c == hc {
+		return "~" // the home itself
+	}
+	// ⛔ The raw prefix test of the first version is KEPT as a fallback: a path that
+	// starts with the home but climbs out of it (~/../bob/x) no longer matches
+	// once cleaned, and printing it as typed would name the account.
+	if err == nil && h != "" && strings.HasPrefix(p, h+string(filepath.Separator)) {
+		return "~" + p[len(h):]
 	}
 	return p
 }

@@ -101,7 +101,10 @@ func TestR10TildeHomeComparesCleanedPaths(t *testing.T) {
 			t.Errorf("tildeHome(%q) = %q", p, got)
 		}
 	}
-	for _, p := range []string{home, home + "x" + sep + "y", filepath.Join(filepath.Dir(home), "other", "y")} {
+	if got := tildeHome(home); got != "~" {
+		t.Errorf("tildeHome(home) = %q, want ~", got)
+	}
+	for _, p := range []string{home + "x" + sep + "y", filepath.Join(filepath.Dir(home), "other", "y")} {
 		if got := tildeHome(p); got != p {
 			t.Errorf("tildeHome(%q) = %q, want it unchanged", p, got)
 		}
