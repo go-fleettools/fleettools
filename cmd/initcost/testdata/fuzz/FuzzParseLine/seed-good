@@ -1,0 +1,2 @@
+go test fuzz v1
+string("init runtime @0.008 ms, 0.5 ms clock, 123 bytes, 4 allocs")

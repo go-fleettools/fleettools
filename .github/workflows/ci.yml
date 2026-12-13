@@ -177,6 +177,10 @@ jobs:
         run: |
           go test --count=1 --coverpkg=github.com/go-fleettools/fleettools/internal/cli,github.com/go-fleettools/fleettools/internal/fleet,github.com/go-fleettools/fleettools/cmd/modtidy --coverprofile=cover-modtidy.out ./cmd/modtidy ./internal/cli ./internal/fleet
           go run ./cmd/covblocks --max 0 cover-modtidy.out
+      - name: coverage of initcost (100%)
+        run: |
+          go test --count=1 --coverprofile=cover-initcost.out ./cmd/initcost
+          go run ./cmd/covblocks --max 0 cover-initcost.out
 
       # ⛔ THE govulncheck GATE LIVES IN vuln.yml NOW, AND IT MOVED RATHER THAN
       # BEING COPIED. It was here, under the same job name -- "govulncheck,

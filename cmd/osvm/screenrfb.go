@@ -104,11 +104,11 @@ func readReason(r io.Reader) string {
 	if _, err := io.ReadFull(r, b); err != nil {
 		return "(unreadable reason)"
 	}
-	return cleanText(string(b))
+	return printableASCII(string(b))
 }
 
-// cleanText keeps printable ASCII only: the text is a server's.
-func cleanText(s string) string {
+// printableASCII keeps printable ASCII only: the text is a server's.
+func printableASCII(s string) string {
 	var sb strings.Builder
 	for _, r := range s {
 		if r >= 0x20 && r < 0x7f {
@@ -141,7 +141,7 @@ func (s *rfbSession) handshake() error {
 		return fmt.Errorf("rfb: read the server version: %w", err)
 	}
 	if !bytes.HasPrefix(ver[:], []byte("RFB 003.")) || ver[11] != '\n' {
-		return fatalf("rfb: not an RFB server (version greeting %q)", cleanText(string(ver[:])))
+		return fatalf("rfb: not an RFB server (version greeting %q)", printableASCII(string(ver[:])))
 	}
 	minor := string(ver[8:11])
 	use := "RFB 003.008\n"
@@ -226,7 +226,7 @@ func (s *rfbSession) handshake() error {
 	if _, err := io.ReadFull(s.rw, name); err != nil {
 		return err
 	}
-	s.name = cleanText(string(name))
+	s.name = printableASCII(string(name))
 	s.fb.mu.Lock()
 	s.fb.resize(w, h)
 	s.fb.updates = 0 // a new connection has shown nothing yet
