@@ -150,6 +150,13 @@ func spacedWords(text string, l []int) (words []string, end int) {
 	return strings.Fields(rest[m[2]:m[3]]), l[3] + m[3]
 }
 
+// braceRest is the rest of a brace list after its first account, as the view
+// reads it: `,bob,carol}`, or just `}` for a list of one. braceAcct picks the accounts out of it.
+var (
+	braceRest = regexp.MustCompile(`^(?:,[\p{L}\p{N}][\p{L}\p{M}\p{N}._@~-]*)*\}`)
+	braceAcct = regexp.MustCompile(`,([\p{L}\p{N}][\p{L}\p{M}\p{N}._@~-]*)`)
+)
+
 // homeHit is one home path with everything the gate, the fix and the identities
 // need to agree on.
 type homeHit struct {
@@ -158,6 +165,8 @@ type homeHit struct {
 	tail       string   // what is kept, `..` escapes applied
 	account    string   // the first word of the account
 	words      []string // the following words of a spaced account
+	more       []string // the other accounts of a brace list `{a,b}` (#581)
+	listLen    int      // bytes from the end of head to the closing brace, or 0
 	escaped    []string // accounts reached by climbing out of the home with `..`
 	comps      []string // tail components, for Names
 }
@@ -220,6 +229,21 @@ func homeScanRe(re *regexp.Regexp, text string) []homeHit {
 			end, tailS, tailE = accEnd+t[1], accEnd, accEnd+t[1]
 		} else {
 			accEnd = l[3]
+		}
+		if len(words) == 0 {
+			// ⛔ #581: `/Users/{alicia,bob}/x`. The view drops the `{` (prefixNoise), so
+			// the list reaches here as `alicia,bob}`: every account in it is hunted
+			// and the head covers the whole list, so no account is left and nothing
+			// of the list is left half-written.
+			if m := braceRest.FindStringIndex(text[l[3]:]); m != nil {
+				list := text[l[3] : l[3]+m[1]]
+				for _, a := range braceAcct.FindAllStringSubmatch(list, -1) {
+					h.more = append(h.more, a[1])
+				}
+				h.listLen = m[1]
+				t := tr.FindStringIndex(text[l[3]+m[1]:])
+				end, tailS, tailE = l[3]+m[1]+t[1], l[3]+m[1], l[3]+m[1]+t[1]
+			}
 		}
 		h.end = end
 		h.head = text[l[0]:accEnd]
@@ -330,7 +354,7 @@ func genericName(p string) bool {
 // network account, and the pieces of all of them.
 func (h homeHit) ids() []string {
 	var out []string
-	for _, a := range append(append([]string{h.account}, h.words...), h.escaped...) {
+	for _, a := range append(append(append([]string{h.account}, h.words...), h.more...), h.escaped...) {
 		a = trimAccount(a)
 		if genericAccounts[a] {
 			continue

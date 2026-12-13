@@ -167,7 +167,7 @@ func viewSpans(v string, names []string) []span {
 		if genericAccounts[h.account] && len(h.escaped) == 0 {
 			continue
 		}
-		out = append(out, span{h.start, h.start + len(h.head)})
+		out = append(out, span{h.start, h.start + len(h.head) + h.listLen})
 	}
 	for _, n := range names {
 		for off := 0; ; {
