@@ -117,13 +117,13 @@ func TestGitSource(t *testing.T) {
 	cases := []struct {
 		name, comment, msg, want string
 	}{
-		{"unheld", "// This never fails.\n", "c", "absolute"},
-		{"held", "// This never fails, held by TestHeld.\n", "c", ""},
-		{"prefix of another name is not the name", "// This never fails, held by TestHel.\n", "c", "absolute,held-by-missing"},
-		{"absent", "// This never fails, held by TestGhost.\n", "c", "absolute,held-by-missing"},
-		{"measured", "// This never fails (measured: exit 1, go vet).\n", "c", ""},
-		{"trailer", "// This never fails.\n", "c\n\nHeld-by: TestHeld\n", ""},
-		{"trailer measured", "// This never fails.\n", "c\n\nMeasured: exit 2, tool x\n", ""},
+		{"unheld", "// This always fails.\n", "c", "absolute"},
+		{"held", "// This always fails, held by TestHeld.\n", "c", ""},
+		{"prefix of another name is not the name", "// This always fails, held by TestHel.\n", "c", "absolute,held-by-missing"},
+		{"absent", "// This always fails, held by TestGhost.\n", "c", "absolute,held-by-missing"},
+		{"measured", "// This always fails (measured: exit 1, go vet).\n", "c", ""},
+		{"trailer", "// This always fails.\n", "c\n\nHeld-by: TestHeld\n", ""},
+		{"trailer measured", "// This always fails.\n", "c\n\nMeasured: exit 2, tool x\n", ""},
 		{"no claim", "// This fails.\n", "c", ""},
 	}
 	for _, c := range cases {

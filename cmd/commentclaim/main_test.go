@@ -38,7 +38,7 @@ func twoCommits(t *testing.T, comment string) (repo, string, string) {
 }
 
 func TestRangeMode(t *testing.T) {
-	r, base, head := twoCommits(t, "// It never fails.\n")
+	r, base, head := twoCommits(t, "// It always fails.\n")
 	code, out, _ := drive("--repo", r.dir, base, head)
 	if code != 1 || !strings.Contains(out, "a.go:2: absolute") || !strings.Contains(out, "1 claim(s) name no holder") {
 		t.Fatalf("code %d: %s", code, out)
@@ -61,7 +61,7 @@ func TestUsage(t *testing.T) {
 }
 
 func TestHook(t *testing.T) {
-	r, base, head := twoCommits(t, "// It never fails.\n")
+	r, base, head := twoCommits(t, "// It always fails.\n")
 	line := func(local, remote string) string { return "refs/heads/x " + local + " refs/heads/x " + remote + "\n" }
 
 	t.Run("refused", func(t *testing.T) {
@@ -128,11 +128,11 @@ func TestSweep(t *testing.T) {
 	r := newRepo(t)
 	r.write("a.go", "package a\n")
 	r.commit("root")
-	r.write("a.go", "package a\n// It never fails.\n")
+	r.write("a.go", "package a\n// It always fails.\n")
 	r.commit("one")
-	r.write("a.go", "package a\n// It never fails.\n// Fine.\n")
+	r.write("a.go", "package a\n// It always fails.\n// Fine.\n")
 	r.commit("two")
-	r.write("a.go", "package a\n// It never fails.\n// Fine.\n// all four, of which three\n// gone\n")
+	r.write("a.go", "package a\n// It always fails.\n// Fine.\n// all four, of which three\n// gone\n")
 	r.commit("three")
 
 	code, out, _ := drive("--repo", r.dir, "--last", "10")

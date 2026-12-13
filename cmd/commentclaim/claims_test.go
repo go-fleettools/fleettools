@@ -41,7 +41,7 @@ func rules(fs []finding) string {
 }
 
 // The four comments of 2026-12-13, copied verbatim with their source commits
-// (testdata/fixtures/SOURCES.txt). Each is refused as it stands.
+// (testdata/fixtures/SOURCES.txt). The gate judges them as they stand.
 func TestFixturesAreRefused(t *testing.T) {
 	cases := []struct{ fixture, as, rule string }{
 		{"guardbash.go.txt", "main.go", "absolute"},
@@ -78,8 +78,8 @@ func TestDependencyCounts(t *testing.T) {
 	fixture := strings.TrimRight(string(data), "\n")
 	triplet := "\n          # on GOOS=darwin GOARCH=arm64 CGO_ENABLED=0"
 	cases := []struct{ name, file, src, want string }{
-		{"fixture", "ci.yml", fixture, "absolute,count-units,dep-count"},
-		{"fixture with the triplet", "ci.yml", fixture + triplet, "absolute,count-units"},
+		{"fixture", "ci.yml", fixture, "count-units,dep-count"},
+		{"fixture with the triplet", "ci.yml", fixture + triplet, "count-units"},
 		{"two of three", "a.go", "// 214 packages on GOOS=linux GOARCH=amd64\n", "dep-count"},
 		{"all three, lower case", "a.go", "// 214 packages: goos linux, goarch amd64, cgo_enabled 0\n", ""},
 		{"readme row", "README.md", "It has 12 dependencies.\n", "dep-count"},
@@ -102,7 +102,7 @@ func TestDependencyCounts(t *testing.T) {
 }
 
 func TestHolders(t *testing.T) {
-	const claim = "// This never fails"
+	const claim = "// This always fails"
 	cases := []struct {
 		name     string
 		src      string
@@ -145,9 +145,9 @@ func TestHolders(t *testing.T) {
 	}
 }
 
-// Only the lines the diff adds are claims; the rest of the block is context.
+// The lines the diff adds are the claims; the rest of the block is context.
 func TestOnlyAddedLinesAreClaims(t *testing.T) {
-	f := whole("a.go", "// never mind\n// fine\n")
+	f := whole("a.go", "// always mind\n// fine\n")
 	f.added["a.go"] = map[int]bool{2: true}
 	fs, err := analyze(f)
 	if err != nil || len(fs) != 0 {
@@ -170,7 +170,7 @@ func TestFilesWithoutAKindAreNotRead(t *testing.T) {
 func TestAnalyzeErrors(t *testing.T) {
 	boom := errors.New("boom")
 	mk := func(edit func(*fake)) fake {
-		f := whole("a.go", "// never\n")
+		f := whole("a.go", "// always\n")
 		edit(&f)
 		return f
 	}
@@ -178,7 +178,7 @@ func TestAnalyzeErrors(t *testing.T) {
 		"added":    mk(func(f *fake) { f.errAdded = boom }),
 		"trailers": mk(func(f *fake) { f.errTrailers = boom }),
 		"file":     mk(func(f *fake) { f.errFile = boom }),
-		"test":     mk(func(f *fake) { f.files["a.go"] = "// never, held by TestX\n"; f.errTest = boom }),
+		"test":     mk(func(f *fake) { f.files["a.go"] = "// always, held by TestX\n"; f.errTest = boom }),
 	}
 	for name, f := range cases {
 		if _, err := analyze(f); !errors.Is(err, boom) {
@@ -189,7 +189,7 @@ func TestAnalyzeErrors(t *testing.T) {
 
 // A test name looked up twice is asked of the source once.
 func TestTestLookupIsCached(t *testing.T) {
-	f := whole("a.go", "// never, held by TestX\n// always, held by TestX\n\n// never, held by TestX\n")
+	f := whole("a.go", "// always, held by TestX\n// impossible, held by TestX\n\n// always, held by TestX\n")
 	f.tests["TestX"] = true
 	n := 0
 	c := &counting{fake: f, n: &n}
@@ -207,9 +207,12 @@ func (c *counting) HasTest(name string) (bool, error) { *c.n++; return c.fake.Ha
 
 func TestClaimsOf(t *testing.T) {
 	cases := []struct{ in, word, rule string }{
-		{"It never defaults", "never", "absolute"},
+		{"It always defaults", "always", "absolute"},
+		{"It never defaults", "", ""},
+		{"It never defaults, checked", "never", "scoped-absolute"},
 		{"ALWAYS clean", "ALWAYS", "absolute"},
-		{"this can't happen", "can't", "absolute"},
+		{"this can't happen", "", ""},
+		{"nobody can open it", "nobody can", "absolute"},
 		{"NO ESCAPE", "NO ESCAPE", "absolute"},
 		{"a missing key fails the build", "fails the build", "absolute"},
 		{"nobody can see it", "nobody can", "absolute"},

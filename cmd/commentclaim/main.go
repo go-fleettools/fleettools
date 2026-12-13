@@ -2,7 +2,7 @@
 // nothing holds.
 //
 // The lesson (memory a-comment-that-promises-what-no-gate-holds) recurred four
-// times on 2026-12-13: a comment said what the code guarantees, and no test or
+// times on 2026-12-13: a comment said what the code holds, and no test or
 // measurement stood behind it. This program reads the comment lines a diff adds
 // or changes and asks each claim to name its holder.
 package main
@@ -28,13 +28,14 @@ const longHelp = `Refuses added comments that claim an absolute and name nothing
   commentclaim --last N                 calibration: judge each of the last N commits
 
 Languages: Go and C-family (// and /* */), # (YAML, shell, HCL, Python, Make),
-HTML and Hugo ({{/* */}}, <!-- -->). Markdown and other files are not read.
+HTML and Hugo ({{/* */}}, <!-- -->). Other files are not read, except Markdown
+for the dependency-count rule below.
 
 A claim is a comment line ADDED by the diff (a changed line counts as added)
-holding one of: never, always, impossible, cannot, can't, no escape, guarantee,
+holding one of: always, impossible, no escape, guarantee,
 by construction, without exception, "fails the build", "breaks the build",
-nothing/no one/nobody can, "no way to". The weaker words all, only, every, each,
-any, none, entire, whole and exactly count only beside a word that says something
+nothing/no one/nobody can, "no way to". The weaker words never, cannot, can't,
+all, only, every, each, any, none, entire, whole and exactly count only beside a word that says something
 is enforced (refuse, reject, fail, enforce, guard, verify, validate, cover,
 catch, block, forbid, prevent, ensure, check). A comment that states two or more
 different counts ("four lanes ... three are external") is a claim too: a count
@@ -164,7 +165,7 @@ func runHook(w io.Writer, repo string) error {
 // sweep judges each of the last n non-merge commits against its parent and
 // prints every finding, then a count per rule. It is how the claim vocabulary
 // is calibrated: the findings are read by hand and sorted into true and false.
-// It always exits 0 unless a commit could not be read.
+// It exits 0 unless a commit could not be read.
 func sweep(w io.Writer, repo string, n int) error {
 	out, err := git(repo, "rev-list", "--no-merges", "--parents", "-n", strconv.Itoa(n), "HEAD")
 	if err != nil {
