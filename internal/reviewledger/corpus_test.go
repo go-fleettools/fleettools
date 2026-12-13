@@ -88,6 +88,11 @@ var corpus = []struct {
 	// a program name built at run time whose fixed text starts with a dash is
 	// not a flag: it is refused like any other program word
 	{"dynamic-dash-program-behind-xargs", `which ghmerge | xargs -n1 env -x"$P" o/r 7`, vRefuse},
+	// a gated name in the text of a find -exec, xargs or parallel call whose
+	// program is a plain literal still cannot be judged
+	{"find-exec-literal-mention", `find . -name ghmerge -exec ls {} \;`, vRefuse},
+	{"xargs-literal-mention", `echo ghmerge | xargs ls`, vRefuse},
+	{"parallel-literal-mention", `echo ghmerge | parallel ls`, vRefuse},
 	{"dynamic-dash-program-behind-env", `env -n"$X" ghmerge o/r 8`, vRefuse},
 }
 
