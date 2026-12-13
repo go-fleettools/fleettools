@@ -27,10 +27,14 @@ import (
 // argument, zsh `=cmd`, `noglob`…) is refused: the walk does not model what
 // such a program does with it, and an unknown program is NOT "not the tool".
 //
-// What cannot be resolved without running the shell is refused too: a
+// What cannot be resolved without running the shell is refused too, WHEN the
+// command mentions a gated tool or flag (a command that does not is not the
+// gated call): a program name, at top level or behind a wrapper, made of a
 // parameter expansion, a command or process substitution, an arithmetic
-// expansion, an ANSI-C `$'…'` or locale `$"…"` string, a glob or brace
-// expansion, and a program name made of any of them.
+// expansion, an ANSI-C `$'…'` or locale `$"…"` string, a glob or a brace
+// expansion. Dynamic EXECUTION is refused outright (dynexec.go). What stays
+// outside is a payload built inside an unmodelled interpreter: this is a seal
+// against the honest shortest path, not a boundary against construction.
 
 const (
 	// maxShellDepth bounds `sh -c '…'` and `eval` nesting.
@@ -69,12 +73,10 @@ var shells = []string{"sh", "bash", "zsh", "dash", "ksh", "ash"}
 // file system of the machine is case-insensitive).
 var gatedTools = []string{"ghmerge", "ghrelease", "ghissue"}
 
-// safeReaders never run their arguments: naming a gated tool as a file is not
-// invoking it.
-var safeReaders = []string{"ls", "cat", "head", "tail", "wc", "stat", "file", "grep", "rg", "which", "type", "diff", "cp", "mv", "rm", "mkdir", "cd", "test", "echo", "printf"}
-
-// quoteStripper removes what splicing uses to split a name: `gh”merge`.
-var quoteStripper = strings.NewReplacer("'", "", `"`, "", `\`, "")
+// quoteStripper removes what splicing uses to split a name: `gh”merge`, and a
+// backslash-newline continuation (which comes first so it wins over the lone
+// backslash).
+var quoteStripper = strings.NewReplacer("\\\n", "", "'", "", `"`, "", `\`, "")
 
 // budget is the text left to parse for one command.
 type budget struct{ left int }
@@ -121,11 +123,29 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 	}
 	var ces []*syntax.CallExpr
 	var words []*syntax.Word
+	owner := map[*syntax.Word]*syntax.CallExpr{} // here-doc and here-string bodies: the call they feed
+	written := map[string]bool{}                 // file names this command creates
 	syntax.Walk(f, func(n syntax.Node) bool {
 		switch n := n.(type) {
 		case *syntax.CallExpr:
 			if len(n.Args) > 0 {
 				ces = append(ces, n)
+			}
+		case *syntax.Stmt:
+			ce, _ := n.Cmd.(*syntax.CallExpr)
+			for _, r := range n.Redirs {
+				if r.Hdoc != nil {
+					owner[r.Hdoc] = ce
+				}
+				if r.Op == syntax.WordHdoc && r.Word != nil {
+					owner[r.Word] = ce
+				}
+				switch r.Op {
+				case syntax.RdrOut, syntax.AppOut, syntax.RdrClob, syntax.AppClob, syntax.RdrAll, syntax.AppAll, syntax.RdrInOut:
+					if w := resolve(r.Word); w.static && !strings.HasPrefix(w.text, "/dev/") {
+						written[lowerBase(w.text)] = true
+					}
+				}
 			}
 		case *syntax.Word:
 			words = append(words, n)
@@ -134,18 +154,23 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 	})
 	var out []call
 	var nested []string
-	ok := map[*syntax.Word]bool{}       // a word the walk judges: not a stray mention
-	parent := map[*syntax.Word]string{} // the program of the call a word is an argument of
+	ok := map[*syntax.Word]bool{}   // a word the walk judges: not a stray mention
+	data := map[*syntax.Word]bool{} // a word that is an argument of a program that never runs it
+	var cs []call
 	for _, ce := range ces {
 		c := call{}
 		for _, w := range ce.Args {
 			c.words = append(c.words, resolve(w))
 		}
 		out = append(out, c)
-		if c.words[0].static {
+		cs = append(cs, c)
+		if dataCall(c.words) {
 			for _, w := range ce.Args[1:] {
-				parent[w] = lowerBase(c.words[0].text)
+				data[w] = true
 			}
+		}
+		if err := wrapperProgramErr(command, ce, c.words); err != nil {
+			return nil, err
 		}
 		if start, _ := entry(c.words); start >= 0 {
 			for _, w := range ce.Args {
@@ -153,36 +178,54 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 			}
 			continue
 		}
-		// `sh -c STRING` and `eval STRING…` as the first word run text: judge it
-		// as a command too.
 		if !c.words[0].static {
 			continue
 		}
+		if err := dynamicCall(command, c, written); err != nil {
+			return nil, err
+		}
+		// `sh -c STRING` and `eval STRING…` as the first word run text: judge it
+		// as a command too.
 		prog := lowerBase(c.words[0].text)
 		switch {
 		case contains(shells, prog):
-			for i := 1; i+1 < len(c.words); i++ {
+			ci := -1
+			for i := 1; i < len(c.words); i++ {
 				if t := c.words[i].text; c.words[i].static && strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.Contains(t, "c") {
-					if !c.words[i+1].static {
-						if mentionsGate(command) {
-							return nil, fmt.Errorf("the text given to %s -c is %s: it cannot be resolved statically", prog, c.words[i+1].why)
-						}
-						break
-					}
-					ok[ce.Args[i+1]] = true
-					nested = append(nested, c.words[i+1].text)
+					ci = i
 					break
 				}
 			}
+			if ci < 0 {
+				// `sh script.sh`: a literal path of a file this command does not
+				// write (runsWritten) is as far as the text goes, as for `source`.
+				// Standard input (no path, -s, an option that takes a value,
+				// anything computed) is refused. Measured on 1M real commands:
+				// refusing every one cost 1,000+ false refusals.
+				if shellRunsLiteralFile(c.words[1:]) {
+					continue
+				}
+				return nil, fmt.Errorf("%s runs without -c text: its program comes from standard input or a file that is not a literal path of this command", prog)
+			}
+			j := ci + 1
+			if j < len(c.words) && c.words[j].static && c.words[j].text == "--" {
+				j++
+			}
+			switch {
+			case j >= len(c.words):
+				return nil, fmt.Errorf("%s -c has no text", prog)
+			case !c.words[j].static:
+				return nil, fmt.Errorf("the text given to %s -c is %s: it cannot be resolved statically", prog, c.words[j].why)
+			case len(c.words) > j+1:
+				return nil, fmt.Errorf("%s -c takes positional arguments: the program is not the literal alone", prog)
+			}
+			ok[ce.Args[j]] = true
+			nested = append(nested, c.words[j].text)
 		case prog == "eval":
 			var parts []string
 			for i, w := range c.words[1:] {
 				if !w.static {
-					if mentionsGate(command) {
-						return nil, fmt.Errorf("eval of %s: it cannot be resolved statically", w.why)
-					}
-					parts = nil
-					break
+					return nil, fmt.Errorf("eval of %s: it cannot be resolved statically", w.why)
 				}
 				ok[ce.Args[i+1]] = true
 				parts = append(parts, w.text)
@@ -192,6 +235,16 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 			}
 		}
 	}
+	for _, c := range cs {
+		if err := runsWritten(c, written); err != nil {
+			return nil, err
+		}
+	}
+	for w, ce := range owner {
+		if ce != nil && dataCall(resolveAll(ce)) {
+			data[w] = true
+		}
+	}
 	// Every other word that names a gated tool is a mention nothing here models.
 	for _, w := range words {
 		if ok[w] {
@@ -199,7 +252,7 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 		}
 		lo, hi := w.Pos().Offset(), w.End().Offset()
 		src := outsideSubst(w, command, lo, hi)
-		if !mentionsTool(src) || harmlessMention(src, parent[w]) {
+		if !mentionsTool(src) || harmlessMention(src, data[w]) {
 			continue
 		}
 		return nil, fmt.Errorf("the word %q names a gated tool outside a plain invocation (find -exec, trap, alias, heredoc, here-string, pipe into a shell, a shell behind a wrapper, function argument, zsh =cmd/noglob…): it is not modelled, so it is refused", clip(src))
@@ -249,7 +302,10 @@ func clip(s string) string {
 // FILE: a single token (no blank, no shell metacharacter) whose last path
 // element is not exactly a gated tool (`ghmerge@latest`, `ghissue-body.md`), or
 // is exactly one but is the argument of a program that only reads it.
-func harmlessMention(src, prog string) bool {
+func harmlessMention(src string, data bool) bool {
+	if data {
+		return true
+	}
 	t := quoteStripper.Replace(src)
 	if strings.ContainsAny(t, " \t\r\n$`;&|<>(){}") {
 		return false
@@ -258,10 +314,16 @@ func harmlessMention(src, prog string) bool {
 	if i := strings.LastIndexByte(name, '='); i >= 0 {
 		name = name[i+1:]
 	}
-	if !contains(gatedTools, name) {
-		return true
+	return !contains(gatedTools, name)
+}
+
+// resolveAll resolves every word of a call.
+func resolveAll(ce *syntax.CallExpr) []word {
+	ws := make([]word, 0, len(ce.Args))
+	for _, w := range ce.Args {
+		ws = append(ws, resolve(w))
 	}
-	return !strings.HasPrefix(t, "=") && contains(safeReaders, prog)
+	return ws
 }
 
 // normalise removes what splicing hides a name with, and folds case.
@@ -295,6 +357,9 @@ func lowerBase(text string) string { return strings.ToLower(base(text)) }
 // reports that the tool's arguments may come from standard input.
 func entry(ws []word) (start int, viaXargs bool) {
 	// a dynamic word has no text, so it is neither a gated tool nor a wrapper
+	if dataCall(ws) {
+		return -1, false
+	}
 	name := lowerBase(ws[0].text)
 	if contains(gatedTools, name) {
 		return 0, false

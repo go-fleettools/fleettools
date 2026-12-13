@@ -1,0 +1,294 @@
+// Copyright (c) the go-fleettools authors.
+// SPDX-License-Identifier: BSD-3-Clause
+
+package reviewledger
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+
+	"mvdan.cc/sh/v3/syntax"
+)
+
+// DYNAMIC EXECUTION. A name assembled from pieces can never be matched by
+// text, so the judge refuses the EXECUTION of text that is not a literal of the
+// command line, whether or not a gated name appears: a shell reading its
+// program from standard input or a file, `source` / `.` of a device or a file
+// this command wrote, `xargs` and `find -exec` into a shell, `eval` or `sh -c`
+// of a text that is not one literal, and the run of a file this command created
+// (a redirect, tee, cp, mv, ln, install, rsync, dd, go build -o). What remains
+// outside the seal is a fully encoded payload (base64 into a shell is a shell
+// reading standard input, so it IS refused; a payload built inside an unmodelled
+// interpreter is not).
+
+// dataPrograms never execute their arguments: a gated name that is only an
+// argument of one of them is data. The list is an ALLOWLIST, so an unknown
+// program is not data. git, go and brief are judged by dataCall.
+var dataPrograms = []string{"ls", "cat", "head", "tail", "wc", "stat", "file", "grep", "rg", "which", "type", "diff", "rm", "mkdir", "cd", "test", "echo", "printf", "man", "priorart", "agentsync", "ghget", "fleetverbs", "prwait", "recur", "gofmt", "gotest"}
+
+// gitData are the git subcommands that never run an argument. Aliases cannot
+// shadow a built-in; `-c` and `--config-env` can make any subcommand run a
+// shell, so they disqualify the call.
+var gitData = []string{"grep", "log", "commit", "diff", "show", "status", "add", "blame", "ls-files", "rev-parse", "rev-list", "shortlog", "describe", "branch"}
+
+// goData are the go subcommands that never run an argument (-exec, -toolexec
+// and -vettool name a program, so they disqualify the call).
+var goData = []string{"doc", "version", "test", "vet", "list", "env", "build", "install", "fmt", "mod"}
+
+// interpreters run a program text; with a gated mention in the command they
+// are refused.
+var interpreters = []string{"python", "python2", "python3", "perl", "ruby", "node", "deno", "bun", "lua", "php", "osascript", "awk", "gawk", "expect", "tclsh", "pwsh", "powershell"}
+
+var assignRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+
+// dataCall reports whether the call is a program known not to execute its
+// arguments. `brief -n N -- CMD` is judged by CMD.
+func dataCall(ws []word) bool {
+	if len(ws) == 0 || !ws[0].static {
+		return false
+	}
+	p := lowerBase(ws[0].text)
+	switch p {
+	case "brief":
+		for i, w := range ws {
+			if w.static && w.text == "--" {
+				return dataCall(ws[i+1:])
+			}
+		}
+		return false
+	case "git":
+		sub := ""
+		for i := 1; i < len(ws); i++ {
+			t := ws[i].text
+			if !ws[i].static {
+				return false
+			}
+			if t == "-c" || strings.HasPrefix(t, "-c") && !strings.HasPrefix(t, "--") || strings.HasPrefix(t, "--config-env") || strings.HasPrefix(t, "--exec-path") || strings.HasPrefix(t, "-O") || strings.HasPrefix(t, "--open-files-in-pager") || strings.HasPrefix(t, "--upload-pack") {
+				return false
+			}
+			if sub == "" && !strings.HasPrefix(t, "-") {
+				if i > 1 && ws[i-1].text == "-C" {
+					continue
+				}
+				sub = t
+			}
+		}
+		return contains(gitData, sub)
+	case "go":
+		sub := ""
+		for i := 1; i < len(ws); i++ {
+			t := ws[i].text
+			if !ws[i].static {
+				return false
+			}
+			if strings.HasPrefix(t, "-exec") || strings.HasPrefix(t, "-toolexec") || strings.HasPrefix(t, "-vettool") {
+				return false
+			}
+			if sub == "" && !strings.HasPrefix(t, "-") {
+				sub = t
+			}
+		}
+		return contains(goData, sub)
+	case "man", "rg", "gotest":
+		// each has a flag that runs a program: man -P/--pager, -H, -B, -C (a
+		// config file); rg --pre, --hostname-bin; gotest -exec, -toolexec,
+		// -vettool. A call that names any of them is not data.
+		for _, w := range ws[1:] {
+			t := w.text
+			switch {
+			case !w.static:
+				return false
+			case p == "man" && strings.HasPrefix(t, "-"):
+				return false
+			case p == "rg" && (strings.HasPrefix(t, "--pre") || strings.HasPrefix(t, "--hostname-bin")):
+				return false
+			case p == "gotest" && (strings.HasPrefix(t, "-exec") || strings.HasPrefix(t, "-toolexec") || strings.HasPrefix(t, "-vettool")):
+				return false
+			}
+		}
+		return true
+	}
+	return contains(dataPrograms, p)
+}
+
+// dataEvidence counts the review evidence that stands in the arguments of data
+// calls (a grep for `ghmerge --review`, a commit message). echo and printf are
+// not counted: they are how a command text is written to a file that a shell
+// runs later.
+func dataEvidence(command string) int {
+	cs, err := calls(command, 0, &budget{maxParsedBytes})
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, c := range cs {
+		if len(c.words) == 0 || !dataCall(c.words) {
+			continue
+		}
+		if p := lowerBase(c.words[0].text); p == "echo" || p == "printf" {
+			continue
+		}
+		parts := make([]string, len(c.words))
+		for i, w := range c.words {
+			parts[i] = w.text
+		}
+		n += evidenceCount(strings.Join(parts, " "))
+	}
+	return n
+}
+
+// dynamicProgramOK: a word in front of the program of a wrapped call that is
+// not static is only acceptable as a flag or an assignment (`-n`, `FOO=$HOME`).
+func dynamicProgramOK(w *syntax.Word) bool {
+	if len(w.Parts) == 0 {
+		return false
+	}
+	l, ok := w.Parts[0].(*syntax.Lit)
+	return ok && (strings.HasPrefix(l.Value, "-") || assignRe.MatchString(l.Value))
+}
+
+// wrapperProgramErr refuses a non-static word in program position behind a
+// wrapper (`env ${G}e`, `nice gh{merge,}`), exactly as at top level.
+func wrapperProgramErr(command string, ce *syntax.CallExpr, ws []word) error {
+	if len(ws) == 0 || !ws[0].static || !contains(wrappers, lowerBase(ws[0].text)) {
+		return nil
+	}
+	for i := 1; i < len(ws); i++ {
+		if ws[i].static {
+			n := lowerBase(ws[i].text)
+			if contains(gatedTools, n) || contains(shells, n) || n == "eval" || dataCall(ws[i:]) {
+				return nil
+			}
+			continue
+		}
+		if !dynamicProgramOK(ce.Args[i]) && mentionsGate(command) {
+			return fmt.Errorf("a word of the program position behind %s is %s: it cannot be resolved statically, so it cannot be told from %s", lowerBase(ws[0].text), ws[i].why, strings.Join(gatedTools, "/"))
+		}
+	}
+	return nil
+}
+
+func isFlag(t string) bool { return strings.HasPrefix(t, "-") }
+
+// dynamicCall refuses a call that runs code the command line does not spell
+// out, and records what the call writes.
+func dynamicCall(command string, c call, written map[string]bool) error {
+	ws := c.words
+	prog := lowerBase(ws[0].text)
+	addWritten := func(t string) {
+		if t != "" && !strings.HasPrefix(t, "/dev/") {
+			written[lowerBase(t)] = true
+		}
+	}
+	switch {
+	case prog == "source" || prog == ".":
+		if len(ws) < 2 || !ws[1].static || strings.HasPrefix(ws[1].text, "/dev/") || strings.HasPrefix(ws[1].text, "/proc/") {
+			return fmt.Errorf("%s reads a program from a device or a text that is not a literal path: it cannot be judged", prog)
+		}
+	case prog == "xargs" || prog == "parallel":
+		if mentionsGate(command) {
+			return fmt.Errorf("%s runs what it reads from standard input: it cannot be judged", prog)
+		}
+		for _, w := range ws[1:] {
+			if w.static && (contains(shells, lowerBase(w.text)) || lowerBase(w.text) == "eval") {
+				return fmt.Errorf("%s into a shell runs a program that is not a literal", prog)
+			}
+		}
+	case prog == "find":
+		for i := 1; i < len(ws); i++ {
+			switch ws[i].text {
+			case "-exec", "-execdir", "-ok", "-okdir":
+				if mentionsGate(command) {
+					return fmt.Errorf("find %s runs a command that cannot be judged", ws[i].text)
+				}
+				if i+1 < len(ws) && (!ws[i+1].static || contains(shells, lowerBase(ws[i+1].text)) || lowerBase(ws[i+1].text) == "eval") {
+					return fmt.Errorf("find %s into a shell runs a program that is not a literal", ws[i].text)
+				}
+			}
+		}
+	case contains([]string{"cp", "mv", "ln", "install", "rsync", "dd", "tee"}, prog):
+		var names []string
+		for _, w := range ws[1:] {
+			if !w.static {
+				continue
+			}
+			t := w.text
+			if prog == "dd" {
+				if i := strings.IndexByte(t, '='); i >= 0 {
+					if t[:i] == "of" {
+						addWritten(t[i+1:])
+					}
+					t = t[i+1:]
+				}
+			} else if isFlag(t) {
+				continue
+			}
+			if contains(gatedTools, lowerBase(t)) {
+				return fmt.Errorf("%s of a gated tool makes a name for it that is run unseen", prog)
+			}
+			names = append(names, t)
+		}
+		switch {
+		case prog == "tee":
+			for _, n := range names {
+				addWritten(n)
+			}
+		case prog != "dd" && len(names) > 0:
+			addWritten(names[len(names)-1])
+		}
+	case prog == "go":
+		for i := 1; i+1 < len(ws); i++ {
+			if ws[i].static && ws[i].text == "-o" && ws[i+1].static {
+				addWritten(ws[i+1].text)
+			}
+		}
+	case contains(interpreters, prog):
+		if mentionsGate(command) {
+			return fmt.Errorf("%s runs a program text that cannot be judged", prog)
+		}
+	case contains(wrappers, prog):
+		for _, w := range ws[1:] {
+			if w.static && (contains(shells, lowerBase(w.text)) || lowerBase(w.text) == "eval") && (prog == "xargs" || mentionsGate(command)) {
+				return fmt.Errorf("a shell behind %s runs a program that cannot be judged", prog)
+			}
+		}
+	}
+	return nil
+}
+
+// shellRunsLiteralFile: the words after a shell name are plain option letters
+// (e, x, u, v, n, l, f: none takes a value or reads a program) then a static
+// script path.
+func shellRunsLiteralFile(ws []word) bool {
+	for _, w := range ws {
+		if !w.static {
+			return false
+		}
+		t := w.text
+		if !isFlag(t) {
+			return t != ""
+		}
+		if strings.HasPrefix(t, "--") || strings.Trim(t[1:], "exuvnlf") != "" || len(t) == 1 {
+			return false
+		}
+	}
+	return false
+}
+
+// runsWritten refuses the execution of a path this command created.
+func runsWritten(c call, written map[string]bool) error {
+	if len(written) == 0 || len(c.words) == 0 {
+		return nil
+	}
+	cands := c.words[:1]
+	if c.words[0].static && (contains(wrappers, lowerBase(c.words[0].text)) || contains(shells, lowerBase(c.words[0].text)) || lowerBase(c.words[0].text) == "source" || c.words[0].text == ".") {
+		cands = c.words
+	}
+	for _, w := range cands {
+		if w.static && written[lowerBase(w.text)] {
+			return fmt.Errorf("%q is run, but this same command creates it: its content is not a literal", clip(w.text))
+		}
+	}
+	return nil
+}

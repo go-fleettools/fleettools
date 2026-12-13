@@ -151,7 +151,7 @@ func MergeTarget(command string) (repo string, number int, err error) {
 	// refused wherever it stands before the positionals are complete.
 	args := merges[0].args
 	var pos []string
-	for j := 0; j < len(args) && len(pos) < 2; j++ {
+	for j := 0; j < len(args); j++ {
 		if !args[j].static {
 			return "", 0, errNotStatic(merges[0].tool, "a word", args[j])
 		}
@@ -173,6 +173,10 @@ func MergeTarget(command string) (repo string, number int, err error) {
 			continue
 		}
 		pos = append(pos, t)
+	}
+	// ghrelease takes a tag after the number; ghmerge takes nothing after it.
+	if max := map[string]int{"ghmerge": 2, "ghrelease": 3}[merges[0].tool]; len(pos) > max {
+		return "", 0, fmt.Errorf("the command has %d positional words (%q ...): %s takes owner/repo and ONE pull request number, so the one reviewed cannot be told from the one merged", len(pos), pos[max], merges[0].tool)
 	}
 	if len(pos) == 0 || !ownerRepo.MatchString(pos[0]) {
 		return "", 0, errors.New("the command does not name owner/repo before the pull request number: write `ghmerge owner/repo N`, so that the review can be tied to that pull request")
@@ -257,7 +261,18 @@ func ResolveBodyFile(path, cwd string) (string, error) {
 // is true when one of them is invoked at all. err is set when the command
 // cannot be resolved statically (see shell.go): the caller refuses.
 func ReviewURLs(command string) (urls []string, gate bool, err error) {
-	return flagValue(command, "--review", "ghmerge", "ghrelease")
+	urls, gate, err = flagValue(command, "--review", "ghmerge", "ghrelease")
+	if err != nil {
+		return nil, false, err
+	}
+	invs, err := invocations(command)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := evidenceErr(command, invs); err != nil {
+		return nil, false, err
+	}
+	return urls, gate, nil
 }
 
 // CaptureDir is where raw hook payloads go: under the user config dir, never

@@ -211,12 +211,30 @@ func preJSON(t *testing.T, tool, command, agent string) string {
 	})
 }
 
+// TestEvidenceOutsideAGatedCallIsRefused: the hook denies a command that
+// carries --review or a review URL anywhere but in a plain ghmerge call, and a
+// merge that names two pull request numbers.
+func TestEvidenceOutsideAGatedCallIsRefused(t *testing.T) {
+	for name, command := range map[string]string{
+		"ls":          "frob --review " + url,
+		"copy":        "./gm o/r 7 --review " + url,
+		"git alias":   "git -c alias.x='!ghmerge o/r 7 --review " + url + "' x",
+		"two numbers": "ghmerge o/r 7 8 --review " + url,
+	} {
+		setup(t, fakeFetch{})
+		out, _ := run(t, preJSON(t, "Bash", command, ""), "--hook")
+		if !strings.Contains(out, `"deny"`) {
+			t.Errorf("%s: not denied: %q", name, out)
+		}
+	}
+}
+
 func TestGateSkips(t *testing.T) {
 	bad := fakeFetch{err: errors.New("net")}
 	for name, c := range map[string]struct{ tool, command string }{
 		// A non-Bash tool that carries a command is no longer skipped: it is
 		// refused (#588), see TestPayloadWithoutToolOrCommandFailsClosed.
-		"not gated":        {"Bash", "ls --review " + url},
+		"no flag, ls":      {"Bash", "ls --color"}, // review evidence outside a gated call is refused: TestEvidenceOutsideAGatedCallIsRefused
 		"no review flag":   {"Bash", "ghmerge o/r 7"},
 		"review not given": {"Bash", "ghrelease o/r --review"},
 	} {
