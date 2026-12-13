@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 )
 
 // Facts are what the verifier re-reads from GitHub, never from the record.
@@ -40,7 +41,7 @@ func CheckOne(key []byte, r Record, url string, f Facts, c Caller) error {
 		return errors.New("record is for another comment")
 	case !MACValid(key, r):
 		return errors.New("signature does not verify (record edited or foreign key)")
-	case r.Repo != f.Repo || r.Number != f.Number:
+	case !strings.EqualFold(r.Repo, f.Repo) || r.Number != f.Number:
 		return errors.New("record is for another pull request")
 	case r.BodySHA256 != BodyHash(f.CommentBody):
 		return errors.New("comment body changed since it was recorded: post a fresh review")
@@ -102,9 +103,12 @@ func (l Ledger) Read() (recs []Record, bad int, err error) {
 		return nil, 0, nil
 	}
 	// A failed Open leaves f nil, whose Read and Close report os.ErrInvalid.
-	raw, rerr := io.ReadAll(io.LimitReader(f, maxLedger))
+	raw, rerr := io.ReadAll(io.LimitReader(f, maxLedger+1))
 	if err := errors.Join(oerr, rerr, f.Close()); err != nil {
 		return nil, 0, err
+	}
+	if len(raw) > maxLedger {
+		return nil, 0, fmt.Errorf("ledger over %d bytes: not read short (a record past the cut would read as absent); archive it", maxLedger)
 	}
 	for _, line := range bytes.Split(raw, []byte("\n")) {
 		if len(line) == 0 {

@@ -47,7 +47,11 @@ func TestEntry(t *testing.T) {
 	if plain != 0 || len(gotArgs) != 1 || !strings.Contains(errw.String(), "NOT judged") || !strings.Contains(errw.String(), "status 3") {
 		t.Fatalf("hook path: plain=%d args=%v err=%q", plain, gotArgs, errw.String())
 	}
+	if !strings.Contains(out.String(), `"permissionDecision":"deny"`) || !strings.Contains(out.String(), "status 3") {
+		t.Fatalf("a failed run must deny, got %q", out.String())
+	}
 	errw.Reset()
+	out.Reset()
 	drive = func(*cobra.Command, []string, io.Writer, io.Writer) int { return 0 }
 	entry([]string{"--hook"}, &out, &errw, func() { plain++ })
 	if errw.Len() != 0 || plain != 0 {
@@ -63,8 +67,8 @@ func TestEntry(t *testing.T) {
 	stdin = strings.NewReader("not json")
 	errw.Reset()
 	entry([]string{"--hook"}, &out, &errw, func() {})
-	if !strings.Contains(errw.String(), "NOT judged: payload unreadable") {
-		t.Fatal(errw.String())
+	if !strings.Contains(errw.String(), "NOT judged: payload unreadable") || !strings.Contains(out.String(), `"permissionDecision":"deny"`) {
+		t.Fatal(errw.String(), out.String())
 	}
 }
 
@@ -140,7 +144,7 @@ func TestPostRefusals(t *testing.T) {
 		{"body missing", "Bash", cmdFor(filepath.Join(t.TempDir(), "gone")), url, "NOT recorded", false, nil},
 		{"body over bound", "Bash", cmdFor(writeBody(t, over)), url, "over", false, nil},
 		{"body at bound", "Bash", cmdFor(writeBody(t, atBound)), url, "recorded", true, nil},
-		{"PR number 0", "Bash", cmdFor(bf), "https://github.com/o/r/pull/0#issuecomment-1", "no full 40-hex", false, nil},
+		{"PR number 0", "Bash", cmdFor(bf), "https://github.com/o/r/pull/0#issuecomment-1", "is not a comment URL", false, nil},
 		{"key error", "Bash", cmdFor(bf), url, "NOT recorded: no key", false, func(*testing.T) {
 			newKeys = func() rl.KeyStore { return fakeKeys{} }
 		}},
@@ -157,6 +161,11 @@ func TestPostRefusals(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			setup(t, fakeFetch{})
+			// The stored comment is the body file, as ghissue posted it.
+			if _, p, ok := strings.Cut(c.command, "--body-file "); ok {
+				stored, _ := os.ReadFile(p)
+				newFetcher = func() (Fetcher, error) { return fakeFetch{body: stored}, nil }
+			}
 			if c.prep != nil {
 				c.prep(t)
 			}
@@ -218,8 +227,7 @@ func TestGateSkips(t *testing.T) {
 }
 
 func TestGateEveryReviewIsJudged(t *testing.T) {
-	human := fakeFetch{viewer: "bot", author: "alice", head: head, body: []byte("LGTM")}
-	setup(t, human)
+	recordReview(t, fakeFetch{head: head, body: []byte(reviewText)})
 	two := func(a, b string) string { return "ghmerge o/r 7 --review " + a + " --review " + b }
 	for name, cmd := range map[string]string{
 		"first bad":  two("https://example.com/x", url),
@@ -244,18 +252,11 @@ func TestJudgeFailsClosed(t *testing.T) {
 		want string
 	}{
 		{"comment unreadable", fakeFetch{commentErr: errors.New("c")}, nil, "comment unreadable"},
-		{"viewer unreadable", fakeFetch{author: "bot", viewerErr: errors.New("v")}, nil, "login unreadable"},
 		{"no config dir", agent, func(t *testing.T) {
 			t.Setenv("HOME", "")
 			t.Setenv("XDG_CONFIG_HOME", "")
 		}, "NOT judged"},
 		{"ledger unreadable", agent, func(t *testing.T) {
-			lp, _ := rl.LedgerPath()
-			if err := os.MkdirAll(lp, 0o700); err != nil {
-				t.Fatal(err)
-			}
-		}, "ledger unreadable"},
-		{"human with unreadable ledger", fakeFetch{viewer: "bot", author: "alice"}, func(t *testing.T) {
 			lp, _ := rl.LedgerPath()
 			if err := os.MkdirAll(lp, 0o700); err != nil {
 				t.Fatal(err)
@@ -282,18 +283,10 @@ func TestJudgeFailsClosed(t *testing.T) {
 func TestJudgeFetcherUnavailable(t *testing.T) {
 	setup(t, fakeFetch{})
 	// A usable fetcher beside the error: the error alone must refuse.
-	ok := fakeFetch{viewer: "bot", author: "alice", head: head, body: []byte("LGTM")}
+	ok := fakeFetch{author: "bot", head: head, body: []byte(reviewText)}
 	newFetcher = func() (Fetcher, error) { return ok, errors.New("no token") }
 	out, _ := run(t, preJSON(t, "Bash", "ghmerge o/r 7 --review "+url, ""), "--hook")
 	if !strings.Contains(out, "NOT judged: no token") {
-		t.Fatal(out)
-	}
-}
-
-func TestHumanCommentNeedsNoKey(t *testing.T) {
-	setup(t, fakeFetch{viewer: "bot", author: "alice", head: head, body: []byte("LGTM")})
-	newKeys = func() rl.KeyStore { return fakeKeys{} }
-	if out, _ := run(t, preJSON(t, "Bash", "ghmerge o/r 7 --review "+url, "x"), "--hook"); out != "" {
 		t.Fatal(out)
 	}
 }
@@ -321,9 +314,6 @@ func TestGhFetcher(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := ghFetcher{tokenFile: tok, base: srv.URL}
-	if v, err := g.Viewer(); err != nil || v != "bot" {
-		t.Fatal(v, err)
-	}
 	if a, b, err := g.Comment("o/r", "99"); err != nil || a != "bot" || string(b) != "hi" {
 		t.Fatal(a, string(b), err)
 	}
@@ -336,10 +326,10 @@ func TestGhFetcher(t *testing.T) {
 	if _, err := g.PRHead("o/r", 9); err == nil {
 		t.Fatal("bad JSON accepted")
 	}
-	if _, err := (ghFetcher{tokenFile: filepath.Join(t.TempDir(), "none"), base: srv.URL}).Viewer(); err == nil {
+	if _, _, err := (ghFetcher{tokenFile: filepath.Join(t.TempDir(), "none"), base: srv.URL}).Comment("o/r", "99"); err == nil {
 		t.Fatal("missing token file accepted")
 	}
-	if _, err := (ghFetcher{tokenFile: tok, base: "http://127.0.0.1:1"}).Viewer(); err == nil {
+	if _, _, err := (ghFetcher{tokenFile: tok, base: "http://127.0.0.1:1"}).Comment("o/r", "99"); err == nil {
 		t.Fatal("unreachable server accepted")
 	}
 }

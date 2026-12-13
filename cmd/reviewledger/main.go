@@ -65,7 +65,13 @@ func entry(args []string, out, errw io.Writer, plain func()) {
 		return
 	}
 	if code := drive(RootCmd(), args, out, errw); code != 0 {
-		fmt.Fprintf(errw, "reviewledger: NOT judged: the command itself failed (status %d)\n", code)
+		reason := fmt.Sprintf("NOT judged: the command itself failed (status %d)", code)
+		fmt.Fprintf(errw, "reviewledger: %s\n", reason)
+		// Not judged is not allowed: the protocol's status is 0, so the refusal
+		// travels as the deny a PreToolUse hook reads.
+		if err := deny(out, reason); err != nil {
+			fmt.Fprintf(errw, "reviewledger: the refusal could not be written: %v\n", err)
+		}
 	}
 }
 
@@ -83,8 +89,8 @@ func hookMode(args []string) bool {
 const long = `reviewledger records WHO posted each review comment, from the hook input the
 harness writes (agent_id, agent_type), and refuses a merge or release whose
 --review comment was not posted by a different agent of type reviewer or
-security. A comment by another GitHub login passes; an agent-posted one fails
-closed.
+security, for the pull request the command merges. Every comment needs a signed
+record, whatever its GitHub login; whatever cannot be read refuses.
 
   reviewledger --hook       PostToolUse / PreToolUse payload on stdin
   reviewledger --capture    keep the raw stdin under the user config dir
@@ -122,7 +128,12 @@ func RootCmd() *cobra.Command {
 		}
 		if perr != nil {
 			fmt.Fprintf(cli.Err(cmd), "reviewledger: NOT judged: payload unreadable: %v\n", perr)
-			return nil
+			// A PostToolUse payload gates nothing (a merge without its record
+			// refuses); any other, or one whose event cannot be told, refuses.
+			if rl.EventHint(raw) == "PostToolUse" {
+				return nil
+			}
+			return deny(cli.Out(cmd), "NOT judged: hook payload unreadable: "+perr.Error())
 		}
 		switch in.EventName {
 		case "PostToolUse":
@@ -181,17 +192,38 @@ func post(cmd *cobra.Command, in rl.HookInput) error {
 		fmt.Fprintf(errw, "reviewledger: NOT recorded: ghissue printed %d comment URL(s), need exactly 1 (ghissue must print it)\n", len(urls))
 		return nil
 	}
-	body, err := readBody(path)
-	if err != nil || len(body) > maxBody {
+	path, err := rl.ResolveBodyFile(path, in.Cwd)
+	if err != nil {
+		fmt.Fprintf(errw, "reviewledger: NOT recorded: %v\n", err)
+		return nil
+	}
+	local, err := readBody(path)
+	if err != nil || len(local) > maxBody {
 		fmt.Fprintf(errw, "reviewledger: NOT recorded: body file unreadable or over %d bytes\n", maxBody)
 		return nil
 	}
-	if !rl.HasVerdictLine(body) {
+	if !rl.HasVerdictLine(local) {
+		return nil
+	}
+	repo, n, id, ok := rl.ParseCommentURL(comment)
+	if !ok {
+		fmt.Fprintf(errw, "reviewledger: NOT recorded: %q is not a comment URL\n", comment)
+		return nil
+	}
+	// The record binds the comment AS GITHUB STORES IT: ghissue may append to
+	// the file's text (the private-path waiver stamp), so a hash of the file
+	// would never match the comment the merge gate reads back.
+	body, err := storedBody(repo, id)
+	if err != nil {
+		fmt.Fprintf(errw, "reviewledger: NOT recorded: comment unreadable after posting: %v\n", err)
+		return nil
+	}
+	if len(body) > maxBody || !strings.HasPrefix(norm(body), norm(local)) || !rl.HasVerdictLine(body) {
+		fmt.Fprintf(errw, "reviewledger: NOT recorded: the stored comment is not the body file ghissue was given (or is over %d bytes)\n", maxBody)
 		return nil
 	}
 	heads := rl.HeadSHAs(body)
-	repo, n, _, ok := rl.ParseCommentURL(comment)
-	if len(heads) == 0 || !ok {
+	if len(heads) == 0 {
 		fmt.Fprintf(errw, "reviewledger: NOT recorded: the body names no full 40-hex head SHA\n")
 		return nil
 	}
@@ -217,6 +249,23 @@ func post(cmd *cobra.Command, in rl.HookInput) error {
 	return nil
 }
 
+// storedBody reads the comment back from GitHub (GET returns `body` as
+// stored: https://docs.github.com/en/rest/issues/comments).
+func storedBody(repo, id string) ([]byte, error) {
+	fe, err := newFetcher()
+	if err != nil {
+		return nil, err
+	}
+	_, body, err := fe.Comment(repo, id)
+	return body, err
+}
+
+// norm makes the line ends and the edges of a text comparable: GitHub is free
+// to store CRLF, and ghissue may append after the file's last line.
+func norm(s []byte) string {
+	return strings.TrimSpace(strings.ReplaceAll(string(s), "\r\n", "\n"))
+}
+
 // readBody reads at most maxBody+1 bytes of path, so the caller can tell
 // "over the bound" without reading a large file whole.
 func readBody(path string) ([]byte, error) {
@@ -229,64 +278,76 @@ func readBody(path string) ([]byte, error) {
 
 // Fetcher is what the gate asks GitHub.
 type Fetcher interface {
-	Viewer() (string, error)
 	Comment(repo, id string) (author string, body []byte, err error)
 	PRHead(repo string, n int) (string, error)
 }
 
-// pre refuses ghmerge/ghrelease --review without an independent signed record.
+// pre refuses ghmerge/ghrelease --review without an independent signed record
+// for the pull request the command merges.
 func pre(cmd *cobra.Command, in rl.HookInput) error {
 	if in.ToolName != "Bash" {
 		return nil
 	}
 	// Not gated, or gated without --review (ghmerge's own rule): no URLs.
 	urls, _ := rl.ReviewURLs(in.ToolInput.Command)
+	if len(urls) == 0 {
+		return nil
+	}
+	repo, n, err := rl.MergeTarget(in.ToolInput.Command)
+	if err != nil {
+		return deny(cli.Out(cmd), "NOT judged: "+err.Error())
+	}
 	for _, u := range urls {
-		if reason := judge(u, rl.Caller{AgentID: in.AgentID}); reason != "" {
-			return deny(cmd, reason)
+		if reason := judge(u, rl.Caller{AgentID: in.AgentID}, repo, n, cli.Err(cmd)); reason != "" {
+			return deny(cli.Out(cmd), reason)
 		}
 	}
 	return nil
 }
 
-func deny(cmd *cobra.Command, reason string) error {
+// deny writes the PreToolUse refusal. It is also how a run that could not
+// judge says so: "NOT judged" is a refusal, never a silence.
+func deny(w io.Writer, reason string) error {
 	out := map[string]any{"hookSpecificOutput": map[string]string{
 		"hookEventName":            "PreToolUse",
 		"permissionDecision":       "deny",
 		"permissionDecisionReason": "reviewledger: " + reason,
 	}}
-	return json.NewEncoder(cli.Out(cmd)).Encode(out)
+	return json.NewEncoder(w).Encode(out)
 }
 
-// judge returns "" to allow and a reason to refuse. Fail closed: whatever it
-// cannot read refuses, because "NOT judged" is not "independent".
-func judge(url string, caller rl.Caller) string {
-	repo, n, id, ok := rl.ParseCommentURL(url)
+// judge returns "" to allow and a reason to refuse, for a --review url given to
+// a command that merges repo#n. Fail closed: whatever it cannot read refuses,
+// because "NOT judged" is not "independent". Every comment, whatever its
+// GitHub login, needs a signed record: the login says nothing about the agent.
+func judge(url string, caller rl.Caller, repo string, n int, errw io.Writer) string {
+	urepo, un, id, ok := rl.ParseCommentURL(url)
 	if !ok {
 		return fmt.Sprintf("--review %q is not a GitHub comment URL", url)
+	}
+	if !strings.EqualFold(urepo, repo) || un != n {
+		return fmt.Sprintf("%s is a comment on %s#%d, but this command merges %s#%d", url, urepo, un, repo, n)
 	}
 	fe, err := newFetcher()
 	if err != nil {
 		return "NOT judged: " + err.Error()
 	}
-	author, body, err := fe.Comment(repo, id)
+	_, body, err := fe.Comment(urepo, id)
 	if err != nil {
 		return "NOT judged: comment unreadable: " + err.Error()
-	}
-	viewer, err := fe.Viewer()
-	if err != nil {
-		return "NOT judged: caller's GitHub login unreadable: " + err.Error()
 	}
 	lp, err := rl.LedgerPath()
 	if err != nil {
 		return "NOT judged: " + err.Error()
 	}
-	recs, _, err := rl.Ledger{Path: lp}.Read()
+	recs, bad, err := rl.Ledger{Path: lp}.Read()
 	if err != nil {
 		return "NOT judged: ledger unreadable: " + err.Error()
 	}
-	if author != viewer {
-		return "" // a different GitHub login: today's stamp applies, not ours
+	var note string
+	if bad > 0 {
+		note = fmt.Sprintf(" (%d ledger line(s) unreadable and ignored)", bad)
+		fmt.Fprintf(errw, "reviewledger: %d ledger line(s) unreadable and ignored\n", bad)
 	}
 	key, err := newKeys().Key(false)
 	if err != nil {
@@ -297,7 +358,7 @@ func judge(url string, caller rl.Caller) string {
 		return "NOT judged: PR head unreadable: " + err.Error()
 	}
 	if err := rl.Verify(key, recs, url, rl.Facts{Repo: repo, Number: n, PRHead: head, CommentBody: body}, caller); err != nil {
-		return fmt.Sprintf("%s: %v", url, err)
+		return fmt.Sprintf("%s: %v%s", url, err, note)
 	}
 	return ""
 }
@@ -325,11 +386,6 @@ func (g ghFetcher) get(path string, v any) error {
 		return fmt.Errorf("GET %s: status %d", path, r.Status)
 	}
 	return json.Unmarshal(r.Body, v)
-}
-
-func (g ghFetcher) Viewer() (string, error) {
-	var u struct{ Login string }
-	return u.Login, g.get("user", &u)
 }
 
 func (g ghFetcher) Comment(repo, id string) (string, []byte, error) {

@@ -133,7 +133,6 @@ func TestRecordThenGate(t *testing.T) {
 		{"poster merges itself", "rev-1", ff, "NOT independent"},
 		{"edited comment", "", fakeFetch{viewer: "bot", author: "bot", head: head, body: []byte(text + "x")}, "body changed"},
 		{"new head", "", fakeFetch{viewer: "bot", author: "bot", head: strings.Repeat("a", 40), body: []byte(text)}, "not the head"},
-		{"human login passes", "rev-1", fakeFetch{viewer: "bot", author: "alice", head: head, body: []byte("LGTM")}, ""},
 		{"fetch error fails closed", "", fakeFetch{err: errors.New("net")}, "NOT judged"},
 	}
 	for _, c := range cases {
@@ -171,6 +170,8 @@ func TestRecordSkips(t *testing.T) {
 		"two urls":    {"Verdict: ok " + head, url + " " + strings.Replace(url, "99", "98", 1), "NOT recorded"},
 		"no head sha": {"Verdict: ok abc1234", url, "no full 40-hex"},
 	} {
+		body := []byte(c.body)
+		newFetcher = func() (Fetcher, error) { return fakeFetch{body: body}, nil }
 		_, e := run(t, payload(t, postPayload(writeBody(t, c.body), "r", "reviewer", c.stdout)), "--hook")
 		if c.want != "" && !strings.Contains(e, c.want) || c.want == "" && strings.Contains(e, "recorded") {
 			t.Errorf("%s: stderr %q", name, e)

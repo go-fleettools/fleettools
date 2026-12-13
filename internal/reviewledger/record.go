@@ -18,6 +18,17 @@
 // find-generic-password`, can mint a record. The boundary is therefore the
 // guard-bash refusal of both (filed as a gitsafe issue), and the forgeability
 // test of the harness fields (cmd/reviewledger --capture), not the MAC alone.
+//
+// A record binds repo, pull request number and head SHA; the gate compares them
+// with the pull request the command merges (MergeTarget), hashes the comment
+// body as GitHub stores it, has no exception for another GitHub login, and
+// refuses whatever it cannot read.
+//
+// KNOWN LIMITS (documented, not coded): the threat model is an honest agent on
+// the documented shortest path. Not covered: shell spellings that defeat the
+// whitespace tokeniser (subshell parentheses, empty-quote splicing, variable
+// indirection), a record minted from text that was only echoed, and deliberate
+// forgery.
 package reviewledger
 
 import (

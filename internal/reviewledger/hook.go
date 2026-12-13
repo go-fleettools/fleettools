@@ -4,6 +4,7 @@
 package reviewledger
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,7 @@ type HookInput struct {
 	ToolName       string `json:"tool_name"`
 	AgentID        string `json:"agent_id"`
 	AgentType      string `json:"agent_type"`
+	Cwd            string `json:"cwd"` // the harness's working directory for the call
 	ToolInput      struct {
 		Command string `json:"command"`
 	} `json:"tool_input"`
@@ -65,15 +67,119 @@ func (h HookInput) Stdout() string {
 
 var anyCommentURL = regexp.MustCompile(`https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:pull|issues)/[0-9]{1,9}#issuecomment-[0-9]{1,18}`)
 
-// CommentURLs lists the comment URLs in text, in order, distinct.
+// CommentURLs lists the comment URLs in text, in order of first appearance,
+// each once however often it is printed.
 func CommentURLs(text string) []string {
 	var out []string
 	for _, u := range anyCommentURL.FindAllString(text, -1) {
-		if len(out) == 0 || out[len(out)-1] != u {
+		if !contains(out, u) {
 			out = append(out, u)
 		}
 	}
 	return out
+}
+
+// EventHint names the hook event of a payload that did not parse whole,
+// reading only the members that come before the damage. "" when it cannot
+// tell. A PostToolUse payload gates nothing, so its caller need not refuse.
+func EventHint(raw []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return ""
+	}
+	// The loop ends on the first syntax error of a key token (err in its
+	// condition, not a second refusal beside the Decode one below).
+	var err error
+	for err == nil && dec.More() {
+		// Inside an object a token before More()==false is a key, always a
+		// string: a non-string is a syntax error, which ends the loop.
+		var kt json.Token
+		kt, err = dec.Token()
+		key, _ := kt.(string)
+		var v json.RawMessage
+		if dec.Decode(&v) != nil {
+			return ""
+		}
+		if key == "hook_event_name" {
+			var s string
+			if json.Unmarshal(v, &s) != nil {
+				return ""
+			}
+			return s
+		}
+	}
+	return ""
+}
+
+// valueFlags take a value (`--f v` or `--f=v`); boolFlags do not. Together they
+// are every flag of ghmerge and ghrelease at the time of writing. A flag in
+// neither is refused by MergeTarget: guessing whether it eats the next word
+// could name the wrong pull request.
+var (
+	valueFlags = []string{"--evidence", "--issues-waiver", "--no-release", "--no-review", "--review",
+		"--token-file", "--wait", "--waive", "--backfill-max", "--main-evidence", "--no-sumdb",
+		"--notes-file", "--replace-target", "--wait-main", "--wait-sumdb"}
+	boolFlags = []string{"--delete-branch", "--squash", "--allow-lower", "--dry-run", "--make-latest",
+		"--no-backfill", "--no-main-ci", "--release-only"}
+	ownerRepo = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+	allDigits = regexp.MustCompile(`^[0-9]{1,9}$`)
+)
+
+// MergeTarget names the pull request a ghmerge/ghrelease command line merges:
+// the first two positional words, `owner/repo` then the number. It refuses
+// what it cannot place, naming the cause, because a gate that does not know
+// WHICH pull request is merged cannot say a review is for it.
+func MergeTarget(command string) (repo string, number int, err error) {
+	toks := strings.Fields(command)
+	at := -1
+	for i, t := range toks {
+		if contains([]string{"ghmerge", "ghrelease"}, base(unquote(t))) {
+			if at >= 0 {
+				return "", 0, errors.New("the command line names more than one ghmerge/ghrelease: run one per call so that its pull request is unambiguous")
+			}
+			at = i
+		}
+	}
+	if at < 0 {
+		return "", 0, errors.New("no ghmerge/ghrelease on the command line")
+	}
+	var pos []string
+	for j := at + 1; j < len(toks) && len(pos) < 2; j++ {
+		t := unquote(toks[j])
+		switch {
+		case strings.HasPrefix(t, "-"):
+			name, _, has := strings.Cut(t, "=")
+			switch {
+			case contains(valueFlags, name):
+				if !has {
+					j++
+				}
+			case contains(boolFlags, name):
+			default:
+				return "", 0, fmt.Errorf("flag %s is not one reviewledger knows, so it cannot tell whether it takes a value: name the pull request before the flags", name)
+			}
+		case strings.ContainsAny(t, "&|;()<>`$"):
+			return "", 0, errors.New("the command ends before it names owner/repo and the pull request number")
+		default:
+			pos = append(pos, t)
+		}
+	}
+	if len(pos) == 0 || !ownerRepo.MatchString(pos[0]) {
+		return "", 0, errors.New("the command does not name owner/repo before the pull request number: write `ghmerge owner/repo N`, so that the review can be tied to that pull request")
+	}
+	num := ""
+	if len(pos) > 1 {
+		num = pos[1]
+	}
+	if !allDigits.MatchString(num) {
+		return "", 0, errors.New("the command does not name the pull request number after owner/repo")
+	}
+	n := 0
+	fmt.Sscanf(num, "%d", &n)
+	if n == 0 {
+		return "", 0, errors.New("pull request number 0")
+	}
+	return pos[0], n, nil
 }
 
 func base(tok string) string { return tok[strings.LastIndexByte(tok, '/')+1:] }
@@ -130,6 +236,19 @@ func GhissueBodyFile(command string) (path string, ok bool) {
 		return "", false
 	}
 	return vals[0], true
+}
+
+// ResolveBodyFile places a --body-file path: a relative one is read from the
+// working directory of the call as the harness reports it (the hook's own
+// working directory is another place), which must itself be absolute.
+func ResolveBodyFile(path, cwd string) (string, error) {
+	if filepath.IsAbs(path) {
+		return path, nil
+	}
+	if !filepath.IsAbs(cwd) {
+		return "", fmt.Errorf("--body-file %q is relative and the hook input has no absolute cwd to place it", path)
+	}
+	return filepath.Join(cwd, path), nil
 }
 
 // ReviewURLs returns the --review values of a ghmerge/ghrelease command; gate
