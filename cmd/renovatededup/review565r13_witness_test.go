@@ -9,7 +9,10 @@ package main
 // account that opened the pull request, so one comment of that account written by
 // hand in the exact line-1 shape is an approval. No test pins it.
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func other(m map[string]any, login, assoc string) map[string]any {
 	m["user"] = map[string]string{"login": login}
@@ -36,18 +39,33 @@ func approvalOnly() []map[string]any {
 
 // R13-1. The only independent review on the head is a CHANGES_REQUESTED by a
 // collaborator; the approval is the pull request author's own account.
-func TestR13ACollaboratorsChangeRequestOnTheHeadIsIgnored(t *testing.T) {
+func TestR13ACollaboratorsChangeRequestOnTheHeadVetoes(t *testing.T) {
 	w := &secSrv{comments: approvalOnly(), reviews: []map[string]any{changeRequest(headSHA, "alice", "COLLABORATOR")}}
 	code, out := w.drive(t)
-	w.judge(t, code, out)
+	requireVeto(t, w, code, out, "review of another account")
+}
+
+// requireVeto asserts the refusal itself: a non-zero exit, no merge, and the
+// reason the command names.
+func requireVeto(t *testing.T, w *secSrv, code int, out, reason string) {
+	t.Helper()
+	if len(w.ghmerge) > 0 {
+		t.Errorf("merged (exit %d), ghmerge %v\n%s", code, w.ghmerge, out)
+	}
+	if code == 0 {
+		t.Errorf("exit 0, want a refusal\n%s", out)
+	}
+	if !strings.Contains(out, reason) {
+		t.Errorf("output does not name %q\n%s", reason, out)
+	}
 }
 
 // R13-2. The repository owner writes a DEFECT verdict on the head.
-func TestR13AnOwnersDefectVerdictOnTheHeadIsIgnored(t *testing.T) {
+func TestR13AnOwnersDefectVerdictOnTheHeadVetoes(t *testing.T) {
 	owner := other(srvComment(1, headSHA+"\nVerdict: DEFECT at "+headSHA+"\n", "t1", "t1"), "the-owner", "OWNER")
 	w := &secSrv{comments: append(approvalOnly(), owner)}
 	code, out := w.drive(t)
-	w.judge(t, code, out)
+	requireVeto(t, w, code, out, "comment of another account")
 }
 
 func TestR13EveryPushingAssociationVetoes(t *testing.T) {
