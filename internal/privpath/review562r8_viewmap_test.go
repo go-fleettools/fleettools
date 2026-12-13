@@ -37,6 +37,21 @@ func TestR8NFKCOfANormalTextSharesTheRanges(t *testing.T) {
 	}
 }
 
+// A name given in a compatibility spelling is hunted as the reader sees it: the
+// fuzz oracle found "0" rewritten for a full-width 0 (the text has no private
+// reading in its raw bytes, only in its view).
+func TestR8NameInCompatibilitySpellingIsHuntedInTheView(t *testing.T) {
+	for _, c := range []struct{ text, name string }{
+		{"0", "０"},
+		{"signed alicia today", "ａｌｉｃｉａ"},
+	} {
+		res := Rewrite(c.text, []string{c.name}, Env{})
+		if res.Text == c.text {
+			t.Errorf("Rewrite(%q, %q) left the text as it was", c.text, c.name)
+		}
+	}
+}
+
 // A view whose lower-cased form has other offsets is one span, whole: the
 // offsets of lv would otherwise be applied to v.
 func TestR8ViewSpansOfALengthChangingLowerCaseIsOneSpan(t *testing.T) {

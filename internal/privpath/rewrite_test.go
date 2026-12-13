@@ -240,9 +240,15 @@ func FuzzRewrite(f *testing.F) {
 		l := strings.ToLower(text)
 		if !strings.Contains(l, "/users") && !strings.Contains(l, "/home") &&
 			!strings.Contains(l, "users") && !strings.Contains(text, `\`) &&
-			(name == "" || genericAccounts[name] || len(name) < minBareAccount || !strings.Contains(l, strings.ToLower(name))) {
+			// A UNC path is private too, and its lead is two slashes of
+			// either kind (unc.go: [/\\]{2,16}).
+			!strings.Contains(text, "//") &&
+			(name == "" || genericAccounts[name] || len(name) < minBareAccount || !strings.Contains(l, strings.ToLower(name))) &&
+			// The name is hunted as the reader sees it as well: a full-width 0
+			// is a 0 once normalised, and the text is hunted in that spelling.
+			(len(name) < minBareAccount || genericAccounts[name] || normView(name) == "" || !strings.Contains(strings.ToLower(normView(text)), strings.ToLower(normView(name)))) {
 			if res.Text != text {
-				t.Fatalf("changed a text with nothing private: %q -> %q", text, res.Text)
+				t.Fatalf("changed a text with nothing private: %q (name %q) -> %q", text, name, res.Text)
 			}
 		}
 		for _, r := range res.Replacements {
