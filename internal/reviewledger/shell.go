@@ -156,6 +156,7 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 	var out []call
 	var nested []string
 	ok := map[*syntax.Word]bool{}   // a word the walk judges: not a stray mention
+	emit := map[*syntax.Word]bool{} // a data word of a program that writes its arguments out (echo, printf, cat)
 	data := map[*syntax.Word]bool{} // a word that is an argument of a program that never runs it
 	var cs []call
 	for _, ce := range ces {
@@ -168,6 +169,9 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 		if dataCall(c.words) {
 			for _, w := range ce.Args[1:] {
 				data[w] = true
+				if emitsText(c.words) {
+					emit[w] = true
+				}
 			}
 		}
 		// The program-position refusals apply to a command that mentions a gated
@@ -254,8 +258,14 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 		}
 	}
 	for w, ce := range owner {
-		if ce != nil && dataCall(resolveAll(ce)) {
+		if ce == nil {
+			continue
+		}
+		if ws := resolveAll(ce); dataCall(ws) {
 			data[w] = true
+			if emitsText(ws) {
+				emit[w] = true
+			}
 		}
 	}
 	// Every other word that names a gated tool is a mention nothing here models.
@@ -265,7 +275,7 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 		}
 		lo, hi := w.Pos().Offset(), w.End().Offset()
 		src := outsideSubst(w, command, lo, hi)
-		if !mentionsTool(src) || harmlessMention(src, data[w]) {
+		if !mentionsTool(src) || harmlessMention(src, data[w], emit[w]) {
 			continue
 		}
 		return nil, fmt.Errorf("the word %q names a gated tool outside a plain invocation (find -exec, trap, alias, heredoc, here-string, pipe into a shell, a shell behind a wrapper, function argument, zsh =cmd/noglob…): it is not modelled, so it is refused", clip(src))
@@ -315,19 +325,41 @@ func clip(s string) string {
 // FILE: a single token (no blank, no shell metacharacter) whose last path
 // element is not exactly a gated tool (`ghmerge@latest`, `ghissue-body.md`), or
 // is exactly one but is the argument of a program that only reads it.
-func harmlessMention(src string, data bool) bool {
-	if data {
-		return true
+func harmlessMention(src string, data, emits bool) bool {
+	if data && !emits {
+		return true // a program that neither runs nor writes out its arguments
 	}
 	t := quoteStripper.Replace(src)
 	if strings.ContainsAny(t, " \t\r\n$`;&|<>(){}") {
-		return false
+		return false // a multi-word text written out may be fed to an executor nothing here models
+	}
+	if data {
+		return true
 	}
 	name := strings.ToLower(base(t))
 	if i := strings.LastIndexByte(name, '='); i >= 0 {
 		name = name[i+1:]
 	}
 	return !contains(gatedTools, name)
+}
+
+// emitsText reports whether the call writes its arguments (or its here-document
+// or here-string) to standard output, where a pipe, a process substitution or a
+// file can hand them to an executor nothing here models. A multi-word mention
+// in such a call is never harmless.
+func emitsText(ws []word) bool {
+	if len(ws) == 0 {
+		return true
+	}
+	if lowerBase(ws[0].text) == "brief" {
+		for i, w := range ws {
+			if w.static && w.text == "--" {
+				return emitsText(ws[i+1:])
+			}
+		}
+		return true
+	}
+	return contains([]string{"echo", "printf", "cat"}, lowerBase(ws[0].text))
 }
 
 // resolveAll resolves every word of a call.

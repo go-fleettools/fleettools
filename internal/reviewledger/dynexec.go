@@ -143,7 +143,11 @@ func dynamicProgramOK(w *syntax.Word) bool {
 		return false
 	}
 	l, ok := w.Parts[0].(*syntax.Lit)
-	return ok && (strings.HasPrefix(l.Value, "-") || assignRe.MatchString(l.Value))
+	if !ok || strings.HasPrefix(l.Value, "-") {
+		// a flag spelled with a fixed dash may be glued to a run-time program name
+		return false
+	}
+	return assignRe.MatchString(l.Value)
 }
 
 // wrapperProgramErr refuses a non-static word in program position behind a
@@ -195,6 +199,14 @@ func dynamicCall(command string, c call, written map[string]bool) error {
 				}
 			}
 		}
+		for i := 1; i+1 < len(ws); i++ {
+			switch ws[i].text {
+			case "-exec", "-execdir", "-ok", "-okdir":
+				if !ws[i+1].static || contains(shells, lowerBase(ws[i+1].text)) || lowerBase(ws[i+1].text) == "eval" {
+					return fmt.Errorf("find %s into a shell runs a program that is not a literal", ws[i].text)
+				}
+			}
+		}
 	case contains([]string{"cp", "mv", "ln", "install", "rsync", "dd", "tee"}, prog):
 		var names []string
 		for _, w := range ws[1:] {
@@ -233,6 +245,9 @@ func dynamicCall(command string, c call, written map[string]bool) error {
 			return fmt.Errorf("%s runs a program text that cannot be judged", prog)
 		}
 	case contains(wrappers, prog):
+		if (prog == "xargs" || prog == "parallel") && mentionsGate(command) {
+			return fmt.Errorf("%s runs what it reads from standard input: it cannot be judged", prog)
+		}
 		for _, w := range ws[1:] {
 			if w.static && (contains(shells, lowerBase(w.text)) || lowerBase(w.text) == "eval") && (prog == "xargs" || prog == "parallel" || mentionsGate(command)) {
 				return fmt.Errorf("a shell behind %s runs a program that cannot be judged", prog)

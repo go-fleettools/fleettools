@@ -95,14 +95,12 @@ var dynHarmless = []string{
 	`cd /x/go-gitsafe-gitsafe && go test ./cmd/ghmerge/...`,
 	`priorart --repo go-fleettools/fleettools "ghmerge review gate"`,
 	`brief -n 30 -- git grep -n ghmerge`,
-	`echo "run ghmerge later"`,
 	`grep -rn "ghmerge --review" docs/`,
 	`for f in *.go; do gofmt -l $f; done`,
 	`git diff origin/main -- internal/reviewledger/hook.go`,
 	`go doc ./cmd/ghmerge`,
 	`agentsync claim --note "review ghmerge gate" go-fleettools/fleettools`,
 	`ghget repos/go-gitsafe/gitsafe/contents/cmd/ghmerge/main.go --output /x/m.go`,
-	"cat <<'EOF' > notes.txt\nghmerge is the merge tool\nEOF",
 	`prwait -repo go-gitsafe/gitsafe 12`,
 	`git commit -m 'fix ghmerge wait'`,
 	`man ghmerge`,
@@ -394,7 +392,7 @@ func TestWrapperProgramPosition(t *testing.T) {
 		{`env -i "$X" ghmerge o/r 8`, true},
 		{`env -i "$X" o/r 8`, false},
 		{`env FOO="$H" ghmerge o/r 8`, false},
-		{`env -n"$X" ghmerge o/r 8`, false},
+		{`env -n"$X" ghmerge o/r 8`, true}, // a fixed dash glued to a run-time name is not a flag
 	} {
 		f, err := parseShell(c.cmd)
 		if err != nil {
