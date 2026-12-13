@@ -49,19 +49,19 @@ func backupPath(path string) (string, error) {
 // separator or a `.` component names the same directory as the plain spelling.
 // A letter-case variant on a case-insensitive volume is NOT folded (NOT MEASURED).
 func tildeHome(p string) string {
-	orig := p
 	h, err := os.UserHomeDir()
-	if err == nil && h != "" {
-		h = filepath.Clean(h)
+	if err != nil || h == "" {
+		return p
 	}
-	if h == string(filepath.Separator) {
-		h = "" // a home of "/" would turn every absolute path into ~/...
+	c, hc := filepath.Clean(p), filepath.Clean(h)
+	if hc == string(filepath.Separator) {
+		return p // a home of "/" would turn every absolute path into ~/...
 	}
-	p = filepath.Clean(p)
-	if err == nil && h != "" && strings.HasPrefix(p, h+string(filepath.Separator)) {
-		return "~" + p[len(h):]
+	pre := hc + string(filepath.Separator)
+	if strings.HasPrefix(c, pre) {
+		return "~" + c[len(hc):]
 	}
-	return orig
+	return p
 }
 
 // scrub is err's text with the home directory written as "~": an OS error

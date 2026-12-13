@@ -343,12 +343,14 @@ func selfAccount() string {
 	return ""
 }
 
-func scanFile(out, errOut io.Writer, o options, known []string, path string, r *roll) (int, int) {
-	b, err := readBounded(path)
+func scanFile(out, errOut io.Writer, o options, known []string, file string, r *roll) (int, int) {
+	b, err := readBounded(file)
 	if err != nil {
 		fmt.Fprintf(errOut, "privscan: %s\n", scrub(err))
 		return 0, 2
 	}
+	// path is the NAME TO PRINT (home written as "~"); file is the one to open.
+	path := tildeHome(file)
 	text := string(b)
 	found := privpath.ScanKnown(text, known)
 	if o.fix {
@@ -358,12 +360,12 @@ func scanFile(out, errOut io.Writer, o options, known []string, path string, r *
 		// replace, and answering "clean" there while the gate refuses the same
 		// file was review 562 r5 S1.
 		if rest := privpath.ScanKnown(res.Text, append(append([]string{}, known...), privpath.Identities(text)...)); len(rest) > 0 {
-			fmt.Fprintf(errOut, "privscan: %s still holds %d finding(s) after the fix; the file was not rewritten\n", tildeHome(path), len(rest))
+			fmt.Fprintf(errOut, "privscan: %s still holds %d finding(s) after the fix; the file was not rewritten\n", path, len(rest))
 			return len(rest), 2
 		}
 		n := res.Total()
 		if n == 0 {
-			fmt.Fprintf(out, "%s: clean\n", tildeHome(path))
+			fmt.Fprintf(out, "%s: clean\n", path)
 			return 0, 0
 		}
 		// ⛔ THE ORIGINAL IS NEVER LOST. The first --fix overwrote the report with
@@ -372,7 +374,7 @@ func scanFile(out, errOut io.Writer, o options, known []string, path string, r *
 		// may be the only copy of an earlier original.
 		// The backup holds the private text: it lives under the user config dir,
 		// where `git add .` cannot reach it.
-		bak, err := backupPath(path)
+		bak, err := backupPath(file)
 		if err == nil {
 			err = os.MkdirAll(filepath.Dir(bak), 0o700)
 		}
@@ -385,21 +387,21 @@ func scanFile(out, errOut io.Writer, o options, known []string, path string, r *
 			err = writeNew(bak, b, 0o600)
 		}
 		if err != nil {
-			fmt.Fprintf(errOut, "privscan: not rewriting %s: cannot keep the original (%s)\n", tildeHome(path), scrub(err))
+			fmt.Fprintf(errOut, "privscan: not rewriting %s: cannot keep the original (%s)\n", path, scrub(err))
 			return 0, 2
 		}
-		if err := replaceFile(path, []byte(res.Text)); err != nil {
+		if err := replaceFile(file, []byte(res.Text)); err != nil {
 			fmt.Fprintf(errOut, "privscan: %s (the original is untouched; backup at %s)\n", scrub(err), tildeHome(bak))
 			return 0, 2
 		}
 		printTable(out, res, o.show)
-		fmt.Fprintf(out, "%s: %d replacement(s); original kept as %s\n", tildeHome(path), res.Total(), tildeHome(bak))
+		fmt.Fprintf(out, "%s: %d replacement(s); original kept as %s\n", path, res.Total(), tildeHome(bak))
 		return res.Total(), 0
 	}
 	for _, f := range found {
-		r.add(f.Account, path)
+		r.add(f.Account, file)
 	}
-	report(out, o, path, found)
+	report(out, o, file, found)
 	return len(found), 0
 }
 
