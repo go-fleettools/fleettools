@@ -134,8 +134,9 @@ func TestGitSource(t *testing.T) {
 		{"prefix of another name is not the name", "// This always fails, held by TestHel.\n", "c", "absolute,held-by-missing"},
 		{"absent", "// This always fails, held by TestGhost.\n", "c", "absolute,held-by-missing"},
 		{"measured", "// This always fails (measured: exit 1, go vet).\n", "c", ""},
-		{"trailer", "// This always fails.\n", "c\n\nHeld-by: TestHeld\n", ""},
-		{"trailer measured", "// This always fails.\n", "c\n\nMeasured: exit 2, tool x\n", ""},
+		{"trailer", "// This always fails.\n", "c\n\nHeld-by: a.go TestHeld\n", ""},
+		{"trailer without a file", "// This always fails.\n", "c\n\nHeld-by: TestHeld\n", "absolute"},
+		{"trailer measured", "// This always fails.\n", "c\n\nMeasured: a.go exit 2, tool x\n", ""},
 		{"no claim", "// This fails.\n", "c", ""},
 	}
 	for _, c := range cases {

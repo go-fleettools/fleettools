@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -32,17 +33,18 @@ func (f finding) String() string {
 // The same sweep, with every hit read by hand, took out the rest of what was
 // prose and not promise. "nobody can", "nothing can", "no one can" and "no way
 // to" were in 28 of 111 hits and all 28 described a problem ("a gate nobody can
-// keep green", "there was no way to say"), so they are out, and the word for
-// impossibility counts only after is, are or be. The word for every time is
-// skipped when a neighbour makes it history or a hedge (a preceding has, had,
-// was, almost, nearly, not or that, or a following has or have). A quoted or
-// backticked span is a mention and not a claim, and so is the past tense of
-// the construction phrase. Comments in a _test.go file are not judged for claims, since the file
+// keep green", "there was no way to say"), so they are out. The word for
+// impossibility counts wherever it stands ("makes it impossible to"). The word
+// for every time is skipped when a neighbour makes it history or a hedge (a
+// preceding has, had, was, almost, nearly or not, or a following has or have;
+// "the guard that always refuses" is a promise, so "that" is no hedge). A
+// quoted or backticked span, even one that wraps onto the next line, is a
+// mention and not a claim, and so is the past tense of the construction phrase. Comments in a _test.go file are not judged for claims, since the file
 // is the test that holds them; a count of packages is still judged there.
 var (
-	strongRe = regexp.MustCompile(`(?i)\b(?:(?:is|are|be|becomes?) impossible|no escape|guarantee[sd]?|by construction|without exception|fail(?:s|ed)? the build|break(?:s)? the build|no way around)\b`)
+	strongRe = regexp.MustCompile(`(?i)\b(?:impossible|no escape|guarantee[sd]?|by construction|without exception|fail(?:s|ed)? the build|break(?:s)? the build|no way around)\b`)
 	alwaysRe = regexp.MustCompile(`(?i)\b(?:(\w+)\s+)?(always)\b(?:\s+(\w+))?`)
-	notClaim = regexp.MustCompile(`(?i)^(?:almost|nearly|not|has|have|had|was|were|that)$`)
+	notClaim = regexp.MustCompile(`(?i)^(?:almost|nearly|not|has|have|had|was|were)$`)
 	// mentionRe is what a comment mentions without asserting: a quoted or
 	// backticked span, and the past tense of the construction phrase.
 	mentionRe = regexp.MustCompile("(?i)\"[^\"]*\"|`[^`]*`|\\b(?:was|were)\\s+\\w+\\s+by construction")
@@ -52,9 +54,15 @@ var (
 	cardRe    = regexp.MustCompile(`(?i)\b(?:(?:of which|exactly|only|just) (two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)|(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve) (?:is|are))\b`)
 
 	heldRe     = regexp.MustCompile(`(?i)\bheld by:?\s+([A-Za-z_]\w*)`)
-	trailerRe  = regexp.MustCompile(`(?im)^held-by:\s*([A-Za-z_]\w*)`)
 	measuredRe = regexp.MustCompile(`(?i)measured:\s*exit\s+\d+\s*,\s*\S+`)
-	testName   = regexp.MustCompile(`^(Test|Fuzz|Benchmark|Example|test_)`)
+
+	// A trailer is bound to a file, and optionally to a line of it: "Held-by:
+	// path TestName", "Held-by: path:12 TestName", "Measured: path exit N, cmd".
+	// One that names no file holds nothing, so no trailer is a marker that
+	// waives the whole push.
+	heldTrailerRe     = regexp.MustCompile(`(?im)^held-by:[ \t]*(\S+?)(?::(\d+))?[ \t]+([A-Za-z_]\w*)[ \t]*$`)
+	measuredTrailerRe = regexp.MustCompile(`(?im)^measured:[ \t]*(\S+?)(?::(\d+))?[ \t]+exit[ \t]+\d+[ \t]*,[ \t]*\S+`)
+	testName          = regexp.MustCompile(`^(Test|Fuzz|Benchmark|Example|test_)`)
 )
 
 // claimsOf returns the claim a comment line makes, as the matched word and the
@@ -81,6 +89,49 @@ func cardinals(text string) []string {
 	for _, m := range cardRe.FindAllStringSubmatch(text, -1) {
 		out = append(out, strings.ToLower(m[1]+m[2]))
 	}
+	return out
+}
+
+// maskMentions blanks every mention (see mentionRe) with spaces, keeping the
+// newlines, so the lines of the result are the lines of the input.
+func maskMentions(text string) string {
+	return mentionRe.ReplaceAllStringFunc(text, func(m string) string {
+		return strings.Map(func(r rune) rune {
+			if r == '\n' {
+				return r
+			}
+			return ' '
+		}, m)
+	})
+}
+
+// A hold is a commit trailer bound to a file, and to a line of it when line is
+// not 0. A trailer that names a test has its name; a measured one has none.
+type hold struct {
+	file string
+	line int
+	name string
+}
+
+// parseTrailers reads the trailers that hold a claim. A trailer that names no
+// file is not a hold.
+func parseTrailers(text string) []hold {
+	var out []hold
+	read := func(re *regexp.Regexp, named bool) {
+		for _, m := range re.FindAllStringSubmatch(text, -1) {
+			h := hold{file: m[1]}
+			h.line, _ = strconv.Atoi(m[2])
+			if named {
+				if !testName.MatchString(m[3]) {
+					continue
+				}
+				h.name = m[3]
+			}
+			out = append(out, h)
+		}
+	}
+	read(heldTrailerRe, true)
+	read(measuredTrailerRe, false)
 	return out
 }
 
@@ -111,7 +162,7 @@ func analyze(src source) ([]finding, error) {
 	if err != nil {
 		return nil, err
 	}
-	trailerText := strings.Join(trailers, "\n")
+	holds := parseTrailers(strings.Join(trailers, "\n"))
 	known := map[string]bool{}
 	has := func(name string) (bool, error) {
 		if v, ok := known[name]; ok {
@@ -137,7 +188,7 @@ func analyze(src source) ([]finding, error) {
 			return nil, err
 		}
 		for _, b := range blocksOf(kindOf(f), data) {
-			fs, err := judge(f, kindOf(f), b, added[f], trailerText, has)
+			fs, err := judge(f, kindOf(f), b, added[f], holds, has)
 			if err != nil {
 				return nil, err
 			}
@@ -148,12 +199,12 @@ func analyze(src source) ([]finding, error) {
 }
 
 // judge is the verdict on one comment block.
-func judge(file, kind string, b block, added map[int]bool, trailerText string, has func(string) (bool, error)) ([]finding, error) {
+func judge(file, kind string, b block, added map[int]bool, holds []hold, has func(string) (bool, error)) ([]finding, error) {
 	dep := depCount(file, b, added)
 	if kind == "md" || strings.HasSuffix(file, "_test.go") {
 		return dep, nil
 	}
-	fs, err := judgeClaims(file, b, added, trailerText, has)
+	fs, err := judgeClaims(file, b, added, holds, has)
 	return append(fs, dep...), err
 }
 
@@ -182,20 +233,28 @@ func depCount(file string, b block, added map[int]bool) []finding {
 	return nil
 }
 
-func judgeClaims(file string, b block, added map[int]bool, trailerText string, has func(string) (bool, error)) ([]finding, error) {
+func judgeClaims(file string, b block, added map[int]bool, holds []hold, has func(string) (bool, error)) ([]finding, error) {
 	var claims []finding
 	counts := map[string]bool{}
 	countLine, countText := -1, ""
 	var text []string
 	for _, s := range b.segs {
 		text = append(text, s.text)
+	}
+	// Mentions are masked over the whole block, so a quoted span that wraps onto
+	// the next line is one mention and not two stray quotes.
+	masked := strings.Split(maskMentions(strings.Join(text, "\n")), "\n")
+	for i, line := range masked {
+		s := b.segs[i]
 		if !added[s.line] {
 			continue
 		}
-		if w, rule := claimsOf(s.text); rule != "" {
+		if w, rule := claimsOf(line); rule != "" {
 			claims = append(claims, finding{file, s.line, rule, w, s.text})
 		}
-		if countLine < 0 && len(cardinals(s.text)) > 0 {
+	}
+	for _, s := range b.segs {
+		if added[s.line] && countLine < 0 && len(cardinals(s.text)) > 0 {
 			countLine, countText = s.line, s.text
 		}
 	}
@@ -212,8 +271,19 @@ func judgeClaims(file string, b block, added map[int]bool, trailerText string, h
 	}
 
 	joined := strings.Join(text, "\n")
-	names := append(namedTests(joined, heldRe), namedTests(trailerText, trailerRe)...)
-	held := measuredRe.MatchString(joined) || measuredRe.MatchString(trailerText)
+	names := namedTests(joined, heldRe)
+	held := measuredRe.MatchString(joined)
+	first, last := b.segs[0].line, b.segs[len(b.segs)-1].line
+	for _, h := range holds {
+		if h.file != file || h.line != 0 && (h.line < first || h.line > last) {
+			continue
+		}
+		if h.name == "" {
+			held = true
+		} else {
+			names = append(names, h.name)
+		}
+	}
 	var missing []finding
 	for _, n := range names {
 		ok, err := has(n)

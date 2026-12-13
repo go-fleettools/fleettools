@@ -117,9 +117,18 @@ func TestHolders(t *testing.T) {
 		{"held by words, not a test", claim + ", held by the type system.\n", nil, nil, "absolute"},
 		{"measured", claim + " (measured: exit 3, mytool --x)\n", nil, nil, ""},
 		{"measured without a command", claim + " (measured: exit x, go vet)\n", nil, nil, "absolute"},
-		{"trailer test", claim + "\n", map[string]bool{"TestT": true}, []string{"Held-by: TestT", ""}, ""},
-		{"trailer test absent", claim + "\n", nil, []string{"Held-by: TestT"}, "absolute,held-by-missing"},
-		{"trailer measured", claim + "\n", nil, []string{"Measured: exit 1, go vet ./..."}, ""},
+		{"trailer test", claim + "\n", map[string]bool{"TestT": true}, []string{"Held-by: a.go TestT", ""}, ""},
+		{"trailer test, on the line", claim + "\n", map[string]bool{"TestT": true}, []string{"Held-by: a.go:1 TestT"}, ""},
+		{"trailer test, on another line", claim + "\n", map[string]bool{"TestT": true}, []string{"Held-by: a.go:9 TestT"}, "absolute"},
+		{"trailer test, of another file", claim + "\n", map[string]bool{"TestT": true}, []string{"Held-by: b.go TestT"}, "absolute"},
+		{"trailer test, bound to no file", claim + "\n", map[string]bool{"TestT": true}, []string{"Held-by: TestT"}, "absolute"},
+		{"trailer test absent", claim + "\n", nil, []string{"Held-by: a.go TestT"}, "absolute,held-by-missing"},
+		{"trailer name that is no test", claim + "\n", nil, []string{"Held-by: a.go helper"}, "absolute"},
+		{"trailer measured", claim + "\n", nil, []string{"Measured: a.go exit 1, go vet ./..."}, ""},
+		{"trailer measured, of another file", claim + "\n", nil, []string{"Measured: b.go exit 1, go vet ./..."}, "absolute"},
+		{"trailer measured, bound to no file", claim + "\n", nil, []string{"Measured: exit 1, go vet ./..."}, "absolute"},
+		{"quoted span wrapping onto the next line", "// the word \"always\n// fails\" is quoted\n", nil, nil, ""},
+		{"claim on the line after a wrapped quoted span", "// the word \"always\n// fails\" is quoted\n// this always fails\n", nil, nil, "absolute"},
 		{"holder on another line of the block", "// held by TestX\n" + claim + "\n", map[string]bool{"TestX": true}, nil, ""},
 		{"holder in the next block does not count", claim + "\n\n// held by TestX\n", map[string]bool{"TestX": true}, nil, "absolute"},
 		{"no claim, absent test is not read", "// held by TestGhost\n", nil, nil, ""},
@@ -142,6 +151,16 @@ func TestHolders(t *testing.T) {
 				t.Fatalf("rules = %q, want %q: %v", got, c.want, fs)
 			}
 		})
+	}
+}
+
+// A mention that wraps keeps the lines of the block aligned: the claim after
+// it is reported on its own line.
+func TestClaimAfterAWrappedMentionKeepsItsLine(t *testing.T) {
+	f := whole("a.go", "// the word \"always\n// fails\" is quoted\n// this always fails\n")
+	fs, err := analyze(f)
+	if err != nil || len(fs) != 1 || fs[0].line != 3 {
+		t.Fatalf("want one finding on line 3, got %v %v", fs, err)
 	}
 }
 
@@ -227,8 +246,9 @@ func TestClaimsOf(t *testing.T) {
 		{"there is no way around it", "no way around", "absolute"},
 		{"NO ESCAPE", "NO ESCAPE", "absolute"},
 		{"a missing key fails the build", "fails the build", "absolute"},
-		{"this is impossible", "is impossible", "absolute"},
-		{"made it impossible to tell", "", ""},
+		{"this is impossible", "impossible", "absolute"},
+		{"made it impossible to tell", "impossible", "absolute"},
+		{"the guard that always refuses", "always", "absolute"},
 		{"has always spelled", "", ""},
 		{"almost always", "", ""},
 		{"not always its own field", "", ""},
@@ -245,8 +265,10 @@ func TestClaimsOf(t *testing.T) {
 		{"enforced, because \"all\" and \"only\" are everywhere in prose", "", ""},
 		{"a `guarantee` word is a mention", "", ""},
 		{"check in particular was unreachable by construction, since every", "", ""},
-		{"reporter is a reporter that always reports.", "", ""},
-		{"turns this program into one that always", "", ""},
+		// "that" was a hedge for these two; it is not one any more, because
+		// "the guard that always refuses" is the commonest promise of a guard.
+		{"reporter is a reporter that always reports.", "always", "absolute"},
+		{"turns this program into one that always", "always", "absolute"},
 		{"is unreachable by construction", "by construction", "absolute"},
 	}
 	for _, c := range cases {

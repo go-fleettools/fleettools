@@ -61,14 +61,10 @@ func blocksOf(kind string, src []byte) []block {
 		}
 	}
 	var out []block
-	for _, s := range segs {
+	for _, s := range sameLine(segs) {
 		n := len(out)
 		if n > 0 {
-			last := &out[n-1].segs[len(out[n-1].segs)-1]
-			if s.line == last.line {
-				last.text += " " + s.text
-				continue
-			}
+			last := out[n-1].segs[len(out[n-1].segs)-1]
 			if s.line == last.line+1 {
 				out[n-1].segs = append(out[n-1].segs, s)
 				continue
@@ -79,18 +75,43 @@ func blocksOf(kind string, src []byte) []block {
 	return out
 }
 
+// sameLine merges the segments that share a source line into one, joining each
+// run once: appending to a growing string per segment copies it every time, which
+// is quadratic on a line (minified code) holding millions of comments.
+func sameLine(segs []segment) []segment {
+	var out []segment
+	for i := 0; i < len(segs); {
+		j := i + 1
+		for j < len(segs) && segs[j].line == segs[i].line {
+			j++
+		}
+		s := segs[i]
+		if j > i+1 {
+			parts := make([]string, 0, j-i)
+			for _, p := range segs[i:j] {
+				parts = append(parts, p.text)
+			}
+			s.text = strings.Join(parts, " ")
+		}
+		out = append(out, s)
+		i = j
+	}
+	return out
+}
+
 // skipQuoted returns the index just past the string literal that opens at
-// l[i], on this line only. An unterminated literal ends at the line.
-func skipQuoted(l string, i int) int {
+// l[i], on this line only, and whether it closed there. An unterminated
+// literal ends at the line.
+func skipQuoted(l string, i int) (int, bool) {
 	q := l[i]
 	for j := i + 1; j < len(l); j++ {
 		if l[j] == '\\' && q != '`' {
 			j++
 		} else if l[j] == q {
-			return j + 1
+			return j + 1, true
 		}
 	}
-	return len(l)
+	return len(l), false
 }
 
 // lexC reads // and /* */ comments, skipping "…", rune literals and raw `…`
@@ -128,9 +149,9 @@ func lexC(lines []string) []segment {
 					i += end + 2
 				}
 			case l[i] == '"':
-				i = skipQuoted(l, i)
+				i, _ = skipQuoted(l, i)
 			case l[i] == '\'' && (i+2 < len(l) && l[i+2] == '\'' || i+1 < len(l) && l[i+1] == '\\'):
-				i = skipQuoted(l, i)
+				i, _ = skipQuoted(l, i)
 			case strings.HasPrefix(l[i:], "//"):
 				segs = append(segs, segment{n + 1, strings.TrimLeft(l[i+2:], "/ \t")})
 				i = len(l)
@@ -154,9 +175,16 @@ func lexHash(lines []string) []segment {
 	var segs []segment
 	for n, l := range lines {
 		for i := 0; i < len(l); {
+			// A quote that never closes on its line, or a ' after a letter or
+			// digit (an apostrophe: "it's"), is a character and not a string, so
+			// it does not hide the comment after it.
+			end, closed := 0, false
+			if l[i] == '"' || l[i] == '\'' {
+				end, closed = skipQuoted(l, i)
+			}
 			switch {
-			case l[i] == '"' || l[i] == '\'':
-				i = skipQuoted(l, i)
+			case closed && !(l[i] == '\'' && i > 0 && isWord(l[i-1])):
+				i = end
 			case l[i] == '#' && (i == 0 || l[i-1] == ' ' || l[i-1] == '\t'):
 				segs = append(segs, segment{n + 1, strings.TrimLeft(l[i:], "# \t")})
 				i = len(l)
@@ -166,6 +194,10 @@ func lexHash(lines []string) []segment {
 		}
 	}
 	return segs
+}
+
+func isWord(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }
 
 var (

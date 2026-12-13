@@ -43,11 +43,25 @@ type gitSource struct{ dir, base, head string }
 
 var testPaths = []string{"*_test.go", "test_*.py", "*_test.py", "*.test.js", "*.test.ts", "*.spec.js", "*.spec.ts", "*.bats", "*_test.rs", "*_test.c", "*_test.sh"}
 
+// declPatterns are the ways a test is DECLARED, one per language, with %s the
+// name. A line that merely mentions the name (a TODO, a string) is not one: the
+// pattern is anchored at the start of the line on the declaring keyword.
+var declPatterns = []string{
+	`^func[[:space:]]+([(][^)]*[)][[:space:]]*)?%s[(]`,                          // Go
+	`^[[:space:]]*(async[[:space:]]+)?def[[:space:]]+%s[(]`,                     // Python
+	`^[[:space:]]*(pub[[:space:]]+)?(async[[:space:]]+)?fn[[:space:]]+%s[(<]`,   // Rust
+	`^[[:space:]]*(async[[:space:]]+)?function[[:space:]]+%s[[:space:]]*[(]`,    // JS, TS, shell
+	`^[[:space:]]*(test|it)[(][[:space:]]*['"` + "`" + `]%s['"` + "`" + `]`,     // JS, TS
+	`^@test[[:space:]]+['"]%s['"]`,                                              // bats
+	`^[[:space:]]*(static[[:space:]]+)?(void|int)[[:space:]]+%s[[:space:]]*[(]`, // C
+	`^[[:space:]]*%s[[:space:]]*[(][)]`,                                         // shell
+}
+
 var identRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 func (g gitSource) Added() (map[string]map[int]bool, error) {
 	out, err := git(g.dir, "-c", "core.quotepath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff",
-		"--no-renames", "--src-prefix=a/", "--dst-prefix=b/", g.base, g.head, "--")
+		"--text", "--no-textconv", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", g.base, g.head, "--")
 	if err != nil {
 		return nil, err
 	}
@@ -74,7 +88,11 @@ func (g gitSource) HasTest(name string) (bool, error) {
 	if !identRe.MatchString(name) {
 		return false, nil
 	}
-	args := []string{"grep", "-l", "-E", "-e", `(func|def|fn|function|test|it|@test)[^A-Za-z0-9_].*` + name + `([^A-Za-z0-9_]|$)`, g.head, "--"}
+	args := []string{"grep", "-l", "-E"}
+	for _, p := range declPatterns {
+		args = append(args, "-e", fmt.Sprintf(p, name))
+	}
+	args = append(args, g.head, "--")
 	out, err := git(g.dir, append(args, testPaths...)...)
 	var ee *exec.ExitError
 	if errors.As(err, &ee) && ee.ExitCode() == 1 && len(out) == 0 {
@@ -124,6 +142,24 @@ func parseDiff(out []byte) (map[string]map[int]bool, error) {
 					p = u
 				}
 				cur = strings.TrimPrefix(p, "b/")
+			}
+		case strings.HasPrefix(l, "Binary files "):
+			// The diff is asked for as text, so this line should not occur;
+			// when it does for a file the lexer reads, no hunk was shown and
+			// the file would be judged clean.
+			p := strings.TrimSuffix(strings.TrimPrefix(l, "Binary files "), " differ")
+			if i := strings.LastIndex(p, " and "); i >= 0 {
+				p = p[i+len(" and "):]
+			}
+			if strings.HasPrefix(p, `"`) {
+				u, err := strconv.Unquote(p)
+				if err != nil {
+					return nil, fmt.Errorf("diff line %s: %w", l, err)
+				}
+				p = u
+			}
+			if p = strings.TrimPrefix(p, "b/"); p != "/dev/null" && kindOf(p) != "" {
+				return nil, fmt.Errorf("%s: git shows no hunk (%s): its comments are unread", p, l)
 			}
 		case strings.HasPrefix(l, "@@ "):
 			m := hunkRe.FindStringSubmatch(l)
