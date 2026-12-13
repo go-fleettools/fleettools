@@ -18,10 +18,9 @@ var (
 	coverCmpRE = regexp.MustCompile(`(-lt|-le|-ge|-gt|-eq|-ne|[<>]=?|!=|==|=)\s*["']?100(\.0+)?%?["']?|\b100\.0%`)
 )
 
-// coverTotalLines returns the 0-based lines of the `go tool cover -func`
-// commands of a run: script whose rounded total is used as a gate. Comments
-// and heredoc bodies are ignored.
-func coverTotalLines(script string) []int {
+// codeLines is the script line by line with comments removed and heredoc
+// bodies blanked, one entry per line, so an index is a line of the script.
+func codeLines(script string) []string {
 	var code []string
 	heredoc := ""
 	for _, l := range strings.Split(script, "\n") {
@@ -38,6 +37,14 @@ func coverTotalLines(script string) []int {
 		}
 		code = append(code, l)
 	}
+	return code
+}
+
+// coverTotalLines returns the 0-based lines of the `go tool cover -func`
+// commands of a run: script whose rounded total is used as a gate. Comments
+// and heredoc bodies are ignored.
+func coverTotalLines(script string) []int {
+	code := codeLines(script)
 	gated := false
 	for _, l := range code {
 		if coverTotalRE.MatchString(l) || (coverCmpRE.MatchString(l) && !strings.Contains(l, "covblocks")) {
