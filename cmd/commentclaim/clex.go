@@ -40,11 +40,13 @@ type cLang struct {
 	strSpan   bool // an ordinary "…" string spans lines (Rust)
 	strCont   bool // a backslash at the end of a line continues a string
 	cxxRaw    bool // C++ raw strings R"delim(…)delim"
+	splice    bool // a backslash at the end of a // comment continues it (C, C++)
 	jsx       bool // an apostrophe after a word is JSX text, not a string
 }
 
 var cLangs = map[string]cLang{
-	"c":      {goRaw: true, strCont: true, cxxRaw: true},
+	"c":      {goRaw: true, strCont: true},
+	"cc":     {goRaw: true, strCont: true, cxxRaw: true, splice: true},
 	"java":   {triple: true, tripleEsc: true},
 	"js":     {template: true, sq: true, regex: true, strCont: true, jsx: true},
 	"rust":   {nested: true, rustRaw: true, strSpan: true},
@@ -164,7 +166,11 @@ func charLit(l string, i int) (int, bool) {
 
 // regexStart reports whether a / at l[i] begins a regular expression literal
 // and not a division: it follows an operator or an opening bracket, or nothing.
-func regexStart(l string, i int) bool {
+//
+// forAt caches, for the line l, the index of its first for keyword: -2 before it
+// is looked for, -1 when there is none. A caller starts each line at -2, and the
+// line is then scanned once, however many of keywords it holds.
+func regexStart(l string, i int, forAt *int) bool {
 	j := i - 1
 	for j >= 0 && (l[j] == ' ' || l[j] == '\t') {
 		j--
@@ -191,12 +197,20 @@ func regexStart(l string, i int) bool {
 			return false // <Item new /> : a JSX attribute named like a keyword
 		case w == "of":
 			// of is a name outside for (x of /re/): a division by a variable.
-			return hasWord(l[:k+1], "for")
+			if *forAt == -2 {
+				forScans++
+				*forAt = indexWord(l, "for")
+			}
+			// A for before this of: the first for of the line ends at or before k.
+			return *forAt >= 0 && *forAt+len("for") <= k+1
 		}
 		return true
 	}
 	if l[j] == '}' && i+1 < len(l) && l[i+1] == '>' {
 		return false // the /> of a JSX element after {expr} or {...props}
+	}
+	if l[j] == '!' && j > 0 && (isIdent(l[j-1]) || l[j-1] == ')' || l[j-1] == ']') && !regexKeywords[wordBefore(l, j)] {
+		return false // a TypeScript non-null assertion (x! / y) ends an operand
 	}
 	// No < here: the / of a JSX closing tag (</x>) is not a regular expression.
 	return strings.IndexByte("(,=:[!&|?{};+-*%>~^", l[j]) >= 0
@@ -213,14 +227,24 @@ var regexKeywords = map[string]bool{
 
 func isIdent(c byte) bool { return isWord(c) || c == '_' || c == '$' }
 
-// hasWord reports whether s holds w as a whole identifier.
-func hasWord(s, w string) bool {
-	for i := 0; i+len(w) <= len(s); i++ {
-		if s[i:i+len(w)] == w && (i == 0 || !isIdent(s[i-1])) && (i+len(w) == len(s) || !isIdent(s[i+len(w)])) {
-			return true
+// forScans counts the scans of a line for its for keyword, which a test reads to
+// hold the work of regexStart to one per line.
+var forScans int
+
+// indexWord is the index of the first whole identifier w in s, or -1.
+func indexWord(s, w string) int {
+	for from := 0; from < len(s); {
+		k := strings.Index(s[from:], w)
+		if k < 0 {
+			return -1
 		}
+		i := from + k
+		if (i == 0 || !isIdent(s[i-1])) && (i+len(w) == len(s) || !isIdent(s[i+len(w)])) {
+			return i
+		}
+		from = i + 1
 	}
-	return false
+	return -1
 }
 
 // wordBefore is the identifier that ends just before l[i], or "".
@@ -297,6 +321,7 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 		// comment after it is read, and the scan stays linear. 0 is ", 1 is ' and
 		// 2 is a regular expression and 3 is a Swift #"…"# string.
 		var failed [4]bool
+		forAt := -2 // see regexStart
 		i := 0
 		for i < len(l) {
 			switch {
@@ -435,7 +460,7 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 					failed[1] = l[min(i+1, len(l)-1)] == '\\'
 					i++
 				}
-			case lg.regex && l[i] == '/' && !failed[2] && !strings.HasPrefix(l[i:], "//") && !strings.HasPrefix(l[i:], "/*") && regexStart(l, i):
+			case lg.regex && l[i] == '/' && !failed[2] && !strings.HasPrefix(l[i:], "//") && !strings.HasPrefix(l[i:], "/*") && regexStart(l, i, &forAt):
 				end, closed := skipRegex(l, i)
 				failed[2] = !closed
 				if closed {
@@ -446,9 +471,9 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 			case strings.HasPrefix(l[i:], "//"):
 				segs = append(segs, segment{n + 1, strings.TrimLeft(l[i+2:], "/ \t")})
 				// A backslash at the end of the line splices the next one into the
-				// comment in C and C++ ([lex.phases] 2); read for Go as well, which
-				// only adds comment text.
-				spliced = lg.cxxRaw && contEnd(l[i+2:])
+				// comment in C and C++ ([lex.phases] 2). Go has no such phase: the
+				// next line of a Go file is code.
+				spliced = lg.splice && contEnd(l[i+2:])
 				i = len(l)
 			case strings.HasPrefix(l[i:], "/*"):
 				depth = 1

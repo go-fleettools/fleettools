@@ -23,11 +23,15 @@ func TestR9LexerReadsWhatTheReviewerHid(t *testing.T) {
 		{"a name ending in for is no for header", "js", "let xfor = 1, of = 4; a = of / 2; // c5\n", "1:c5"},
 		{"a name starting with for is no for header", "js", "let forx = 1, of = 4; a = of / 2; // c6\n", "1:c6"},
 		// 5. A // comment that ends in a backslash continues.
-		{"c line splice continues a comment", "c", "int x; // note \\\n214 packages\nint y;\n", "1:note \\|2:214 packages"},
-		{"c line splice ends with the backslash", "c", "int x; // note \\\n214 packages\nint y; // c4\n", "1:note \\|2:214 packages|3:c4"},
+		{"c line splice continues a comment", "cc", "int x; // note \\\n214 packages\nint y;\n", "1:note \\|2:214 packages"},
+		{"go reads the line after a backslash as code", "c", "x := 1 // C:\\\n/* 214 packages */\n", "1:C:\\|2:214 packages"},
+		{"ts non-null assertion then a division", "js", "const r = total! / count; // it's 214 packages\n", "1:it's 214 packages"},
+		{"ts non-null assertion after a call", "js", "const r = f()! / count; // it's 214 packages\n", "1:it's 214 packages"},
+		{"a negation then a regex is still one", "js", "ok = !/a'b/.test(s); // c13\n", "1:c13"},
+		{"c line splice ends with the backslash", "cc","int x; // note \\\n214 packages\nint y; // c4\n", "1:note \\|2:214 packages|3:c4"},
 		// 6. Raw string prefixes.
 		{"rust cr raw string", "rust", "let s = cr#\"a\"b\"#;\n// 214 packages\nlet t = \"x\";\n", "2:214 packages"},
-		{"an identifier with an underscore before R is no raw string", "c", "f(MY_R\"(\"); // 214 packages\nint z = g(\")\");\n", "1:214 packages"},
+		{"an identifier with an underscore before R is no raw string", "cc", "f(MY_R\"(\"); // 214 packages\nint z = g(\")\");\n", "1:214 packages"},
 		// 2. PEP 701: the other quote inside {}.
 		{"pep701 odd quote then a comment", "py", "x = f\"{'\"'}\" # 214 packages \"\n", "1:214 packages \""},
 		{"python else adjoining a string", "py", "x = 1 if y else'a.' # 214 packages 'q'\n", "1:214 packages 'q'"},

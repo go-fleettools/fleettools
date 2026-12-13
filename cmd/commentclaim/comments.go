@@ -20,8 +20,9 @@ type block struct {
 	segs []segment
 }
 
-// kindOf names the comment syntax of a file from its name: "c" (Go, C and C++:
-// // and /* */), "js", "rust", "java", "swift" and "kotlin" (the same comments,
+// kindOf names the comment syntax of a file from its name: "c" (Go) and "cc" (C
+// and C++, which also continue a // comment with a backslash and have raw
+// strings): // and /* */, "js", "rust", "java", "swift" and "kotlin" (the same comments,
 // each with its own string forms and, for the last three but Java, nested block
 // comments; see cLang),
 // "hash" (# after a blank), "py" (# anywhere outside a string, and triple-quoted
@@ -35,8 +36,10 @@ func kindOf(name string) string {
 		return "hash"
 	}
 	switch strings.ToLower(path.Ext(base)) {
-	case ".go", ".c", ".h", ".cc", ".cpp", ".hpp":
+	case ".go":
 		return "c"
+	case ".c", ".h", ".cc", ".cpp", ".hpp":
+		return "cc"
 	case ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx":
 		return "js"
 	case ".rs":
