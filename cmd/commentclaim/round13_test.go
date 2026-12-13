@@ -105,11 +105,13 @@ func TestR13AMarkOpensANodeOnlyWhereTheGrammarSaysSo(t *testing.T) {
 		src   string
 		opens bool
 	}{
-		{", ", false},    // block context: a comma starts a plain scalar
-		{"[a, ", true},   // flow context: a comma separates two nodes
-		{"[, ", true},    // the same, with nothing before it
-		{"k: ", true},    // the value of a key
-		{"a, b ", false}, // inside a plain scalar
+		{", ", false},     // block context: a comma starts a plain scalar
+		{"[a, ", true},    // flow context: a comma separates two nodes
+		{"[, ", true},     // the same, with nothing before it
+		{"k: ", true},     // the value of a key
+		{"a, b ", false},  // inside a plain scalar
+		{"[a] ", true},    // a ] ends the plain scalar a and the collection
+		{"[a] , ", false}, // so this comma is back in block context
 	} {
 		var s yamlState
 		feed(&s, c.src)
