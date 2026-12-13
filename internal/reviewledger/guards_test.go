@@ -27,9 +27,35 @@ func TestDynamicProgramOKByValue(t *testing.T) {
 			t.Fatal(err)
 		}
 		ce := f.Stmts[0].Cmd.(*syntax.CallExpr)
-		if got := dynamicProgramOK(ce.Args[1]); got != c.want {
+		got := noPanic(t, "dynamicProgramOK("+c.word+")", func() bool { return dynamicProgramOK(ce.Args[1]) })
+		if got != c.want {
 			t.Errorf("dynamicProgramOK(%s) = %v, want %v", c.word, got, c.want)
 		}
+	}
+}
+
+// noPanic runs f and reports a crash as a failed assertion naming what ran.
+func noPanic(t *testing.T, what string, f func() bool) (got bool) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("%s panicked: %v", what, r)
+		}
+	}()
+	return f()
+}
+
+// A find -exec of a plain literal program in a command that names a gated tool
+// is refused by the find clause itself, not by another line.
+func TestFindExecMentionIsRefusedByItsOwnClause(t *testing.T) {
+	cmd := `find . -name ghmerge -exec ls {} \;`
+	ws := firstCallWords(t, cmd)
+	if err := dynamicCall(cmd, call{words: ws}, map[string]bool{}); err == nil {
+		t.Errorf("dynamicCall(%q) = nil, want a refusal", cmd)
+	}
+	plain := `find . -name a -exec ls {} \;`
+	if err := dynamicCall(plain, call{words: firstCallWords(t, plain)}, map[string]bool{}); err != nil {
+		t.Errorf("dynamicCall(%q) = %v, want nil", plain, err)
 	}
 }
 
@@ -45,7 +71,7 @@ func TestShellRunsLiteralFileDynamicWord(t *testing.T) {
 // emitsText: a brief call is judged by its command, and a call with no word
 // writes nothing it can be told from.
 func TestEmitsTextByValue(t *testing.T) {
-	if !emitsText(nil) {
+	if !noPanic(t, "emitsText(no words)", func() bool { return emitsText(nil) }) {
 		t.Error("emitsText(no words) = false, want true")
 	}
 	for _, c := range []struct {
