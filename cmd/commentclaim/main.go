@@ -84,12 +84,16 @@ A file in Go, C-family, JavaScript or TypeScript, Rust, Java, Swift or Kotlin
 that ends inside a comment, a string or a template literal (an unterminated /*,
 a raw string, a """ or #""" string, a #/ regex, a backtick), and a Python file
 that ends inside a triple-quoted string or holds a quoted string that does not
-close on its line (a backslash at the end of the line continues it), was not
+close on its line (a backslash at the end of the line continues it; a line that
+opens an f-string is not judged, PEP 701), was not
 understood by the lexer, and is refused as "could not lex FILE", exit 2, and
 never read as having no claim. The # languages other than Python (shell, YAML,
 Make, HCL) have no such check. Swift extended delimiters (#"…"#, #"""…"""#,
 #/…/# with any number of #) and JavaScript template literals with nested ${…}
-are read; a Kotlin """ string has no escapes, a Java or Swift one has.
+are read; a Kotlin """ string has no escapes, a Java or Swift one has. Rust
+strings that span lines, C++ R"delim(...)delim" raw strings, and strings that a
+backslash continues across lines (C, JavaScript, Python) are read too; CRLF
+line ends are read as LF.
 
 Exit status: 0 nothing refused, 1 a claim is unheld, 2 it could not be read.
 Under --hook a 2 is reported as 1, as every fleet hook does.`

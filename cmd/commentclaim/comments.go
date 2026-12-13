@@ -61,6 +61,17 @@ func kindOf(name string) string {
 	return ""
 }
 
+// splitLines cuts src at each \n and drops the \r of a CRLF line end: a \r is
+// part of the line break, not of the line, and left in it hides a backslash that
+// continues a string from the lexers.
+func splitLines(src []byte) []string {
+	lines := strings.Split(string(src), "\n")
+	for n, l := range lines {
+		lines[n] = strings.TrimSuffix(l, "\r")
+	}
+	return lines
+}
+
 // lexCheck is an error when src, read as the syntax kind, ends inside a comment,
 // a string or a template: the lexer then did not understand the file, and what
 // it took for comments (or for code) is not the file's. Failing closed here is
@@ -68,7 +79,7 @@ func kindOf(name string) string {
 func lexCheck(file, kind string, src []byte) error {
 	lg, ok := cLangs[kind]
 	if kind == "py" {
-		if _, _, problem := lexHashLike(strings.Split(string(src), "\n"), pyOpts); problem != "" {
+		if _, _, problem := lexHashLike(splitLines(src), pyOpts); problem != "" {
 			return fmt.Errorf("could not lex %s: %s", file, problem)
 		}
 		return nil
@@ -76,7 +87,7 @@ func lexCheck(file, kind string, src []byte) error {
 	if !ok {
 		return nil
 	}
-	if _, _, open := lexCLang(strings.Split(string(src), "\n"), lg); open != "" {
+	if _, _, open := lexCLang(splitLines(src), lg); open != "" {
 		return fmt.Errorf("could not lex %s: the file ends inside %s", file, open)
 	}
 	return nil
@@ -84,7 +95,7 @@ func lexCheck(file, kind string, src []byte) error {
 
 // blocksOf lexes src as the syntax kind and groups the comment text into blocks.
 func blocksOf(kind string, src []byte) []block {
-	lines := strings.Split(string(src), "\n")
+	lines := splitLines(src)
 	var segs []segment
 	if lg, ok := cLangs[kind]; ok {
 		segs, _, _ = lexCLang(lines, lg)
@@ -162,7 +173,7 @@ func skipQuoted(l string, i int) (int, bool) {
 // stringLines returns the lines (1-based) of src that begin inside a
 // multi-line string: a Go raw string, a Python triple-quoted string.
 func stringLines(kind string, src []byte) map[int]bool {
-	lines := strings.Split(string(src), "\n")
+	lines := splitLines(src)
 	if lg, ok := cLangs[kind]; ok {
 		_, s, _ := lexCLang(lines, lg)
 		return s
@@ -200,16 +211,19 @@ var pyOpts = hashOpts{anyHash: true, triple: true}
 // (r, u, b, f, br, rb, fr, rf, in any case, standing alone): a quote after one
 // opens a string. Python lexical analysis, "String and Bytes literals":
 // https://docs.python.org/3/reference/lexical_analysis.html#string-and-bytes-literals
-func pyPrefix(l string, i int) bool {
+// It also says whether the prefix is an f-string's (PEP 701 lets the quote that
+// closes one reappear inside its {…}).
+func pyPrefix(l string, i int) (prefixed, fstring bool) {
 	j := i
 	for j > 0 && isWord(l[j-1]) {
 		j--
 	}
-	switch strings.ToLower(l[j:i]) {
+	p := strings.ToLower(l[j:i])
+	switch p {
 	case "r", "u", "b", "f", "br", "rb", "fr", "rf":
-		return true
+		return true, strings.Contains(p, "f")
 	}
-	return false
+	return false, false
 }
 
 // hashOpts says what a #-comment language adds to the base rules: slashes is
@@ -240,6 +254,7 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 		// later q of the line lies inside that scan, which found no closer, so it
 		// cannot close either: skipping the scan keeps the line linear.
 		var failed [2]bool
+		fline := false // an f-string opened on this line
 		for i := 0; i < len(l); {
 			if inTriple != "" {
 				end := indexTriple(l[i:], inTriple)
@@ -247,12 +262,20 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 					if doc {
 						segs = append(segs, segment{n + 1, strings.TrimSpace(l[i:])})
 					}
+					if len(inTriple) == 1 && !contEnd(l[i:]) {
+						// A string continued by a backslash that neither closes nor
+						// continues: the file was not understood.
+						if problem == "" {
+							problem = fmt.Sprintf("line %d has a string that does not close on its line", n+1)
+						}
+						inTriple = ""
+					}
 					break
 				}
 				if doc {
 					segs = append(segs, segment{n + 1, strings.TrimSpace(l[i : i+end])})
 				}
-				i += end + 3
+				i += end + len(inTriple)
 				inTriple = ""
 				continue
 			}
@@ -287,12 +310,26 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 				continue
 			}
 			end, closed := 0, false
-			prefixed := o.triple && quoteIndex(l[i]) >= 0 && pyPrefix(l, i)
+			prefixed, fstring := false, false
+			if o.triple && quoteIndex(l[i]) >= 0 {
+				prefixed, fstring = pyPrefix(l, i)
+				fline = fline || fstring
+			}
 			if q := quoteIndex(l[i]); q >= 0 && !failed[q] {
 				end, closed = skipQuoted(l, i)
 				failed[q] = !closed
-				if !closed && o.triple && problem == "" && !strings.HasSuffix(l, "\\") && (prefixed || i == 0 || !isWord(l[i-1])) {
-					problem = fmt.Sprintf("line %d has a string that does not close on its line", n+1)
+				if !closed && o.triple && (prefixed || i == 0 || !isWord(l[i-1])) {
+					if contEnd(l[i+1:]) {
+						// A backslash at the end of the line continues the string
+						// (Python lexical analysis, "Explicit line joining").
+						inTriple, doc = l[i:i+1], false
+						break
+					}
+					// An f-string may reuse its own quote inside {…} (PEP 701), which
+					// leaves a quote that closes nothing: the line is not judged.
+					if problem == "" && !fline {
+						problem = fmt.Sprintf("line %d has a string that does not close on its line", n+1)
+					}
 				}
 			}
 			switch {

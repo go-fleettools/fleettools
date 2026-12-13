@@ -37,13 +37,16 @@ type cLang struct {
 	tripleEsc bool // a backslash escapes inside the """ string
 	hashed    bool // Swift extended delimiters
 	regex     bool
+	strSpan   bool // an ordinary "…" string spans lines (Rust)
+	strCont   bool // a backslash at the end of a line continues a string
+	cxxRaw    bool // C++ raw strings R"delim(…)delim"
 }
 
 var cLangs = map[string]cLang{
-	"c":      {goRaw: true},
+	"c":      {goRaw: true, strCont: true, cxxRaw: true},
 	"java":   {triple: true, tripleEsc: true},
-	"js":     {template: true, sq: true, regex: true},
-	"rust":   {nested: true, rustRaw: true},
+	"js":     {template: true, sq: true, regex: true, strCont: true},
+	"rust":   {nested: true, rustRaw: true, strSpan: true},
 	"swift":  {nested: true, triple: true, tripleEsc: true, hashed: true},
 	"kotlin": {nested: true, triple: true},
 }
@@ -96,6 +99,51 @@ func rustRawOpen(l string, i int) (hashes, next int, ok bool) {
 	return hashes, j + 1, true
 }
 
+// contEnd reports whether s ends in a backslash that escapes the line end: the
+// last byte is a backslash that no earlier backslash of s consumes.
+func contEnd(s string) bool {
+	for j := 0; j < len(s); j++ {
+		if s[j] == '\\' {
+			if j == len(s)-1 {
+				return true
+			}
+			j++
+		}
+	}
+	return false
+}
+
+// cxxRawOpen reads the opening of a C++ raw string at l[i], which is a ": an
+// optional prefix (L, u, U, u8), R, the quote, a delimiter of at most 16
+// characters without a space, parenthesis or backslash, and a (. It returns the
+// delimiter and the index past the (. (C++ [lex.string], raw-string.)
+func cxxRawOpen(l string, i int) (delim string, next int, ok bool) {
+	if i == 0 || l[i-1] != 'R' {
+		return "", 0, false
+	}
+	k := i - 1
+	for k > 0 && isWord(l[k-1]) {
+		k--
+	}
+	switch l[k : i-1] {
+	case "", "L", "u", "U", "u8":
+	default:
+		return "", 0, false
+	}
+	for j := i + 1; j < len(l); j++ {
+		switch l[j] {
+		case '(':
+			return l[i+1 : j], j + 1, true
+		case ' ', ')', '\\', '"', '\t':
+			return "", 0, false
+		}
+		if j-i > 16 {
+			return "", 0, false
+		}
+	}
+	return "", 0, false
+}
+
 // charLit returns the index past a character literal at l[i], when it is one:
 // a backslash escape that closes on the line, or one rune and a closing quote
 // (a Rust lifetime 'a and a stray apostrophe are not).
@@ -135,6 +183,9 @@ func regexStart(l string, i int) bool {
 			return false // a property named like a keyword is an operand
 		}
 		return regexKeywords[l[k+1:j+1]]
+	}
+	if l[j] == '}' && i+1 < len(l) && l[i+1] == '>' {
+		return false // the /> of a JSX element after {expr} or {...props}
 	}
 	// No < here: the / of a JSX closing tag (</x>) is not a regular expression.
 	return strings.IndexByte("(,=:[!&|?{};+-*%>~^", l[j]) >= 0
@@ -183,6 +234,7 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 	depth := 0       // block comments open
 	rawEnd := ""     // what closes the multi-line string we are in
 	rawEsc := ""     // the escape sequence in it, "" for none
+	contStr := false // the string we are in was continued by a backslash
 	inTmpl := false  // in the text of a JavaScript template
 	var tstack []int // per open ${: the { opened inside it and not yet closed
 	for n, l := range lines {
@@ -216,8 +268,14 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 				}
 			case rawEnd != "":
 				if end := indexEnd(l[i:], rawEnd, rawEsc); end < 0 {
+					if contStr && !contEnd(l[i:]) {
+						// A continued string that neither closes nor continues is
+						// unterminated: the next line is code again.
+						rawEnd, contStr = "", false
+					}
 					i = len(l)
 				} else {
+					contStr = false
 					i += end + len(rawEnd)
 					if rawEnd == `"""` && rawEsc == "" {
 						// Kotlin: the closer is the last """ of a run of quotes, and
@@ -288,6 +346,13 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 				}
 				i += 3
 			case l[i] == '"' || l[i] == '\'' && lg.sq:
+				if lg.cxxRaw && l[i] == '"' {
+					if delim, next, ok := cxxRawOpen(l, i); ok {
+						rawEnd, rawEsc = ")"+delim+`"`, ""
+						i = next
+						break
+					}
+				}
 				q := quoteIndex(l[i])
 				if failed[q] {
 					i++
@@ -295,9 +360,15 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 				}
 				end, closed := skipQuoted(l, i)
 				failed[q] = !closed
-				if closed {
+				switch {
+				case closed:
 					i = end
-				} else {
+				case lg.strSpan || lg.strCont && contEnd(l[i+1:]):
+					// The string goes on in the next line: in Rust whatever the line
+					// ends in, elsewhere after a backslash at the end of the line.
+					rawEnd, rawEsc, contStr = l[i:i+1], `\`, !lg.strSpan
+					i = len(l)
+				default:
 					i++
 				}
 			case l[i] == '\'':
