@@ -76,14 +76,15 @@ func newVAFake(t *testing.T) *vaFake {
 			v.bodies = append(v.bodies, string(b))
 			var req struct {
 				Volume struct {
-					Size       int    `json:"size"`
-					Name       string `json:"name"`
-					VolumeType string `json:"volume_type"`
+					Size       int               `json:"size"`
+					Name       string            `json:"name"`
+					VolumeType string            `json:"volume_type"`
+					Metadata   map[string]string `json:"metadata"`
 				} `json:"volume"`
 			}
 			json.Unmarshal(b, &req)
 			id := fmt.Sprintf("vol%d", len(v.order)+1)
-			v.vols[id] = map[string]any{"id": id, "name": req.Volume.Name, "size": req.Volume.Size, "status": "creating", "attachments": []any{}}
+			v.vols[id] = map[string]any{"id": id, "name": req.Volume.Name, "size": req.Volume.Size, "status": "creating", "attachments": []any{}, "metadata": req.Volume.Metadata}
 			v.order = append(v.order, id)
 			v.getsLeft = 1
 			reply(202, `{"volume":`+js(v.vols[id])+`}`)

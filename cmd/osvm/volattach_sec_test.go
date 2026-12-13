@@ -287,22 +287,40 @@ func TestSecVolumeAttachTimeoutBoundsALookThatHangs(t *testing.T) {
 
 // F6. An existing volume of the name ends the run with success whatever it is
 // attached to: a caller that chains on the exit status continues although
-// nothing is attached to the server it named.
+// nothing is attached to the server it named. Strict: a volume attached to
+// another server is a non-zero exit and nothing is sent; a volume this command
+// did not create (no metadata) is the same; only the volume marked for this
+// server ends attached to s1.
 func TestSecVolumeAttachExistingVolumeOnAnotherServerIsNotSuccess(t *testing.T) {
-	for name, att := range map[string][]any{
-		"another server": {map[string]any{"server_id": "s2", "device": "/dev/vdb"}},
-		"no server":      {},
+	for name, c := range map[string]struct {
+		att    []any
+		marked bool
+		ok     bool
+	}{
+		"another server":           {[]any{map[string]any{"server_id": "s2", "device": "/dev/vdb"}}, true, false},
+		"another server, no mark":  {[]any{map[string]any{"server_id": "s2", "device": "/dev/vdb"}}, false, false},
+		"no server, no mark":       {[]any{}, false, false},
+		"no server, marked for s1": {[]any{}, true, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			v := newVAFake(t)
-			v.vols["vol1"] = map[string]any{"id": "vol1", "name": "data-4", "size": 200, "status": "available", "attachments": att}
-			v.order = append(v.order, "vol1")
+			if c.marked {
+				existing(v, 200, "available", c.att)
+			} else {
+				existingUnmarked(v, 200, "available", c.att)
+			}
 			out, err := run(vaSecArgs...)
-			// an available volume with no attachment is the kept state: the attach
-			// is finished (adversarial review HIGH), so success is right exactly
-			// when the volume ends attached to vm-4
-			if err == nil && !v.isAttached() {
-				t.Errorf("exit 0 although no volume is attached to vm-4:\n%s", out)
+			if c.ok {
+				if err != nil || v.attached["vol1"] != "s1" {
+					t.Fatalf("err=%v attached=%v\n%s", err, v.attached, out)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("exit 0 for a volume that is not this server's:\n%s", out)
+			}
+			if m := v.mutations(); len(m) != 0 || v.isAttached() {
+				t.Fatalf("sent %v, attached %v", m, v.attached)
 			}
 		})
 	}

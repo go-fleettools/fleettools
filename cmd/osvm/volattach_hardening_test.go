@@ -20,7 +20,7 @@ func isCreate(r *http.Request) bool {
 // N1. --type is not compared with the type of an existing volume.
 func TestR8ExistingVolumeOfAnotherTypeIsAttached(t *testing.T) {
 	v := newVAFake(t)
-	v.vols["vol1"] = map[string]any{"id": "vol1", "name": "data-4", "size": 200, "status": "available", "attachments": []any{}, "volume_type": "plain"}
+	v.vols["vol1"] = map[string]any{"id": "vol1", "name": "data-4", "size": 200, "status": "available", "attachments": []any{}, "volume_type": "plain", "metadata": map[string]any{attachMarkerKey: "s1"}}
 	v.order = append(v.order, "vol1")
 	out, err := run(append(append([]string(nil), vaSecArgs...), "--type=luks-encrypted")...)
 	if err == nil && v.isAttached() {
@@ -32,7 +32,7 @@ func TestR8ExistingVolumeOfAnotherTypeIsAttached(t *testing.T) {
 // attaches an empty volume.
 func TestR8ExistingVolumeThatIsNotEmptyIsAttached(t *testing.T) {
 	v := newVAFake(t)
-	v.vols["vol1"] = map[string]any{"id": "vol1", "name": "data-4", "size": 200, "status": "available", "attachments": []any{},
+	v.vols["vol1"] = map[string]any{"id": "vol1", "name": "data-4", "size": 200, "status": "available", "attachments": []any{}, "metadata": map[string]any{attachMarkerKey: "s1"},
 		"bootable": "true", "snapshot_id": "snap-of-another-vm", "volume_image_metadata": map[string]any{"image_id": "i1"}}
 	v.order = append(v.order, "vol1")
 	out, err := run(vaSecArgs...)

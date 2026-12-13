@@ -6,7 +6,16 @@ import (
 	"testing"
 )
 
+// existing seeds the volume of the name as this command leaves it after a run
+// that created it for server s1: the metadata names s1.
 func existing(v *vaFake, size int, status string, att []any) {
+	existingUnmarked(v, size, status, att)
+	v.vols["vol1"]["metadata"] = map[string]any{attachMarkerKey: "s1"}
+}
+
+// existingUnmarked seeds a volume of the name that this command did not create
+// (no metadata): it may be a kept data volume.
+func existingUnmarked(v *vaFake, size int, status string, att []any) {
 	v.vols["vol1"] = map[string]any{"id": "vol1", "name": "data-4", "size": size, "status": status, "attachments": att}
 	v.order = append(v.order, "vol1")
 }
@@ -32,6 +41,7 @@ func TestVolumeAttachJudgesAnExistingVolume(t *testing.T) {
 		{"wrong size", 5, "available", []any{}, []string{"--confirm"}, false, "is 5 GiB, not the 200 GiB asked", false},
 		{"creating", 200, "creating", []any{}, []string{"--confirm"}, false, `is "creating" and not attached`, false},
 		{"error", 200, "error", []any{}, []string{"--confirm"}, false, `is "error" and not attached`, false},
+		{"available but attached to another server", 200, "available", []any{map[string]any{"server_id": "s2", "device": "/dev/vdb"}}, []string{"--confirm"}, false, "attached to another server", false},
 		{"other server", 200, "in-use", []any{map[string]any{"server_id": "s2", "device": "/dev/vdb"}}, []string{"--confirm"}, false, "attached to another server", false},
 		{"this server", 200, "in-use", []any{map[string]any{"server_id": "s1", "device": "/dev/vdb"}}, []string{"--confirm"}, true, "", false},
 		{"this server bad device", 200, "in-use", []any{map[string]any{"server_id": "s1", "device": "x y"}}, []string{"--confirm"}, false, "not a device path", false},

@@ -66,8 +66,10 @@ func volumeAttachCmd(cloud *string) *cobra.Command {
 			"Refused: a server that is not ACTIVE, an id/name mismatch, a size above the free volume quota (gigabytes\n" +
 			"and volumes). Idempotent by --name: a volume of that name that exists is judged. Attached to this server with the\n" +
 			"right size: printed with its device, exit 0. Available with no attachment (the state kept after a failed\n" +
-			"run) and the right size: the attach is finished. Anything else (another server, another size, creating,\n" +
-			"error) and several of the name are refused. --timeout bounds every request and each wait.\n" +
+			"run), the right size, and metadata " + attachMarkerKey + " naming this server (written when this command created it):\n" +
+			"the attach is finished. An available volume without that mark is never reused, because Cinder cannot tell a\n" +
+			"volume never used from one used and detached: it is refused and kept. Anything else (another server, another\n" +
+			"size, creating, error) and several of the name are refused. --timeout bounds every request and each wait.\n" +
 			"Run it once per server with distinct --name values.\n\n" +
 			"Cinder create a volume: https://docs.openstack.org/api-ref/block-storage/v3/#create-a-volume\n" +
 			"Nova attach a volume: https://docs.openstack.org/api-ref/compute/#attach-a-volume-to-an-instance",
@@ -185,7 +187,7 @@ func volumeAttach(ctx context.Context, cloud string, o volAttachOpts, w, ew io.W
 		fmt.Fprintln(w, "dry run: nothing sent; pass --confirm to act")
 		return nil
 	}
-	nv, err := volumes.Create(ctx, c.volume, volumes.CreateOpts{Size: o.SizeGB, Name: o.Name, VolumeType: o.Type}, nil).Extract()
+	nv, err := volumes.Create(ctx, c.volume, volumes.CreateOpts{Size: o.SizeGB, Name: o.Name, VolumeType: o.Type, Metadata: map[string]string{attachMarkerKey: srv.ID}}, nil).Extract()
 	if err != nil {
 		return fmt.Errorf("create volume %q: %w", o.Name, err)
 	}
@@ -286,6 +288,9 @@ func existingVolume(ctx context.Context, c *clients, srv *servers.Server, v *vol
 		if !provablyBlank(v) {
 			return fmt.Errorf("volume %s is not provably empty (bootable %s, snapshot %s, source volume %s, %d image properties): refusing to attach it as a new disk", v.ID, q(v.Bootable), q(v.SnapshotID), q(v.SourceVolID), len(v.VolumeImageMetadata))
 		}
+		if !madeForServer(v, srv.ID) {
+			return fmt.Errorf("volume %s was not created by volume-attach for server %s (its metadata has no %s=%s): refusing to reuse a volume that may hold data; delete it or choose another --name", v.ID, srv.ID, attachMarkerKey, srv.ID)
+		}
 		fmt.Fprintf(w, "plan: attach the existing volume %s to server %s id=%s status=%s\n", v.ID, q(srv.Name), srv.ID, srv.Status)
 		if !o.Confirm {
 			fmt.Fprintln(w, "dry run: nothing sent; pass --confirm to act")
@@ -297,6 +302,17 @@ func existingVolume(ctx context.Context, c *clients, srv *servers.Server, v *vol
 		return fmt.Errorf("volume %s is in state %s on server %s, not attached yet (in-use is the only state that counts): refusing", v.ID, q(v.Status), q(srv.Name))
 	}
 	return fmt.Errorf("volume %s is %q and not attached to server %s: refusing", v.ID, v.Status, srv.Name)
+}
+
+// attachMarkerKey is the Cinder volume metadata key volume-attach writes at
+// create time; its value is the id of the server the volume was made for.
+// Cinder cannot tell a volume never used from one used and detached, so only a
+// volume carrying this mark for this very server is resumed.
+const attachMarkerKey = "osvm-volume-attach-server"
+
+func madeForServer(v *volumes.Volume, serverID string) bool {
+	got, ok := v.Metadata[attachMarkerKey]
+	return ok && serverID != "" && got == serverID
 }
 
 // provablyBlank: a volume made from a snapshot, a volume or an image, or marked
