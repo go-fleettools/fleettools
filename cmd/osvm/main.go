@@ -146,11 +146,11 @@ func RootCmd() *cobra.Command {
 	allow.Flags().StringVar(&a.JSONKey, "json-key", "", "key of the CIDR array in the --from-json-url document, e.g. hooks")
 	allow.Flags().StringVar(&a.FromGroup, "from-group", "", "name of the security group whose members are the source (remote-group rule, IPv4 and IPv6), instead of --from")
 	allow.Flags().IntSliceVar(&a.Ports, "port", nil, "port (repeatable)")
-	allow.Flags().StringVar(&a.Proto, "proto", "tcp", "protocol of the rule: tcp or udp")
+	allow.Flags().StringVar(&a.Proto, "proto", "", "protocol of the rule: tcp (the default) or udp; required with --world-service")
 	allow.Flags().BoolVar(&a.CreateGroup, "create-group", false, "create the group when it does not exist")
 	allow.Flags().BoolVar(&a.AllowShared, "allow-shared", false, "allow a group that more than one server carries")
 	allow.Flags().BoolVar(&a.WorldACME, "world-acme", false, "open tcp/80 from 0.0.0.0/0 and ::/0 (with --port 80): Let's Encrypt HTTP-01 publishes no validation source addresses, so no narrower rule can work; exclusive with --from, --from-json-url, --allow-shared and --create-group, and the group must be carried by exactly one server")
-	allow.Flags().BoolVar(&a.WorldService, "world-service", false, "open each --port (with --proto) from 0.0.0.0/0 and ::/0, for a VPN endpoint that cannot be narrowed to a /32 (tcp/443, udp/51820); one --proto per call; port 22 refused; exclusive with --from, --from-json-url, --from-group, --allow-shared, --create-group and --world-acme, and the group must be carried by exactly one server")
+	allow.Flags().BoolVar(&a.WorldService, "world-service", false, "open each --port (with --proto) from 0.0.0.0/0 and ::/0, for a VPN endpoint that cannot be narrowed to a /32 (tcp/443, udp/51820); --proto is required, one per call; administration and database ports (22, 23, 445, 2375, 2376, 3306, 3389, 5432, 5900, 6379, 6443, 9200, 27017) refused; exclusive with --from, --from-json-url, --from-group, --allow-shared, --create-group and --world-acme, and the group must be carried by exactly one server")
 	root.AddCommand(allow)
 
 	var r allowOpts
@@ -162,7 +162,7 @@ func RootCmd() *cobra.Command {
 			if cloud == "" {
 				return errors.New("--cloud is required")
 			}
-			if err := r.validate(); err != nil {
+			if err := r.validateRevoke(); err != nil {
 				return err
 			}
 			return revokeRules(cmd.Context(), cloud, r, cmd.OutOrStdout())
@@ -171,9 +171,9 @@ func RootCmd() *cobra.Command {
 	revoke.Flags().StringVar(&r.Group, "group", "", "security group name (must match exactly one)")
 	revoke.Flags().StringVar(&r.From, "from", "", "source host as a /32 (required)")
 	revoke.Flags().IntSliceVar(&r.Ports, "port", nil, "port (repeatable)")
-	revoke.Flags().StringVar(&r.Proto, "proto", "tcp", "protocol of the rules to delete: tcp or udp")
+	revoke.Flags().StringVar(&r.Proto, "proto", "", "protocol of the rules to delete: tcp (the default) or udp; required with --world-service")
 	revoke.Flags().BoolVar(&r.WorldACME, "world-acme", false, "close the tcp/80 world rules that allow --world-acme opened (with --port 80)")
-	revoke.Flags().BoolVar(&r.WorldService, "world-service", false, "close the world rules that allow --world-service opened for each --port (with --proto)")
+	revoke.Flags().BoolVar(&r.WorldService, "world-service", false, "close the world rules for each --port and --proto (required), whatever the port, including one allow refuses; says so when no rule matched")
 	root.AddCommand(revoke)
 
 	var group, server string
@@ -325,7 +325,7 @@ func (a allowOpts) validate() error {
 		return a.validateWorldACME()
 	}
 	if a.WorldService {
-		return a.validateWorldService()
+		return a.validateWorldService(false)
 	}
 	if a.Group == "" || len(a.Ports) == 0 {
 		return errors.New("--group and at least one --port are required")
@@ -389,9 +389,39 @@ func (a allowOpts) validateWorldACME() error {
 	return nil
 }
 
+// worldRefusedPorts are the administration and database ports --world-service
+// never opens to the internet, with the service that listens there. One list,
+// one test entry per port. Closing such a rule is always allowed.
+var worldRefusedPorts = map[int]string{
+	22:    "ssh",
+	23:    "telnet",
+	445:   "smb",
+	2375:  "docker api (plain)",
+	2376:  "docker api (tls)",
+	3306:  "mysql",
+	3389:  "rdp",
+	5432:  "postgresql",
+	5900:  "vnc",
+	6379:  "redis",
+	6443:  "kubernetes api",
+	9200:  "elasticsearch",
+	27017: "mongodb",
+}
+
+// validateRevoke is validate for the revoke verb: closing a world rule is never
+// an exposure, so --world-service keeps its exclusivity, range and --proto
+// checks but not the refused-port list.
+func (a allowOpts) validateRevoke() error {
+	if a.WorldService && !a.WorldACME {
+		return a.validateWorldService(true)
+	}
+	return a.validate()
+}
+
 // validateWorldService refuses everything but explicitly listed service ports
-// (never 22) on an existing group, with no other source and no sharing.
-func (a allowOpts) validateWorldService() error {
+// (never an administration or database port when opening) on an existing
+// group, with no other source and no sharing. --proto is required.
+func (a allowOpts) validateWorldService(closing bool) error {
 	if a.Group == "" {
 		return errors.New("--group is required")
 	}
@@ -413,9 +443,13 @@ func (a allowOpts) validateWorldService() error {
 		switch {
 		case p < 1 || p > 65535:
 			return fmt.Errorf("--world-service: --port %d out of range", p)
-		case p == 22:
-			return errors.New("--world-service: port 22 is never opened to the world")
 		}
+		if svc, ok := worldRefusedPorts[p]; ok && !closing {
+			return fmt.Errorf("--world-service: port %d (%s) is never opened to the world", p, svc)
+		}
+	}
+	if a.Proto == "" {
+		return errors.New("--world-service: --proto is required (tcp or udp)")
 	}
 	if a.proto() == "" {
 		return fmt.Errorf("--world-service: --proto %q: tcp or udp", a.Proto)
@@ -605,6 +639,17 @@ func oneGroup(ctx context.Context, c *clients, name string) (groups.SecGroup, er
 	return gs[0], nil
 }
 
+// worldOpen reports whether the group has an ingress rule from the whole
+// internet (egress rules to 0.0.0.0/0 are the default and do not count).
+func worldOpen(g groups.SecGroup) bool {
+	for _, r := range g.Rules {
+		if r.Direction == "ingress" && slices.Contains(worldSources, r.RemoteIPPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // attach adds the group to every port of the named server, keeping the ports'
 // other groups.
 func attach(ctx context.Context, cloud, group, server string, w io.Writer) error {
@@ -628,6 +673,18 @@ func attach(ctx context.Context, cloud, group, server string, w io.Writer) error
 	}
 	if len(hit) != 1 {
 		return fmt.Errorf("server %q: want exactly one, got %d", server, len(hit))
+	}
+	if worldOpen(g) {
+		for _, other := range ss {
+			if other.ID == hit[0].ID {
+				continue
+			}
+			for _, sg := range other.SecurityGroups {
+				if sg["name"] == group {
+					return fmt.Errorf("security group %q has a world-open ingress rule (0.0.0.0/0 or ::/0) and server %q already carries it: refusing to attach it to %q too", group, other.Name, server)
+				}
+			}
+		}
 	}
 	ps, err := collect(ctx, ports.List(c.network, ports.ListOpts{DeviceID: hit[0].ID}), ports.ExtractPorts)
 	if err != nil {
@@ -665,13 +722,19 @@ func revokeRules(ctx context.Context, cloud string, a allowOpts, w io.Writer) er
 	}
 	for _, src := range sources {
 		for _, p := range a.Ports {
+			n := 0
 			for _, r := range g.Rules {
 				if isHostRule(r, src, a.proto()) && r.PortRangeMin == p && r.PortRangeMax == p {
 					if err := rules.Delete(ctx, c.network, r.ID).ExtractErr(); err != nil {
 						return fmt.Errorf("delete rule %s: %w", r.ID, err)
 					}
+					n++
 					fmt.Fprintf(w, "rule deleted: %s/%d from %s in %s id=%s\n", a.proto(), p, src, g.Name, r.ID)
 				}
+			}
+			if n == 0 {
+				// Exit 0: a repeated revoke is idempotent, but never silent.
+				fmt.Fprintf(w, "no rule matched: %s/%d from %s in %s\n", a.proto(), p, src, g.Name)
 			}
 		}
 	}
