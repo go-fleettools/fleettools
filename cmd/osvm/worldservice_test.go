@@ -439,7 +439,9 @@ func TestWorldRuleFailsClosedOnUnparsablePrefix(t *testing.T) {
 }
 
 func TestRuleProtoAndCoversPort(t *testing.T) {
-	for in, want := range map[string]string{"": "any", "0": "any", "any": "any", "ANY": "any", "6": "tcp", "TCP": "tcp", "17": "udp", "Udp": "udp", "1": "1", "icmp": "icmp"} {
+	for in, want := range map[string]string{"": "any", "0": "any", "any": "any", "ANY": "any", "6": "tcp", "TCP": "tcp", "17": "udp", "Udp": "udp", "1": "1", "icmp": "icmp",
+		"06": "tcp", "006": "tcp", "+6": "tcp", " 6": "tcp", "6 ": "tcp", "00": "any", "017": "udp", "+17": "udp", "7": "7",
+		"6x": protoUnknown, "1_7": protoUnknown, "٦": protoUnknown, "tcp ": protoUnknown, "-": "-"} {
 		if got := ruleProto(in); got != want {
 			t.Errorf("ruleProto(%q) = %q, want %q", in, got, want)
 		}
@@ -454,6 +456,57 @@ func TestRuleProtoAndCoversPort(t *testing.T) {
 		if got := coversPort(rules.SecGroupRule{PortRangeMin: c.lo, PortRangeMax: c.hi}, c.p); got != c.want {
 			t.Errorf("%s: coversPort = %v, want %v", name, got, c.want)
 		}
+	}
+}
+
+// D1: Neutron stores a numeric protocol as typed, so "06", "+6", " 6" and
+// "017" reach osvm; a protocol osvm cannot classify is treated as matching.
+func TestWorldServiceRevokeReadsNonCanonicalProtocolNumbers(t *testing.T) {
+	for proto, want := range map[string]string{"06": "tcp", "006": "tcp", "+6": "tcp", " 6": "tcp", "6 ": "tcp", "00": "tcp", "017": "udp", "+17": "udp", "1_7": "udp", "6x": "udp", "٦": "tcp"} {
+		f := worldFake(t)
+		f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[{"id":"r","direction":"ingress","protocol":"` + proto + `","remote_ip_prefix":"0.0.0.0/0","port_range_min":443,"port_range_max":443}]}]}`
+		out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto="+want, "--port=443")
+		if err == nil || !strings.Contains(out, "world rule LEFT") {
+			t.Errorf("proto %q: err=%v, %s/443 stays world-open; output:\n%s", proto, err, want, out)
+		}
+	}
+	// a number that is another protocol is not ours to report
+	f := worldFake(t)
+	f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[{"id":"r","direction":"ingress","protocol":"017","remote_ip_prefix":"0.0.0.0/0","port_range_min":443,"port_range_max":443}]}]}`
+	if out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=443"); err != nil && strings.Contains(out, "world rule LEFT") {
+		t.Errorf("udp rule reported against tcp: %v\n%s", err, out)
+	}
+}
+
+// coversPort covers everything the removed "lo == 0 && hi == 0" clause did.
+func TestCoversPortKeepsTheOldClauseSuperset(t *testing.T) {
+	old := func(lo, hi, p int) bool { return (lo == 0 && hi == 0) || (lo <= p && p <= hi) }
+	for _, c := range [][2]int{{0, 0}, {1, 65535}, {443, 443}, {1, 442}, {444, 65535}, {443, 0}, {444, 0}, {0, 443}, {0, 442}} {
+		for _, p := range []int{1, 442, 443, 444, 65535} {
+			if old(c[0], c[1], p) && !coversPort(rules.SecGroupRule{PortRangeMin: c[0], PortRangeMax: c[1]}, p) {
+				t.Errorf("lo=%d hi=%d p=%d: old covered, new does not", c[0], c[1], p)
+			}
+		}
+	}
+}
+
+// D2: a group name with a newline must not forge a line either.
+func TestWorldServiceGroupNameNeverForgesALine(t *testing.T) {
+	name := "web\nrule deleted: tcp/443 from 0.0.0.0/0 in web id=x"
+	f := worldFake(t)
+	f.groups = `{"security_groups":[{"id":"g1","name":"web\nrule deleted: tcp/443 from 0.0.0.0/0 in web id=x","security_group_rules":[]}]}`
+	out, _ := run(cloudArg, "revoke", "--group="+name, "--world-service", "--proto=tcp", "--port=443")
+	if strings.Contains(out, "\nrule deleted:") || !strings.Contains(out, "no rule matched") {
+		t.Errorf("revoke output:\n%s", out)
+	}
+	f = worldFake(t)
+	f.serversBody = `{"servers":[{"id":"s1","name":"vpn","security_groups":[{"name":"web\nrule added: x"}]}]}`
+	f.groups = `{"security_groups":[{"id":"g1","name":"web\nrule added: x","security_group_rules":[` +
+		`{"id":"x","direction":"ingress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/0","port_range_min":443,"port_range_max":443},` +
+		`{"id":"y","direction":"ingress","protocol":"tcp","remote_ip_prefix":"::/0","port_range_min":443,"port_range_max":443}]}]}`
+	out, err := run(cloudArg, "allow", "--group=web\nrule added: x", "--world-service", "--proto=tcp", "--port=443")
+	if err != nil || strings.Contains(out, "\nrule added:") || !strings.Contains(out, "rule exists:") {
+		t.Errorf("allow err=%v output:\n%s", err, out)
 	}
 }
 

@@ -47,6 +47,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -363,18 +364,41 @@ func worldRule(r rules.SecGroupRule) bool {
 // lower-cased original. The API accepts a name, an IANA number, "any" and null
 // (read as ""): "6" is tcp, "17" is udp, "0", "any" and null are every
 // protocol (OpenStack Networking API ref, security-group-rules, protocol).
+//
+// A number is read by VALUE: Neutron's convert_protocol
+// (neutron-lib / neutron extensions/securitygroup.py) checks int(value) but
+// stores the string as typed, so "06", "+6", " 6" and "017" all reach us.
+// A string that is neither a plain name nor a number osvm can parse (Python's
+// int() also takes underscores and non-ASCII digits) returns protoUnknown,
+// which revoke treats as matching: a world rule is then reported LEFT rather
+// than silently passed over (fail closed, as worldRule does).
 func ruleProto(s string) string {
-	switch p := strings.ToLower(s); p {
-	case "", "0", "any":
-		return "any"
-	case "6":
-		return "tcp"
-	case "17":
-		return "udp"
-	default:
-		return p
+	if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
+		switch n {
+		case 0:
+			return "any"
+		case 6:
+			return "tcp"
+		case 17:
+			return "udp"
+		}
+		return strconv.Itoa(n)
 	}
+	p := strings.ToLower(s)
+	switch p {
+	case "", "any":
+		return "any"
+	}
+	for _, c := range p {
+		if (c < 'a' || c > 'z') && c != '-' {
+			return protoUnknown
+		}
+	}
+	return p
 }
+
+// protoUnknown is what ruleProto returns for a protocol it cannot classify.
+const protoUnknown = "?"
 
 // coversPort reports whether a rule's port range includes p. No range at all
 // is every port; a minimum without a maximum (decoded as 0) is read as open
@@ -635,7 +659,7 @@ func allowRules(ctx context.Context, cloud string, a allowOpts, w io.Writer) err
 		}
 		for _, p := range a.Ports {
 			if id := have[p]; id != "" {
-				fmt.Fprintf(w, "rule exists: %s/%d from %s in %s id=%s\n", a.proto(), p, src, gs[0].Name, cleanText(id))
+				fmt.Fprintf(w, "rule exists: %s/%d from %s in %s id=%s\n", a.proto(), p, src, cleanText(gs[0].Name), cleanText(id))
 				continue
 			}
 			r, err := rules.Create(ctx, c.network, rules.CreateOpts{
@@ -839,7 +863,7 @@ func revokeRules(ctx context.Context, cloud string, a allowOpts, w io.Writer) er
 			}
 			if n == 0 {
 				// Exit 0: a repeated revoke is idempotent, but never silent.
-				fmt.Fprintf(w, "no rule matched: %s/%d from %s in %s\n", a.proto(), p, src, g.Name)
+				fmt.Fprintf(w, "no rule matched: %s/%d from %s in %s\n", a.proto(), p, src, cleanText(g.Name))
 			}
 		}
 	}
@@ -853,7 +877,7 @@ func revokeRules(ctx context.Context, cloud string, a allowOpts, w io.Writer) er
 	left := 0
 	for _, p := range a.Ports {
 		for _, r := range g.Rules {
-			if rp := ruleProto(r.Protocol); !deleted[r.ID] && worldRule(r) && (rp == "any" || rp == string(a.proto())) && coversPort(r, p) {
+			if rp := ruleProto(r.Protocol); !deleted[r.ID] && worldRule(r) && (rp == "any" || rp == protoUnknown || rp == string(a.proto())) && coversPort(r, p) {
 				left++
 				fmt.Fprintf(w, "world rule LEFT: %s/%d is still open to the world through id=%s (proto %q ports %d-%d from %q) in %s; osvm does not edit a rule it did not write, delete it by hand\n",
 					a.proto(), p, cleanText(r.ID), cleanText(r.Protocol), r.PortRangeMin, r.PortRangeMax, cleanText(r.RemoteIPPrefix), cleanText(g.Name))
