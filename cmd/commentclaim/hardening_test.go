@@ -85,7 +85,7 @@ func TestHashCommentAfterAnApostropheOrAnOpenQuote(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := len(lexHash(strings.Split(c.src, "\n"))); got != c.want {
+			if got := len(lexHash(linesOf([]byte(c.src)))); got != c.want {
 				t.Fatalf("%d segments, want %d", got, c.want)
 			}
 		})

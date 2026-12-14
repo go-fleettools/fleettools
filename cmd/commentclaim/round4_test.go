@@ -134,12 +134,12 @@ func TestR4TooManyHolderNamesIsRefused(t *testing.T) {
 
 type fakeSource struct{ file string }
 
-func (f fakeSource) Added() (map[string]map[int]bool, error) {
-	m := map[int]bool{}
+func (f fakeSource) Added() (map[string]lineSet, error) {
+	var m lineSet
 	for i := 1; i <= 2*(maxHolderNames+1); i++ {
-		m[i] = true
+		m.add(i)
 	}
-	return map[string]map[int]bool{"a.go": m}, nil
+	return map[string]lineSet{"a.go": m}, nil
 }
 func (f fakeSource) File(string) ([]byte, error)  { return []byte(f.file), nil }
 func (f fakeSource) Trailers() ([]string, error)  { return nil, nil }

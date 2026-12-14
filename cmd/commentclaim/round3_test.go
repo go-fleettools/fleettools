@@ -54,7 +54,7 @@ func TestR3StringLines(t *testing.T) {
 		got := stringLines(c.kind, []byte(c.src))
 		var ls []string
 		for n := 1; n <= 10; n++ {
-			if got[n] {
+			if got.has(n) {
 				ls = append(ls, string(rune('0'+n)))
 			}
 		}

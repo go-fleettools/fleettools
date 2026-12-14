@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"iter"
 	"path"
 	"regexp"
 	"strings"
@@ -21,9 +22,34 @@ type segment struct {
 // address space of the process before the collector could return it (round 14,
 // the `//a` and `#a` bombs under the 2 GiB cap of CI): the chunks are never
 // copied and the one copy at the end is the size of the result.
+//
+// A list that drops keeps the last segment only, for a reader that wants the
+// verdict of the lexer and not its comments (lexCheck, stringLines): a 16 MiB file
+// of one-line comments would otherwise be held whole to be thrown away.
 type segList struct {
 	chunks [][]segment
 	n      int
+	drop   bool
+	probe  bool // the list holds up to segChunk segments, then only counts (see segsOf)
+	exact  int  // when > 0, the first chunk is allocated at that size: the count of a first pass
+}
+
+// segsOf is what lex adds to a list, as one slice. A file of up to a chunk of
+// segments is lexed once. A larger one is lexed again into a slice of exactly
+// its count, after the chunks of the first pass are let go: the chunks of a list
+// are copied into one slice at the end, and for millions of segments that copy
+// is a second array beside the first (round 15, CI run 49143141699 ran out of
+// the 2 GiB address space of the bomb there).
+func segsOf(lex func(*segList)) []segment {
+	sl := &segList{probe: true}
+	lex(sl)
+	if !sl.drop {
+		return sl.all()
+	}
+	n := sl.n
+	sl = &segList{exact: n}
+	lex(sl)
+	return sl.all()
 }
 
 // segChunk is the most segments a chunk holds (1.5 MiB).
@@ -31,17 +57,46 @@ const segChunk = 1 << 16
 
 // add appends s.
 func (l *segList) add(s segment) {
+	if l.probe && !l.drop && l.n >= segChunk {
+		// Too many for one pass to hold: from here the list only counts, and what
+		// it held is garbage at once (the second pass of segsOf keeps them).
+		l.drop, l.chunks = true, nil
+	}
+	if l.drop {
+		if len(l.chunks) == 0 {
+			l.chunks = [][]segment{make([]segment, 1)}
+		}
+		l.chunks[0][0] = s
+		l.n++
+		return
+	}
 	c := len(l.chunks) - 1
 	if c < 0 || len(l.chunks[c]) == cap(l.chunks[c]) {
 		size := 16
 		if c >= 0 {
 			size = min(2*cap(l.chunks[c]), segChunk)
+		} else if l.exact > 0 {
+			size = l.exact
 		}
 		l.chunks = append(l.chunks, make([]segment, 0, size))
 		c++
 	}
 	l.chunks[c] = append(l.chunks[c], s)
 	l.n++
+}
+
+// pop removes the last k segments, which must be there.
+func (l *segList) pop(k int) {
+	for ; k > 0; k-- {
+		c := len(l.chunks) - 1
+		if !l.drop {
+			l.chunks[c] = l.chunks[c][:len(l.chunks[c])-1]
+			if len(l.chunks[c]) == 0 {
+				l.chunks = l.chunks[:c]
+			}
+		}
+		l.n--
+	}
 }
 
 // last is the segment added last; the list must not be empty.
@@ -52,6 +107,9 @@ func (l *segList) last() *segment {
 
 // all is the segments in order, in one slice (nil when there are none).
 func (l *segList) all() []segment {
+	if l.drop {
+		return nil
+	}
 	switch len(l.chunks) {
 	case 0:
 		return nil
@@ -63,6 +121,7 @@ func (l *segList) all() []segment {
 		out = append(out, c...)
 		l.chunks[i] = nil // each chunk is garbage as soon as it is copied
 	}
+	l.chunks = [][]segment{out} // a second call returns the same slice
 	return out
 }
 
@@ -123,15 +182,26 @@ func kindOf(name string) string {
 	return ""
 }
 
-// splitLines cuts src at each \n and drops the \r of a CRLF line end: a \r is
+// lineSeq is the lines of a text, numbered from 0, as a lexer reads them.
+type lineSeq = iter.Seq2[int, string]
+
+// linesOf yields src cut at each \n, and drops the \r of a CRLF line end: a \r is
 // part of the line break, not of the line, and left in it hides a backslash that
-// continues a string from the lexers.
-func splitLines(src []byte) []string {
-	lines := strings.Split(string(src), "\n")
-	for n, l := range lines {
-		lines[n] = strings.TrimSuffix(l, "\r")
+// continues a string from the lexers. The lines are not collected: a slice of
+// them is 16 bytes a line, 90 MB for a 16 MiB file of three-byte lines, held
+// beside the segments of the lexer (round 15, the bombs of the review ran out of
+// a 2 GiB address space there, and CI run 49143141699 of round 14 with them).
+func linesOf(src []byte) lineSeq {
+	return func(yield func(int, string) bool) {
+		s := string(src)
+		for n := 0; ; n++ {
+			l, rest, more := strings.Cut(s, "\n")
+			if !yield(n, strings.TrimSuffix(l, "\r")) || !more {
+				return
+			}
+			s = rest
+		}
 	}
-	return lines
 }
 
 // lexCheck is an error when src, read as the syntax kind, ends inside a comment,
@@ -141,7 +211,7 @@ func splitLines(src []byte) []string {
 func lexCheck(file, kind string, src []byte) error {
 	lg, ok := cLangs[kind]
 	if kind == "py" {
-		if _, _, problem := lexHashLike(splitLines(src), pyOpts); problem != "" {
+		if _, _, problem := lexHashLike(linesOf(src), pyOpts, &segList{drop: true}); problem != "" {
 			return fmt.Errorf("could not lex %s: %s", file, problem)
 		}
 		return nil
@@ -149,7 +219,7 @@ func lexCheck(file, kind string, src []byte) error {
 	if !ok {
 		return nil
 	}
-	if _, _, open := lexCLang(splitLines(src), lg); open != "" {
+	if _, _, open := lexCLang(linesOf(src), lg, &segList{drop: true}); open != "" {
 		return fmt.Errorf("could not lex %s: the file ends inside %s", file, open)
 	}
 	return nil
@@ -157,35 +227,38 @@ func lexCheck(file, kind string, src []byte) error {
 
 // blocksOf lexes src as the syntax kind and groups the comment text into blocks.
 func blocksOf(kind string, src []byte) []block {
-	lines := splitLines(src)
+	lines := linesOf(src)
 	var segs []segment
+	hashLike := func(o hashOpts) []segment {
+		return segsOf(func(sl *segList) { lexHashLike(lines, o, sl) })
+	}
 	if lg, ok := cLangs[kind]; ok {
-		segs, _, _ = lexCLang(lines, lg)
+		segs = segsOf(func(sl *segList) { lexCLang(lines, lg, sl) })
 	}
 	switch kind {
 	case "hash":
-		segs = lexHash(lines)
+		segs = hashLike(hashOpts{})
 	case "make":
 		// A make or just file: a quote does not protect a # (GNU make 3.7,
-		// "Comments"; the text after # is a comment wherever it stands), so an
-		// apostrophe after a word is a character and not a string that hides it.
-		segs, _, _ = lexHashLike(lines, hashOpts{apos: true})
+		// "Comments"; the text after # is a comment wherever it stands), so no
+		// quote opens a string and a # anywhere starts a comment.
+		segs = hashLike(hashOpts{anyHash: true, noquote: true})
 	case "yaml":
-		segs, _, _ = lexHashLike(lines, hashOpts{yaml: true})
+		segs = hashLike(hashOpts{yaml: true})
 	case "hcl":
-		segs = lexHCL(lines)
+		segs = hashLike(hashOpts{slashes: true, anyHash: true})
 	case "py":
-		segs, _, _ = lexHashLike(lines, pyOpts)
+		segs = hashLike(pyOpts)
 	case "html":
-		segs = lexHTML(lines)
+		segs = segsOf(func(sl *segList) { lexHTML(lines, sl) })
 	case "md":
-		var all segList
-		for n, l := range lines {
-			if t := strings.TrimSpace(l); t != "" {
-				all.add(segment{n + 1, t})
+		segs = segsOf(func(sl *segList) {
+			for n, l := range lines {
+				if t := strings.TrimSpace(l); t != "" {
+					sl.add(segment{n + 1, t})
+				}
 			}
-		}
-		segs = all.all()
+		})
 	}
 	// The blocks are windows on the one merged slice, not copies of it: a file of
 	// millions of one-line comments holds its segments once (round 14, 16 MiB of
@@ -243,10 +316,16 @@ func sameLine(segs []segment) []segment {
 // skipQuoted returns the index just past the string literal that opens at
 // l[i], on this line only, and whether it closed there. An unterminated
 // literal ends at the line.
-func skipQuoted(l string, i int) (int, bool) {
+func skipQuoted(l string, i int) (int, bool) { return skipQuotedRaw(l, i, false) }
+
+// skipQuotedRaw is skipQuoted, and with raw a backslash is an ordinary byte: a
+// shell single-quoted string (POSIX 2.2.2), a YAML single-quoted scalar
+// (YAML 1.2, 7.3.2) and a TOML literal string have no escape at all, so '\'
+// is a whole string.
+func skipQuotedRaw(l string, i int, raw bool) (int, bool) {
 	q := l[i]
 	for j := i + 1; j < len(l); j++ {
-		if l[j] == '\\' && q != '`' {
+		if l[j] == '\\' && q != '`' && !raw {
 			j++
 		} else if l[j] == q {
 			return j + 1, true
@@ -257,31 +336,22 @@ func skipQuoted(l string, i int) (int, bool) {
 
 // stringLines returns the lines (1-based) of src that begin inside a
 // multi-line string: a Go raw string, a Python triple-quoted string.
-func stringLines(kind string, src []byte) map[int]bool {
-	lines := splitLines(src)
+func stringLines(kind string, src []byte) lineSet {
 	if lg, ok := cLangs[kind]; ok {
-		_, s, _ := lexCLang(lines, lg)
+		_, s, _ := lexCLang(linesOf(src), lg, &segList{drop: true})
 		return s
 	}
 	if kind == "py" {
-		_, s, _ := lexHashLike(lines, pyOpts)
+		_, s, _ := lexHashLike(linesOf(src), pyOpts, &segList{drop: true})
 		return s
 	}
-	return nil
+	return lineSet{}
 }
 
 // lexHash reads # comments: at the start of a line or after a blank, outside
 // single-line quotes (so $#, ${#x} and a URL fragment are not comments).
-func lexHash(lines []string) []segment {
-	segs, _, _ := lexHashLike(lines, hashOpts{})
-	return segs
-}
-
-// lexHCL reads what HCL accepts: # and // to the end of the line, and /* */.
-// The HCL native syntax specification (comments) starts a # comment wherever a
-// token could start, so a # after a non-blank byte is one.
-func lexHCL(lines []string) []segment {
-	segs, _, _ := lexHashLike(lines, hashOpts{slashes: true, anyHash: true})
+func lexHash(lines lineSeq) []segment {
+	segs, _, _ := lexHashLike(lines, hashOpts{}, &segList{})
 	return segs
 }
 
@@ -334,9 +404,8 @@ func leadEnd(l string) int {
 // """ and ”' strings, yaml that a quote opens a string only where a scalar
 // starts.
 //
-// apos says that a ' after a word is always a character (make: a quote protects
-// no #).
-type hashOpts struct{ slashes, anyHash, triple, yaml, apos bool }
+// noquote says that no quote opens a string (make: a quote protects no #).
+type hashOpts struct{ slashes, anyHash, triple, yaml, noquote bool }
 
 // yamlState says whether a quote opens a quoted scalar. YAML 1.2
 // (7.3 Flow Scalar Styles, 7.3.3 Plain Style) lets a quote start a quoted scalar
@@ -367,6 +436,9 @@ func (s *yamlState) step(l string, i int) bool {
 	c := l[i]
 	if c == ' ' || c == '\t' {
 		s.prop = false
+		return false
+	}
+	if i < 3 && docMarker(l) {
 		return false
 	}
 	if s.prop {
@@ -441,10 +513,29 @@ func nodeIndent(l string) int {
 			p++
 		}
 	}
+	// Node properties (an anchor &a, a tag !!str) come before the node itself:
+	// the node is what follows them, not the property (- &a |, - !!str key: |).
+	// A property before a key belongs to the key, which is in the mapping that
+	// starts at the property (- &a k: |), so that is the column of the node.
+	start := p
+	for p < len(l) && (l[p] == '&' || l[p] == '!') {
+		for p < len(l) && l[p] != ' ' && l[p] != '\t' {
+			p++
+		}
+		for p < len(l) && (l[p] == ' ' || l[p] == '\t') {
+			p++
+		}
+	}
 	if p < len(l) && (l[p] == '|' || l[p] == '>') {
 		return dash
 	}
-	return p
+	return start
+}
+
+// docMarker reports whether l starts with a document marker (--- or ...,
+// YAML 1.2, 9.1.2), which is no plain scalar and no block indicator.
+func docMarker(l string) bool {
+	return len(l) >= 3 && (l[:3] == "---" || l[:3] == "...") && (len(l) == 3 || l[3] == ' ' || l[3] == '\t')
 }
 
 // indentOf is the number of leading blanks of l, and whether l is all blank.
@@ -461,19 +552,22 @@ func indentOf(l string) (int, bool) {
 // quotes, says what was not understood: the file ends inside a triple-quoted
 // string, or a string opens on a line and does not close there (Python has no
 // other single-line form, and a backslash at the end of the line continues it).
-func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
+// The segments go to sl, see segList: a dropping list keeps none (nil result).
+func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, string) {
 	problem := ""
-	var segs segList
-	str := map[int]bool{}
+	segs := sl
+	var str lineSet
 	inBlock := false
 	inTriple := ""
+	inSingle := false // inside a single-quoted string that began on an earlier line
+	held := 0         // the segments of the line it began on, withdrawn if it closes
 	doc := false      // the triple-quoted string we are in is a docstring
 	yBlock := false   // YAML: the lines now read are the text of a block scalar
 	yBlockIndent := 0 // and the indentation of the line that opened it
 	var fs []fframe
 	for n, l := range lines {
 		if inTriple != "" {
-			str[n+1] = true
+			str.add(n + 1)
 			if doc && len(l) == 0 {
 				segs.add(segment{n + 1, ""})
 			}
@@ -495,11 +589,24 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 		lead := -1     // see leadEnd; -1 before it is looked for
 		fcont := false // a backslash ends the line inside an f-string's text
 		if len(fs) > 0 && !fs[len(fs)-1].field {
-			str[n+1] = true
+			str.add(n + 1)
 		}
+		base := -1 // segments before this line's first single quote that did not close
 		for i := 0; i < len(l); {
+			if inSingle {
+				end := strings.IndexByte(l[i:], '\'')
+				if end < 0 {
+					break
+				}
+				i += end + 1
+				inSingle = false
+				ys.plain = false
+				segs.pop(held)
+				held = 0
+				continue
+			}
 			if len(fs) > 0 {
-				i = fstringStep(&fs, l, i, n+1, &segs, &fcont, &problem)
+				i = fstringStep(&fs, l, i, n+1, segs, &fcont, &problem)
 				continue
 			}
 			if inTriple != "" {
@@ -572,9 +679,24 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 					continue
 				}
 			}
-			if q := quoteIndex(l[i]); q >= 0 && !failed[q] && !(o.yaml && !ys.opens()) {
-				end, closed = skipQuoted(l, i)
+			if q := quoteIndex(l[i]); q >= 0 && !o.noquote && !failed[q] && !(o.yaml && !ys.opens()) {
+				raw := l[i] == '\'' && !o.triple && !o.slashes
+				end, closed = skipQuotedRaw(l, i, raw)
 				failed[q] = !closed
+				if !closed && raw && !(i > 0 && isWord(l[i-1])) {
+					// A single-quoted string that goes on past the line (awk '{ ...,
+					// jq, python3 -c, a TOML ''' string): the next ' on a later line
+					// closes it, and what follows that one is code again.
+					//
+					// The rest of this line is still read as if no string opened, and
+					// its comment is held: a later ' that closes the string withdraws
+					// it (it was inside the string), and a file that never closes it
+					// keeps it, since a claim is refused rather than lost to a quote
+					// that has no end.
+					if base < 0 {
+						base = segs.n
+					}
+				}
 				if !closed && o.triple && (prefixed || i == 0 || !isWord(l[i-1]) || pyKeywords[wordBefore(l, i)]) {
 					if contEnd(l[i+1:]) {
 						// A backslash at the end of the line continues the string
@@ -591,7 +713,7 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 			// An apostrophe after a word is a character in Python's prose-like
 			// positions only; a shell, TOML or HCL ' opens a string wherever it
 			// stands (POSIX 2.2.2 Single-Quotes), and YAML is read by yamlState.
-			case closed && !(l[i] == '\'' && i > 0 && isWord(l[i-1]) && !prefixed && (o.apos || o.triple && !pyKeywords[wordBefore(l, i)])):
+			case closed && !(l[i] == '\'' && i > 0 && isWord(l[i-1]) && !prefixed && o.triple && !pyKeywords[wordBefore(l, i)]):
 				i = end
 				ys.plain = false
 			case l[i] == '#' && (o.anyHash || i == 0 || l[i-1] == ' ' || l[i-1] == '\t'):
@@ -610,6 +732,9 @@ func lexHashLike(lines []string, o hashOpts) ([]segment, map[int]bool, string) {
 				}
 				i++
 			}
+		}
+		if base >= 0 {
+			inSingle, held = true, segs.n-base
 		}
 		if inBlock && len(l) == 0 {
 			segs.add(segment{n + 1, ""})
@@ -745,8 +870,7 @@ var (
 
 // lexHTML reads <!-- --> and Hugo or Go template {{/* */}} comments, which may
 // span lines.
-func lexHTML(lines []string) []segment {
-	var segs segList
+func lexHTML(lines lineSeq, segs *segList) {
 	var closer *regexp.Regexp
 	for n, l := range lines {
 		i := 0
@@ -772,5 +896,4 @@ func lexHTML(lines []string) []segment {
 			closer = nil
 		}
 	}
-	return segs.all()
 }

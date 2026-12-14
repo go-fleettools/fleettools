@@ -19,7 +19,7 @@ import (
 type source interface {
 	// Added maps each changed file to the set of its added lines (new-side,
 	// 1-based).
-	Added() (map[string]map[int]bool, error)
+	Added() (map[string]lineSet, error)
 	// File is the content of a file in the head tree.
 	File(name string) ([]byte, error)
 	// Trailers are the commit trailers of base..head, one string per commit.
@@ -148,7 +148,7 @@ const maxCandidates = 4096
 
 var identRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-func (g gitSource) Added() (map[string]map[int]bool, error) {
+func (g gitSource) Added() (map[string]lineSet, error) {
 	out, err := git(g.dir, "-c", "core.quotepath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff",
 		"--text", "--no-textconv", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", g.base, g.head, "--")
 	if err != nil {
@@ -238,17 +238,19 @@ func declaredInCode(file string, data []byte, res []declRe, name string) bool {
 	if path.Ext(file) == ".go" && buildIgnored(data) {
 		return false
 	}
-	commented := map[int]bool{}
+	// The blocks come in ascending line order, a line once (sameLine), so the
+	// lines that name the test are runs, not a map entry each.
+	var commented lineSet
 	for _, b := range blocksOf(kindOf(file), data) {
 		for _, s := range b.segs {
 			if strings.Contains(s.text, name) {
-				commented[s.line] = true
+				commented.add(s.line)
 			}
 		}
 	}
 	inString := stringLines(kindOf(file), data)
-	for n, l := range strings.Split(string(data), "\n") {
-		if commented[n+1] || inString[n+1] {
+	for n, l := range linesOf(data) {
+		if commented.has(n+1) || inString.has(n+1) {
 			continue
 		}
 		for _, d := range res {
@@ -266,7 +268,7 @@ func declaredInCode(file string, data []byte, res []declRe, name string) bool {
 // what it declares runs nowhere. Any other constraint (an operating system, an
 // architecture) is read as satisfied, since the reader does not know the target.
 func buildIgnored(data []byte) bool {
-	for _, l := range strings.Split(string(data), "\n") {
+	for _, l := range linesOf(data) {
 		l = strings.TrimSpace(l)
 		if l == "" {
 			continue
@@ -290,30 +292,46 @@ var hunkRe = regexp.MustCompile(`^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
 // whose body lines start with "+", "-", " " or "\". The hunk counts say how many
 // lines belong to the body, so a body line that looks like a header is not
 // mistaken for one.
-func parseDiff(out []byte) (map[string]map[int]bool, error) {
-	added := map[string]map[int]bool{}
+//
+// The diff is walked line by line without being split or copied (a split holds
+// 16 bytes per line, and a diff of the bound is tens of millions of lines), and
+// the added lines of a file are kept as runs, not one map entry each (lineSet).
+func parseDiff(out []byte) (map[string]lineSet, error) {
+	added := map[string]lineSet{}
 	cur := ""
+	var set lineSet
+	have := false // a hunk of cur was seen
+	flush := func() {
+		if cur != "" && have {
+			added[cur] = set
+		}
+		set, have = lineSet{}, false
+	}
 	oldN, newN, next := 0, 0, 0
-	for _, l := range strings.Split(string(out), "\n") {
+	for rest := out; len(rest) > 0; {
+		var raw []byte
+		raw, rest, _ = bytes.Cut(rest, []byte("\n"))
 		if oldN > 0 || newN > 0 {
-			switch {
-			case strings.HasPrefix(l, "+"):
-				if cur != "" {
-					added[cur][next] = true
+			switch firstByte(raw) {
+			case '+':
+				if cur != "" && !set.add(next) {
+					return nil, fmt.Errorf("%s: added line %d does not follow the lines before it", cur, next)
 				}
 				next++
 				newN--
-			case strings.HasPrefix(l, "-"):
+			case '-':
 				oldN--
-			case strings.HasPrefix(l, " "):
+			case ' ':
 				next++
 				oldN--
 				newN--
 			}
 			continue
 		}
+		l := string(raw)
 		switch {
 		case strings.HasPrefix(l, "+++ "):
+			flush()
 			cur = ""
 			// git writes a TAB after the name when it holds a space, so that a
 			// reader can find where the name ends (measured: "+++ b/d d/x.go\t");
@@ -363,12 +381,82 @@ func parseDiff(out []byte) (map[string]map[int]bool, error) {
 			oldN = atoiOr1(group(m, 1))
 			next, _ = strconv.Atoi(group(m, 2))
 			newN = atoiOr1(group(m, 3))
-			if cur != "" && added[cur] == nil {
-				added[cur] = map[int]bool{}
+			if next < 0 || next > maxLine || newN > maxLine-next {
+				return nil, fmt.Errorf("hunk header out of range: %s", l)
 			}
+			have = true
 		}
 	}
+	flush()
 	return added, nil
+}
+
+// firstByte is the first byte of b, or 0 for an empty line; copy is total, so no
+// bound is there to read past.
+func firstByte(b []byte) byte {
+	var z [1]byte
+	copy(z[:], b)
+	return z[0]
+}
+
+// maxLine is the largest line number a lineSet holds.
+const maxLine = 1<<31 - 1
+
+// lineRun is the lines lo up to hi, hi excluded.
+type lineRun struct{ lo, hi int32 }
+
+// lineSet is a set of 1-based line numbers, kept as the runs of consecutive
+// lines in ascending order: a file of millions of added lines is one run (a map
+// held an entry of 40 bytes or more for each, and ran a push of 16 M added lines
+// out of memory by itself, round 15).
+type lineSet struct{ runs []lineRun }
+
+// lineSetOf is the set of the given lines, in ascending order.
+func lineSetOf(lines ...int) lineSet {
+	var s lineSet
+	for _, n := range lines {
+		s.add(n)
+	}
+	return s
+}
+
+// add puts n in the set. It reports false, and does nothing, when n is not above
+// every line already in it: git writes the hunks of a file in ascending order,
+// and a set that is searched by bisection must be built in it.
+func (s *lineSet) add(n int) bool {
+	k := len(s.runs) - 1
+	switch {
+	case k >= 0 && int(s.runs[k].hi) == n:
+		s.runs[k].hi++
+	case k >= 0 && int(s.runs[k].hi) > n:
+		return false
+	default:
+		s.runs = append(s.runs, lineRun{int32(n), int32(n) + 1})
+	}
+	return true
+}
+
+// has reports whether line n is in the set.
+func (s lineSet) has(n int) bool {
+	lo, hi := 0, len(s.runs)
+	for lo < hi { // the first run that ends after n
+		m := int(uint(lo+hi) >> 1)
+		if int(s.runs[m].hi) > n {
+			hi = m
+		} else {
+			lo = m + 1
+		}
+	}
+	return lo < len(s.runs) && int(s.runs[lo].lo) <= n
+}
+
+// count is the number of lines in the set.
+func (s lineSet) count() int {
+	n := 0
+	for _, r := range s.runs {
+		n += int(r.hi - r.lo)
+	}
+	return n
 }
 
 // group is submatch i, or "" when there is no match to read it from, so that a

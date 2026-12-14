@@ -236,7 +236,7 @@ func analyze(src source) ([]finding, error) {
 }
 
 // judge is the verdict on one comment block.
-func judge(file, kind string, b block, added map[int]bool, holds []hold, has func(string) (bool, error)) ([]finding, error) {
+func judge(file, kind string, b block, added lineSet, holds []hold, has func(string) (bool, error)) ([]finding, error) {
 	dep := depCount(file, b, added)
 	if kind == "md" || isTestFile(file) {
 		return dep, nil
@@ -253,37 +253,42 @@ var depRe = regexp.MustCompile(`(?i)\b\d+\s+(?:(?:direct |transitive )?(?:packag
 
 // depCount refuses an added line that states such a count when its block does
 // not name all three of GOOS, GOARCH and CGO_ENABLED. No holder rescues it.
-func depCount(file string, b block, added map[int]bool) []finding {
-	var text []string
+func depCount(file string, b block, added lineSet) []finding {
+	// The block is read segment by segment, not joined: a block of millions of
+	// one-line comments would hold its text twice (round 15). The segments are
+	// joined by a newline, so no name spans two of them, and a name is four bytes
+	// at the least.
+	var goos, goarch, cgo bool
 	for _, s := range b.segs {
-		text = append(text, s.text)
+		if len(s.text) < 4 {
+			continue
+		}
+		u := strings.ToUpper(s.text)
+		goos = goos || strings.Contains(u, "GOOS")
+		goarch = goarch || strings.Contains(u, "GOARCH")
+		cgo = cgo || strings.Contains(u, "CGO_ENABLED")
 	}
-	joined := strings.ToUpper(strings.Join(text, "\n"))
-	if strings.Contains(joined, "GOOS") && strings.Contains(joined, "GOARCH") && strings.Contains(joined, "CGO_ENABLED") {
+	if goos && goarch && cgo {
 		return nil
 	}
 	for _, s := range b.segs {
-		if m := depRe.FindString(s.text); m != "" && added[s.line] {
+		if m := depRe.FindString(s.text); m != "" && added.has(s.line) {
 			return []finding{{file, s.line, "dep-count", m, s.text}}
 		}
 	}
 	return nil
 }
 
-func judgeClaims(file string, b block, added map[int]bool, holds []hold, has func(string) (bool, error)) ([]finding, error) {
+func judgeClaims(file string, b block, added lineSet, holds []hold, has func(string) (bool, error)) ([]finding, error) {
 	var claims []finding
 	counts := map[string]bool{}
 	countLine, countText := -1, ""
-	var text []string
-	for _, s := range b.segs {
-		text = append(text, s.text)
-	}
 	// A mention is read one line at a time: a quote that does not close on its
 	// own line masks nothing, so a stray quote (3.5") cannot hide the claim on
 	// the lines after it. A mention that wraps is therefore read as text, and a
 	// claim word inside it is a finding to reword: the failure is closed.
 	for _, s := range b.segs {
-		if !added[s.line] {
+		if !added.has(s.line) {
 			continue
 		}
 		if w, rule := claimsOf(s.text); rule != "" {
@@ -305,6 +310,10 @@ func judgeClaims(file string, b block, added map[int]bool, holds []hold, has fun
 		return nil, nil
 	}
 
+	text := make([]string, 0, len(b.segs))
+	for _, s := range b.segs {
+		text = append(text, s.text)
+	}
 	joined := strings.Join(text, "\n")
 	names := namedTests(joined, heldRe)
 	held := false

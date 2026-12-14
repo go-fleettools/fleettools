@@ -10,7 +10,7 @@ import (
 
 // fake is a source with no git behind it.
 type fake struct {
-	added    map[string]map[int]bool
+	added    map[string]lineSet
 	files    map[string]string
 	trailers []string
 	tests    map[string]bool
@@ -18,18 +18,18 @@ type fake struct {
 	errAdded, errFile, errTrailers, errTest error
 }
 
-func (f fake) Added() (map[string]map[int]bool, error) { return f.added, f.errAdded }
-func (f fake) File(n string) ([]byte, error)           { return []byte(f.files[n]), f.errFile }
-func (f fake) Trailers() ([]string, error)             { return f.trailers, f.errTrailers }
-func (f fake) HasTest(n string) (bool, error)          { return f.tests[n], f.errTest }
+func (f fake) Added() (map[string]lineSet, error) { return f.added, f.errAdded }
+func (f fake) File(n string) ([]byte, error)      { return []byte(f.files[n]), f.errFile }
+func (f fake) Trailers() ([]string, error)        { return f.trailers, f.errTrailers }
+func (f fake) HasTest(n string) (bool, error)     { return f.tests[n], f.errTest }
 
 // whole returns a fake whose one file has every line added.
 func whole(name, content string) fake {
-	added := map[int]bool{}
+	var added lineSet
 	for i := range strings.Split(content, "\n") {
-		added[i+1] = true
+		added.add(i + 1)
 	}
-	return fake{added: map[string]map[int]bool{name: added}, files: map[string]string{name: content}, tests: map[string]bool{}}
+	return fake{added: map[string]lineSet{name: added}, files: map[string]string{name: content}, tests: map[string]bool{}}
 }
 
 func rules(fs []finding) string {
@@ -162,7 +162,7 @@ func TestHolders(t *testing.T) {
 // the lines after it, and the claim is reported on its own line.
 func TestAStrayQuoteOnAnOldLineHidesNothing(t *testing.T) {
 	f := whole("a.go", "// A 3.5\" disk.\n// This always fails the build.\n// See \"x\".\n")
-	f.added["a.go"] = map[int]bool{2: true}
+	f.added["a.go"] = lineSetOf(2)
 	fs, err := analyze(f)
 	if err != nil || len(fs) != 1 || fs[0].line != 2 {
 		t.Fatalf("want one finding on line 2, got %v %v", fs, err)
@@ -172,12 +172,12 @@ func TestAStrayQuoteOnAnOldLineHidesNothing(t *testing.T) {
 // The lines the diff adds are the claims; the rest of the block is context.
 func TestOnlyAddedLinesAreClaims(t *testing.T) {
 	f := whole("a.go", "// always mind\n// fine\n")
-	f.added["a.go"] = map[int]bool{2: true}
+	f.added["a.go"] = lineSetOf(2)
 	fs, err := analyze(f)
 	if err != nil || len(fs) != 0 {
 		t.Fatalf("old line judged: %v %v", fs, err)
 	}
-	f.added["a.go"] = map[int]bool{1: true}
+	f.added["a.go"] = lineSetOf(1)
 	if fs, _ = analyze(f); len(fs) != 1 || fs[0].line != 1 {
 		t.Fatalf("added line not judged: %v", fs)
 	}

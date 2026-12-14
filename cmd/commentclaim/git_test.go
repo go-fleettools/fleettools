@@ -39,20 +39,20 @@ Binary files a/bin and b/bin differ
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got["a.go"]) != 4 || !got["a.go"][3] || !got["a.go"][10] || !got["a.go"][11] || !got["a.go"][12] {
+	if a := got["a.go"]; a.count() != 4 || !a.has(3) || !a.has(10) || !a.has(11) || !a.has(12) {
 		t.Errorf("a.go = %v", got["a.go"])
 	}
-	if len(got["q\"x.go"]) != 1 || !got["q\"x.go"][1] {
+	if q := got["q\"x.go"]; q.count() != 1 || !q.has(1) {
 		t.Errorf("quoted = %v", got)
 	}
-	if _, ok := got["gone.go"]; ok || len(got[""]) != 0 {
+	if _, ok := got["gone.go"]; ok || got[""].count() != 0 {
 		t.Errorf("a deleted file has no added lines: %v", got)
 	}
 }
 
 func TestParseDiffContextLines(t *testing.T) {
 	got, err := parseDiff([]byte("+++ b/a.go\n@@ -1,2 +1,3 @@\n c1\n+n\n c2\n"))
-	if err != nil || !got["a.go"][2] || len(got["a.go"]) != 1 {
+	if err != nil || !got["a.go"].has(2) || got["a.go"].count() != 1 {
 		t.Fatalf("%v %v", got, err)
 	}
 }

@@ -49,8 +49,8 @@ func TestR6LexerReadsTheGrammarOfEachLanguage(t *testing.T) {
 func TestR6TemplateLinesAreStringLines(t *testing.T) {
 	got := stringLines("js", []byte("x = `a${1}\nb${\n2}\nc` // d\ny = 1\n"))
 	for line, want := range map[int]bool{1: false, 2: true, 3: false, 4: true, 5: false} {
-		if got[line] != want {
-			t.Errorf("line %d: in a string = %v, want %v (%v)", line, got[line], want, got)
+		if got.has(line) != want {
+			t.Errorf("line %d: in a string = %v, want %v (%v)", line, got.has(line), want, got)
 		}
 	}
 }

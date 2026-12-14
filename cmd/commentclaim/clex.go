@@ -282,8 +282,19 @@ func afterMemberDot(l string, s int, prevDot bool) bool {
 	if k > 0 && l[k-1] == '#' {
 		k--
 	}
-	for k > 0 && (l[k-1] == ' ' || l[k-1] == '\t') {
-		k--
+	for {
+		for k > 0 && (l[k-1] == ' ' || l[k-1] == '\t') {
+			k--
+		}
+		// A block comment is blank space to the grammar (o. /* c */ if(a)).
+		o := -1
+		if k >= 2 && l[k-2] == '*' && l[k-1] == '/' {
+			o = strings.LastIndex(l[:k-2], "/*")
+		}
+		if o < 0 {
+			break
+		}
+		k = o
 	}
 	if k == 0 {
 		return prevDot
@@ -303,6 +314,13 @@ func numericDot(l string, d int) bool {
 // endsInMemberDot reports whether the code line l ends in a member dot.
 func endsInMemberDot(l string) bool {
 	t := strings.TrimRight(l, " \t")
+	for strings.HasSuffix(t, "*/") {
+		o := strings.LastIndex(t[:len(t)-2], "/*")
+		if o < 0 {
+			break
+		}
+		t = strings.TrimRight(t[:o], " \t")
+	}
 	return strings.HasSuffix(t, ".") && !numericDot(t, len(t)-1)
 }
 
@@ -385,9 +403,12 @@ func skipRegex(l string, i int) (int, bool) {
 // what the file ends inside (a comment, a string, a template) or "": a file
 // that ends inside one was not understood, and a caller must not take its
 // segments for the comments of the file.
-func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
-	var segs segList
-	str := map[int]bool{}
+//
+// The segments go to sl, see segList: a dropping list keeps none (nil result),
+// for a caller that wants the other two results alone.
+func lexCLang(lines lineSeq, lg cLang, sl *segList) ([]segment, lineSet, string) {
+	segs := sl
+	var str lineSet
 	var parens []byte // the ( open in code: parenFor, parenCtl or 0, see parenKind
 	depth := 0        // block comments open
 	rawEnd := ""      // what closes the multi-line string we are in
@@ -417,7 +438,7 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 			continue
 		}
 		if rawEnd != "" || inTmpl {
-			str[n+1] = true
+			str.add(n + 1)
 		}
 		// failed[q] is set when a q opened and never closed on this line: every
 		// later q of the line lies inside that scan, which found no closer, so it
@@ -425,6 +446,7 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 		// comment after it is read, and the scan stays linear. 0 is ", 1 is ' and
 		// 2 is a regular expression and 3 is a Swift #"…"# string.
 		var failed [4]bool
+		startDepth := depth
 		forAt := -2    // see regexStart
 		ctlClose := -1 // the index of the last ) that closed an if, while, for or with header
 		i := 0
@@ -619,7 +641,11 @@ func lexCLang(lines []string, lg cLang) ([]segment, map[int]bool, string) {
 			flush()
 			segs.add(segment{n + 1, ""})
 		}
-		if t := strings.TrimSpace(l); t != "" && !strings.HasPrefix(t, "//") {
+		// A line of comment alone (// c, /* c */, or the text of a block comment)
+		// is blank space to the grammar: the dot of the line before still stands.
+		t := strings.TrimSpace(l)
+		inCom := (startDepth > 0 || strings.HasPrefix(t, "/*")) && (depth > 0 || strings.HasSuffix(t, "*/"))
+		if t != "" && !strings.HasPrefix(t, "//") && !inCom {
 			prevDot = depth == 0 && rawEnd == "" && !inTmpl && endsInMemberDot(l)
 		}
 	}

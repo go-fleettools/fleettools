@@ -21,7 +21,7 @@ func TestR2StrayQuoteDoesNotMaskTheNextLine(t *testing.T) {
 		}
 	}
 	f := whole("a.go", "// A 3.5\" disk.\n// This always fails the build.\n// See \"x\".\n")
-	f.added["a.go"] = map[int]bool{2: true}
+	f.added["a.go"] = lineSetOf(2)
 	if fs, err := analyze(f); err != nil || len(fs) != 1 || fs[0].line != 2 {
 		t.Errorf("old line's stray quote masks an added claim: %v %v", fs, err)
 	}
@@ -47,7 +47,7 @@ func TestR2PathsGitWritesSpecially(t *testing.T) {
 func TestR2ParseDiffReadsTheTabAfterAName(t *testing.T) {
 	const d = "diff --git a/d d/x.go b/d d/x.go\nindex 1..2 100644\n--- a/d d/x.go\t\n+++ b/d d/x.go\t\n@@ -1,0 +2 @@ a\n+b\n"
 	got, err := parseDiff([]byte(d))
-	if err != nil || !got["d d/x.go"][2] || len(got) != 1 {
+	if err != nil || !got["d d/x.go"].has(2) || len(got) != 1 {
 		t.Fatalf("%v %v", got, err)
 	}
 }
