@@ -25,7 +25,7 @@ import (
 // dataPrograms never execute their arguments: a gated name that is only an
 // argument of one of them is data. The list is an ALLOWLIST, so an unknown
 // program is not data. git, go and brief are judged by dataCall.
-var dataPrograms = []string{"ls", "cat", "head", "tail", "wc", "stat", "file", "grep", "rg", "which", "type", "diff", "rm", "mkdir", "cd", "test", "echo", "printf", "man", "priorart", "agentsync", "ghget", "fleetverbs", "prwait", "recur", "gofmt", "gotest", "ghpr"}
+var dataPrograms = []string{"ls", "cat", "head", "tail", "wc", "du", "shasum", "sha256sum", "sha1sum", "md5sum", "cksum", "stat", "file", "grep", "rg", "which", "type", "diff", "rm", "mkdir", "cd", "test", "echo", "printf", "man", "priorart", "agentsync", "ghget", "fleetverbs", "prwait", "recur", "gofmt", "gotest", "ghpr"}
 
 // gitData are the git subcommands that never run an argument. Aliases cannot
 // shadow a built-in; `-c` and `--config-env` can make any subcommand run a
@@ -59,6 +59,8 @@ func dataCall(ws []word) bool {
 		return false
 	case "git":
 		return gitDataCall(ws)
+	case "sed":
+		return sedPrintCall(ws)
 	case "go":
 		sub := ""
 		persists := false
@@ -66,6 +68,9 @@ func dataCall(ws []word) bool {
 			t := ws[i].text
 			if !ws[i].static {
 				return false
+			}
+			if isArgsFlag(t) && sub == "test" && plainFlagsOnly(ws[i+1:]) {
+				break
 			}
 			if runsProgramFlag(t) || isArgsFlag(t) {
 				return false
@@ -105,6 +110,43 @@ func dataCall(ws []word) bool {
 	return contains(dataPrograms, p)
 }
 
+var sedPrintRe = regexp.MustCompile(`^([0-9]+|\$)(,([0-9]+|\$))?[pdq]$`)
+
+// sedPrintCall: `sed -n 1,5p FILE…`, the only sed script that runs nothing and
+// writes nothing: no -i, -f, -e, -s or `e`/`w` command, one line-address
+// script made of p, d or q, then the files.
+func sedPrintCall(ws []word) bool {
+	script := false
+	for _, w := range ws[1:] {
+		t := w.text
+		switch {
+		case !w.static && !(script && w.why == "a glob"):
+			return false
+		case script && strings.HasPrefix(t, "-"):
+			return false // GNU sed permutes options: `1p -i f` edits in place
+		case script:
+		case t == "-n" || t == "-E" || t == "-r":
+		case sedPrintRe.MatchString(t):
+			script = true
+		default:
+			return false
+		}
+	}
+	return script
+}
+
+// plainFlagsOnly: every word is a static dash flag that names no gated tool
+// (`-v`, `-test.count=1`): `go test ./pkg -args -v` hands the test binary
+// nothing it could run as a program of the gate.
+func plainFlagsOnly(ws []word) bool {
+	for _, w := range ws {
+		if !w.static || !strings.HasPrefix(w.text, "-") || mentionsGate(w.text) {
+			return false
+		}
+	}
+	return true
+}
+
 // isArgsFlag: `-args` hands everything after it to the test binary, which is
 // code of the repository, so its words are not data.
 func isArgsFlag(t string) bool {
@@ -140,28 +182,36 @@ var gitProgramOptions = []string{"open-files-in-pager", "config-env", "exec-path
 // cluster after one is that value, not more options.
 const gitValueLetters = "efABCmSG"
 
+// gitGrepValueLetters are those of git-grep(1): -e -f -A -B -C -m take a
+// value; -G (--basic-regexp), -S… are not value letters there, so `-GnO…` is a
+// cluster of flags ending in the pager.
+const gitGrepValueLetters = "efABCm"
+
 // shortClusterPager: a single-dash cluster (`-iO…`) whose letters, read up to
-// the first value-taking one, hold `-O` (the pager).
-func shortClusterPager(t string) bool {
+// the first value-taking one (letters), hold `-O` (the pager). wantsValue
+// reports a cluster that ends in a value letter with nothing glued after it:
+// the NEXT word is then that option's value.
+func shortClusterPager(t, letters string) (pager, wantsValue bool) {
 	cluster, dashed := strings.CutPrefix(t, "-")
 	if !dashed || strings.HasPrefix(cluster, "-") {
-		return false
+		return false, false
 	}
-	for _, r := range cluster {
+	for i, r := range cluster {
 		if r == 'O' {
-			return true
+			return true, false
 		}
-		if strings.ContainsRune(gitValueLetters, r) {
-			return false
+		if strings.ContainsRune(letters, r) {
+			return false, i+len(string(r)) == len(cluster)
 		}
 	}
-	return false
+	return false, false
 }
 
 // gitDataCall: a git call whose subcommand is a gitData one, reached through
 // recognised global options only, with no option that names a program.
 func gitDataCall(ws []word) bool {
 	sub := ""
+	wantsValue := false
 	for i := 1; i < len(ws); i++ {
 		if !ws[i].static {
 			return false
@@ -182,9 +232,20 @@ func gitDataCall(ws []word) bool {
 			}
 			continue
 		}
+		letters := gitValueLetters
+		if sub == "grep" {
+			letters = gitGrepValueLetters
+		}
+		// `--` right after an option that takes a value (`-e --`) is that
+		// value, a pattern, not the end of the options; any other `--` ends them.
 		if t == "--" {
+			if wantsValue {
+				wantsValue = false
+				continue
+			}
 			break
 		}
+		wantsValue = false
 		if !strings.HasPrefix(t, "-") {
 			continue
 		}
@@ -201,9 +262,11 @@ func gitDataCall(ws []word) bool {
 		// (the config option only exists BEFORE the subcommand); `-c` glued
 		// to text, and `-O` anywhere in a short-option cluster, name a
 		// pager or a config.
-		if strings.HasPrefix(t, "-c") && t != "-c" || shortClusterPager(t) {
+		pager, wv := shortClusterPager(t, letters)
+		if strings.HasPrefix(t, "-c") && t != "-c" || pager {
 			return false
 		}
+		wantsValue = wv
 	}
 	return contains(gitData, sub)
 }
@@ -423,6 +486,13 @@ func dynamicCall(command string, c call, written map[string]bool) error {
 				if i+1 < len(ws) && (!ws[i+1].static || contains(shells, lowerBase(ws[i+1].text)) || lowerBase(ws[i+1].text) == "eval") {
 					return fmt.Errorf("find %s into a shell runs a program that is not a literal", ws[i].text)
 				}
+				end := i + 1
+				for end < len(ws) && !(ws[end].static && (ws[end].text == ";" || ws[end].text == "+")) {
+					end++
+				}
+				if err := runnerCommandErr("find "+ws[i].text, ws[i+1:end]); err != nil {
+					return err
+				}
 			}
 		}
 	case contains([]string{"cp", "mv", "ln", "install", "rsync", "dd", "tee"}, prog):
@@ -466,11 +536,120 @@ func dynamicCall(command string, c call, written map[string]bool) error {
 		if (prog == "xargs" || prog == "parallel") && mentionsGate(command) {
 			return fmt.Errorf("%s runs what it reads from standard input: it cannot be judged", prog)
 		}
-		if prog == "parallel" {
-			if _, err := parallelCommand(ws); err != nil {
+		at := -1
+		switch prog {
+		case "parallel":
+			var err error
+			if at, err = parallelCommand(ws); err != nil {
 				return err
 			}
+		case "xargs":
+			at = xargsCommand(ws)
 		}
+		if at > 0 {
+			return runnerCommandErr(prog, ws[at:])
+		}
+	}
+	return nil
+}
+
+// runnerPrograms are the programs, beside wrappers, that run one of their
+// arguments as a program.
+var runnerPrograms = []string{"arch", "flock", "chroot", "setpriv", "su", "doas", "script", "watch", "busybox", "unbuffer", "pkexec"}
+
+var durationRe = regexp.MustCompile(`^[0-9.]+[smhd]?$`)
+
+// xargsValueLetters and xargsLongValues are the xargs options (GNU and BSD)
+// whose value is the next word when it is not glued.
+const xargsValueLetters = "nILPsdEaJRS"
+
+var xargsLongValues = []string{"max-args", "max-procs", "max-lines", "max-chars", "delimiter", "arg-file", "process-slot-var"}
+
+// xargsCommand returns the index in ws of the command of an xargs call, or -1
+// when it names none (xargs then runs echo).
+func xargsCommand(ws []word) int {
+	for i := 1; i < len(ws); i++ {
+		if !ws[i].static {
+			return i
+		}
+		t := ws[i].text
+		switch {
+		case t == "--":
+			if i+1 < len(ws) {
+				return i + 1
+			}
+			return -1
+		case strings.HasPrefix(t, "--"):
+			name, _, hasValue := strings.Cut(t[2:], "=")
+			if !hasValue && contains(xargsLongValues, name) {
+				i++
+			}
+		case strings.HasPrefix(t, "-") && len(t) > 1:
+			for k := 1; k < len(t); k++ {
+				if strings.IndexByte(xargsValueLetters, t[k]) >= 0 {
+					if k == len(t)-1 {
+						i++
+					}
+					break
+				}
+			}
+		default:
+			return i
+		}
+	}
+	return -1
+}
+
+// runnerCommandErr judges the command that xargs, parallel and find -exec run
+// on each input like a top-level program name: a wrapper (`env`, `timeout 60`,
+// `arch -arm64`, `xargs`, `parallel`…) or an interpreter with no static program
+// or script after it runs what it is fed, an input line (as the program) or the
+// stream (as the program text); so does `make -f -`; and a replacement string
+// (`{}`) in the program position is whatever the input says.
+func runnerCommandErr(who string, cmd []word) error {
+	for i, w := range cmd {
+		if w.static && strings.HasPrefix(w.text, ":::") {
+			cmd = cmd[:i]
+			break
+		}
+	}
+	at := 0
+	for at < len(cmd) {
+		if !cmd[at].static {
+			return fmt.Errorf("%s: the program word is computed (or a replacement string): it is whatever the input says", who)
+		}
+		t := cmd[at].text
+		p := lowerBase(t)
+		if strings.Contains(t, "{") {
+			return fmt.Errorf("%s: the program is the replacement string %s: it is whatever the input says", who, t)
+		}
+		rest := cmd[at+1:]
+		switch {
+		case contains(wrappers, p) || contains(runnerPrograms, p):
+			j := 0
+			for j < len(rest) && rest[j].static && (isFlag(rest[j].text) || assignRe.MatchString(rest[j].text) || durationRe.MatchString(rest[j].text)) {
+				j++
+			}
+			if j >= len(rest) {
+				return fmt.Errorf("%s runs %s with no program after it: the program is an input line, which cannot be judged", who, p)
+			}
+			at += 1 + j
+			continue
+		case contains(interpreters, p):
+			for _, r := range rest {
+				if r.static && !isFlag(r.text) {
+					return nil
+				}
+			}
+			return fmt.Errorf("%s runs %s with no script after it: its program is the input stream, which cannot be judged", who, p)
+		case p == "make":
+			for k, r := range rest {
+				if r.static && (r.text == "-f-" || r.text == "-f" && k+1 < len(rest) && rest[k+1].static && (rest[k+1].text == "-" || rest[k+1].text == "/dev/stdin")) {
+					return fmt.Errorf("%s runs make -f -: its makefile is the input stream, which cannot be judged", who)
+				}
+			}
+		}
+		return nil
 	}
 	return nil
 }
@@ -531,6 +710,7 @@ func runTexts(command string, c call) ([]runText, error) {
 // `:::` before a command, an unknown option, or no word left is an error;
 // --version and --help name nothing to run (-1).
 func parallelCommand(ws []word) (int, error) {
+	readsInput := false // an option that makes it read a file or the standard input
 	for i := 1; i < len(ws); i++ {
 		w := ws[i]
 		if !w.static {
@@ -540,14 +720,34 @@ func parallelCommand(ws []word) (int, error) {
 		switch {
 		case t == "--":
 		case strings.HasPrefix(t, ":::"):
-			return 0, fmt.Errorf("parallel without a command runs each line it reads as a command: it cannot be judged")
+			// `parallel ::: 'cmd' …` runs the literal words of the command line
+			// as commands: judged like any other literal, unless a file or the
+			// standard input feeds it too.
+			if readsInput || t != ":::" {
+				return 0, fmt.Errorf("parallel without a command runs each line it reads as a command: it cannot be judged")
+			}
+			for _, a := range ws[i+1:] {
+				if !a.static || strings.HasPrefix(a.text, "::::") {
+					return 0, fmt.Errorf("parallel without a command runs each line it reads as a command: it cannot be judged")
+				}
+			}
+			return -1, nil
 		case t == "--version" || t == "--help" || t == "-h" || t == "-V":
 			return -1, nil
 		case strings.HasPrefix(t, "--"):
 			name, _, hasValue := strings.Cut(t[2:], "=")
 			switch {
+			case name == "arg-sep" || name == "arg-file-sep":
+				// they rename `:::` and `::::`: the word that stands for the
+				// separator would be taken for the command
+				return 0, fmt.Errorf("parallel option %s renames the argument separator: the command cannot be told from its arguments", t)
+			case contains(parallelInfoFlags, name):
+				return -1, nil
 			case contains(parallelLongFlags, name):
+				readsInput = readsInput || strings.HasPrefix(name, "pipe") || name == "spreadstdin"
+			case contains(parallelLongOptional, name):
 			case contains(parallelLongValues, name):
+				readsInput = readsInput || name == "arg-file"
 				if !hasValue {
 					i++
 				}
@@ -557,6 +757,7 @@ func parallelCommand(ws []word) (int, error) {
 		case strings.HasPrefix(t, "-") && len(t) > 1:
 			for k := 1; k < len(t); k++ {
 				if strings.IndexByte(parallelValueLetters, t[k]) >= 0 {
+					readsInput = readsInput || t[k] == 'a'
 					if k == len(t)-1 {
 						i++
 					}
@@ -578,14 +779,29 @@ func parallelCommand(ws []word) (int, error) {
 
 // GNU parallel options: the short letters that take a value (the rest of the
 // word, or the next word), the ones that do not, and the long names of each.
+//
+// Audited as a WHOLE against the OPTIONS section of parallel.pod (the gitGNU
+// mirror of GNU parallel's manual, fetched 2026-12-14, 195 option items read
+// from line 373 to 2508): a letter or a name the manual does not list is
+// refused, `-n` is a value letter, `-l`/`-e`/`-i` and `--eof`/`--replace`/
+// `--max-lines` take their value only glued (`=`), so they never swallow the
+// next word, and `--arg-sep`/`--arg-file-sep` rename `:::`/`::::` so they are
+// refused. That mirror is old: `--ctagstring`, `--limit` and `--results-format`
+// are kept from the current releases, and are not in it.
 const (
-	parallelValueLetters = "aSjINLdElJCTPs"
-	parallelFlagLetters  = "kqvtuxr0mXpogyzi"
+	parallelValueLetters = "aSjINLdEJCnPs"
+	parallelFlagLetters  = "kqvtuxr0mXpiM"
 )
 
-var parallelLongFlags = []string{"dry-run", "pipe", "pipepart", "keep-order", "quote", "verbose", "tag", "ungroup", "group", "line-buffer", "null", "xargs", "bar", "eta", "progress", "shuf", "link", "resume", "resume-failed", "plus", "cleanup", "embed", "interactive", "no-run-if-empty", "round-robin", "files", "onall", "fg", "bg", "citation", "silent", "semaphore", "nonall", "tty", "files0", "no-notice", "will-cite", "use-cpus-instead-of-cores", "skip-first-line", "no-keep-order", "trim-extra", "retry-failed", "shellquote", "bibtex", "filter-hosts", "controlmaster", "fifo", "cat", "tee", "transfer", "tmux", "wait", "noswap", "lb", "xapply", "gnu", "round", "compress", "plain", "hgrp", "hostgroups", "record-env", "regexp", "show-limits", "number-of-cores", "number-of-cpus"}
+var parallelLongFlags = []string{"dry-run", "pipe", "pipepart", "spreadstdin", "keep-order", "quote", "verbose", "tag", "ungroup", "group", "line-buffer", "null", "xargs", "bar", "eta", "progress", "shuf", "link", "resume", "resume-failed", "plus", "cleanup", "interactive", "no-run-if-empty", "round-robin", "files", "output-as-files", "outputasfiles", "onall", "fg", "bg", "citation", "silent", "semaphore", "nonall", "tty", "will-cite", "use-cpus-instead-of-cores", "skip-first-line", "no-keep-order", "retry-failed", "shellquote", "bibtex", "filter-hosts", "controlmaster", "fifo", "cat", "tee", "transfer", "tmux", "tmuxpane", "wait", "noswap", "lb", "xapply", "gnu", "round", "compress", "plain", "hgrp", "hostgroups", "record-env", "regexp", "show-limits", "number-of-cores", "number-of-cpus", "max-line-length-allowed", "remove-rec-sep", "removerecsep", "rrs", "exit"}
 
-var parallelLongValues = []string{"arg-file", "arg-file-sep", "arg-sep", "sshlogin", "sshloginfile", "slf", "joblog", "jobs", "tmpdir", "tempdir", "results", "header", "colsep", "delimiter", "retries", "timeout", "load", "memfree", "max-args", "max-replace-args", "max-lines", "replace", "rpl", "parens", "trim", "workdir", "wd", "basefile", "transfer-file", "return", "delay", "limit", "halt", "halt-on-error", "tagstring", "max-procs", "block", "block-size", "recstart", "recend", "nice", "ssh", "env", "max-chars", "results-format", "sqlandworker", "sqlworker", "sql", "sqlmaster", "sshdelay", "ctagstring", "total-jobs", "cleanup-files", "colsep-regex", "bf", "res", "tf", "trc", "st", "er", "eof", "id", "profile", "termseq", "compress-program", "decompress-program", "minversion", "seqreplace", "slotreplace", "semaphorename", "semaphoretimeout", "basenamereplace", "bnr", "basenameextensionreplace", "bner", "dirnamereplace", "dnr", "extensionreplace", "transferfile"}
+// parallelInfoFlags print something and exit: no command is read or run.
+var parallelInfoFlags = []string{"citation", "bibtex", "show-limits", "number-of-cores", "number-of-cpus", "max-line-length-allowed"}
+
+// parallelLongOptional take a value only glued with `=`.
+var parallelLongOptional = []string{"eof", "replace", "max-lines"}
+
+var parallelLongValues = []string{"arg-file", "sshlogin", "sshloginfile", "slf", "joblog", "jobs", "tmpdir", "results", "header", "colsep", "delimiter", "retries", "timeout", "load", "memfree", "max-args", "max-replace-args", "rpl", "parens", "trim", "workdir", "wd", "basefile", "return", "delay", "limit", "halt", "halt-on-error", "tagstring", "max-procs", "block", "block-size", "recstart", "recend", "nice", "ssh", "env", "max-chars", "results-format", "sqlandworker", "sqlworker", "sql", "sqlmaster", "sshdelay", "ctagstring", "bf", "res", "tf", "trc", "st", "er", "id", "profile", "termseq", "compress-program", "decompress-program", "minversion", "seqreplace", "slotreplace", "semaphorename", "semaphoretimeout", "basenamereplace", "bnr", "basenameextensionreplace", "bner", "dirnamereplace", "dnr", "extensionreplace", "transferfile"}
 
 // shellTextIndex judges the shell named by ws[at], at top level or behind a
 // wrapper, in one home. It returns the index in ws of the -c text, or -1 for a

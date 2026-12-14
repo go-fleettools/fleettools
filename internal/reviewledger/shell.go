@@ -57,6 +57,54 @@ type word struct {
 	why    string // what made it dynamic
 }
 
+// benignPathDirs are the directories a PATH assignment may name without
+// letting a planted program stand in for git or go.
+var benignPathDirs = []string{"$PATH", "$HOME/.local/bin", "$HOME/go/bin", "~/.local/bin", "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"}
+
+// benignAssign: `PAGER=cat` (the one pager value that runs nothing but cat)
+// and a PATH made only of $PATH and the standard directories change nothing a
+// data call can run; every other variable stays under assignmentErr.
+func benignAssign(a *syntax.Assign) bool {
+	if a.Append || a.Array != nil || a.Index != nil {
+		return false
+	}
+	// no name and no value are the empty ones, which are neither cat nor a path
+	name, val := "", &syntax.Word{}
+	if a.Name != nil {
+		name = a.Name.Value
+	}
+	if a.Value != nil {
+		val = a.Value
+	}
+	switch name {
+	case "PAGER":
+		w := resolve(val)
+		return w.static && w.text == "cat"
+	case "PATH":
+		var sb strings.Builder
+		for _, p := range val.Parts {
+			switch p := p.(type) {
+			case *syntax.Lit:
+				sb.WriteString(p.Value)
+			case *syntax.ParamExp:
+				if p.Param == nil || (p.Param.Value != "HOME" && p.Param.Value != "PATH") || p.Exp != nil || p.Length || p.Excl || p.Slice != nil || p.Repl != nil || p.Index != nil {
+					return false
+				}
+				sb.WriteString("$" + p.Param.Value)
+			default:
+				return false
+			}
+		}
+		for _, d := range strings.Split(sb.String(), ":") {
+			if !contains(benignPathDirs, d) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // call is one simple command found anywhere in the tree.
 type call struct {
 	words   []word
@@ -139,7 +187,7 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 			// later call, like `NAME=v` alone
 			d := call{}
 			for _, a := range n.Args {
-				if a.Name != nil {
+				if a.Name != nil && !benignAssign(a) {
 					d.assigns = append(d.assigns, a.Name.Value)
 				}
 			}
@@ -173,7 +221,9 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 	for _, ce := range ces {
 		c := call{}
 		for _, a := range ce.Assigns {
-			c.assigns = append(c.assigns, a.Name.Value)
+			if !benignAssign(a) {
+				c.assigns = append(c.assigns, a.Name.Value)
+			}
 		}
 		for _, w := range ce.Args {
 			c.words = append(c.words, resolve(w))

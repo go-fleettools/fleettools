@@ -105,7 +105,18 @@ func TestParallelCommand(t *testing.T) {
 		{[]string{"parallel", "--version"}, -1, false},
 		{[]string{"parallel", "--joblog", "j.log"}, 0, true},
 		{[]string{"parallel", "-j", "50%"}, 0, true},
-		{[]string{"parallel", ":::", "a", "b"}, 0, true},
+		{[]string{"parallel", ":::", "a", "b"}, -1, false},
+		{[]string{"parallel", ":::", "x", "::::", "f"}, 0, true},
+		{[]string{"parallel", "-a", "f", ":::", "x"}, 0, true},
+		{[]string{"parallel", "--arg-sep", ",,", "x"}, 0, true},
+		{[]string{"parallel", "--arg-sep=@", "x"}, 0, true},
+		{[]string{"parallel", "--arg-file-sep", ",,,,", "f"}, 0, true},
+		{[]string{"parallel", "--arg-file-sep=@@", "x"}, 0, true},
+		{[]string{"parallel", "--citation"}, -1, false},
+		{[]string{"parallel", "-n", "1", "echo"}, 3, false},
+		{[]string{"parallel", "--lb", "gzip"}, 2, false},
+		{[]string{"parallel", "--eof", "gzip"}, 2, false},
+		{[]string{"parallel", "-l", "1", "gzip"}, 0, true},
 		{[]string{"parallel", "--", "gzip"}, 2, false},
 		{[]string{"parallel", "--bar", "gzip"}, 2, false},
 		{[]string{"parallel", "-Z", "gzip"}, 0, true},
@@ -120,6 +131,98 @@ func TestParallelCommand(t *testing.T) {
 		got, err := parallelCommand(staticWords(c.ws...))
 		if (err != nil) != c.wantErr || (err == nil && got != c.want) {
 			t.Errorf("%v: got %d, %v; want %d, error %v", c.ws, got, err, c.want, c.wantErr)
+		}
+	}
+}
+
+func TestXargsCommand(t *testing.T) {
+	for _, c := range []struct {
+		ws   []string
+		want int
+	}{
+		{[]string{"xargs", "gofmt"}, 1},
+		{[]string{"xargs", "-n", "1", "gofmt"}, 3},
+		{[]string{"xargs", "-n1", "gofmt"}, 2},
+		{[]string{"xargs", "-I{}", "{}"}, 2},
+		{[]string{"xargs", "--max-args", "2", "env"}, 3},
+		{[]string{"xargs", "--max-args=2", "env"}, 2},
+		{[]string{"xargs", "-0", "--", "env"}, 3},
+		{[]string{"xargs"}, -1},
+		{[]string{"xargs", "-0"}, -1},
+		{[]string{"xargs", "--"}, -1},
+	} {
+		if got := xargsCommand(staticWords(c.ws...)); got != c.want {
+			t.Errorf("%v: got %d, want %d", c.ws, got, c.want)
+		}
+	}
+}
+
+func TestXargsCommandStopsAtAComputedWord(t *testing.T) {
+	// the text of a computed word may look like a flag: it still stands where
+	// the command is
+	ws := []word{{text: "xargs", static: true}, {text: "-n", static: false}, {text: "gofmt", static: true}}
+	if got := xargsCommand(ws); got != 1 {
+		t.Errorf("got %d, want 1", got)
+	}
+}
+
+func TestRunnerCommandErr(t *testing.T) {
+	for _, c := range []struct {
+		cmd     []string
+		wantErr bool
+	}{
+		{[]string{"gofmt"}, false},
+		{[]string{"env", "gofmt"}, false},
+		{[]string{"env"}, true},
+		{[]string{"env", "-i", "A=b"}, true},
+		{[]string{"timeout", "60"}, true},
+		{[]string{"timeout", "60", "gofmt"}, false},
+		{[]string{"arch", "-arm64"}, true},
+		{[]string{"nice", "env"}, true},
+		{[]string{"xargs"}, true},
+		{[]string{"python3"}, true},
+		{[]string{"python3", "-u"}, true},
+		{[]string{"python3", "tool.py"}, false},
+		{[]string{"make", "-f", "-"}, true},
+		{[]string{"make", "-f-"}, true},
+		{[]string{"make", "-f", "/dev/stdin"}, true},
+		{[]string{"make", "-f", "Makefile"}, false},
+		{[]string{"{}"}, true},
+		{[]string{"echo", ":::", "x"}, false},
+		{[]string{"env", ":::", "x"}, true},
+	} {
+		err := runnerCommandErr("xargs", staticWords(c.cmd...))
+		if (err != nil) != c.wantErr {
+			t.Errorf("%v: err %v, want error %v", c.cmd, err, c.wantErr)
+		}
+	}
+	if runnerCommandErr("xargs", nil) != nil || runnerCommandErr("xargs", staticWords(":::", "x")) != nil {
+		t.Error("no command word: nothing to judge")
+	}
+	if sedPrintCall([]word{{text: "sed", static: true}, {text: "1p", static: true}, {text: "$F"}}) {
+		t.Error("a computed file word of sed")
+	}
+	if runnerCommandErr("xargs", []word{{text: "env", static: true}, {text: "$X"}}) == nil {
+		t.Error("a computed program word behind a wrapper")
+	}
+}
+
+func TestBenignAssignAndSedPrint(t *testing.T) {
+	for _, c := range []struct {
+		ws   []string
+		want bool
+	}{
+		{[]string{"sed", "-n", "1,5p", "a.go", "b.go"}, true},
+		{[]string{"sed", "1,5p", "x"}, true},
+		{[]string{"sed", "-n", "$p", "x"}, true},
+		{[]string{"sed", "-n", "1p", "-i", "x"}, false},
+		{[]string{"sed", "-i", "1p", "x"}, false},
+		{[]string{"sed", "-n", "1e", "x"}, false},
+		{[]string{"sed", "s/a/b/e", "x"}, false},
+		{[]string{"sed", "-n"}, false},
+	} {
+		if got := sedPrintCall(staticWords(c.ws...)); got != c.want {
+			t.Errorf("%v: got %v, want %v", c.ws, got, c.want)
 		}
 	}
 }
@@ -155,8 +258,21 @@ func TestShortClusterPager(t *testing.T) {
 		"-iO./x": true, "-inO./x": true, "-O": true, "-i": false,
 		"-c": false, "-e": false, "-eO": false, "--open": false,
 	} {
-		if got := shortClusterPager(t1); got != want {
+		if got, _ := shortClusterPager(t1, gitValueLetters); got != want {
 			t.Errorf("shortClusterPager(%q) = %v, want %v", t1, got, want)
+		}
+	}
+	// -G is a flag of git grep (a value letter of git log): the cluster
+	// `-GnO…` ends in the pager there.
+	if got, _ := shortClusterPager("-GnO./x", gitGrepValueLetters); !got {
+		t.Error("-GnO is a cluster of flags ending in the pager for git grep")
+	}
+	if got, _ := shortClusterPager("-GnO./x", gitValueLetters); got {
+		t.Error("-G takes the rest of the cluster as its value for git log")
+	}
+	for t1, want := range map[string]bool{"-e": true, "-ie": true, "-ne": true, "-eO": false, "-i": false, "-A": true, "-A1": false} {
+		if _, got := shortClusterPager(t1, gitGrepValueLetters); got != want {
+			t.Errorf("wantsValue(%q) = %v, want %v", t1, got, want)
 		}
 	}
 }
