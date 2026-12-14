@@ -345,7 +345,9 @@ func tooWide(p netip.Prefix) bool {
 
 // worldRule reports whether an ingress rule accepts any source: no remote
 // group and either no prefix at all (Neutron reads that as any address) or a
-// prefix that tooWide.
+// prefix that tooWide. A prefix osvm cannot parse fails CLOSED: it counts as
+// world, because Neutron may read a spelling netip refuses, and a guard that
+// passes what it cannot read is not a guard.
 func worldRule(r rules.SecGroupRule) bool {
 	if r.Direction != "ingress" {
 		return false
@@ -354,7 +356,35 @@ func worldRule(r rules.SecGroupRule) bool {
 		return r.RemoteGroupID == ""
 	}
 	p, err := netip.ParsePrefix(r.RemoteIPPrefix)
-	return err == nil && tooWide(p)
+	return err != nil || tooWide(p)
+}
+
+// ruleProto reduces a Neutron rule protocol to "tcp", "udp", "any" or the
+// lower-cased original. The API accepts a name, an IANA number, "any" and null
+// (read as ""): "6" is tcp, "17" is udp, "0", "any" and null are every
+// protocol (OpenStack Networking API ref, security-group-rules, protocol).
+func ruleProto(s string) string {
+	switch p := strings.ToLower(s); p {
+	case "", "0", "any":
+		return "any"
+	case "6":
+		return "tcp"
+	case "17":
+		return "udp"
+	default:
+		return p
+	}
+}
+
+// coversPort reports whether a rule's port range includes p. No range at all
+// is every port; a minimum without a maximum (decoded as 0) is read as open
+// to the top, the safe side.
+func coversPort(r rules.SecGroupRule, p int) bool {
+	lo, hi := r.PortRangeMin, r.PortRangeMax
+	if hi == 0 { // also no range at all (0-0): lo is 0, so every port
+		hi = 65535
+	}
+	return lo <= p && p <= hi
 }
 
 // worldSources are the prefixes --world-acme and --world-service open; they
@@ -605,7 +635,7 @@ func allowRules(ctx context.Context, cloud string, a allowOpts, w io.Writer) err
 		}
 		for _, p := range a.Ports {
 			if id := have[p]; id != "" {
-				fmt.Fprintf(w, "rule exists: %s/%d from %s in %s id=%s\n", a.proto(), p, src, gs[0].Name, id)
+				fmt.Fprintf(w, "rule exists: %s/%d from %s in %s id=%s\n", a.proto(), p, src, gs[0].Name, cleanText(id))
 				continue
 			}
 			r, err := rules.Create(ctx, c.network, rules.CreateOpts{
@@ -752,7 +782,7 @@ func attach(ctx context.Context, cloud, group, server string, w io.Writer) error
 			}
 			for _, sg := range other.SecurityGroups {
 				if sg["name"] == group {
-					return fmt.Errorf("security group %q has a world-open ingress rule (0.0.0.0/0 or ::/0) and server %q already carries it: refusing to attach it to %q too", group, other.Name, server)
+					return fmt.Errorf("security group %q has a world-open ingress rule (a source of any address: no prefix and no remote group, an IPv4 prefix shorter than /%d or an IPv6 one shorter than /%d) and server %q already carries it: refusing to attach it to %q too", group, minV4Bits, minV6Bits, other.Name, server)
 				}
 			}
 		}
@@ -804,7 +834,7 @@ func revokeRules(ctx context.Context, cloud string, a allowOpts, w io.Writer) er
 					}
 					n++
 					deleted[r.ID] = true
-					fmt.Fprintf(w, "rule deleted: %s/%d from %s in %s id=%s\n", a.proto(), p, src, g.Name, r.ID)
+					fmt.Fprintf(w, "rule deleted: %s/%d from %s in %s id=%s\n", a.proto(), p, src, cleanText(g.Name), cleanText(r.ID))
 				}
 			}
 			if n == 0 {
@@ -823,11 +853,10 @@ func revokeRules(ctx context.Context, cloud string, a allowOpts, w io.Writer) er
 	left := 0
 	for _, p := range a.Ports {
 		for _, r := range g.Rules {
-			allPorts := r.PortRangeMin == 0 && r.PortRangeMax == 0
-			if !deleted[r.ID] && worldRule(r) && (r.Protocol == "" || r.Protocol == string(a.proto())) && (allPorts || r.PortRangeMin <= p && p <= r.PortRangeMax) {
+			if rp := ruleProto(r.Protocol); !deleted[r.ID] && worldRule(r) && (rp == "any" || rp == string(a.proto())) && coversPort(r, p) {
 				left++
-				fmt.Fprintf(w, "world rule LEFT: %s/%d is still open to the world through id=%s (proto %q ports %d-%d from %q) in %s; osvm does not edit a range rule, delete it by hand\n",
-					a.proto(), p, r.ID, r.Protocol, r.PortRangeMin, r.PortRangeMax, r.RemoteIPPrefix, g.Name)
+				fmt.Fprintf(w, "world rule LEFT: %s/%d is still open to the world through id=%s (proto %q ports %d-%d from %q) in %s; osvm does not edit a rule it did not write, delete it by hand\n",
+					a.proto(), p, cleanText(r.ID), cleanText(r.Protocol), r.PortRangeMin, r.PortRangeMax, cleanText(r.RemoteIPPrefix), cleanText(g.Name))
 			}
 		}
 	}

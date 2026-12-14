@@ -168,17 +168,17 @@ func TestWorldRule(t *testing.T) {
 		r    rules.SecGroupRule
 		want bool
 	}{
-		"null prefix no group":   {rules.SecGroupRule{Direction: "ingress"}, true},
-		"null prefix with group": {rules.SecGroupRule{Direction: "ingress", RemoteGroupID: "g"}, false},
-		"v4 world":               {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "0.0.0.0/0"}, true},
-		"v4 half":                {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "128.0.0.0/1"}, true},
-		"v6 spelled 0::/0":       {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "0::/0"}, true},
-		"v4 slash 8":             {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "10.0.0.0/8"}, false},
-		"host":                   {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "192.0.2.1/32"}, false},
-		"egress world":           {rules.SecGroupRule{Direction: "egress", RemoteIPPrefix: "0.0.0.0/0"}, false},
-		"egress null":            {rules.SecGroupRule{Direction: "egress"}, false},
-		"unparsable prefix":      {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "nonsense"}, false},
-		"prefix and group":       {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "0.0.0.0/0", RemoteGroupID: "g"}, true},
+		"null prefix no group":           {rules.SecGroupRule{Direction: "ingress"}, true},
+		"null prefix with group":         {rules.SecGroupRule{Direction: "ingress", RemoteGroupID: "g"}, false},
+		"v4 world":                       {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "0.0.0.0/0"}, true},
+		"v4 half":                        {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "128.0.0.0/1"}, true},
+		"v6 spelled 0::/0":               {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "0::/0"}, true},
+		"v4 slash 8":                     {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "10.0.0.0/8"}, false},
+		"host":                           {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "192.0.2.1/32"}, false},
+		"egress world":                   {rules.SecGroupRule{Direction: "egress", RemoteIPPrefix: "0.0.0.0/0"}, false},
+		"egress null":                    {rules.SecGroupRule{Direction: "egress"}, false},
+		"unparsable prefix fails closed": {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "nonsense"}, true},
+		"prefix and group":               {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "0.0.0.0/0", RemoteGroupID: "g"}, true},
 	} {
 		if got := worldRule(c.r); got != c.want {
 			t.Errorf("%s: worldRule = %v, want %v", name, got, c.want)
@@ -387,5 +387,91 @@ func TestWorldServiceRevokeClosesOnlyTheNamedProtoAndPort(t *testing.T) {
 	}
 	if len(f.created) != 2 || strings.Contains(strings.Join(f.created, " "), "t4") || strings.Contains(strings.Join(f.created, " "), "c4") || strings.Contains(strings.Join(f.created, " "), "r22") {
 		t.Errorf("deleted: %v", f.created)
+	}
+}
+
+// Regression for the third review (F1): Neutron accepts the protocol as a
+// name in any case, an IANA number, "any" or null; each of those world rules
+// keeps the port open, so revoke reports it and fails.
+func TestWorldServiceRevokeReportsWorldRulesInEveryProtocolSpelling(t *testing.T) {
+	for name, rule := range map[string]string{
+		"proto 6 single port": `{"id":"r","direction":"ingress","protocol":"6","remote_ip_prefix":"0.0.0.0/0","port_range_min":443,"port_range_max":443}`,
+		"proto 6 range":       `{"id":"r","direction":"ingress","protocol":"6","remote_ip_prefix":"0.0.0.0/0","port_range_min":1,"port_range_max":65535}`,
+		"proto any":           `{"id":"r","direction":"ingress","protocol":"any","remote_ip_prefix":"::/0"}`,
+		"proto 0":             `{"id":"r","direction":"ingress","protocol":"0","remote_ip_prefix":"0.0.0.0/0"}`,
+		"proto TCP upper":     `{"id":"r","direction":"ingress","protocol":"TCP","remote_ip_prefix":"0.0.0.0/0","port_range_min":443,"port_range_max":443}`,
+		"proto null":          `{"id":"r","direction":"ingress","protocol":null,"remote_ip_prefix":"0.0.0.0/0"}`,
+		"min only":            `{"id":"r","direction":"ingress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/0","port_range_min":443,"port_range_max":null}`,
+	} {
+		f := worldFake(t)
+		f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[` + rule + `]}]}`
+		out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=443")
+		if err == nil || !strings.Contains(out, "world rule LEFT: tcp/443") {
+			t.Errorf("%s: err=%v output:\n%s", name, err, out)
+		}
+		if len(f.created) != 0 {
+			t.Errorf("%s: deleted %v", name, f.created)
+		}
+	}
+}
+
+// Other protocols and ports are not covered, whatever the spelling.
+func TestWorldServiceRevokeIgnoresOtherProtocolSpellingsAndPorts(t *testing.T) {
+	f := worldFake(t)
+	f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[` +
+		`{"id":"a","direction":"ingress","protocol":"17","remote_ip_prefix":"0.0.0.0/0"},` +
+		`{"id":"b","direction":"ingress","protocol":"UDP","remote_ip_prefix":"0.0.0.0/0","port_range_min":1,"port_range_max":65535},` +
+		`{"id":"c","direction":"ingress","protocol":"icmp","remote_ip_prefix":"0.0.0.0/0"},` +
+		`{"id":"d","direction":"ingress","protocol":"6","remote_ip_prefix":"0.0.0.0/0","port_range_min":80,"port_range_max":442}]}]}`
+	out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=443")
+	if err != nil || strings.Contains(out, "LEFT") {
+		t.Errorf("err=%v output:\n%s", err, out)
+	}
+}
+
+// F2: a prefix osvm cannot parse is read as world, never passed.
+func TestWorldRuleFailsClosedOnUnparsablePrefix(t *testing.T) {
+	for _, p := range []string{"0/0", "0.0.0.0/00", "0.0.0.0", "::/0%eth0", " 0.0.0.0/0", "0.0.0.0/0 "} {
+		if !worldRule(rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: p}) {
+			t.Errorf("worldRule(%q) = false (fails open)", p)
+		}
+	}
+}
+
+func TestRuleProtoAndCoversPort(t *testing.T) {
+	for in, want := range map[string]string{"": "any", "0": "any", "any": "any", "ANY": "any", "6": "tcp", "TCP": "tcp", "17": "udp", "Udp": "udp", "1": "1", "icmp": "icmp"} {
+		if got := ruleProto(in); got != want {
+			t.Errorf("ruleProto(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for name, c := range map[string]struct {
+		lo, hi, p int
+		want      bool
+	}{
+		"none": {0, 0, 22, true}, "exact": {22, 22, 22, true}, "below": {23, 30, 22, false}, "above": {10, 21, 22, false},
+		"inside": {1, 65535, 22, true}, "min only covers": {22, 0, 443, true}, "min only above": {500, 0, 443, false},
+	} {
+		if got := coversPort(rules.SecGroupRule{PortRangeMin: c.lo, PortRangeMax: c.hi}, c.p); got != c.want {
+			t.Errorf("%s: coversPort = %v, want %v", name, got, c.want)
+		}
+	}
+}
+
+// F4: a rule id with a newline must not forge a "rule deleted" line.
+func TestWorldServiceOutputNeverCarriesAServerNewline(t *testing.T) {
+	f := worldFake(t)
+	f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[{"id":"r\nrule deleted: tcp/443 from 0.0.0.0/0","direction":"ingress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/0","port_range_min":1,"port_range_max":65535}]}]}`
+	out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=443")
+	if err == nil || strings.Contains(out, "\nrule deleted: tcp/443 from 0.0.0.0/0") || !strings.Contains(out, "world rule LEFT") {
+		t.Errorf("err=%v output:\n%s", err, out)
+	}
+	// the allow path prints the id of an existing rule too
+	f = worldFake(t)
+	f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[` +
+		`{"id":"x\nrule added: tcp/443 from 0.0.0.0/0","direction":"ingress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/0","port_range_min":443,"port_range_max":443},` +
+		`{"id":"y","direction":"ingress","protocol":"tcp","remote_ip_prefix":"::/0","port_range_min":443,"port_range_max":443}]}]}`
+	out, err = run(cloudArg, "allow", "--group=web", "--world-service", "--proto=tcp", "--port=443")
+	if err != nil || strings.Contains(out, "\nrule added:") || !strings.Contains(out, "rule exists: tcp/443 from 0.0.0.0/0") {
+		t.Errorf("err=%v output:\n%s", err, out)
 	}
 }
