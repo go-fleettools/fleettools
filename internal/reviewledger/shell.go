@@ -82,18 +82,8 @@ func benignAssign(a *syntax.Assign) bool {
 		return w.static && w.text == "cat"
 	case "PATH":
 		var sb strings.Builder
-		for _, p := range val.Parts {
-			switch p := p.(type) {
-			case *syntax.Lit:
-				sb.WriteString(p.Value)
-			case *syntax.ParamExp:
-				if p.Param == nil || (p.Param.Value != "HOME" && p.Param.Value != "PATH") || p.Exp != nil || p.Length || p.Excl || p.Slice != nil || p.Repl != nil || p.Index != nil {
-					return false
-				}
-				sb.WriteString("$" + p.Param.Value)
-			default:
-				return false
-			}
+		if !pathText(&sb, val.Parts) {
+			return false
 		}
 		for _, d := range strings.Split(sb.String(), ":") {
 			if !contains(benignPathDirs, d) {
@@ -103,6 +93,30 @@ func benignAssign(a *syntax.Assign) bool {
 		return true
 	}
 	return false
+}
+
+// pathText writes the parts of a PATH value into sb, `$HOME` and `$PATH` as
+// such, and reports false for anything else; a double-quoted run (the usual
+// `"$HOME/.local/bin:$PATH"`) is read part by part.
+func pathText(sb *strings.Builder, parts []syntax.WordPart) bool {
+	for _, p := range parts {
+		switch p := p.(type) {
+		case *syntax.Lit:
+			sb.WriteString(p.Value)
+		case *syntax.DblQuoted:
+			if p.Dollar || !pathText(sb, p.Parts) {
+				return false
+			}
+		case *syntax.ParamExp:
+			if p.Param == nil || (p.Param.Value != "HOME" && p.Param.Value != "PATH") || p.Exp != nil || p.Length || p.Excl || p.Slice != nil || p.Repl != nil || p.Index != nil {
+				return false
+			}
+			sb.WriteString("$" + p.Param.Value)
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // call is one simple command found anywhere in the tree.
@@ -241,6 +255,15 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 				data[w] = true
 				if emitsText(c.words) {
 					emit[w] = true
+				}
+			}
+		} else if from, to := runnerData(c.words); from >= 0 {
+			// `xargs grep -n ghmerge`, `find -exec grep ghmerge {} +`: the words
+			// after the data program's name are its arguments
+			for k := from + 1; k < to; k++ {
+				data[ce.Args[k]] = true
+				if emitsText(c.words[from:to]) {
+					emit[ce.Args[k]] = true
 				}
 			}
 		}
@@ -483,6 +506,11 @@ func entry(ws []word) (start int, viaXargs bool) {
 		return -1, false
 	}
 	xargs := name == "xargs"
+	// the program xargs runs is a data call (`xargs grep -n ghmerge`): the
+	// gated name is a pattern, not a program
+	if xargs && xargsRunsData(ws) {
+		return -1, false
+	}
 	for i := 1; i < len(ws); i++ {
 		if !ws[i].static {
 			continue
@@ -494,6 +522,9 @@ func entry(ws []word) (start int, viaXargs bool) {
 			return -1, false
 		case n == "xargs":
 			xargs = true
+			if xargsRunsData(ws[i:]) {
+				return -1, false
+			}
 		}
 	}
 	return -1, false
@@ -609,6 +640,14 @@ func part(p syntax.WordPart, inDouble bool) (text, why string) {
 func litWhy(v string, inDouble bool) string {
 	if inDouble {
 		return ""
+	}
+	// `{}` is no brace expansion (a comma or `..` inside braces makes one): it
+	// is xargs' and find's replacement string. `{},a}` keeps its refusal.
+	if strings.Contains(v, "{}") {
+		v = strings.ReplaceAll(v, "{}", "")
+		if strings.Contains(v, ",") {
+			return "a brace expansion"
+		}
 	}
 	esc := false
 	for i := 0; i < len(v); i++ {

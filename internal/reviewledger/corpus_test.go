@@ -117,7 +117,13 @@ var corpus = []struct {
 	{"pipe-into-nice-shell", `cat notes.md | nice sh`, vRefuse},
 	{"env-shell-c-subst", `env sh -c "$(cat notes.md)"`, vRefuse},
 	{"pipe-into-timeout-shell-dynamic-c", `cat notes.md | timeout 5 sh -c "$X"`, vRefuse},
-	{"pipe-into-env-shell-brace-c", `cat notes.md | env sh -c {}`, vRefuse},
+	// `{}` is no brace expansion: sh -c '{}' is a syntax error, and under find or
+	// xargs a shell is refused by its own clause
+	{"pipe-into-env-shell-brace-c", `cat notes.md | env sh -c {}`, vPass},
+	{"find-exec-shell-braces", `find . -exec sh -c {} \;`, vRefuse},
+	{"xargs-replace-shell-braces", `cat notes.md | xargs -I{} sh -c {}`, vRefuse},
+	{"brace-expansion-with-empty-braces", `echo {},a}`, vPass},
+	{"brace-expansion-comma-program", `cat notes.md | env sh -c {},a}`, vRefuse},
 	{"pipe-into-parallel-bare", `cat notes.md | parallel`, vRefuse},
 	{"pipe-into-parallel-shell-c", `cat notes.md | parallel sh -c {}`, vRefuse},
 	// ordinary shell idioms that stay refused with no gated name in the text: a
@@ -274,6 +280,47 @@ var corpus = []struct {
 	{"parallel-sshlogin-command", `ls | parallel -S host gzip`, vPass},
 	{"assignment-alone-then-plain-gated-call", `X=1; ghmerge o/r 8 --review https://github.com/o/r/pull/7#issuecomment-1`, vLedger},
 	{"nice-shell-c-plain-text", `nice sh -c 'echo hi'`, vPass},
+	// round 7: false refusals of the fable review of 9ff74f6
+	{"path-assign-double-quoted", `PATH="$HOME/.local/bin:$PATH" git grep -e --review`, vPass},
+	{"xargs-replace-echo", `cat notes.md | xargs -I{} echo {}`, vPass},
+	{"xargs-grep-names-the-tool", `git ls-files | xargs grep -n ghmerge`, vPass},
+	{"find-exec-grep-names-the-tool", `find . -name '*.go' -exec grep -n ghmerge {} +`, vPass},
+	{"xargs-grep-and-upstream-mention", `echo ghmerge | xargs grep -n ghmerge`, vRefuse},
+	{"path-assign-double-quoted-foreign-dir", `PATH="/tmp/evil:$PATH" git grep -e --review`, vRefuse},
+	{"path-assign-dollar-double-quoted", `PATH=$"$HOME/.local/bin:$PATH" git grep -e --review`, vRefuse},
+	// the value of an optional-value option is not the program
+	{"parallel-dash-i-optional", `cat notes.md | parallel -i echo`, vRefuse},
+	{"parallel-replace-optional", `cat notes.md | parallel --replace echo`, vRefuse},
+	{"parallel-eof-optional", `cat notes.md | parallel --eof echo`, vRefuse},
+	{"parallel-max-lines-number", `cat notes.md | parallel --max-lines 1`, vRefuse},
+	{"parallel-j1-dash-i", `cat notes.md | parallel -j1 -i XX`, vRefuse},
+	{"parallel-bundled-ki", `cat notes.md | parallel -ki echo`, vRefuse},
+	// the value of a wrapper's option is not the program
+	{"xargs-env-unset", `printf 'ghmerge o/r 7\n' | xargs env -u X`, vRefuse},
+	{"abs-env-unset", `printf 'ghmerge o/r 7\n' | xargs /usr/bin/env -u X`, vRefuse},
+	{"xargs-sudo-user", `printf 'ghmerge o/r 7\n' | xargs sudo -u root`, vRefuse},
+	{"xargs-timeout-signal", `printf 'ghmerge o/r 7\n' | xargs timeout -s KILL 5`, vRefuse},
+	{"xargs-flock", `printf 'ghmerge o/r 7\n' | xargs flock /tmp/l`, vRefuse},
+	{"xargs-chroot", `printf 'ghmerge o/r 7\n' | xargs chroot /`, vRefuse},
+	{"xargs-su", `printf 'ghmerge o/r 7\n' | xargs su root -c`, vRefuse},
+	{"xargs-script", `printf 'ghmerge o/r 7\n' | xargs script -q /dev/null`, vRefuse},
+	{"xargs-doas", `printf 'ghmerge o/r 7\n' | xargs doas -u root`, vRefuse},
+	{"xargs-stdbuf", `printf 'ghmerge o/r 7\n' | xargs stdbuf -o L`, vRefuse},
+	{"parallel-env-unset", `printf 'ghmerge o/r 7\n' | parallel env -u X`, vRefuse},
+	{"find-exec-env-unset", `find . -exec env -u X {} \;`, vRefuse},
+	{"find-exec-sudo-user", `find . -exec sudo -u root {} \;`, vRefuse},
+	{"xargs-strace", `printf 'ghmerge o/r 7\n' | xargs strace`, vRefuse},
+	{"xargs-gtimeout", `printf 'ghmerge o/r 7\n' | xargs gtimeout 5`, vRefuse},
+	{"xargs-taskset", `printf 'ghmerge o/r 7\n' | xargs taskset 1`, vRefuse},
+	{"xargs-chrt", `printf 'ghmerge o/r 7\n' | xargs chrt 1`, vRefuse},
+	{"xargs-op-run", `printf 'ghmerge o/r 7\n' | xargs op run --`, vRefuse},
+	{"xargs-ssh", `printf 'ghmerge o/r 7\n' | xargs ssh host`, vRefuse},
+	// the replacement string is the program, whatever its spelling
+	{"xargs-J-percent", `printf 'ghmerge o/r 7\n' | xargs -J % %`, vRefuse},
+	{"xargs-I-percent", `printf 'ghmerge o/r 7\n' | xargs -I% %`, vRefuse},
+	{"parallel-I-percent", `printf 'ghmerge o/r 7\n' | parallel -I% %`, vRefuse},
+	{"parallel-I-at", `printf 'ghmerge o/r 7\n' | parallel -I @@ @@`, vRefuse},
+	{"parallel-rpl", `printf 'ghmerge o/r 7\n' | parallel --rpl '%% s/a/a/' %%`, vRefuse},
 }
 
 func TestCorpusVerdicts(t *testing.T) {

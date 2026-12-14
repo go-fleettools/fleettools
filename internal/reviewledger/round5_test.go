@@ -115,8 +115,34 @@ func TestParallelCommand(t *testing.T) {
 		{[]string{"parallel", "--citation"}, -1, false},
 		{[]string{"parallel", "-n", "1", "echo"}, 3, false},
 		{[]string{"parallel", "--lb", "gzip"}, 2, false},
-		{[]string{"parallel", "--eof", "gzip"}, 2, false},
-		{[]string{"parallel", "-l", "1", "gzip"}, 0, true},
+		// --eof, --replace and --max-lines take an OPTIONAL value: the next
+		// word is the value when it fits, so it is not the program
+		{[]string{"parallel", "--eof", "gzip"}, 0, true},
+		{[]string{"parallel", "--eof=x", "gzip"}, 2, false},
+		{[]string{"parallel", "--eof", "--", "gzip"}, 3, false},
+		{[]string{"parallel", "--eof", "-j1", "gzip"}, 3, false},
+		{[]string{"parallel", "--replace", "echo"}, 0, true},
+		{[]string{"parallel", "--replace=XX", "echo", "XX"}, 2, false},
+		{[]string{"parallel", "-i", "echo"}, 0, true},
+		{[]string{"parallel", "-iXX", "echo"}, 2, false},
+		{[]string{"parallel", "-ki", "echo"}, 0, true},
+		{[]string{"parallel", "-j1", "-i", "XX"}, 0, true},
+		{[]string{"parallel", "-e", "echo"}, 0, true},
+		{[]string{"parallel", "-eX", "echo"}, 2, false},
+		{[]string{"parallel", "--max-lines", "1"}, 0, true},
+		{[]string{"parallel", "--max-lines", "gzip"}, 2, false},
+		{[]string{"parallel", "--max-lines", "1.5", "gzip"}, 3, false},
+		{[]string{"parallel", "--max-lines", "1e", "gzip"}, 0, true},
+		{[]string{"parallel", "-l", "1", "gzip"}, 3, false},
+		{[]string{"parallel", "-l", "gzip"}, 2, false},
+		{[]string{"parallel", "-l2", "gzip"}, 2, false},
+		{[]string{"parallel", "-lx", "gzip"}, 0, true},
+		{[]string{"parallel", "-l", "+1", "gzip"}, 3, false},
+		{[]string{"parallel", "--eof", "-", "gzip"}, 0, true},
+		{[]string{"parallel", "--eof", "+x", "gzip"}, 0, true},
+		{[]string{"parallel", "-I", "@@", "echo", "@@"}, 3, false},
+		{[]string{"parallel", "-I@@", "echo", "@@"}, 2, false},
+		{[]string{"parallel", "-S", "host", "--rpl", "%% s/a/a/", "echo"}, 5, false},
 		{[]string{"parallel", "--", "gzip"}, 2, false},
 		{[]string{"parallel", "--bar", "gzip"}, 2, false},
 		{[]string{"parallel", "-Z", "gzip"}, 0, true},
@@ -179,7 +205,7 @@ func TestRunnerCommandErr(t *testing.T) {
 		{[]string{"timeout", "60", "gofmt"}, false},
 		{[]string{"arch", "-arm64"}, true},
 		{[]string{"nice", "env"}, true},
-		{[]string{"xargs"}, true},
+		{[]string{"xargs"}, false},
 		{[]string{"python3"}, true},
 		{[]string{"python3", "-u"}, true},
 		{[]string{"python3", "tool.py"}, false},
@@ -191,18 +217,18 @@ func TestRunnerCommandErr(t *testing.T) {
 		{[]string{"echo", ":::", "x"}, false},
 		{[]string{"env", ":::", "x"}, true},
 	} {
-		err := runnerCommandErr("xargs", staticWords(c.cmd...))
+		err := runnerCommandErr("xargs", staticWords(c.cmd...), nil)
 		if (err != nil) != c.wantErr {
 			t.Errorf("%v: err %v, want error %v", c.cmd, err, c.wantErr)
 		}
 	}
-	if runnerCommandErr("xargs", nil) != nil || runnerCommandErr("xargs", staticWords(":::", "x")) != nil {
+	if runnerCommandErr("xargs", nil, nil) != nil || runnerCommandErr("xargs", staticWords(":::", "x"), nil) != nil {
 		t.Error("no command word: nothing to judge")
 	}
 	if sedPrintCall([]word{{text: "sed", static: true}, {text: "1p", static: true}, {text: "$F"}}) {
 		t.Error("a computed file word of sed")
 	}
-	if runnerCommandErr("xargs", []word{{text: "env", static: true}, {text: "$X"}}) == nil {
+	if runnerCommandErr("xargs", []word{{text: "env", static: true}, {text: "$X"}}, nil) == nil {
 		t.Error("a computed program word behind a wrapper")
 	}
 }
