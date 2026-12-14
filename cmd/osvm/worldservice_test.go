@@ -2,9 +2,12 @@ package main
 
 import (
 	"fmt"
+	"net/netip"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/extensions/security/rules"
 )
 
 func TestWorldServiceOpensEachPortFromTheWorld(t *testing.T) {
@@ -36,7 +39,7 @@ func TestWorldServiceOpensEachPortFromTheWorld(t *testing.T) {
 
 func TestWorldServiceOpensSeveralPorts(t *testing.T) {
 	f := worldFake(t)
-	if _, err := run(cloudArg, "allow", "--group=web", "--world-service", "--proto=tcp", "--port=443", "--port=8443"); err != nil {
+	if _, err := run(cloudArg, "allow", "--group=web", "--world-service", "--proto=udp", "--port=443", "--port=1194"); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(ruleBodies(f)); n != 4 {
@@ -72,11 +75,11 @@ func TestWorldServiceRefusals(t *testing.T) {
 		{[]string{"--group=web", "--world-service", "--port=0"}, "out of range"},
 		{[]string{"--group=web", "--world-service", "--port=65536"}, "out of range"},
 		{[]string{"--group=web", "--world-service", "--port=-1"}, "out of range"},
-		{[]string{"--group=web", "--world-service", "--port=22"}, "port 22"},
-		{[]string{"--group=web", "--world-service", "--port=443", "--port=22"}, "port 22"},
+		{[]string{"--group=web", "--world-service", "--proto=tcp", "--port=22"}, "tcp/22 is not opened to the world"},
+		{[]string{"--group=web", "--world-service", "--proto=tcp", "--port=443", "--port=22"}, "tcp/22 is not opened to the world"},
 		{[]string{"--group=web", "--world-service", "--port=443", "--proto=icmp"}, "tcp or udp"},
 		{[]string{"--group=web", "--world-service", "--port=443"}, "--proto is required"},
-		{[]string{"--group=web", "--world-service", "--proto=tcp", "--port=443", "--port=3389"}, "port 3389 (rdp)"},
+		{[]string{"--group=web", "--world-service", "--proto=tcp", "--port=443", "--port=3389"}, "the allowed set is tcp/443, udp/443, udp/51820, tcp/1194, udp/1194, udp/500, udp/4500"},
 	}
 	for _, c := range cases {
 		t.Run(c.want+strings.Join(c.args, " "), func(t *testing.T) {
@@ -92,27 +95,159 @@ func TestWorldServiceRefusals(t *testing.T) {
 	}
 }
 
-func TestWorldServiceRefusesEveryAdministrationPort(t *testing.T) {
-	want := map[int]string{
-		22: "ssh", 23: "telnet", 445: "smb", 2375: "docker api (plain)", 2376: "docker api (tls)",
-		3306: "mysql", 3389: "rdp", 5432: "postgresql", 5900: "vnc", 6379: "redis",
-		6443: "kubernetes api", 9200: "elasticsearch", 27017: "mongodb",
+// The allowed set is the whole contract: exactly these seven pairs open.
+func TestWorldServiceOpensOnlyTheAllowedSet(t *testing.T) {
+	allowed := map[string]bool{"tcp/443": true, "udp/443": true, "udp/51820": true, "tcp/1194": true, "udp/1194": true, "udp/500": true, "udp/4500": true}
+	if len(worldServiceAllowed) != len(allowed) {
+		t.Fatalf("worldServiceAllowed has %d entries, want %d", len(worldServiceAllowed), len(allowed))
 	}
-	if len(worldRefusedPorts) != len(want) {
-		t.Fatalf("worldRefusedPorts has %d entries, want %d", len(worldRefusedPorts), len(want))
+	for pair := range allowed {
+		proto, port, _ := strings.Cut(pair, "/")
+		f := worldFake(t)
+		if _, err := run(cloudArg, "allow", "--group=web", "--world-service", "--proto="+proto, "--port="+port); err != nil {
+			t.Errorf("%s: %v", pair, err)
+		}
+		if n := len(ruleBodies(f)); n != 2 {
+			t.Errorf("%s: %d rules, want 2", pair, n)
+		}
 	}
-	for port, svc := range want {
+	if got, want := worldServiceAllowedList(), "tcp/443, udp/443, udp/51820, tcp/1194, udp/1194, udp/500, udp/4500"; got != want {
+		t.Errorf("list = %q, want %q", got, want)
+	}
+}
+
+// Anything outside the allowed set is refused, in both protocols: the
+// administration, database and discovery ports of the first review, and the
+// ones a deny list missed (memcached, etcd, kubelet, snmp, rpcbind, mssql).
+func TestWorldServiceRefusesEverythingOutsideTheAllowedSet(t *testing.T) {
+	ports := []int{22, 23, 25, 53, 80, 111, 161, 445, 1433, 2375, 2376, 2379, 3306, 3389, 5432, 5900, 6379, 6443, 8443, 9200, 10250, 11211, 27017}
+	for _, port := range ports {
 		for _, proto := range []string{"tcp", "udp"} {
+			if worldServiceAllows(proto, port) {
+				continue // tcp/443 style pairs are covered by the allowed-set test
+			}
 			f := worldFake(t)
 			_, err := run(cloudArg, "allow", "--group=web", "--world-service", "--proto="+proto, "--port="+strconv.Itoa(port))
-			msg := fmt.Sprintf("port %d (%s) is never opened to the world", port, svc)
+			msg := fmt.Sprintf("%s/%d is not opened to the world; the allowed set is tcp/443", proto, port)
 			if err == nil || !strings.Contains(err.Error(), msg) {
 				t.Errorf("%s/%d: err = %v, want %q", proto, port, err, msg)
 			}
 			if len(f.created) != 0 {
-				t.Errorf("%d: wrote %v", port, f.created)
+				t.Errorf("%s/%d: wrote %v", proto, port, f.created)
 			}
 		}
+	}
+}
+
+// Regression for the second review: the deny list let these through.
+func TestWorldServiceDenyListGapsOfTheSecondReviewAreRefused(t *testing.T) {
+	for _, c := range [][2]string{{"udp", "11211"}, {"tcp", "2379"}, {"tcp", "10250"}, {"udp", "161"}, {"tcp", "111"}, {"tcp", "1433"}} {
+		f := worldFake(t)
+		_, err := run(cloudArg, "allow", "--group=web", "--world-service", "--proto="+c[0], "--port="+c[1])
+		if err == nil {
+			t.Errorf("%s/%s opened to the world: %d rules", c[0], c[1], len(ruleBodies(f)))
+		}
+	}
+}
+
+func TestTooWide(t *testing.T) {
+	for p, want := range map[string]bool{
+		"0.0.0.0/0": true, "0.0.0.0/1": true, "128.0.0.0/1": true, "0.0.0.0/7": true,
+		"10.0.0.0/8": false, "192.168.1.0/24": false, "1.2.3.4/32": false,
+		"::/0": true, "0::/0": true, "::/15": true, "2000::/16": false, "2a0a:a440::/29": false,
+		"::ffff:0.0.0.0/96": true, "::ffff:10.0.0.0/104": false, "::ffff:0.0.0.0/103": true,
+	} {
+		if got := tooWide(netip.MustParsePrefix(p)); got != want {
+			t.Errorf("tooWide(%s) = %v, want %v", p, got, want)
+		}
+	}
+}
+
+func TestWorldRule(t *testing.T) {
+	for name, c := range map[string]struct {
+		r    rules.SecGroupRule
+		want bool
+	}{
+		"null prefix no group":   {rules.SecGroupRule{Direction: "ingress"}, true},
+		"null prefix with group": {rules.SecGroupRule{Direction: "ingress", RemoteGroupID: "g"}, false},
+		"v4 world":               {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "0.0.0.0/0"}, true},
+		"v4 half":                {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "128.0.0.0/1"}, true},
+		"v6 spelled 0::/0":       {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "0::/0"}, true},
+		"v4 slash 8":             {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "10.0.0.0/8"}, false},
+		"host":                   {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "192.0.2.1/32"}, false},
+		"egress world":           {rules.SecGroupRule{Direction: "egress", RemoteIPPrefix: "0.0.0.0/0"}, false},
+		"egress null":            {rules.SecGroupRule{Direction: "egress"}, false},
+		"unparsable prefix":      {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "nonsense"}, false},
+		"prefix and group":       {rules.SecGroupRule{Direction: "ingress", RemoteIPPrefix: "0.0.0.0/0", RemoteGroupID: "g"}, true},
+	} {
+		if got := worldRule(c.r); got != c.want {
+			t.Errorf("%s: worldRule = %v, want %v", name, got, c.want)
+		}
+	}
+}
+
+// Regression for the second review: attach must see a world-open group by any
+// spelling, not only the two literal strings osvm writes.
+func TestAttachRefusesWorldOpenGroupInAnySpelling(t *testing.T) {
+	for name, rule := range map[string]string{
+		"null-prefix": `{"id":"w","direction":"ingress","protocol":"udp","remote_ip_prefix":null,"remote_group_id":null,"port_range_min":51820,"port_range_max":51820}`,
+		"v4-slash1":   `{"id":"w","direction":"ingress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/1","port_range_min":443,"port_range_max":443},{"id":"w2","direction":"ingress","protocol":"tcp","remote_ip_prefix":"128.0.0.0/1","port_range_min":443,"port_range_max":443}`,
+		"v6-0::/0":    `{"id":"w","direction":"ingress","protocol":"udp","remote_ip_prefix":"0::/0","port_range_min":51820,"port_range_max":51820}`,
+	} {
+		f := newFake(t)
+		f.serversBody = `{"servers":[{"id":"s1","name":"vpn","security_groups":[{"name":"web"}]},{"id":"s2","name":"other","security_groups":[{"name":"x"}]}]}`
+		f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[` + rule + `]}]}`
+		_, err := run(cloudArg, "attach", "--group=web", "--server=other")
+		if err == nil || !strings.Contains(err.Error(), "world-open") {
+			t.Errorf("%s: attach accepted a world-open group on a second server: err=%v wrote=%v", name, err, f.created)
+		}
+		if len(f.created) != 0 {
+			t.Errorf("%s: wrote %v", name, f.created)
+		}
+	}
+}
+
+// Regression for the second review: a world rule over a range keeps the port
+// open; revoke must say so, delete nothing it did not write, and fail.
+func TestWorldServiceRevokeReportsAWorldRangeRuleItLeaves(t *testing.T) {
+	for name, rule := range map[string]string{
+		"range":     `{"id":"r","direction":"ingress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/0","port_range_min":1,"port_range_max":65535}`,
+		"all ports": `{"id":"r","direction":"ingress","protocol":"tcp","remote_ip_prefix":"::/0"}`,
+		"any proto": `{"id":"r","direction":"ingress","remote_ip_prefix":"0.0.0.0/1"}`,
+		"null src":  `{"id":"r","direction":"ingress","protocol":"tcp","remote_ip_prefix":null,"port_range_min":20,"port_range_max":30}`,
+	} {
+		f := worldFake(t)
+		f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[` + rule + `]}]}`
+		out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=22")
+		if err == nil || !strings.Contains(err.Error(), "still cover the requested ports") {
+			t.Errorf("%s: err = %v", name, err)
+		}
+		if !strings.Contains(out, "world rule LEFT: tcp/22 is still open to the world through id=r") || !strings.Contains(out, "delete it by hand") {
+			t.Errorf("%s: output:\n%s", name, out)
+		}
+		if len(f.created) != 0 {
+			t.Errorf("%s: deleted %v", name, f.created)
+		}
+	}
+}
+
+// A rule revoke deleted is not reported as left; a world rule of another
+// protocol, another port, or one from a named source is not either.
+func TestWorldServiceRevokeLeavesNoFalseReport(t *testing.T) {
+	f := worldFake(t)
+	f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[` +
+		`{"id":"w4","direction":"ingress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/0","port_range_min":22,"port_range_max":22},` +
+		`{"id":"u1","direction":"ingress","protocol":"udp","remote_ip_prefix":"0.0.0.0/0","port_range_min":1,"port_range_max":65535},` +
+		`{"id":"p1","direction":"ingress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/0","port_range_min":23,"port_range_max":443},` +
+		`{"id":"p2","direction":"ingress","protocol":"tcp","remote_ip_prefix":"198.51.100.0/24","port_range_min":1,"port_range_max":65535},` +
+		`{"id":"p3","direction":"ingress","protocol":"tcp","remote_group_id":"other","port_range_min":1,"port_range_max":65535},` +
+		`{"id":"p4","direction":"egress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/0","port_range_min":1,"port_range_max":65535}]}]}`
+	out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=22")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if strings.Contains(out, "LEFT") || !strings.Contains(out, "rule deleted: tcp/22 from 0.0.0.0/0 in web id=w4") {
+		t.Errorf("output:\n%s", out)
 	}
 }
 

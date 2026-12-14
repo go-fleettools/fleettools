@@ -150,7 +150,7 @@ func RootCmd() *cobra.Command {
 	allow.Flags().BoolVar(&a.CreateGroup, "create-group", false, "create the group when it does not exist")
 	allow.Flags().BoolVar(&a.AllowShared, "allow-shared", false, "allow a group that more than one server carries")
 	allow.Flags().BoolVar(&a.WorldACME, "world-acme", false, "open tcp/80 from 0.0.0.0/0 and ::/0 (with --port 80): Let's Encrypt HTTP-01 publishes no validation source addresses, so no narrower rule can work; exclusive with --from, --from-json-url, --allow-shared and --create-group, and the group must be carried by exactly one server")
-	allow.Flags().BoolVar(&a.WorldService, "world-service", false, "open each --port (with --proto) from 0.0.0.0/0 and ::/0, for a VPN endpoint that cannot be narrowed to a /32 (tcp/443, udp/51820); --proto is required, one per call; administration and database ports (22, 23, 445, 2375, 2376, 3306, 3389, 5432, 5900, 6379, 6443, 9200, 27017) refused; exclusive with --from, --from-json-url, --from-group, --allow-shared, --create-group and --world-acme, and the group must be carried by exactly one server")
+	allow.Flags().BoolVar(&a.WorldService, "world-service", false, "open each --port (with --proto) from 0.0.0.0/0 and ::/0, for a VPN endpoint that cannot be narrowed to a /32 --proto is required, one per call; ONLY tcp/443, udp/443, udp/51820, tcp/1194, udp/1194, udp/500 and udp/4500 are accepted (VPN endpoints), anything else is refused; exclusive with --from, --from-json-url, --from-group, --allow-shared, --create-group and --world-acme, and the group must be carried by exactly one server")
 	root.AddCommand(allow)
 
 	var r allowOpts
@@ -283,7 +283,7 @@ func checkCIDR(s string) error {
 	if err != nil {
 		return fmt.Errorf("--ssh-from: %w", err)
 	}
-	if p.Bits() == 0 {
+	if tooWide(p) {
 		return errors.New("--ssh-from: refusing a world-open prefix")
 	}
 	return nil
@@ -309,8 +309,52 @@ type allowOpts struct {
 	WorldACME bool
 	// WorldService opens (or, for revoke, closes) each listed service port
 	// from the whole internet, for a VPN endpoint that cannot be narrowed to a
-	// /32. Port 22 is never allowed.
+	// /32. Opening is limited to worldServiceAllowed; closing any port is allowed.
 	WorldService bool
+}
+
+// Prefix lengths below these are treated as "the world": a /0 obviously, and
+// two /1 halves (or any wide slice) hand a source space no host-level rule can
+// justify. IPv4 /8 is one organisation's allocation (16.7M addresses), the
+// widest a legitimate source reaches; IPv6 /16 is far wider than any RIR
+// allocation to one holder (those start at /12 for the registries
+// themselves, /19-/32 for ISPs), so a shorter prefix is not a source but a
+// slice of the whole address space. A set of narrower prefixes that together
+// cover the space cannot be recognised prefix by prefix; the one-server
+// invariant is the defence there.
+const (
+	minV4Bits = 8
+	minV6Bits = 16
+)
+
+// tooWide reports whether a prefix is wide enough to count as any source. The
+// one definition used by --ssh-from, --from-json-url and the world-open test
+// of attach; it works on the parsed prefix, never on its spelling (0::/0 and
+// ::/0 are the same).
+func tooWide(p netip.Prefix) bool {
+	a := p.Addr().Unmap()
+	if a.Is4() {
+		bits := p.Bits()
+		if p.Addr().Is4In6() {
+			bits -= 96
+		}
+		return bits < minV4Bits
+	}
+	return p.Bits() < minV6Bits
+}
+
+// worldRule reports whether an ingress rule accepts any source: no remote
+// group and either no prefix at all (Neutron reads that as any address) or a
+// prefix that tooWide.
+func worldRule(r rules.SecGroupRule) bool {
+	if r.Direction != "ingress" {
+		return false
+	}
+	if r.RemoteIPPrefix == "" {
+		return r.RemoteGroupID == ""
+	}
+	p, err := netip.ParsePrefix(r.RemoteIPPrefix)
+	return err == nil && tooWide(p)
 }
 
 // worldSources are the prefixes --world-acme and --world-service open; they
@@ -389,28 +433,50 @@ func (a allowOpts) validateWorldACME() error {
 	return nil
 }
 
-// worldRefusedPorts are the administration and database ports --world-service
-// never opens to the internet, with the service that listens there. One list,
-// one test entry per port. Closing such a rule is always allowed.
-var worldRefusedPorts = map[int]string{
-	22:    "ssh",
-	23:    "telnet",
-	445:   "smb",
-	2375:  "docker api (plain)",
-	2376:  "docker api (tls)",
-	3306:  "mysql",
-	3389:  "rdp",
-	5432:  "postgresql",
-	5900:  "vnc",
-	6379:  "redis",
-	6443:  "kubernetes api",
-	9200:  "elasticsearch",
-	27017: "mongodb",
+// worldServiceAllowed is the ALLOW list of protocol/port pairs --world-service
+// may open to the internet: those a VPN endpoint needs and nothing else (a
+// deny list always misses a port: memcached, etcd, kubelet, snmp...). One
+// list, one test entry per pair. Closing any rule is always allowed.
+//   - tcp/443 and udp/443: TLS VPNs (OpenVPN/SSTP/WireGuard-over-TLS) and QUIC
+//   - udp/51820: WireGuard's conventional port
+//   - tcp/1194 and udp/1194: OpenVPN's registered port (IANA)
+//   - udp/500 and udp/4500: IPsec IKE and NAT traversal (RFC 7296, RFC 3948)
+var worldServiceAllowed = []struct {
+	proto string
+	port  int
+	why   string
+}{
+	{"tcp", 443, "tls vpn"},
+	{"udp", 443, "quic vpn"},
+	{"udp", 51820, "wireguard"},
+	{"tcp", 1194, "openvpn"},
+	{"udp", 1194, "openvpn"},
+	{"udp", 500, "ipsec ike"},
+	{"udp", 4500, "ipsec nat-t"},
+}
+
+// worldServiceAllows reports whether proto/port may be opened to the world.
+func worldServiceAllows(proto string, port int) bool {
+	for _, e := range worldServiceAllowed {
+		if e.proto == proto && e.port == port {
+			return true
+		}
+	}
+	return false
+}
+
+// worldServiceAllowedList names the allowed set for a refusal message.
+func worldServiceAllowedList() string {
+	var s []string
+	for _, e := range worldServiceAllowed {
+		s = append(s, fmt.Sprintf("%s/%d", e.proto, e.port))
+	}
+	return strings.Join(s, ", ")
 }
 
 // validateRevoke is validate for the revoke verb: closing a world rule is never
 // an exposure, so --world-service keeps its exclusivity, range and --proto
-// checks but not the refused-port list.
+// checks but not the allowed-set check.
 func (a allowOpts) validateRevoke() error {
 	if a.WorldService && !a.WorldACME {
 		return a.validateWorldService(true)
@@ -418,9 +484,14 @@ func (a allowOpts) validateRevoke() error {
 	return a.validate()
 }
 
+// A check-then-act window remains (accepted, documented): allow counts the
+// group's servers, and attach reads the other carriers, some requests before
+// they write, so two concurrent attaches, or an attach racing an allow, can
+// both pass. Neutron and Nova offer no compare-and-set on a security group;
+// run these verbs one at a time per group.
+//
 // validateWorldService refuses everything but explicitly listed service ports
-// (never an administration or database port when opening) on an existing
-// group, with no other source and no sharing. --proto is required.
+// (only worldServiceAllowed when opening) on an existing group, with no other source and no sharing. --proto is required.
 func (a allowOpts) validateWorldService(closing bool) error {
 	if a.Group == "" {
 		return errors.New("--group is required")
@@ -444,15 +515,19 @@ func (a allowOpts) validateWorldService(closing bool) error {
 		case p < 1 || p > 65535:
 			return fmt.Errorf("--world-service: --port %d out of range", p)
 		}
-		if svc, ok := worldRefusedPorts[p]; ok && !closing {
-			return fmt.Errorf("--world-service: port %d (%s) is never opened to the world", p, svc)
-		}
 	}
 	if a.Proto == "" {
 		return errors.New("--world-service: --proto is required (tcp or udp)")
 	}
 	if a.proto() == "" {
 		return fmt.Errorf("--world-service: --proto %q: tcp or udp", a.Proto)
+	}
+	if !closing {
+		for _, p := range a.Ports {
+			if !worldServiceAllows(string(a.proto()), p) {
+				return fmt.Errorf("--world-service: %s/%d is not opened to the world; the allowed set is %s", a.proto(), p, worldServiceAllowedList())
+			}
+		}
 	}
 	return nil
 }
@@ -595,7 +670,7 @@ func fetchCIDRs(ctx context.Context, url, key string) ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("--from-json-url: %w", err)
 		}
-		if p.Bits() == 0 {
+		if tooWide(p) {
 			return nil, fmt.Errorf("--from-json-url: refusing a world-open prefix %s", s)
 		}
 		if !seen[s] {
@@ -639,15 +714,11 @@ func oneGroup(ctx context.Context, c *clients, name string) (groups.SecGroup, er
 	return gs[0], nil
 }
 
-// worldOpen reports whether the group has an ingress rule from the whole
-// internet (egress rules to 0.0.0.0/0 are the default and do not count).
+// worldOpen reports whether the group has an ingress rule from any source, by
+// any spelling (see worldRule); egress rules to 0.0.0.0/0 are the default and
+// do not count.
 func worldOpen(g groups.SecGroup) bool {
-	for _, r := range g.Rules {
-		if r.Direction == "ingress" && slices.Contains(worldSources, r.RemoteIPPrefix) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(g.Rules, worldRule)
 }
 
 // attach adds the group to every port of the named server, keeping the ports'
@@ -706,7 +777,9 @@ func attach(ctx context.Context, cloud, group, server string, w io.Writer) error
 	return nil
 }
 
-// revokeRules deletes the ingress TCP rules of one host and port from a group.
+// revokeRules deletes the single-port ingress rules (--proto, default tcp) of
+// one source and port from a group; the world forms also report a world rule
+// that covers the port through a range and fail rather than say "no rule".
 func revokeRules(ctx context.Context, cloud string, a allowOpts, w io.Writer) error {
 	c, err := connect(ctx, cloud)
 	if err != nil {
@@ -720,6 +793,7 @@ func revokeRules(ctx context.Context, cloud string, a allowOpts, w io.Writer) er
 	if a.WorldACME || a.WorldService {
 		sources = worldSources
 	}
+	deleted := map[string]bool{}
 	for _, src := range sources {
 		for _, p := range a.Ports {
 			n := 0
@@ -729,6 +803,7 @@ func revokeRules(ctx context.Context, cloud string, a allowOpts, w io.Writer) er
 						return fmt.Errorf("delete rule %s: %w", r.ID, err)
 					}
 					n++
+					deleted[r.ID] = true
 					fmt.Fprintf(w, "rule deleted: %s/%d from %s in %s id=%s\n", a.proto(), p, src, g.Name, r.ID)
 				}
 			}
@@ -737,6 +812,27 @@ func revokeRules(ctx context.Context, cloud string, a allowOpts, w io.Writer) er
 				fmt.Fprintf(w, "no rule matched: %s/%d from %s in %s\n", a.proto(), p, src, g.Name)
 			}
 		}
+	}
+	if !(a.WorldACME || a.WorldService) {
+		return nil
+	}
+	// A world rule over a RANGE (or all ports, or any protocol) still opens a
+	// requested port. osvm only ever writes single-port rules, so it does not
+	// delete or split a rule it did not write: it names the rule, leaves it
+	// and fails, because the port stays open to the internet.
+	left := 0
+	for _, p := range a.Ports {
+		for _, r := range g.Rules {
+			allPorts := r.PortRangeMin == 0 && r.PortRangeMax == 0
+			if !deleted[r.ID] && worldRule(r) && (r.Protocol == "" || r.Protocol == string(a.proto())) && (allPorts || r.PortRangeMin <= p && p <= r.PortRangeMax) {
+				left++
+				fmt.Fprintf(w, "world rule LEFT: %s/%d is still open to the world through id=%s (proto %q ports %d-%d from %q) in %s; osvm does not edit a range rule, delete it by hand\n",
+					a.proto(), p, r.ID, r.Protocol, r.PortRangeMin, r.PortRangeMax, r.RemoteIPPrefix, g.Name)
+			}
+		}
+	}
+	if left > 0 {
+		return fmt.Errorf("%d world rule(s) still cover the requested ports in %q", left, g.Name)
 	}
 	return nil
 }

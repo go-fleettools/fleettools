@@ -11,13 +11,15 @@ import (
 )
 
 func TestCheckCIDR(t *testing.T) {
-	for _, bad := range []string{"", "0.0.0.0/0", "::/0", "nonsense"} {
+	for _, bad := range []string{"", "0.0.0.0/0", "::/0", "nonsense", "0.0.0.0/1", "128.0.0.0/1", "0.0.0.0/7", "0::/0", "::/15", "::ffff:0.0.0.0/96"} {
 		if checkCIDR(bad) == nil {
 			t.Errorf("%q accepted", bad)
 		}
 	}
-	if err := checkCIDR("192.168.1.0/24"); err != nil {
-		t.Error(err)
+	for _, ok := range []string{"192.168.1.0/24", "10.0.0.0/8", "2a0a:a440::/29", "2000::/16"} {
+		if err := checkCIDR(ok); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
 	}
 }
 
