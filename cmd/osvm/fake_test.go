@@ -73,6 +73,18 @@ type fakeCloud struct {
 	attachments, fips string
 	volNames          map[string]string // volume id -> name
 	snapsBody         string            // answer of the snapshot listing (default: none)
+	// shelveTo, offloadTo and unshelveTo are the statuses s1 shows after the
+	// matching action ("" = SHELVED, SHELVED_OFFLOADED, ACTIVE); unshelveQuota
+	// makes the unshelve answer 403 (cores quota).
+	shelveTo, offloadTo, unshelveTo string
+	unshelveQuota                   bool
+}
+
+func orDefault(s, def string) string {
+	if s == "" {
+		return def
+	}
+	return s
 }
 
 const (
@@ -325,6 +337,28 @@ func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 				}
 				w.Header().Set(name, "req-reboot1")
 			}
+			reply(202, ``)
+			return
+		}
+		switch {
+		case strings.Contains(b.String(), `"shelve":`), strings.Contains(b.String(), `"shelveOffload":`), strings.Contains(b.String(), `"unshelve":`):
+			body := b.String()
+			f.mu.Lock()
+			f.created = append(f.created, "POST "+r.URL.Path+" "+body)
+			switch {
+			case strings.Contains(body, `"shelveOffload":`):
+				f.statusSeq, f.srvStatus = nil, orDefault(f.offloadTo, statusOffloaded)
+			case strings.Contains(body, `"unshelve":`):
+				if f.unshelveQuota {
+					f.mu.Unlock()
+					reply(403, `{"forbidden":{"code":403,"message":"Quota exceeded for cores: Requested 6, but already used 298 of 300 cores"}}`)
+					return
+				}
+				f.srvStatus = orDefault(f.unshelveTo, "ACTIVE")
+			default:
+				f.srvStatus = orDefault(f.shelveTo, statusShelved)
+			}
+			f.mu.Unlock()
 			reply(202, ``)
 			return
 		}
