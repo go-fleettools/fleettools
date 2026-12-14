@@ -16,7 +16,7 @@ func TestWrappedShellRefusalComesFromTheShellJudgement(t *testing.T) {
 		{`timeout 9 bash -c "${X}"`, "a shell behind timeout: the text given to bash -c"},
 		{`env sh -c "ghm${X}erge o/r 7"`, "a shell behind env: the text given to sh -c"},
 		{`env sh`, "a shell behind env: sh runs without -c text"},
-		{`ls | xargs sh -c 'echo hi'`, "a shell behind xargs runs a program"},
+		{`ls | xargs sh -c 'echo hi'`, "a shell behind a runner runs a program"},
 		{`env eval "$X"`, "eval behind env of"},
 	} {
 		_, _, err := ReviewURLs(c.cmd)

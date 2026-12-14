@@ -154,6 +154,14 @@ func TestWrapperSkip(t *testing.T) {
 	if _, err := wrapperSkip("env", "env", wrapperSpecs["env"], []word{{text: "-u", static: true}, {text: "$X"}}); err != nil {
 		t.Errorf("the value of -u may be computed: it is not the program: %v", err)
 	}
+	// N1 of the review of bcd2b25: a computed POSITIONAL word of a wrapper
+	// (flock's lock, timeout's duration, chroot's root) before the program is
+	// refused: whether it is one word or none, the program cannot be told
+	for _, who := range []string{"flock", "chroot", "timeout", "script"} {
+		if _, err := wrapperSkip(who, who, wrapperSpecs[who], []word{{text: "$Z"}, {text: "ls", static: true}}); err == nil {
+			t.Errorf("%s: a computed positional word: the program cannot be told", who)
+		}
+	}
 }
 
 func TestRunnerCommandErrWrappersAndReplacements(t *testing.T) {
@@ -191,7 +199,8 @@ func TestRunnerCommandErrWrappersAndReplacements(t *testing.T) {
 		{[]string{"parallel", "--bogus", "echo"}, nil, true},
 		{[]string{"parallel", "--version"}, nil, false},
 		{[]string{"ghmerge", "o/r", "8"}, nil, false},
-		{[]string{"git", "status"}, nil, false},
+		// git runs `git -c core.pager=… `, aliases and `-C`: not in runnerPrograms
+		{[]string{"git", "status"}, nil, true},
 		{[]string{"env", "make", "-f", "-"}, nil, true},
 	} {
 		err := runnerCommandErr("xargs", staticWords(c.cmd...), c.repls)

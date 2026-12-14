@@ -212,7 +212,9 @@ func TestRunnerCommandErr(t *testing.T) {
 		{[]string{"make", "-f", "-"}, true},
 		{[]string{"make", "-f-"}, true},
 		{[]string{"make", "-f", "/dev/stdin"}, true},
-		{[]string{"make", "-f", "Makefile"}, false},
+		// refused since the N0 fix of the review of bcd2b25: make runs its
+		// targets' recipes, it is not in runnerPrograms (a false refusal by design)
+		{[]string{"make", "-f", "Makefile"}, true},
 		{[]string{"{}"}, true},
 		{[]string{"echo", ":::", "x"}, false},
 		{[]string{"env", ":::", "x"}, true},

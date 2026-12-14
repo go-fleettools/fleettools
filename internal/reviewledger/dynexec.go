@@ -634,7 +634,11 @@ func hasWrapperSpec(p string) bool {
 }
 
 var wrapperSpecs = map[string]wrapperSpec{
-	"env":        {values: "uCPa", flags: "i0v-", longValues: []string{"unset", "chdir", "argv0", "block-signal", "default-signal", "ignore-signal"}, longFlags: []string{"ignore-environment", "null", "debug", "list-signal-handling"}, assigns: true},
+	// GNU env: --default-signal, --ignore-signal and --block-signal take their
+	// value only GLUED (`--default-signal=INT`, `[=SIG]` in env(1)): the next
+	// word is the program, so they are flags here (the glued form is handled by
+	// the `=` split of wrapperSkip).
+	"env":        {values: "uCPa", flags: "i0v-", longValues: []string{"unset", "chdir", "argv0"}, longFlags: []string{"ignore-environment", "null", "debug", "list-signal-handling", "block-signal", "default-signal", "ignore-signal"}, assigns: true},
 	"command":    {flags: "pvV"},
 	"exec":       {values: "a", flags: "cl"},
 	"nohup":      {},
@@ -665,12 +669,84 @@ var (
 	numericOptRe = regexp.MustCompile(`^-[0-9]+$`)
 )
 
-// plainPrograms never run one of their arguments as a program (or do so only
-// as a nested call the gate judges as its own): the command of xargs, parallel
-// and find -exec must be one of them, one of dataPrograms, a gated tool, or a
-// wrapper of wrapperSpecs. Anything else may be a wrapper (`strace`, `taskset`,
-// `ssh`, `gtimeout`…) that runs the input line as the program.
-var plainPrograms = []string{"sort", "uniq", "cut", "tr", "touch", "chmod", "chown", "chgrp", "gzip", "gunzip", "zcat", "bzip2", "bunzip2", "xz", "unxz", "zip", "unzip", "tar", "basename", "dirname", "readlink", "realpath", "mktemp", "true", "false", "sleep", "date", "nl", "od", "xxd", "hexdump", "strings", "jq", "yq", "open", "pbcopy", "pbpaste", "git", "sed", "fmt", "fold", "paste", "join", "comm", "tac", "rev", "column", "expand", "unexpand", "split", "truncate", "curl", "wget", "iconv", "dos2unix", "exiftool", "ffmpeg", "convert", "magick", "pandoc", "sips", "staticcheck", "shfmt", "shellcheck", "golangci-lint", "clang-format", "prettier", "cargo", "npm", "ls", "pwd", "id", "uname", "hostname", "whoami", "ps", "kill", "mv", "cp", "ln", "install", "mkfifo", "less", "more", "egrep", "fgrep", "zgrep", "xattr", "codesign", "lipo", "otool", "nm", "ar", "strip", "md5", "openssl", "base64", "gpg", "git-lfs", "fd", "ag", "ack", "tree", "wc", "numfmt", "seq", "yes", "tput", "stty", "make", "go", "gofmt", "goimports", "rm", "rmdir", "mkdir", "diff", "cmp", "file", "stat", "du", "df"}
+// runnerPrograms are the only programs xargs, parallel and find -exec may run
+// (besides a gated tool, an interpreter with a literal script, and the wrappers
+// of wrapperSpecs, which are unwrapped to reach one of these).
+//
+// WHY A SHORT LIST. Under an input-feeding runner the arguments of the program
+// are the input lines (or the found file names), which this gate never sees.
+// A program that can run one of its ARGUMENTS as a program, through an option
+// (`git -c alias.x=!cmd`, `go run`, `go test -exec`, `make --eval`, `npm exec`,
+// `cargo run`, `sed -e 1e…`, `tar --to-command`, `sort --compress-program`,
+// `split --filter`, `rg --pre`, `man -P`, `find -exec`, `open -a`…), can
+// therefore be made to run ANYTHING by what the input says, whatever the words
+// of the command line are. Reading the static words and judging the call by
+// them (dataCall) is unsound here for the same reason. So the rule is: the
+// program must be unable to run an argument as a program WHATEVER its arguments
+// are. The list below holds only programs that have no such option, each for
+// that reason; everything else, known or not, is refused. The gate refuses on
+// doubt, and the cost is false refusals (`xargs git …`, `xargs sort`,
+// `parallel -j 2 7z`), which is accepted: run those outside a runner, or with
+// the program's arguments spelled out in the command.
+//
+// A program that only prints its arguments or reads the files they name, or
+// that makes, removes, moves or modifies files (their writes are judged by the
+// callers): none of them has an option that names a program to run.
+var runnerPrograms = []string{
+	// print their arguments
+	"echo", "printf", "true", "false", "pwd", "seq", "yes", "sleep", "uname", "hostname", "whoami", "id",
+	// read the files they name and print
+	"cat", "head", "tail", "wc", "ls", "stat", "du", "file", "cksum", "md5", "md5sum", "shasum", "sha1sum", "sha256sum",
+	"grep", "egrep", "fgrep", "diff", "cmp", "test",
+	// text filters and path arithmetic
+	"basename", "dirname", "readlink", "realpath", "tr", "cut", "uniq", "rev", "tac", "fold", "nl", "paste", "comm", "join",
+	// make, remove, move or modify files
+	"touch", "mkdir", "rmdir", "rm", "mv", "cp", "ln", "chmod", "chown", "chgrp", "gofmt",
+	// compress and decompress the files they name (no option runs a program)
+	"gzip", "gunzip", "zcat",
+}
+
+// replScriptRe: a word that is a replacement string of parallel and find (`{}`,
+// `{.}`, `{/}`, `{#}`, `{1}`), as opposed to program text that holds braces.
+var replScriptRe = regexp.MustCompile(`^\{[0-9#%./]*\}$`)
+
+// replWord refuses a word that holds a replacement string, or `{` (the default
+// `{}` of parallel and find): where the runner substitutes the input, the word
+// is whatever the input says, so it cannot stand where an option, a
+// positional word or the program is expected.
+func replWord(who, t string, repls []string) error {
+	if strings.Contains(t, "{") {
+		return fmt.Errorf("%s: the word %s holds a replacement string: where it stands (an option or the program) it is whatever the input says", who, t)
+	}
+	for _, r := range repls {
+		if r != "" && strings.Contains(t, r) {
+			return fmt.Errorf("%s: the word %s holds the replacement string %s: where it stands (an option or the program) it is whatever the input says", who, t, r)
+		}
+	}
+	return nil
+}
+
+// watchRunsExec: the options of a watch call (the words wrapperSkip took)
+// include -x/--exec; without it watch passes the rest to `sh -c`.
+func watchRunsExec(opts []word) bool {
+	for _, o := range opts {
+		t := o.text
+		if t == "--exec" {
+			return true
+		}
+		if len(t) > 1 && t[0] == '-' && t[1] != '-' {
+			for k := 1; k < len(t); k++ {
+				if t[k] == 'x' {
+					return true
+				}
+				if t[k] == 'n' { // a value letter: the rest is its value
+					break
+				}
+			}
+		}
+	}
+	return false
+}
 
 // wrapperSkip returns how many words of rest (the words after the wrapper p)
 // are its options and its leading positional words; the program starts there.
@@ -718,6 +794,17 @@ opts:
 			break opts
 		}
 	}
+	// A computed word (`$Z`, a substitution) in the options or in the positional
+	// words may expand to nothing, to an option or to several words: which word
+	// is the program then depends on it. The scan stops at it, and counting the
+	// positional words from there would take the wrong word for the program
+	// (`xargs script $Z ls` with Z unset is `script ls`: ls is the typescript
+	// file and the input line is the command). Refused.
+	for k := j; k < len(rest) && k < j+max(spec.positional, 1); k++ {
+		if !rest[k].static {
+			return 0, fmt.Errorf("%s runs %s after the word %s: how many words it takes, and which is the program, cannot be known", who, p, rest[k].why)
+		}
+	}
 	return j + spec.positional, nil
 }
 
@@ -759,6 +846,9 @@ func xargsScan(ws []word) (int, []string) {
 			}
 			if !hasValue && contains(xargsLongValues, name) {
 				i++
+				if i < len(ws) && !ws[i].static {
+					return i, repls // a computed value may be nothing: the next word is then the value
+				}
 			}
 		case strings.HasPrefix(t, "-") && len(t) > 1:
 			for k := 1; k < len(t); k++ {
@@ -773,7 +863,10 @@ func xargsScan(ws []word) (int, []string) {
 				if strings.IndexByte(xargsValueLetters, c) >= 0 {
 					if v == "" {
 						i++
-						if i < len(ws) && ws[i].static {
+						if i < len(ws) && !ws[i].static {
+							return i, repls // a computed value may be nothing: the next word is then the value
+						}
+						if i < len(ws) {
 							v = ws[i].text
 						}
 					}
@@ -810,13 +903,8 @@ func runnerCommandErr(who string, cmd []word, repls []string) error {
 		}
 		t := cmd[at].text
 		p := lowerBase(t)
-		if strings.Contains(t, "{") {
-			return fmt.Errorf("%s: the program is the replacement string %s: it is whatever the input says", who, t)
-		}
-		for _, r := range repls {
-			if r != "" && strings.Contains(t, r) {
-				return fmt.Errorf("%s: the program is the replacement string %s: it is whatever the input says", who, r)
-			}
+		if err := replWord(who, t, repls); err != nil {
+			return err
 		}
 		rest := cmd[at+1:]
 		switch {
@@ -824,6 +912,13 @@ func runnerCommandErr(who string, cmd []word, repls []string) error {
 			i, more := xargsScan(cmd[at:])
 			if i < 0 {
 				return nil
+			}
+			// every word the nested xargs consumed (its options, their values)
+			// is checked, not only the program: `xargs -I X xargs -n X ls`
+			for _, w := range cmd[at+1 : at+i] {
+				if err := replWord(who, w.text, repls); err != nil {
+					return err
+				}
 			}
 			repls = append(repls, more...)
 			at += i
@@ -836,6 +931,11 @@ func runnerCommandErr(who string, cmd []word, repls []string) error {
 			// a scan that finds no command is i <= 0, never a position
 			if i <= 0 {
 				return nil
+			}
+			for _, w := range cmd[at+1 : at+i] {
+				if err := replWord(who, w.text, repls); err != nil {
+					return err
+				}
 			}
 			repls = append(repls, more...)
 			at += i
@@ -851,11 +951,35 @@ func runnerCommandErr(who string, cmd []word, repls []string) error {
 			if j >= len(rest) {
 				return fmt.Errorf("%s runs %s with no program after it: the program is an input line, which cannot be judged", who, p)
 			}
+			// the options, their values and the positional words (the words
+			// wrapperSkip took) are checked, not only the program word:
+			// `xargs -I i env -i ls` makes the option whatever the input says
+			for _, w := range rest[:j] {
+				if err := replWord(who, w.text, repls); err != nil {
+					return err
+				}
+			}
+			// watch passes its words to `sh -c` unless it is given -x/--exec
+			if p == "watch" && !watchRunsExec(rest[:j]) {
+				return fmt.Errorf("%s runs watch without -x: its words are a shell text (sh -c), which cannot be judged", who)
+			}
 			at += 1 + j
 			continue
 		case contains(interpreters, p):
+			// the script is the first word that is not a flag: when it is a
+			// replacement string (`find -exec python {} ;`, `xargs -I X perl X`)
+			// the program text is the file or the line the input names. A `{`
+			// elsewhere in it is program text (`awk '{print $1}'`).
 			for _, r := range rest {
 				if r.static && !isFlag(r.text) {
+					if replScriptRe.MatchString(r.text) {
+						return fmt.Errorf("%s runs %s on the script %s: it is whatever the input says", who, t, r.text)
+					}
+					for _, rs := range repls {
+						if rs != "" && strings.Contains(r.text, rs) {
+							return fmt.Errorf("%s runs %s on the script %s, which holds the replacement string %s: it is whatever the input says", who, t, r.text, rs)
+						}
+					}
 					return nil
 				}
 			}
@@ -867,10 +991,16 @@ func runnerCommandErr(who string, cmd []word, repls []string) error {
 				}
 			}
 		}
-		if contains(gatedTools, p) || contains(shells, p) || p == "eval" || contains(interpreters, p) || contains(handledPrograms, p) || contains(plainPrograms, p) || dataCall(cmd[at:]) {
+		// a shell or eval behind the runner (directly or behind a wrapper: `find
+		// -exec env sh {} ;`, `-exec busybox sh -c {}`) runs the found file, the
+		// input line or its name as program text
+		if contains(shells, p) || p == "eval" {
+			return fmt.Errorf("%s runs %s: a shell behind a runner runs a program that cannot be judged", who, t)
+		}
+		if contains(gatedTools, p) || contains(runnerPrograms, p) {
 			return nil
 		}
-		return fmt.Errorf("%s runs %s, which is not a known program: it may be a wrapper that runs the input line", who, t)
+		return fmt.Errorf("%s runs %s, which is not known to be unable to run one of its arguments as a program: its arguments are what the input says", who, t)
 	}
 	return nil
 }
@@ -1033,10 +1163,19 @@ func parallelScan(ws []word) (int, []string, error) {
 				v := ""
 				if hasValue {
 					_, v, _ = strings.Cut(t, "=")
-				} else if i++; i < len(ws) && ws[i].static {
+				} else if i++; i < len(ws) && !ws[i].static {
+					// which word is the command then is not known
+					return 0, nil, fmt.Errorf("parallel option %s takes %s: a computed word stands where its value should, and the command cannot be told from it", t, ws[i].why)
+				} else if i < len(ws) {
 					v = ws[i].text
 				}
-				if f := strings.Fields(v); len(f) > 0 && contains(parallelReplNames, name) {
+				if name == "parens" {
+					// the value is cut in two halves, the opening and the closing
+					// paren: `--parens cp` makes `c` and `p` the brackets of every
+					// replacement string, so `{}` becomes `c}`
+					h := len(v) / 2
+					repls = append(repls, v, v[:h], v[h:])
+				} else if f := strings.Fields(v); len(f) > 0 && contains(parallelReplNames, name) {
 					repls = append(repls, f[0]) // `--rpl 'TAG perl'`: the tag
 				}
 			default:
@@ -1069,7 +1208,9 @@ func parallelScan(ws []word) (int, []string, error) {
 				case strings.IndexByte(parallelValueLetters, c) >= 0:
 					if v == "" {
 						i++
-						if i < len(ws) && ws[i].static {
+						if i < len(ws) && !ws[i].static {
+							return 0, nil, fmt.Errorf("parallel option -%c takes %s: a computed word stands where its value should, and the command cannot be told from it", c, ws[i].why)
+						} else if i < len(ws) {
 							v = ws[i].text
 						}
 					}
@@ -1085,6 +1226,11 @@ func parallelScan(ws []word) (int, []string, error) {
 		default:
 			if t == "" {
 				return 0, nil, fmt.Errorf("parallel with an empty command word runs each line it reads as a command: it cannot be judged")
+			}
+			if t[0] == '+' {
+				// `--plus` words: `+Ix/ls` defines the replacement string `x/ls` and
+				// `+termseq=…` an option; the command is not that word
+				return 0, nil, fmt.Errorf("parallel word %s starts with +: it may be an option that defines a replacement string, so the command cannot be told", t)
 			}
 			return i, repls, nil
 		}
@@ -1113,12 +1259,14 @@ const (
 )
 
 // parallelReplNames are the options whose value is a replacement string.
-var parallelReplNames = []string{"rpl", "seqreplace", "slotreplace", "basenamereplace", "bnr", "basenameextensionreplace", "bner", "dirnamereplace", "dnr", "extensionreplace"}
+var parallelReplNames = []string{"rpl", "seqreplace", "slotreplace", "basenamereplace", "bnr", "basenameextensionreplace", "bner", "dirnamereplace", "dnr", "extensionreplace", "er"}
 
 var parallelLongFlags = []string{"dry-run", "pipe", "pipepart", "spreadstdin", "keep-order", "quote", "verbose", "tag", "ungroup", "group", "line-buffer", "null", "xargs", "bar", "eta", "progress", "shuf", "link", "resume", "resume-failed", "plus", "cleanup", "interactive", "no-run-if-empty", "round-robin", "files", "output-as-files", "outputasfiles", "onall", "fg", "bg", "citation", "silent", "semaphore", "nonall", "tty", "will-cite", "use-cpus-instead-of-cores", "skip-first-line", "no-keep-order", "retry-failed", "shellquote", "bibtex", "filter-hosts", "controlmaster", "fifo", "cat", "tee", "transfer", "tmux", "tmuxpane", "wait", "noswap", "lb", "xapply", "gnu", "round", "compress", "plain", "hgrp", "hostgroups", "record-env", "regexp", "show-limits", "number-of-cores", "number-of-cpus", "max-line-length-allowed", "remove-rec-sep", "removerecsep", "rrs", "exit"}
 
 // parallelInfoFlags print something and exit: no command is read or run.
-var parallelInfoFlags = []string{"citation", "bibtex", "show-limits", "number-of-cores", "number-of-cpus", "max-line-length-allowed"}
+// `--show-limits` is NOT one: it prints the limits and then reads and runs like
+// any other run (measured by the review of bcd2b25).
+var parallelInfoFlags = []string{"citation", "bibtex", "number-of-cores", "number-of-cpus", "max-line-length-allowed"}
 
 // parallelLongOptional take an optional value: `=` glued, or see optionalTakes.
 var parallelLongOptional = []string{"eof", "replace", "max-lines"}
