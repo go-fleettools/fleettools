@@ -45,9 +45,11 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"os/signal"
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/go-fleettools/fleettools/internal/fleet"
@@ -75,10 +77,20 @@ var osExit = os.Exit
 
 func main() {
 	fleet.WarnIfStale(os.Stderr)
-	if err := RootCmd().Execute(); err != nil {
+	ctx, stop := notifyContext()
+	err := RootCmd().ExecuteContext(ctx)
+	stop()
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "osvm:", cleanText(err.Error()))
 		osExit(1)
 	}
+}
+
+// notifyContext is cancelled by Ctrl-C (SIGINT) or SIGTERM, so a wait in
+// progress ends through its cancel path instead of the process dying with the
+// operation half-reported.
+func notifyContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 }
 
 // RootCmd builds the command tree.
