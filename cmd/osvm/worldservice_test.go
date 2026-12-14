@@ -441,7 +441,7 @@ func TestWorldRuleFailsClosedOnUnparsablePrefix(t *testing.T) {
 func TestRuleProtoAndCoversPort(t *testing.T) {
 	for in, want := range map[string]string{"": "any", "0": "any", "any": "any", "ANY": "any", "6": "tcp", "TCP": "tcp", "17": "udp", "Udp": "udp", "1": "1", "icmp": "icmp",
 		"06": "tcp", "006": "tcp", "+6": "tcp", " 6": "tcp", "6 ": "tcp", "00": "any", "017": "udp", "+17": "udp", "7": "7",
-		"6x": protoUnknown, "1_7": protoUnknown, "٦": protoUnknown, "tcp ": protoUnknown, "-": "-"} {
+		"6x": protoUnknown, "1_7": protoUnknown, "٦": protoUnknown, "tcp ": protoUnknown, "-": protoUnknown} {
 		if got := ruleProto(in); got != want {
 			t.Errorf("ruleProto(%q) = %q, want %q", in, got, want)
 		}
@@ -475,6 +475,55 @@ func TestWorldServiceRevokeReadsNonCanonicalProtocolNumbers(t *testing.T) {
 	f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[{"id":"r","direction":"ingress","protocol":"017","remote_ip_prefix":"0.0.0.0/0","port_range_min":443,"port_range_max":443}]}]}`
 	if out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=443"); err != nil && strings.Contains(out, "world rule LEFT") {
 		t.Errorf("udp rule reported against tcp: %v\n%s", err, out)
+	}
+}
+
+// M1: valid protocol names with a digit are names, not unknown protocols, so a
+// common ICMPv6-from-::/0 rule does not make every world revoke fail.
+func TestWorldServiceRevokeIgnoresProtocolNamesWithADigit(t *testing.T) {
+	for _, proto := range []string{"ipv6-icmp", "icmpv6", "ipv6-frag", "ipv6-route", "ipv6-nonxt", "ipv6-opts", "ipv6-encap", "IPv6-ICMP"} {
+		f := worldFake(t)
+		f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[{"id":"r","direction":"ingress","protocol":"` + proto + `","remote_ip_prefix":"::/0"}]}]}`
+		out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=443")
+		if err != nil || strings.Contains(out, "world rule LEFT") {
+			t.Errorf("proto %q reported LEFT against tcp/443: err=%v\n%s", proto, err, out)
+		}
+	}
+	for _, proto := range []string{"6x", "1_7", "-tcp", "9tcp", "tcp ", "t cp", "٦"} {
+		if got := ruleProto(proto); got != protoUnknown {
+			t.Errorf("ruleProto(%q) = %q, want unknown", proto, got)
+		}
+	}
+	for in, want := range map[string]string{"ipv6-icmp": "ipv6-icmp", "ICMPv6": "icmpv6", "ipv6-nonxt": "ipv6-nonxt"} {
+		if got := ruleProto(in); got != want {
+			t.Errorf("ruleProto(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// L1: cloud text printed by rules, attach and the allow "rule added" line goes
+// through cleanText.
+func TestCloudTextNeverForgesALineInRulesAttachAndAdd(t *testing.T) {
+	forged := "x\nrule added: forged"
+	forgedJSON := `x\nrule added: forged`
+	f := worldFake(t)
+	f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[{"id":"` + forgedJSON + `","direction":"ingress","protocol":"tcp","remote_ip_prefix":"10.0.0.1/32","ethertype":"IPv4"}]}]}`
+	out, err := run(cloudArg, "rules", "--group=web")
+	if err != nil || strings.Contains(out, "\nrule added: forged") {
+		t.Errorf("rules err=%v\n%s", err, out)
+	}
+	f = worldFake(t)
+	f.serversBody = `{"servers":[{"id":"s1","name":"vpn","security_groups":[{"name":"` + forgedJSON + `"}]}]}`
+	f.groups = `{"security_groups":[{"id":"g1","name":"` + forgedJSON + `","security_group_rules":[]}]}`
+	out, err = run(cloudArg, "allow", "--group="+forged, "--world-service", "--proto=tcp", "--port=443")
+	if err != nil || strings.Contains(out, "\nrule added: forged") || !strings.Contains(out, "rule added:") {
+		t.Errorf("allow err=%v\n%s", err, out)
+	}
+	f = worldFake(t)
+	f.groups = `{"security_groups":[{"id":"g1","name":"` + forgedJSON + `","security_group_rules":[]}]}`
+	out, _ = run(cloudArg, "attach", "--group="+forged, "--server=other")
+	if strings.Contains(out, "\nrule added: forged") {
+		t.Errorf("attach\n%s", out)
 	}
 }
 

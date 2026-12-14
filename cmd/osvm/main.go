@@ -389,8 +389,11 @@ func ruleProto(s string) string {
 	case "", "any":
 		return "any"
 	}
-	for _, c := range p {
-		if (c < 'a' || c > 'z') && c != '-' {
+	// a name starts with a letter and holds letters, digits and hyphens
+	// (ipv6-icmp, icmpv6, ipv6-frag...); Neutron lowercases names.
+	for i, c := range p {
+		letter := c >= 'a' && c <= 'z'
+		if !(letter || (i > 0 && (c == '-' || (c >= '0' && c <= '9')))) {
 			return protoUnknown
 		}
 	}
@@ -669,7 +672,7 @@ func allowRules(ctx context.Context, cloud string, a allowOpts, w io.Writer) err
 			if err != nil {
 				return fmt.Errorf("rule %s/%d from %s: %w", a.proto(), p, src, err)
 			}
-			fmt.Fprintf(w, "rule added: %s/%d from %s in %s id=%s\n", a.proto(), p, src, gs[0].Name, r.ID)
+			fmt.Fprintf(w, "rule added: %s/%d from %s in %s id=%s\n", a.proto(), p, src, cleanText(gs[0].Name), cleanText(r.ID))
 		}
 	}
 	return nil
@@ -826,7 +829,7 @@ func attach(ctx context.Context, cloud, group, server string, w io.Writer) error
 				return fmt.Errorf("port %s: %w", p.ID, err)
 			}
 		}
-		fmt.Fprintf(w, "attached: %s to %s port=%s groups=%d\n", g.Name, server, p.ID, len(ids))
+		fmt.Fprintf(w, "attached: %s to %s port=%s groups=%d\n", cleanText(g.Name), server, p.ID, len(ids))
 	}
 	return nil
 }
@@ -900,9 +903,9 @@ func listRules(ctx context.Context, cloud, group string, w io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(w, "group %s id=%s rules=%d\n", g.Name, g.ID, len(g.Rules))
+	fmt.Fprintf(w, "group %s id=%s rules=%d\n", cleanText(g.Name), cleanText(g.ID), len(g.Rules))
 	for _, r := range g.Rules {
-		fmt.Fprintf(w, "rule id=%s %s %s %d-%d from=%s ethertype=%s\n", r.ID, r.Direction, r.Protocol, r.PortRangeMin, r.PortRangeMax, r.RemoteIPPrefix, r.EtherType)
+		fmt.Fprintf(w, "rule id=%s %s %s %d-%d from=%s ethertype=%s\n", cleanText(r.ID), cleanText(r.Direction), cleanText(r.Protocol), r.PortRangeMin, r.PortRangeMax, cleanText(r.RemoteIPPrefix), cleanText(r.EtherType))
 	}
 	users, err := attachedServers(ctx, c, group)
 	if err != nil {
