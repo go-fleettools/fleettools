@@ -25,7 +25,8 @@ type kvmOpts struct {
 	Qemu, QemuImg, OVMFCode, OVMFVars, Edition           string
 	CPUs, MemoryMB, DiskGB                               int
 	Timeout                                              time.Duration
-	Upload, DryRun, NoKVM                                bool
+	Upload, DryRun, NoKVM, Specialized                   bool
+	script                                               string // the specialized script, composed before any branch
 }
 
 func (o kvmOpts) validate() error {
@@ -79,6 +80,9 @@ func imageBuildWindowsKVMCmd(cloud *string) *cobra.Command {
 			if err := o.validate(); err != nil {
 				return err
 			}
+			if err := o.composeScript(); err != nil {
+				return err
+			}
 			if o.Upload && *cloud == "" && !o.DryRun {
 				return errors.New("--upload needs --cloud")
 			}
@@ -106,6 +110,7 @@ func imageBuildWindowsKVMCmd(cloud *string) *cobra.Command {
 	f.BoolVar(&o.Upload, "upload", false, "upload the finished qcow2 to Glance as --name (needs --cloud)")
 	f.BoolVar(&o.NoKVM, "no-kvm", false, "emulate without /dev/kvm (hours slower: for a test of the plumbing only)")
 	f.BoolVar(&o.DryRun, "dry-run", false, "print the QEMU command line and the answer file (password masked), run nothing")
+	f.BoolVar(&o.Specialized, "specialized", false, specializedHelp)
 	return c
 }
 
@@ -270,11 +275,19 @@ const kvmMinRAMMB = 4096
 var (
 	newPassword = randomPassword
 	answerISO   = writeAnswerISO
+	// answerISOSpecialized is answerISO for a --specialized build.
+	answerISOSpecialized = func(path, edition string, w io.Writer) error {
+		return writeAnswerISOFor(path, edition, true, w)
+	}
 )
 
 // writeAnswerISO writes the answer ISO (autounattend.xml and the provisioning
 // script) with a fresh random Administrator password that lives only there.
 func writeAnswerISO(path, edition string, w io.Writer) error {
+	return writeAnswerISOFor(path, edition, false, w)
+}
+
+func writeAnswerISOFor(path, edition string, specialized bool, w io.Writer) error {
 	if _, err := os.Stat(path); err == nil {
 		return fmt.Errorf("%s already exists", path)
 	}
@@ -283,7 +296,10 @@ func writeAnswerISO(path, edition string, w io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(w, "building answer ISO %s\n", path)
-	files := map[string][]byte{"autounattend.xml": []byte(unattendXML(edition, pw)), provisionName: []byte(provisionScript), firstLogonName: []byte(firstLogonScript)}
+	files, err := mediaFiles(edition, pw, specialized)
+	if err != nil {
+		return err
+	}
 	if err := buildAnswerISO(path, files); err != nil {
 		os.Remove(path)
 		return err
@@ -382,6 +398,11 @@ func consoleProgress(out string, seen map[string]bool, w io.Writer) (marker bool
 }
 
 func imageBuildWindowsKVM(ctx context.Context, cloud string, o kvmOpts, w io.Writer) error {
+	if o.DryRun && o.Specialized {
+		fmt.Fprint(w, specializedDryRunAnswer(o.Edition, o.script))
+		fmt.Fprintln(w, o.Qemu, strings.Join(qemuArgs(o, dryRunPaths(o)), " "))
+		return nil
+	}
 	if o.DryRun {
 		fmt.Fprint(w, strings.ReplaceAll(unattendXML(o.Edition, "PASSWORD"), "\r", ""))
 		fmt.Fprintln(w, o.Qemu, strings.Join(qemuArgs(o, kvmPaths{root: "ROOT.qcow2", answer: "ANSWER.iso", vars: "VARS.fd", code: "CODE.fd", console: "CONSOLE.log", iso: o.ISO, virtio: o.VirtioISO}), " "))
@@ -447,7 +468,11 @@ func imageBuildWindowsKVM(ctx context.Context, cloud string, o kvmOpts, w io.Wri
 	if err := checkEdition(bctx, o.SevenZip, o.ISO, work, o.Edition, w); err != nil {
 		return err
 	}
-	if err := answerISO(p.answer, o.Edition, w); err != nil {
+	writeAnswer := answerISO
+	if o.Specialized {
+		writeAnswer = answerISOSpecialized
+	}
+	if err := writeAnswer(p.answer, o.Edition, w); err != nil {
 		return err
 	}
 	vars, err := os.ReadFile(varsTpl)
