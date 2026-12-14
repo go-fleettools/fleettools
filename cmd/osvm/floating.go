@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
@@ -83,16 +84,20 @@ address is printed once the floating IP is ACTIVE (bounded by --timeout).
 }
 
 func floatingServer(ctx context.Context, cloud string, o floatingOpts, w io.Writer) error {
-	c, err := connect(ctx, cloud)
+	c, err := floatingConnect(ctx, cloud)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(w, "project:", projectName(c.provider))
+	pid := projectID(c.provider)
+	if pid == "" {
+		return errors.New("the token names no project: cannot tell which floating IPs are ours")
+	}
+	fmt.Fprintln(w, "project:", cleanText(projectName(c.provider)))
 	srv, port, err := floatingTarget(ctx, c, o)
 	if err != nil {
 		return err
 	}
-	have, err := collect(ctx, floatingips.List(c.network, floatingips.ListOpts{PortID: port.ID}), floatingips.ExtractFloatingIPs)
+	have, err := collectCapped(ctx, floatingips.List(c.network, floatingips.ListOpts{PortID: port.ID}), floatingips.ExtractFloatingIPs)
 	if err != nil {
 		return err
 	}
@@ -100,54 +105,87 @@ func floatingServer(ctx context.Context, cloud string, o floatingOpts, w io.Writ
 		return floatingRelease(ctx, c, o, srv, have, w)
 	}
 	if len(have) > 0 {
-		return fmt.Errorf("server %s already has floating IP %s: refusing", srv.Name, have[0].FloatingIP)
+		return fmt.Errorf("server %s already has floating IP %s: refusing", cleanText(srv.Name), cleanText(have[0].FloatingIP))
 	}
 	ext, err := externalNetwork(ctx, c, port)
 	if err != nil {
 		return err
 	}
-	all, err := collect(ctx, floatingips.List(c.network, floatingips.ListOpts{FloatingNetworkID: ext}), floatingips.ExtractFloatingIPs)
+	all, err := collectCapped(ctx, floatingips.List(c.network, floatingips.ListOpts{FloatingNetworkID: ext, ProjectID: pid}), floatingips.ExtractFloatingIPs)
 	if err != nil {
 		return err
 	}
-	free := freeFloating(all)
-	if len(free) > 0 {
-		fmt.Fprintf(w, "plan: reuse floating IP %s id=%s (lowest of %d unassigned on network %s)\n", free[0].FloatingIP, free[0].ID, len(free), ext)
-	} else {
-		fmt.Fprintf(w, "plan: allocate a floating IP from network %s\n", ext)
+	free, err := freeFloating(all, pid)
+	if err != nil {
+		return err
 	}
-	fmt.Fprintf(w, "plan: associate it with server %s id=%s port=%s\n", srv.Name, srv.ID, port.ID)
+	if len(free) > 0 {
+		fmt.Fprintf(w, "plan: reuse floating IP %s id=%s (lowest of %d unassigned on network %s)\n", cleanText(free[0].FloatingIP), cleanText(free[0].ID), len(free), cleanText(ext))
+	} else {
+		fmt.Fprintf(w, "plan: allocate a floating IP from network %s\n", cleanText(ext))
+	}
+	fmt.Fprintf(w, "plan: associate it with server %s id=%s port=%s\n", cleanText(srv.Name), cleanText(srv.ID), cleanText(port.ID))
 	if !o.Confirm {
 		fmt.Fprintln(w, "dry run: nothing changed; pass --confirm to act")
 		return nil
 	}
 	var fip *floatingips.FloatingIP
 	if len(free) > 0 {
-		fip, err = floatingips.Update(ctx, c.network, free[0].ID, floatingips.UpdateOpts{PortID: &port.ID}).Extract()
+		fip, err = floatingReuse(ctx, c, free[0].ID, pid, port.ID)
 	} else {
 		fip, err = floatingips.Create(ctx, c.network, floatingips.CreateOpts{FloatingNetworkID: ext, PortID: port.ID}).Extract()
 	}
 	if err != nil {
-		return fmt.Errorf("floating IP for server %s: %w", srv.Name, err)
+		return fmt.Errorf("floating IP for server %s: %w", cleanText(srv.Name), err)
 	}
-	err = waitStatus(ctx, "floating IP "+fip.FloatingIP, o.Timeout, "active", func(ctx context.Context) (string, error) {
+	if fip.PortID != port.ID {
+		return fmt.Errorf("floating IP %s is associated with port %q, not %s: refusing to report success", cleanText(fip.FloatingIP), cleanText(fip.PortID), cleanText(port.ID))
+	}
+	err = waitStatus(ctx, "floating IP "+cleanText(fip.FloatingIP), o.Timeout, "active", func(ctx context.Context) (string, error) {
 		g, err := floatingips.Get(ctx, c.network, fip.ID).Extract()
 		if err != nil {
 			return "", err
+		}
+		if g.PortID != port.ID {
+			return "", fmt.Errorf("associated with port %q, not %s", cleanText(g.PortID), cleanText(port.ID))
 		}
 		return strings.ToLower(g.Status), nil
 	})
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(w, "floating IP: %s id=%s server=%s\n", fip.FloatingIP, fip.ID, srv.Name)
+	fmt.Fprintf(w, "floating IP: %s id=%s server=%s\n", cleanText(fip.FloatingIP), cleanText(fip.ID), cleanText(srv.Name))
 	return nil
+}
+
+// floatingConnect is connect with every answer bounded and a per-request
+// timeout (the volume verbs' client), without their block-storage requirement.
+func floatingConnect(ctx context.Context, cloud string) (*clients, error) {
+	return connectWith(ctx, cloud, &http.Client{Transport: boundedTransport{http.DefaultTransport}, Timeout: requestTimeout})
+}
+
+// floatingReuse associates the floating IP id with the port. The plan was read
+// earlier, so it is read again now: an address that is no longer ours and free
+// is refused, and the update carries the revision just read (If-Match, answered
+// 412 when someone changed it since), so two runs cannot both take it.
+func floatingReuse(ctx context.Context, c *clients, id, pid, portID string) (*floatingips.FloatingIP, error) {
+	g, err := floatingips.Get(ctx, c.network, id).Extract()
+	if err != nil {
+		return nil, err
+	}
+	if g.ProjectID != pid {
+		return nil, fmt.Errorf("floating IP %s belongs to project %q: refusing", cleanText(g.FloatingIP), cleanText(g.ProjectID))
+	}
+	if g.PortID != "" {
+		return nil, fmt.Errorf("floating IP %s was associated with port %s meanwhile: refusing to move it", cleanText(g.FloatingIP), cleanText(g.PortID))
+	}
+	return floatingips.Update(ctx, c.network, id, floatingips.UpdateOpts{PortID: &portID, RevisionNumber: &g.RevisionNumber}).Extract()
 }
 
 // floatingTarget finds the server by id, checks its name, and returns its one
 // port; a server with none or several is refused, there is no guess.
 func floatingTarget(ctx context.Context, c *clients, o floatingOpts) (servers.Server, ports.Port, error) {
-	ss, err := collect(ctx, servers.List(c.compute, servers.ListOpts{}), servers.ExtractServers)
+	ss, err := collectCapped(ctx, servers.List(c.compute, servers.ListOpts{}), servers.ExtractServers)
 	if err != nil {
 		return servers.Server{}, ports.Port{}, err
 	}
@@ -159,7 +197,7 @@ func floatingTarget(ctx context.Context, c *clients, o floatingOpts) (servers.Se
 	if srv.Name != o.ServerName {
 		return servers.Server{}, ports.Port{}, fmt.Errorf("server %s is named %q, not %q: refusing", o.ServerID, srv.Name, o.ServerName)
 	}
-	ps, err := collect(ctx, ports.List(c.network, ports.ListOpts{DeviceID: srv.ID}), ports.ExtractPorts)
+	ps, err := collectCapped(ctx, ports.List(c.network, ports.ListOpts{DeviceID: srv.ID}), ports.ExtractPorts)
 	if err != nil {
 		return servers.Server{}, ports.Port{}, err
 	}
@@ -177,8 +215,8 @@ func externalNetwork(ctx context.Context, c *clients, port ports.Port) (string, 
 		subnets[ip.SubnetID] = true
 	}
 	nets := map[string]bool{}
-	for _, owner := range []string{"network:router_interface", "network:router_interface_distributed"} {
-		ifs, err := collect(ctx, ports.List(c.network, ports.ListOpts{DeviceOwner: owner, NetworkID: port.NetworkID}), ports.ExtractPorts)
+	for _, owner := range []string{"network:router_interface", "network:router_interface_distributed", "network:ha_router_replicated_interface"} {
+		ifs, err := collectCapped(ctx, ports.List(c.network, ports.ListOpts{DeviceOwner: owner, NetworkID: port.NetworkID}), ports.ExtractPorts)
 		if err != nil {
 			return "", err
 		}
@@ -209,30 +247,34 @@ func externalNetwork(ctx context.Context, c *clients, port ports.Port) (string, 
 	return "", fmt.Errorf("the server's subnet reaches several external networks (%s): refusing to pick one", strings.Join(ids, ", "))
 }
 
-// freeFloating keeps the unassigned floating IPs, lowest address first.
-func freeFloating(all []floatingips.FloatingIP) []floatingips.FloatingIP {
+// freeFloating keeps the project pid's unassigned floating IPs, lowest address
+// first. An address that does not parse is refused, never sorted as zero.
+func freeFloating(all []floatingips.FloatingIP, pid string) ([]floatingips.FloatingIP, error) {
 	var free []floatingips.FloatingIP
+	addr := map[string]netip.Addr{}
 	for _, f := range all {
-		if f.PortID == "" {
-			free = append(free, f)
+		if f.PortID != "" || f.ProjectID != pid {
+			continue
 		}
+		a, err := netip.ParseAddr(f.FloatingIP)
+		if err != nil {
+			return nil, fmt.Errorf("floating IP id=%s has the address %q, which is not an IP address: refusing", cleanText(f.ID), cleanText(f.FloatingIP))
+		}
+		addr[f.ID] = a
+		free = append(free, f)
 	}
-	slices.SortFunc(free, func(a, b floatingips.FloatingIP) int {
-		x, _ := netip.ParseAddr(a.FloatingIP)
-		y, _ := netip.ParseAddr(b.FloatingIP)
-		return x.Compare(y)
-	})
-	return free
+	slices.SortFunc(free, func(a, b floatingips.FloatingIP) int { return addr[a.ID].Compare(addr[b.ID]) })
+	return free, nil
 }
 
 func floatingRelease(ctx context.Context, c *clients, o floatingOpts, srv servers.Server, have []floatingips.FloatingIP, w io.Writer) error {
 	if len(have) == 0 {
-		return fmt.Errorf("server %s has no floating IP: nothing to release", srv.Name)
+		return fmt.Errorf("server %s has no floating IP: nothing to release", cleanText(srv.Name))
 	}
 	for _, f := range have {
-		fmt.Fprintf(w, "plan: disassociate floating IP %s id=%s from server %s id=%s\n", f.FloatingIP, f.ID, srv.Name, srv.ID)
+		fmt.Fprintf(w, "plan: disassociate floating IP %s id=%s from server %s id=%s\n", cleanText(f.FloatingIP), cleanText(f.ID), cleanText(srv.Name), cleanText(srv.ID))
 		if o.Delete {
-			fmt.Fprintf(w, "plan: delete floating IP %s id=%s\n", f.FloatingIP, f.ID)
+			fmt.Fprintf(w, "plan: delete floating IP %s id=%s\n", cleanText(f.FloatingIP), cleanText(f.ID))
 		}
 	}
 	if !o.Confirm {
@@ -244,12 +286,12 @@ func floatingRelease(ctx context.Context, c *clients, o floatingOpts, srv server
 		if _, err := floatingips.Update(ctx, c.network, f.ID, floatingips.UpdateOpts{PortID: &none}).Extract(); err != nil {
 			return fmt.Errorf("disassociate floating IP %s: %w", f.FloatingIP, err)
 		}
-		fmt.Fprintf(w, "floating IP released: %s id=%s (kept in the project)\n", f.FloatingIP, f.ID)
+		fmt.Fprintf(w, "floating IP released: %s id=%s (kept in the project)\n", cleanText(f.FloatingIP), cleanText(f.ID))
 		if o.Delete {
 			if err := floatingips.Delete(ctx, c.network, f.ID).ExtractErr(); err != nil {
 				return fmt.Errorf("delete floating IP %s: %w", f.FloatingIP, err)
 			}
-			fmt.Fprintf(w, "floating IP deleted: %s id=%s\n", f.FloatingIP, f.ID)
+			fmt.Fprintf(w, "floating IP deleted: %s id=%s\n", cleanText(f.FloatingIP), cleanText(f.ID))
 		}
 	}
 	return nil

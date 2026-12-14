@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/extensions/layer3/floatingips"
 )
 
 // neutron is a small stateful Neutron for the floating verb: ports, routers and
@@ -35,8 +37,12 @@ func port(id, device, owner string, subnets ...string) map[string]any {
 }
 
 func fip(id, addr, net, portID string) map[string]any {
-	return map[string]any{"id": id, "floating_ip_address": addr, "floating_network_id": net, "port_id": portID, "status": "DOWN"}
+	return map[string]any{"id": id, "floating_ip_address": addr, "floating_network_id": net, "port_id": portID, "status": "DOWN",
+		"project_id": fakeProject, "tenant_id": fakeProject, "revision_number": 1}
 }
+
+// fakeProject is the project of the fake cloud's token.
+const fakeProject = "p1"
 
 // newNeutron installs a world where server s1 (vm) has port p1 on subnet sub1,
 // served by router r1 whose gateway is on external network ext1.
@@ -93,7 +99,8 @@ func (n *neutron) handle(w http.ResponseWriter, r *http.Request) bool {
 		out := []map[string]any{}
 		for _, p := range n.ports {
 			if (q.Get("device_id") == "" || p["device_id"] == q.Get("device_id")) &&
-				(q.Get("device_owner") == "" || p["device_owner"] == q.Get("device_owner")) {
+				(q.Get("device_owner") == "" || p["device_owner"] == q.Get("device_owner")) &&
+				(q.Get("network_id") == "" || p["network_id"] == q.Get("network_id")) {
 				out = append(out, p)
 			}
 		}
@@ -114,7 +121,8 @@ func (n *neutron) handle(w http.ResponseWriter, r *http.Request) bool {
 		out := []map[string]any{}
 		for _, f := range n.fips {
 			if (q.Get("port_id") == "" || f["port_id"] == q.Get("port_id")) &&
-				(q.Get("floating_network_id") == "" || f["floating_network_id"] == q.Get("floating_network_id")) {
+				(q.Get("floating_network_id") == "" || f["floating_network_id"] == q.Get("floating_network_id")) &&
+				(q.Get("project_id") == "" || f["project_id"] == q.Get("project_id")) {
 				out = append(out, f)
 			}
 		}
@@ -151,10 +159,19 @@ func (n *neutron) handle(w http.ResponseWriter, r *http.Request) bool {
 				F map[string]*string `json:"floatingip"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&in)
+			if m := r.Header.Get("If-Match"); m != "" && m != fmt.Sprintf("revision_number=%v", f["revision_number"]) {
+				n.reply(w, 412, map[string]string{"error": "revision mismatch"})
+				return true
+			}
 			target := "<null>"
+			if p := in.F["port_id"]; p != nil && f["port_id"] != "" {
+				n.reply(w, 409, map[string]string{"error": "floating IP already associated"})
+				return true
+			}
 			f["port_id"] = ""
 			if p := in.F["port_id"]; p != nil {
 				target, f["port_id"] = *p, *p
+				f["revision_number"] = f["revision_number"].(int) + 1
 			}
 			n.writes = append(n.writes, fmt.Sprintf("PUT %s port=%s", r.URL.Path, target))
 			n.reply(w, 200, map[string]any{"floatingip": f})
@@ -366,7 +383,9 @@ func TestFloatingServiceFailures(t *testing.T) {
 		{"fips of the network", nil, fips, 2, floatArgs("--confirm"), "500"},
 		{"create", nil, "POST /network/v2.0/floatingips", 1, floatArgs("--confirm"), "floating IP for server vm"},
 		{"reuse", func(n *neutron) { n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "")} }, "PUT /network/v2.0/floatingips/f1", 1, floatArgs("--confirm"), "floating IP for server vm"},
+		{"reuse re-read", func(n *neutron) { n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "")} }, "GET /network/v2.0/floatingips/f1", 1, floatArgs("--confirm"), "500"},
 		{"wait read", nil, "GET /network/v2.0/floatingips/new1", -1, floatArgs("--confirm"), "floating IP 203.0.113.99: "},
+		{"wait read cause", nil, "GET /network/v2.0/floatingips/new1", -1, floatArgs("--confirm"), "500"},
 		{"release", func(n *neutron) { n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")} }, "PUT /network/v2.0/floatingips/f1", 1, floatArgs("--release", "--confirm"), "disassociate floating IP 203.0.113.5"},
 		{"release delete", func(n *neutron) { n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")} }, "DELETE /network/v2.0/floatingips/f1", 1, floatArgs("--release", "--delete", "--confirm"), "delete floating IP 203.0.113.5"},
 	}
@@ -401,5 +420,217 @@ func TestFloatingServersListFailure(t *testing.T) {
 	f.fail["GET /compute/v2.1/servers/detail"] = 0
 	if _, err := run(floatArgs()...); err == nil || !strings.Contains(err.Error(), "500") {
 		t.Fatalf("a failing server listing was not reported as such: %v", err)
+	}
+}
+
+// An admin token lists every project's floating IPs: the listing is scoped to
+// the token's project, so another project's reserved address is never taken.
+func TestFloatingNeverTakesAnotherProjectsAddress(t *testing.T) {
+	f, n := newNeutron(t)
+	other := fip("f-other", "203.0.113.2", "ext1", "")
+	other["project_id"], other["tenant_id"] = "someone-else", "someone-else"
+	n.fips = []map[string]any{fip("f-mine", "203.0.113.50", "ext1", ""), other}
+	var scoped string
+	inner := f.override
+	f.override = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == "GET" && r.URL.Path == "/network/v2.0/floatingips" && r.URL.Query().Get("floating_network_id") != "" {
+			scoped = r.URL.Query().Get("project_id")
+		}
+		return inner(w, r)
+	}
+	out, err := run(floatArgs("--confirm")...)
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	if scoped != fakeProject {
+		t.Errorf("the listing is scoped to project %q, want %q", scoped, fakeProject)
+	}
+	if w := n.written(); len(w) != 1 || w[0] != "PUT /network/v2.0/floatingips/f-mine port=p1" {
+		t.Fatalf("writes = %v", w)
+	}
+	// only another project's address exists: allocate, never reuse it
+	n.fips = []map[string]any{other}
+	n.writes = nil
+	if out, err = run(floatArgs("--confirm")...); err != nil {
+		t.Fatal(err, out)
+	}
+	if w := n.written(); len(w) != 1 || !strings.HasPrefix(w[0], "POST ") {
+		t.Fatalf("writes = %v", w)
+	}
+}
+
+// freeFloating checks the project itself, whatever the listing returned.
+func TestFreeFloatingFiltersByProject(t *testing.T) {
+	all := []floatingips.FloatingIP{
+		{ID: "a", FloatingIP: "203.0.113.2", ProjectID: "other"},
+		{ID: "b", FloatingIP: "203.0.113.9", ProjectID: "mine"},
+		{ID: "c", FloatingIP: "203.0.113.3", ProjectID: "mine", PortID: "px"},
+		{ID: "d", FloatingIP: "203.0.113.4", ProjectID: "mine"},
+	}
+	free, err := freeFloating(all, "mine")
+	if err != nil || len(free) != 2 || free[0].ID != "d" || free[1].ID != "b" {
+		t.Fatalf("free = %v, %v", free, err)
+	}
+}
+
+func TestFloatingRefusesAMalformedAddress(t *testing.T) {
+	_, n := newNeutron(t)
+	n.fips = []map[string]any{fip("f-bad", "not-an-ip", "ext1", ""), fip("f-ok", "203.0.113.9", "ext1", "")}
+	_, err := run(floatArgs("--confirm")...)
+	if err == nil || !strings.Contains(err.Error(), `"not-an-ip", which is not an IP address`) || len(n.written()) != 0 {
+		t.Fatalf("err = %v, writes %v", err, n.written())
+	}
+}
+
+func TestFloatingRefusesATokenWithoutProject(t *testing.T) {
+	f, n := newNeutron(t)
+	inner := f.override
+	f.override = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == "POST" && r.URL.Path == "/v3/auth/tokens" {
+			w.Header().Set("X-Subject-Token", "tok")
+			w.WriteHeader(201)
+			fmt.Fprint(w, strings.Replace(f.token(), `"project":{"id":"p1","name":"demo"},`, "", 1))
+			return true
+		}
+		return inner(w, r)
+	}
+	_, err := run(floatArgs("--confirm")...)
+	if err == nil || !strings.Contains(err.Error(), "names no project") || len(n.written()) != 0 {
+		t.Fatalf("err = %v, writes %v", err, n.written())
+	}
+}
+
+// Plan/act race: the address chosen is moved, claimed or changed between the
+// listing and the update; the verb refuses instead of moving it.
+func TestFloatingRaceBetweenPlanAndAct(t *testing.T) {
+	tests := []struct {
+		name string
+		race func(f map[string]any) // runs after the verb read the address just before updating
+		want string
+	}{
+		{"assigned before the re-read", nil, "meanwhile"},
+		{"assigned after the re-read: 409", func(f map[string]any) { f["port_id"] = "px" }, "409"},
+		{"changed after the re-read: 412", func(f map[string]any) { f["revision_number"] = 2 }, "412"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f, n := newNeutron(t)
+			n.fips = []map[string]any{fip("f-a", "203.0.113.9", "ext1", "")}
+			inner := f.override
+			f.override = func(w http.ResponseWriter, r *http.Request) bool {
+				handled := inner(w, r)
+				n.mu.Lock()
+				defer n.mu.Unlock()
+				switch {
+				case tc.race == nil && r.Method == "GET" && r.URL.Path == "/network/v2.0/floatingips" && r.URL.Query().Get("floating_network_id") != "":
+					n.find("f-a")["port_id"] = "p-of-another-server"
+				case tc.race != nil && r.Method == "GET" && r.URL.Path == "/network/v2.0/floatingips/f-a":
+					tc.race(n.find("f-a"))
+				}
+				return handled
+			}
+			out, err := run(floatArgs("--confirm")...)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(out, "floating IP: 203.0.113.9") || len(n.written()) != 0 {
+				t.Fatalf("err = %v, writes %v\n%s", err, n.written(), out)
+			}
+		})
+	}
+}
+
+func TestFloatingReuseSendsTheRevision(t *testing.T) {
+	f, n := newNeutron(t)
+	n.fips = []map[string]any{fip("f-a", "203.0.113.9", "ext1", "")}
+	n.find("f-a")["revision_number"] = 7
+	var match string
+	inner := f.override
+	f.override = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == "PUT" {
+			match = r.Header.Get("If-Match")
+		}
+		return inner(w, r)
+	}
+	if out, err := run(floatArgs("--confirm")...); err != nil || match != "revision_number=7" {
+		t.Fatalf("%v If-Match %q\n%s", err, match, out)
+	}
+}
+
+func TestFloatingRefusesAnAddressOfAnotherProjectAtTheReread(t *testing.T) {
+	f, n := newNeutron(t)
+	n.fips = []map[string]any{fip("f-a", "203.0.113.9", "ext1", "")}
+	inner := f.override
+	f.override = func(w http.ResponseWriter, r *http.Request) bool {
+		handled := inner(w, r)
+		if r.Method == "GET" && r.URL.Path == "/network/v2.0/floatingips" && r.URL.Query().Get("floating_network_id") != "" {
+			n.mu.Lock()
+			n.find("f-a")["project_id"] = "someone-else"
+			n.mu.Unlock()
+		}
+		return handled
+	}
+	_, err := run(floatArgs("--confirm")...)
+	if err == nil || !strings.Contains(err.Error(), `belongs to project "someone-else"`) || len(n.written()) != 0 {
+		t.Fatalf("err = %v, writes %v", err, n.written())
+	}
+}
+
+// The success is only reported for the port asked: after the update and in the wait.
+func TestFloatingVerifiesThePortOfTheAnswer(t *testing.T) {
+	t.Run("update answers another port", func(t *testing.T) {
+		f, n := newNeutron(t)
+		n.fips = []map[string]any{fip("f-a", "203.0.113.9", "ext1", "")}
+		inner := f.override
+		f.override = func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method == "PUT" {
+				n.reply(w, 200, map[string]any{"floatingip": fip("f-a", "203.0.113.9", "ext1", "px")})
+				return true
+			}
+			return inner(w, r)
+		}
+		out, err := run(floatArgs("--confirm")...)
+		if err == nil || !strings.Contains(err.Error(), `associated with port "px", not p1`) || strings.Contains(out, "floating IP: ") {
+			t.Fatalf("err = %v\n%s", err, out)
+		}
+	})
+	t.Run("wait sees another port", func(t *testing.T) {
+		f, n := newNeutron(t)
+		n.fips = []map[string]any{fip("f-a", "203.0.113.9", "ext1", "")}
+		inner := f.override
+		f.override = func(w http.ResponseWriter, r *http.Request) bool {
+			handled := inner(w, r)
+			if r.Method == "PUT" {
+				n.mu.Lock()
+				n.find("f-a")["port_id"] = "px"
+				n.mu.Unlock()
+			}
+			return handled
+		}
+		out, err := run(floatArgs("--confirm")...)
+		if err == nil || !strings.Contains(err.Error(), `associated with port "px", not p1`) || strings.Contains(out, "floating IP: ") {
+			t.Fatalf("err = %v\n%s", err, out)
+		}
+	})
+}
+
+// L3-HA routers own their interfaces as network:ha_router_replicated_interface.
+func TestFloatingHARouterInterface(t *testing.T) {
+	_, n := newNeutron(t)
+	n.ports[1]["device_owner"] = "network:ha_router_replicated_interface"
+	out, err := run(floatArgs()...)
+	if err != nil || !strings.Contains(out, "allocate a floating IP from network ext1") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+// Text from the API is printed escaped, never acted on by a terminal.
+func TestFloatingEscapesAPIText(t *testing.T) {
+	_, n := newNeutron(t)
+	n.fips = []map[string]any{fip("f1", "203.0.113.5\x1b[2J", "ext1", "p1")}
+	out, err := run(floatArgs("--release")...)
+	if err != nil || strings.Contains(out, "\x1b") || !strings.Contains(out, `203.0.113.5\u001b[2J`) {
+		t.Fatalf("%v\n%q", err, out)
+	}
+	_, err = run(floatArgs()...)
+	if err == nil || strings.Contains(err.Error(), "\x1b") || !strings.Contains(err.Error(), `\u001b`) {
+		t.Fatalf("err = %q", err)
 	}
 }
