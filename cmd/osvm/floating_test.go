@@ -164,18 +164,20 @@ func (n *neutron) handle(w http.ResponseWriter, r *http.Request) bool {
 				return true
 			}
 			target := "<null>"
-			if p := in.F["port_id"]; p != nil && f["port_id"] != "" {
-				n.reply(w, 409, map[string]string{"error": "floating IP already associated"})
-				return true
-			}
+			// Neutron moves an associated address to the new port, and bumps the
+			// revision on every change: only If-Match protects a concurrent taker.
 			f["port_id"] = ""
 			if p := in.F["port_id"]; p != nil {
 				target, f["port_id"] = *p, *p
-				f["revision_number"] = f["revision_number"].(int) + 1
 			}
+			f["revision_number"] = f["revision_number"].(int) + 1
 			n.writes = append(n.writes, fmt.Sprintf("PUT %s port=%s", r.URL.Path, target))
 			n.reply(w, 200, map[string]any{"floatingip": f})
 		case "DELETE":
+			if m := r.Header.Get("If-Match"); m != "" && m != fmt.Sprintf("revision_number=%v", f["revision_number"]) {
+				n.reply(w, 412, map[string]string{"error": "revision mismatch"})
+				return true
+			}
 			n.writes = append(n.writes, "DELETE "+r.URL.Path)
 			var keep []map[string]any
 			for _, g := range n.fips {
@@ -387,6 +389,8 @@ func TestFloatingServiceFailures(t *testing.T) {
 		{"wait read", nil, "GET /network/v2.0/floatingips/new1", -1, floatArgs("--confirm"), "floating IP 203.0.113.99: "},
 		{"wait read cause", nil, "GET /network/v2.0/floatingips/new1", -1, floatArgs("--confirm"), "500"},
 		{"release", func(n *neutron) { n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")} }, "PUT /network/v2.0/floatingips/f1", 1, floatArgs("--release", "--confirm"), "disassociate floating IP 203.0.113.5"},
+		{"release re-read", func(n *neutron) { n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")} }, "GET /network/v2.0/floatingips/f1", 1, floatArgs("--release", "--confirm"), "read floating IP id=f1"},
+		{"release delete re-read", func(n *neutron) { n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")} }, "GET /network/v2.0/floatingips/f1", 2, floatArgs("--release", "--delete", "--confirm"), "read floating IP id=f1"},
 		{"release delete", func(n *neutron) { n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")} }, "DELETE /network/v2.0/floatingips/f1", 1, floatArgs("--release", "--delete", "--confirm"), "delete floating IP 203.0.113.5"},
 	}
 	for _, tc := range tests {
@@ -509,7 +513,7 @@ func TestFloatingRaceBetweenPlanAndAct(t *testing.T) {
 		want string
 	}{
 		{"assigned before the re-read", nil, "meanwhile"},
-		{"assigned after the re-read: 409", func(f map[string]any) { f["port_id"] = "px" }, "409"},
+		{"assigned after the re-read: 412", func(f map[string]any) { f["port_id"] = "px"; f["revision_number"] = 2 }, "412"},
 		{"changed after the re-read: 412", func(f map[string]any) { f["revision_number"] = 2 }, "412"},
 	}
 	for _, tc := range tests {
@@ -609,6 +613,161 @@ func TestFloatingVerifiesThePortOfTheAnswer(t *testing.T) {
 			t.Fatalf("err = %v\n%s", err, out)
 		}
 	})
+}
+
+// Release has the plan/act race too: the address moved to another server's
+// port after the listing is refused, nothing written.
+func TestFloatingReleaseRefusesAnAddressMovedAfterTheListing(t *testing.T) {
+	f, n := newNeutron(t)
+	n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")}
+	inner := f.override
+	f.override = func(w http.ResponseWriter, r *http.Request) bool {
+		handled := inner(w, r)
+		if r.Method == "GET" && r.URL.Path == "/network/v2.0/floatingips" && r.URL.Query().Get("port_id") == "p1" {
+			n.mu.Lock()
+			n.find("f1")["port_id"] = "p-of-another-server"
+			n.find("f1")["revision_number"] = 2
+			n.mu.Unlock()
+		}
+		return handled
+	}
+	out, err := run(floatArgs("--release", "--delete", "--confirm")...)
+	if err == nil || !strings.Contains(err.Error(), `now associated with port "p-of-another-server"`) || len(n.written()) != 0 || strings.Contains(out, "released") {
+		t.Fatalf("err = %v, writes %v\n%s", err, n.written(), out)
+	}
+}
+
+// Between our disassociate and our delete another run takes the freed address:
+// the delete is refused (re-read), and a change after that re-read is a 412.
+func TestFloatingReleaseDeleteRefusesAConcurrentReuse(t *testing.T) {
+	tests := []struct {
+		name      string
+		afterRead bool                   // true: runs on the delete's re-read (2nd GET), false: on the disassociation
+		take      func(f map[string]any) // the other run's change
+		want      string
+	}{
+		{"taken before the re-read", false, func(f map[string]any) { f["port_id"] = "p-of-another-server"; f["revision_number"] = 9 }, "meanwhile"},
+		{"taken after the re-read", true, func(f map[string]any) { f["revision_number"] = 9 }, "412"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f, n := newNeutron(t)
+			n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")}
+			inner := f.override
+			gets := 0
+			f.override = func(w http.ResponseWriter, r *http.Request) bool {
+				handled := inner(w, r)
+				if r.Method == "GET" && r.URL.Path == "/network/v2.0/floatingips/f1" {
+					gets++
+				}
+				if (!tc.afterRead && r.Method == "PUT") || (tc.afterRead && r.Method == "GET" && r.URL.Path == "/network/v2.0/floatingips/f1" && gets == 2) {
+					n.mu.Lock()
+					tc.take(n.find("f1"))
+					n.mu.Unlock()
+				}
+				return handled
+			}
+			out, err := run(floatArgs("--release", "--delete", "--confirm")...)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(strings.Join(n.written(), "|"), "DELETE") || strings.Contains(out, "deleted") {
+				t.Fatalf("err = %v, writes %v\n%s", err, n.written(), out)
+			}
+		})
+	}
+}
+
+// The release carries the revision it read on the disassociation and on the delete.
+func TestFloatingReleaseSendsTheRevision(t *testing.T) {
+	f, n := newNeutron(t)
+	n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")}
+	n.find("f1")["revision_number"] = 7
+	var seen []string
+	inner := f.override
+	f.override = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == "PUT" || r.Method == "DELETE" {
+			seen = append(seen, r.Method+" "+r.Header.Get("If-Match"))
+		}
+		return inner(w, r)
+	}
+	if out, err := run(floatArgs("--release", "--delete", "--confirm")...); err != nil || strings.Join(seen, "|") != "PUT revision_number=7|DELETE revision_number=8" {
+		t.Fatalf("%v %v\n%s", err, seen, out)
+	}
+}
+
+// A release of an address of another project is refused at the re-read.
+func TestFloatingReleaseRefusesAnotherProjectsAddress(t *testing.T) {
+	f, n := newNeutron(t)
+	n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")}
+	inner := f.override
+	f.override = func(w http.ResponseWriter, r *http.Request) bool {
+		handled := inner(w, r)
+		if r.Method == "GET" && r.URL.Path == "/network/v2.0/floatingips" && r.URL.Query().Get("port_id") == "p1" {
+			n.mu.Lock()
+			n.find("f1")["project_id"] = "someone-else"
+			n.mu.Unlock()
+		}
+		return handled
+	}
+	_, err := run(floatArgs("--release", "--confirm")...)
+	if err == nil || !strings.Contains(err.Error(), `belongs to project "someone-else"`) || len(n.written()) != 0 {
+		t.Fatalf("err = %v, writes %v", err, n.written())
+	}
+}
+
+// A port mismatch seen while waiting is final: one re-read and one look, no retries.
+func TestFloatingWaitDoesNotRetryAPortMismatch(t *testing.T) {
+	f, n := newNeutron(t)
+	n.fips = []map[string]any{fip("f-a", "203.0.113.9", "ext1", "")}
+	inner := f.override
+	gets := 0
+	f.override = func(w http.ResponseWriter, r *http.Request) bool {
+		handled := inner(w, r)
+		if r.Method == "PUT" {
+			n.mu.Lock()
+			n.find("f-a")["port_id"] = "px"
+			n.mu.Unlock()
+		}
+		if r.Method == "GET" && r.URL.Path == "/network/v2.0/floatingips/f-a" {
+			gets++
+		}
+		return handled
+	}
+	_, err := run(floatArgs("--confirm")...)
+	if err == nil || !strings.Contains(err.Error(), "id=f-a") || gets != 2 {
+		t.Fatalf("err = %v, GETs of the address = %d, want 2 (re-read + one look)", err, gets)
+	}
+}
+
+// When the allocation cannot be verified the error names the address to clean up.
+func TestFloatingUnverifiedAllocationNamesTheAddress(t *testing.T) {
+	f, n := newNeutron(t)
+	inner := f.override
+	f.override = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == "POST" && r.URL.Path == "/network/v2.0/floatingips" {
+			n.mu.Lock()
+			n.nextID++
+			id := fmt.Sprintf("new%d", n.nextID)
+			n.fips = append(n.fips, fip(id, "203.0.113.99", "ext1", "px"))
+			n.mu.Unlock()
+			n.reply(w, 201, map[string]any{"floatingip": fip(id, "203.0.113.99", "ext1", "px")})
+			return true
+		}
+		return inner(w, r)
+	}
+	_, err := run(floatArgs("--confirm")...)
+	if err == nil || !strings.Contains(err.Error(), "id=new1") || !strings.Contains(err.Error(), "still allocated") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// The wait failing leaves the address as it is, and says which one.
+func TestFloatingWaitFailureNamesTheAddress(t *testing.T) {
+	f, n := newNeutron(t)
+	_ = f
+	n.failFrom["GET /network/v2.0/floatingips/new1"] = 1
+	_, err := run(floatArgs("--confirm")...)
+	if err == nil || !strings.Contains(err.Error(), "floating IP id=new1 was left as it is") {
+		t.Fatalf("err = %v", err)
+	}
 }
 
 // L3-HA routers own their interfaces as network:ha_router_replicated_interface.

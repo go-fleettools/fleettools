@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gophercloud/gophercloud/v2"
 	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/servers"
 	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/extensions/layer3/floatingips"
 	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/extensions/layer3/routers"
@@ -102,7 +103,7 @@ func floatingServer(ctx context.Context, cloud string, o floatingOpts, w io.Writ
 		return err
 	}
 	if o.Release {
-		return floatingRelease(ctx, c, o, srv, have, w)
+		return floatingRelease(ctx, c, o, srv, port, pid, have, w)
 	}
 	if len(have) > 0 {
 		return fmt.Errorf("server %s already has floating IP %s: refusing", cleanText(srv.Name), cleanText(have[0].FloatingIP))
@@ -139,7 +140,7 @@ func floatingServer(ctx context.Context, cloud string, o floatingOpts, w io.Writ
 		return fmt.Errorf("floating IP for server %s: %w", cleanText(srv.Name), err)
 	}
 	if fip.PortID != port.ID {
-		return fmt.Errorf("floating IP %s is associated with port %q, not %s: refusing to report success", cleanText(fip.FloatingIP), cleanText(fip.PortID), cleanText(port.ID))
+		return fmt.Errorf("floating IP %s id=%s is associated with port %q, not %s: refusing to report success; check that address, it is still allocated", cleanText(fip.FloatingIP), cleanText(fip.ID), cleanText(fip.PortID), cleanText(port.ID))
 	}
 	err = waitStatus(ctx, "floating IP "+cleanText(fip.FloatingIP), o.Timeout, "active", func(ctx context.Context) (string, error) {
 		g, err := floatingips.Get(ctx, c.network, fip.ID).Extract()
@@ -147,12 +148,12 @@ func floatingServer(ctx context.Context, cloud string, o floatingOpts, w io.Writ
 			return "", err
 		}
 		if g.PortID != port.ID {
-			return "", fmt.Errorf("associated with port %q, not %s", cleanText(g.PortID), cleanText(port.ID))
+			return "", &portMoved{got: g.PortID, want: port.ID}
 		}
 		return strings.ToLower(g.Status), nil
 	})
 	if err != nil {
-		return err
+		return fmt.Errorf("floating IP id=%s was left as it is, check it: %w", cleanText(fip.ID), err)
 	}
 	fmt.Fprintf(w, "floating IP: %s id=%s server=%s\n", cleanText(fip.FloatingIP), cleanText(fip.ID), cleanText(srv.Name))
 	return nil
@@ -169,12 +170,9 @@ func floatingConnect(ctx context.Context, cloud string) (*clients, error) {
 // is refused, and the update carries the revision just read (If-Match, answered
 // 412 when someone changed it since), so two runs cannot both take it.
 func floatingReuse(ctx context.Context, c *clients, id, pid, portID string) (*floatingips.FloatingIP, error) {
-	g, err := floatingips.Get(ctx, c.network, id).Extract()
+	g, err := floatingReread(ctx, c, id, pid)
 	if err != nil {
 		return nil, err
-	}
-	if g.ProjectID != pid {
-		return nil, fmt.Errorf("floating IP %s belongs to project %q: refusing", cleanText(g.FloatingIP), cleanText(g.ProjectID))
 	}
 	if g.PortID != "" {
 		return nil, fmt.Errorf("floating IP %s was associated with port %s meanwhile: refusing to move it", cleanText(g.FloatingIP), cleanText(g.PortID))
@@ -267,7 +265,39 @@ func freeFloating(all []floatingips.FloatingIP, pid string) ([]floatingips.Float
 	return free, nil
 }
 
-func floatingRelease(ctx context.Context, c *clients, o floatingOpts, srv servers.Server, have []floatingips.FloatingIP, w io.Writer) error {
+// portMoved says the address is on another port than the one asked: a final
+// answer, never a failed look to retry.
+type portMoved struct{ got, want string }
+
+func (e *portMoved) Error() string {
+	return fmt.Sprintf("associated with port %q, not %s", cleanText(e.got), cleanText(e.want))
+}
+
+// floatingReread reads the floating IP id again and refuses one that is not the
+// project pid's: the plan was made from a listing, the act is made on this read.
+func floatingReread(ctx context.Context, c *clients, id, pid string) (*floatingips.FloatingIP, error) {
+	g, err := floatingips.Get(ctx, c.network, id).Extract()
+	if err != nil {
+		return nil, fmt.Errorf("read floating IP id=%s: %w", cleanText(id), err)
+	}
+	if g.ProjectID != pid {
+		return nil, fmt.Errorf("floating IP %s belongs to project %q: refusing", cleanText(g.FloatingIP), cleanText(g.ProjectID))
+	}
+	return g, nil
+}
+
+// floatingDelete deletes the floating IP id only if it is still at the
+// revision just read (If-Match, answered 412 otherwise). gophercloud's Delete
+// takes no headers, so the request is made through the service client.
+func floatingDelete(ctx context.Context, c *clients, id string, revision int) error {
+	resp, err := c.network.Delete(ctx, c.network.ServiceURL("floatingips", id), &gophercloud.RequestOpts{
+		MoreHeaders: map[string]string{"If-Match": fmt.Sprintf("revision_number=%d", revision)},
+	})
+	_, _, err = gophercloud.ParseResponse(resp, err)
+	return err
+}
+
+func floatingRelease(ctx context.Context, c *clients, o floatingOpts, srv servers.Server, port ports.Port, pid string, have []floatingips.FloatingIP, w io.Writer) error {
 	if len(have) == 0 {
 		return fmt.Errorf("server %s has no floating IP: nothing to release", cleanText(srv.Name))
 	}
@@ -283,12 +313,26 @@ func floatingRelease(ctx context.Context, c *clients, o floatingOpts, srv server
 	}
 	none := ""
 	for _, f := range have {
-		if _, err := floatingips.Update(ctx, c.network, f.ID, floatingips.UpdateOpts{PortID: &none}).Extract(); err != nil {
+		g, err := floatingReread(ctx, c, f.ID, pid)
+		if err != nil {
+			return err
+		}
+		if g.PortID != port.ID {
+			return fmt.Errorf("floating IP %s is now associated with port %q, not the server's %s: refusing to release it", cleanText(g.FloatingIP), cleanText(g.PortID), cleanText(port.ID))
+		}
+		if _, err := floatingips.Update(ctx, c.network, f.ID, floatingips.UpdateOpts{PortID: &none, RevisionNumber: &g.RevisionNumber}).Extract(); err != nil {
 			return fmt.Errorf("disassociate floating IP %s: %w", f.FloatingIP, err)
 		}
 		fmt.Fprintf(w, "floating IP released: %s id=%s (kept in the project)\n", cleanText(f.FloatingIP), cleanText(f.ID))
 		if o.Delete {
-			if err := floatingips.Delete(ctx, c.network, f.ID).ExtractErr(); err != nil {
+			d, err := floatingReread(ctx, c, f.ID, pid)
+			if err != nil {
+				return err
+			}
+			if d.PortID != "" {
+				return fmt.Errorf("floating IP %s was associated with port %q meanwhile: refusing to delete it", cleanText(d.FloatingIP), cleanText(d.PortID))
+			}
+			if err := floatingDelete(ctx, c, f.ID, d.RevisionNumber); err != nil {
 				return fmt.Errorf("delete floating IP %s: %w", f.FloatingIP, err)
 			}
 			fmt.Fprintf(w, "floating IP deleted: %s id=%s\n", cleanText(f.FloatingIP), cleanText(f.ID))
