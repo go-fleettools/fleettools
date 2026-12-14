@@ -194,7 +194,10 @@ type lineSeq = iter.Seq2[int, string]
 func linesOf(src []byte) lineSeq {
 	return func(yield func(int, string) bool) {
 		s := string(src)
-		for n := 0; ; n++ {
+		// A text of len(src) bytes has at most len(src)+1 lines: the bound is
+		// never what ends a walk, the more of Cut is, and a walk whose end is
+		// lost reads extra empty lines and stops, where it would never stop.
+		for n := 0; n <= len(src); n++ {
 			l, rest, more := strings.Cut(s, "\n")
 			if !yield(n, strings.TrimSuffix(l, "\r")) || !more {
 				return
