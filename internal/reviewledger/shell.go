@@ -58,7 +58,10 @@ type word struct {
 }
 
 // call is one simple command found anywhere in the tree.
-type call struct{ words []word }
+type call struct {
+	words   []word
+	assigns []string // names assigned in front of the call (`NAME=v cmd`)
+}
 
 // wrappers run the next command as their own argument: the gated tool behind
 // them is still invoked. The first argument whose basename is a gated tool is
@@ -121,6 +124,7 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 		}
 		return nil, nil
 	}
+	var out []call
 	var ces []*syntax.CallExpr
 	var words []*syntax.Word
 	owner := map[*syntax.Word]*syntax.CallExpr{} // here-doc and here-string bodies: the call they feed
@@ -129,9 +133,17 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 	syntax.Walk(f, func(n syntax.Node) bool {
 		switch n := n.(type) {
 		case *syntax.CallExpr:
-			if len(n.Args) > 0 {
-				ces = append(ces, n)
+			ces = append(ces, n)
+		case *syntax.DeclClause:
+			// `export NAME=v`, `declare`, `readonly`… set a variable for every
+			// later call, like `NAME=v` alone
+			d := call{}
+			for _, a := range n.Args {
+				if a.Name != nil {
+					d.assigns = append(d.assigns, a.Name.Value)
+				}
 			}
+			out = append(out, d)
 		case *syntax.Stmt:
 			ce, _ := n.Cmd.(*syntax.CallExpr)
 			for _, r := range n.Redirs {
@@ -153,7 +165,6 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 		}
 		return true
 	})
-	var out []call
 	var nested []string
 	ok := map[*syntax.Word]bool{}   // a word the walk judges: not a stray mention
 	emit := map[*syntax.Word]bool{} // a data word of a program that writes its arguments out (echo, printf, cat)
@@ -161,8 +172,17 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 	var cs []call
 	for _, ce := range ces {
 		c := call{}
+		for _, a := range ce.Assigns {
+			c.assigns = append(c.assigns, a.Name.Value)
+		}
 		for _, w := range ce.Args {
 			c.words = append(c.words, resolve(w))
+		}
+		if len(ce.Args) == 0 {
+			// `NAME=v` alone sets a variable for every later call of the shell: it
+			// is kept (no words) so that dataEvidence sees it, and judged nowhere else
+			out = append(out, c)
+			continue
 		}
 		out = append(out, c)
 		cs = append(cs, c)
@@ -182,6 +202,9 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 			if err := wrapperProgramErr(command, ce, c.words); err != nil {
 				return nil, err
 			}
+			if err := unlistedProgramErr(ce, c.words); err != nil {
+				return nil, err
+			}
 		}
 		if start, _ := entry(c.words); start >= 0 {
 			for _, w := range ce.Args {
@@ -197,6 +220,23 @@ func calls(command string, depth int, b *budget) ([]call, error) {
 		// appears: it is the way a payload decoded at run time is run.
 		if err := dynamicCall(command, c, written); err != nil {
 			return nil, err
+		}
+		if mg {
+			flagValues(c.words, written)
+		}
+		// A shell or eval behind a wrapper runs text too: one path with the
+		// unwrapped case below.
+		texts, err := runTexts(command, c)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range texts {
+			parts := make([]string, 0, t.to-t.from)
+			for k := t.from; k < t.to; k++ {
+				ok[ce.Args[k]] = true
+				parts = append(parts, c.words[k].text)
+			}
+			nested = append(nested, strings.Join(parts, " "))
 		}
 		// `sh -c STRING` and `eval STRING…` as the first word run text: judge it
 		// as a command too.
@@ -439,6 +479,9 @@ func parseCommand(command string) ([]call, []invocation, error) {
 	}
 	var out []invocation
 	for _, c := range cs {
+		if len(c.words) == 0 {
+			continue // an assignment alone: judged by dataEvidence
+		}
 		p := c.words[0]
 		if !p.static {
 			if mentionsGate(command) {

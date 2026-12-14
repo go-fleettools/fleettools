@@ -48,7 +48,10 @@ func evidenceErr(command string, cs []call, invs []invocation) error {
 	if total == 0 {
 		return nil
 	}
-	inside := dataEvidence(cs)
+	inside, err := dataEvidence(cs)
+	if err != nil {
+		return err
+	}
 	for _, iv := range invs {
 		parts := make([]string, len(iv.args))
 		for i, w := range iv.args {
