@@ -150,6 +150,7 @@ func RootCmd() *cobra.Command {
 	allow.Flags().BoolVar(&a.CreateGroup, "create-group", false, "create the group when it does not exist")
 	allow.Flags().BoolVar(&a.AllowShared, "allow-shared", false, "allow a group that more than one server carries")
 	allow.Flags().BoolVar(&a.WorldACME, "world-acme", false, "open tcp/80 from 0.0.0.0/0 and ::/0 (with --port 80): Let's Encrypt HTTP-01 publishes no validation source addresses, so no narrower rule can work; exclusive with --from, --from-json-url, --allow-shared and --create-group, and the group must be carried by exactly one server")
+	allow.Flags().BoolVar(&a.WorldService, "world-service", false, "open each --port (with --proto) from 0.0.0.0/0 and ::/0, for a VPN endpoint that cannot be narrowed to a /32 (tcp/443, udp/51820); one --proto per call; port 22 refused; exclusive with --from, --from-json-url, --from-group, --allow-shared, --create-group and --world-acme, and the group must be carried by exactly one server")
 	root.AddCommand(allow)
 
 	var r allowOpts
@@ -172,6 +173,7 @@ func RootCmd() *cobra.Command {
 	revoke.Flags().IntSliceVar(&r.Ports, "port", nil, "port (repeatable)")
 	revoke.Flags().StringVar(&r.Proto, "proto", "tcp", "protocol of the rules to delete: tcp or udp")
 	revoke.Flags().BoolVar(&r.WorldACME, "world-acme", false, "close the tcp/80 world rules that allow --world-acme opened (with --port 80)")
+	revoke.Flags().BoolVar(&r.WorldService, "world-service", false, "close the world rules that allow --world-service opened for each --port (with --proto)")
 	root.AddCommand(revoke)
 
 	var group, server string
@@ -305,15 +307,25 @@ type allowOpts struct {
 	// and nothing else: Let's Encrypt publishes no HTTP-01 validation source
 	// addresses, so no narrower rule can work.
 	WorldACME bool
+	// WorldService opens (or, for revoke, closes) each listed service port
+	// from the whole internet, for a VPN endpoint that cannot be narrowed to a
+	// /32. Port 22 is never allowed.
+	WorldService bool
 }
 
-// worldSources are the prefixes --world-acme opens; they are the only world
-// prefixes osvm will ever write.
+// worldSources are the prefixes --world-acme and --world-service open; they
+// are the only world prefixes osvm will ever write.
 var worldSources = []string{"0.0.0.0/0", "::/0"}
 
 func (a allowOpts) validate() error {
+	if a.WorldACME && a.WorldService {
+		return errors.New("--world-acme and --world-service are exclusive")
+	}
 	if a.WorldACME {
 		return a.validateWorldACME()
+	}
+	if a.WorldService {
+		return a.validateWorldService()
 	}
 	if a.Group == "" || len(a.Ports) == 0 {
 		return errors.New("--group and at least one --port are required")
@@ -377,6 +389,40 @@ func (a allowOpts) validateWorldACME() error {
 	return nil
 }
 
+// validateWorldService refuses everything but explicitly listed service ports
+// (never 22) on an existing group, with no other source and no sharing.
+func (a allowOpts) validateWorldService() error {
+	if a.Group == "" {
+		return errors.New("--group is required")
+	}
+	switch {
+	case a.From != "":
+		return errors.New("--world-service: exclusive with --from")
+	case a.FromURL != "" || a.JSONKey != "":
+		return errors.New("--world-service: exclusive with --from-json-url")
+	case a.FromGroup != "":
+		return errors.New("--world-service: exclusive with --from-group")
+	case a.AllowShared:
+		return errors.New("--world-service: exclusive with --allow-shared")
+	case a.CreateGroup:
+		return errors.New("--world-service: exclusive with --create-group")
+	case len(a.Ports) == 0:
+		return errors.New("--world-service: --port is required")
+	}
+	for _, p := range a.Ports {
+		switch {
+		case p < 1 || p > 65535:
+			return fmt.Errorf("--world-service: --port %d out of range", p)
+		case p == 22:
+			return errors.New("--world-service: port 22 is never opened to the world")
+		}
+	}
+	if a.proto() == "" {
+		return fmt.Errorf("--world-service: --proto %q: tcp or udp", a.Proto)
+	}
+	return nil
+}
+
 // proto is the rule protocol, "" when it is neither tcp nor udp.
 func (a allowOpts) proto() rules.RuleProtocol {
 	switch a.Proto {
@@ -392,7 +438,7 @@ func (a allowOpts) proto() rules.RuleProtocol {
 // rule the group already has, so a repeat changes nothing.
 func allowRules(ctx context.Context, cloud string, a allowOpts, w io.Writer) error {
 	sources := []string{a.From}
-	if a.WorldACME {
+	if a.WorldACME || a.WorldService {
 		sources = worldSources
 	}
 	if a.FromURL != "" {
@@ -424,6 +470,9 @@ func allowRules(ctx context.Context, cloud string, a allowOpts, w io.Writer) err
 	users, err := attachedServers(ctx, c, a.Group)
 	if err != nil {
 		return err
+	}
+	if a.WorldService && len(users) != 1 {
+		return fmt.Errorf("--world-service: security group %q must be carried by exactly one server, it is carried by %d", a.Group, len(users))
 	}
 	if a.WorldACME && len(users) != 1 {
 		return fmt.Errorf("--world-acme: security group %q must be carried by exactly one server, it is carried by %d", a.Group, len(users))
@@ -611,7 +660,7 @@ func revokeRules(ctx context.Context, cloud string, a allowOpts, w io.Writer) er
 		return err
 	}
 	sources := []string{a.From}
-	if a.WorldACME {
+	if a.WorldACME || a.WorldService {
 		sources = worldSources
 	}
 	for _, src := range sources {
