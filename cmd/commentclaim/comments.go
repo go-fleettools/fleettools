@@ -620,9 +620,15 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 			str.add(n + 1)
 		}
 		openQ := byte(0) // the first quote of this line that did not close on it
-		naiveAt := -1    // the first # of a line that begins inside a string, read as a comment
 		uncAt := -1      // where a string the lexer cannot be sure of began (see uncertainSpan)
-		codeHash := -1   // the # that the code scan read as a comment
+		covered := -1    // the first # of this line already added: its text runs to the end of the line
+		addHash := func(j int) {
+			if covered >= 0 && covered <= j {
+				return
+			}
+			covered = j
+			segs.add(segment{n + 1, strings.TrimLeft(l[j:], "# \t")})
+		}
 		if inStr != 0 {
 			// The lexer is not sure that the string it holds open is one (an
 			// apostrophe in a here-document, a regex, a plain scalar), so the first #
@@ -631,8 +637,7 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 			// the text of a real string is refused, and a rewrite costs less than a
 			// missed claim.
 			if h := strings.IndexByte(l, '#'); h >= 0 {
-				naiveAt = h
-				segs.add(segment{n + 1, strings.TrimLeft(l[h:], "# \t")})
+				addHash(h)
 			}
 		}
 		for i := 0; i < len(l); {
@@ -759,10 +764,7 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 				i = end
 				ys.plain = false
 			case l[i] == '#' && (o.anyHash || i == 0 || l[i-1] == ' ' || l[i-1] == '\t' || (o.shellOps && strings.IndexByte(";|&()", l[i-1]) >= 0)):
-				codeHash = i
-				if i != naiveAt {
-					segs.add(segment{n + 1, strings.TrimLeft(l[i:], "# \t")})
-				}
+				addHash(i)
 				if o.noquote {
 					mkCont = oddBackslashEnd(l)
 				}
@@ -782,18 +784,13 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 			}
 		}
 		if uncAt >= 0 {
-			// A string that closed here may not be one (a quote nested in $( ),
-			// a Ruby /'/ or ?', a YAML continuation line): the first # at a token
-			// start after it is read as a comment too, so a guess about a quote
-			// cannot hide a claim. The cost is a false refusal on a # inside a
-			// real string that carries a claim word.
-			for j := uncAt; j < len(l); j++ {
-				if l[j] == '#' && (j == 0 || l[j-1] == ' ' || l[j-1] == '\t') {
-					if j != codeHash && j != naiveAt {
-						segs.add(segment{n + 1, strings.TrimLeft(l[j:], "# \t")})
-					}
-					break
-				}
+			// A string that closed here may not be one (a quote nested in $( ) or
+			// ${ }, $'..', a Ruby literal, a YAML continuation line): the first #
+			// after it, whatever precedes the #, is read as a comment too, so a
+			// guess about a quote cannot hide a claim. The cost is a false refusal
+			// on a # inside a real string that carries a claim word.
+			if h := strings.IndexByte(l[uncAt:], '#'); h >= 0 {
+				addHash(uncAt + h)
 			}
 		}
 		if openQ != 0 {
@@ -821,20 +818,27 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 
 // uncertainSpan reports whether the quoted span l[i:end], which the lexer read as
 // a string, may not be one, so that the # after it must be read too:
-//   - shell: a double-quoted span holding $( or a backquote, whose command is
-//     parsed recursively (POSIX 2.2.3), so an inner quote is not the close;
-//   - Ruby (TOML): a quote right after / or ? is part of a regexp literal or a
-//     ?' character literal, not a string;
+//   - shell: a double-quoted span holding $(, ${ or a backquote, whose command or
+//     expansion is parsed recursively (POSIX 2.2.3), so an inner quote is not the
+//     close; and a single quote right after a dollar sign, the dollar-single-quote
+//     form where a backslash escapes the quote (POSIX 2024, 2.2.4);
+//   - Ruby (TOML): any quote on a line that holds a /, a % or a ?, which may open a
+//     regexp /a'b/, a %q(it's) or %w[don't] literal or a ?' character literal
+//     (Ruby syntax, literals), none of which is a string the lexer follows;
 //   - YAML: a quote that starts a line may continue a multi-line plain scalar
 //     (YAML 1.2.2 7.3.3, s-ns-plain-next-line), where a quote is a plain character.
 func uncertainSpan(o hashOpts, l string, i, end int) bool {
 	switch {
 	case o.yaml:
 		return strings.TrimLeft(l[:i], " \t") == ""
-	case o.anyHash && !o.slashes && !o.triple && !o.noquote:
-		return i > 0 && (l[i-1] == '/' || l[i-1] == '?')
+	case o.anyHash && !o.slashes && !o.triple:
+		return strings.ContainsAny(l, "/%?")
 	case o.shellOps:
-		return l[i] == '"' && (strings.Contains(l[i:end], "$(") || strings.IndexByte(l[i:end], '`') >= 0)
+		if l[i] == '\'' {
+			return i > 0 && l[i-1] == '$'
+		}
+		s := l[i:end]
+		return strings.Contains(s, "$(") || strings.Contains(s, "${") || strings.IndexByte(s, '`') >= 0
 	}
 	return false
 }
