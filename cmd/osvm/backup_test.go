@@ -493,6 +493,10 @@ func TestBackupRefusesBeforeAnyDelete(t *testing.T) {
 		{"id restore would refuse", func(b *bkCloud) {
 			b.f.nets = `{"networks":[{"id":"n?","name":"private-network"}]}`
 		}, nil, `"n?" is not an id`},
+		// a dry run never reaches saveManifest: describeServer alone must refuse
+		{"id restore would refuse, dry run", func(b *bkCloud) {
+			b.f.nets = `{"networks":[{"id":"n?","name":"private-network"}]}`
+		}, []string{"--timeout=1m"}, `"n?" is not an id`},
 		{"shelve image protection fails", func(b *bkCloud) { shelvedBk(b); b.protectFail = true }, nil, "protect the shelve image shelf1"},
 		{"shelve image not protected", func(b *bkCloud) { shelvedBk(b); b.protectIgnored = true }, nil, "is not protected after the request"},
 		{"server gone before the delete", func(b *bkCloud) {
@@ -895,7 +899,13 @@ func TestWriteManifestFileEachStepFails(t *testing.T) {
 		break_  func()
 		renamed bool // the manifest is already in place when the step fails
 	}{
-		{"create", func() { createTemp = func(string, string) (*os.File, error) { return nil, errSeam } }, false},
+		// a real file comes back with the error: ignoring the error must not crash
+		{"create", func() {
+			createTemp = func(d, p string) (*os.File, error) {
+				f, _ := os.Open(os.DevNull) // a non-nil file, never removable by the code
+				return f, errSeam
+			}
+		}, false},
 		{"chmod", func() { chmodFile = func(*os.File, os.FileMode) error { return errSeam } }, false},
 		{"write", func() { writeFile = func(*os.File, []byte) error { return errSeam } }, false},
 		{"sync", func() {
@@ -953,7 +963,9 @@ func TestSaveManifestFailures(t *testing.T) {
 			marshalManifest = func(any, string, string) ([]byte, error) { return nil, errSeam }
 		}, "encode manifest", false},
 		{"read back", func() { readFile = func(string) ([]byte, error) { return nil, errSeam } }, "read back manifest", true},
-		{"stat", func() { statFile = func(string) (os.FileInfo, error) { return nil, errSeam } }, "read back manifest", true},
+		{"stat", func() {
+			statFile = func(p string) (os.FileInfo, error) { fi, _ := os.Stat(p); return fi, errSeam }
+		}, "read back manifest", true},
 		{"remove of a bad copy", func() {
 			readFile = func(string) ([]byte, error) { return []byte("other"), nil }
 		}, "does not read back identically", false},
