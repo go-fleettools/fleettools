@@ -1,0 +1,586 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/gophercloud/gophercloud/v2"
+	cquotas "github.com/gophercloud/gophercloud/v2/openstack/compute/v2/quotasets"
+	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/servers"
+	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/volumeattach"
+	"github.com/gophercloud/gophercloud/v2/openstack/image/v2/images"
+	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/networks"
+	"github.com/spf13/cobra"
+)
+
+// The manifest is what restore needs to rebuild a server whose host was given
+// back: everything the server was, except its disks' content, which lives in the
+// image and in the volumes that backup keeps.
+const (
+	manifestVersion = 1
+	manifestMax     = 1 << 20
+	// volAttachMicroversion is the compute microversion that adds
+	// delete_on_termination to the volume attachments (Nova API reference, list
+	// volume attachments for an instance).
+	volAttachMicroversion = "2.79"
+)
+
+type manifest struct {
+	Version        int               `json:"version"`
+	Created        string            `json:"created"`
+	Project        string            `json:"project"`
+	Server         manifestServer    `json:"server"`
+	FlavorID       string            `json:"flavor_id"`
+	Keypair        string            `json:"keypair"`
+	SecurityGroups []string          `json:"security_groups"`
+	Networks       []manifestNet     `json:"networks"`
+	Metadata       map[string]string `json:"metadata"`
+	Volumes        []manifestVolume  `json:"volumes"`
+	ImageID        string            `json:"image_id"`
+	ImageName      string            `json:"image_name"`
+}
+
+type manifestServer struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type manifestNet struct {
+	Name    string `json:"name"`
+	ID      string `json:"id"`
+	FixedIP string `json:"fixed_ip"`
+}
+
+type manifestVolume struct {
+	ID     string `json:"id"`
+	Device string `json:"device"`
+}
+
+// encode is the one serialisation of a manifest: what is written, read back
+// and compared.
+func (m *manifest) encode() ([]byte, error) {
+	// a struct of strings and integers cannot fail to marshal
+	b, _ := json.MarshalIndent(m, "", "  ")
+	return append(b, '\n'), nil
+}
+
+// check refuses a manifest that restore should not act on: every id goes into
+// a URL path or a request body, so only the id alphabet is accepted.
+func (m *manifest) check() error {
+	if m.Version != manifestVersion {
+		return fmt.Errorf("manifest version %d: this osvm reads version %d", m.Version, manifestVersion)
+	}
+	ids := []string{m.Server.ID, m.ImageID, m.FlavorID}
+	for _, n := range m.Networks {
+		ids = append(ids, n.ID)
+		if n.FixedIP != "" {
+			if a, err := netip.ParseAddr(n.FixedIP); err != nil || !a.Is4() {
+				return fmt.Errorf("manifest: fixed ip %q is not an IPv4 address", n.FixedIP)
+			}
+		}
+	}
+	for _, v := range m.Volumes {
+		ids = append(ids, v.ID)
+		if v.Device != "" && !deviceRE.MatchString(v.Device) {
+			return fmt.Errorf("manifest: device %q of volume %s is not a device path", v.Device, v.ID)
+		}
+	}
+	for _, id := range ids {
+		if !serverIDPattern.MatchString(id) {
+			return fmt.Errorf("manifest: %q is not an id (letters, digits, '-' and '_' only)", id)
+		}
+	}
+	if m.Server.Name == "" || len(m.Networks) == 0 {
+		return errors.New("manifest: a server name and at least one network are required")
+	}
+	return nil
+}
+
+func readManifest(path string) (*manifest, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, manifestMax+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > manifestMax {
+		return nil, fmt.Errorf("manifest %s is larger than %d bytes: refusing", path, manifestMax)
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	var m manifest
+	if err := dec.Decode(&m); err != nil {
+		return nil, fmt.Errorf("manifest %s: %w", path, err)
+	}
+	if err := m.check(); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// volatileRoots are the directories a manifest must never live in: a reboot or
+// a cleaner removes them, and the manifest is the only record of the server. A
+// variable so a test can point the guard away from its own temporary directory.
+var volatileRoots = func() []string {
+	r := []string{"/tmp", "/private/tmp", "/var/folders", "/private/var/folders"}
+	if t := os.Getenv("TMPDIR"); t != "" {
+		r = append(r, filepath.Clean(t))
+		if e, err := filepath.EvalSymlinks(t); err == nil {
+			r = append(r, e)
+		}
+	}
+	return r
+}
+
+func under(path, root string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// manifestTarget resolves the manifest path (symlinks of its directory
+// followed, so /tmp cannot hide behind a link) and refuses a volatile
+// directory, a missing directory and a file that already exists: an earlier
+// manifest is never overwritten.
+func manifestTarget(p string) (string, error) {
+	if p == "" {
+		return "", errors.New("--manifest is required")
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	dir, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	if err != nil {
+		return "", fmt.Errorf("manifest directory: %w", err)
+	}
+	full := filepath.Join(dir, filepath.Base(abs))
+	for _, r := range volatileRoots() {
+		if under(full, r) {
+			return "", fmt.Errorf("--manifest %s is under %s, a directory that does not survive: use a durable directory", full, r)
+		}
+	}
+	if _, err := os.Lstat(full); err == nil {
+		return "", fmt.Errorf("manifest %s already exists: refusing to overwrite it", full)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	return full, nil
+}
+
+// writeManifestFile writes data durably: a temporary file in the same
+// directory (mode 0600), fsync, rename, fsync of the directory. A variable so a
+// test can make the disk lie.
+var writeManifestFile = func(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".manifest-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			os.Remove(name)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	ok = true
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// saveManifest writes the manifest and reads it back: only a file that holds
+// exactly the bytes meant, with mode 0600, lets the deletion go on.
+func saveManifest(path string, m *manifest) error {
+	want, err := m.encode()
+	if err != nil {
+		return err
+	}
+	if err := writeManifestFile(path, want); err != nil {
+		return fmt.Errorf("write manifest %s: %w", path, err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read back manifest %s: %w", path, err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(got, want) || fi.Mode().Perm() != 0o600 {
+		os.Remove(path)
+		return fmt.Errorf("manifest %s does not read back identically (mode %v): removed it", path, fi.Mode().Perm())
+	}
+	return nil
+}
+
+type backupOpts struct {
+	shelveOpts
+	Manifest string
+}
+
+func backupCmd(cloud *string) *cobra.Command {
+	var o backupOpts
+	c := &cobra.Command{
+		Use:   "backup",
+		Short: "write a manifest, keep the root disk as an image, then DELETE one server (volumes and image kept) to free its project quota; dry run unless --confirm",
+		Long: "Backup frees a server's cores and ram on a cloud where shelving does not (Nova counts a shelved server unless the operator set\n" +
+			"[quota] count_usage_from_placement). It writes a JSON manifest (flavor, keypair, security groups, networks and fixed IPs, metadata,\n" +
+			"attached volumes with their devices, root image) durably with mode 0600, keeps the root disk as an image (a SHELVED_OFFLOADED server\n" +
+			"reuses its shelve image, found by the shelved_image_id metadata or by the image named <name>-shelved of this server; any other\n" +
+			"ACTIVE, SHUTOFF, PAUSED or SUSPENDED server is snapshotted and the image waited on until active), and only then deletes the server,\n" +
+			"keeping its volumes. It refuses BEFORE any deletion when a volume has delete_on_termination set (or Nova cannot say: it needs\n" +
+			"compute microversion 2.79), when the image is not active, when the manifest does not read back identically, and for a server that\n" +
+			"boots from a volume. The manifest path may not be under /tmp, $TMPDIR or /var/folders, and an existing file is never overwritten.\n" +
+			"Floating IPs are not kept, and neither are user data or tags. The project's cores and ram in use are printed before and after.\n" +
+			"Undo with osvm restore. Nova API: https://docs.openstack.org/api-ref/compute/#create-image-createimage-action and #delete-server",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if *cloud == "" {
+				return errors.New("--cloud is required")
+			}
+			if err := o.validate("backed up"); err != nil {
+				return err
+			}
+			return backup(cmd.Context(), *cloud, o, cmd.OutOrStdout())
+		},
+	}
+	f := c.Flags()
+	f.StringVar(&o.ID, "server-id", "", "server id (exact, required)")
+	f.StringVar(&o.Name, "server-name", "", "server name (exact, required, must match the id's server)")
+	f.StringVar(&o.Manifest, "manifest", "", "manifest file to write (required; durable directory, never overwritten)")
+	f.BoolVar(&o.Confirm, "confirm", false, "act; without it the plan is printed and nothing is created or deleted")
+	f.BoolVar(&o.Wait, "wait", false, "after the deletion wait until the server is gone, bounded by --timeout")
+	f.DurationVar(&o.Timeout, "timeout", 10*time.Minute, "bound of each wait (the snapshot always is waited on)")
+	return c
+}
+
+// quotaUsage is the project's cores and ram in use.
+type quotaUsage struct {
+	cores, ram int
+	err        error
+}
+
+func readUsage(ctx context.Context, c *clients) quotaUsage {
+	d, err := cquotas.GetDetail(ctx, c.compute, projectID(c.provider)).Extract()
+	if err != nil {
+		return quotaUsage{err: err}
+	}
+	return quotaUsage{cores: d.Cores.InUse, ram: d.RAM.InUse}
+}
+
+func printUsage(w io.Writer, when string, u quotaUsage) {
+	if u.err != nil {
+		fmt.Fprintf(w, "quota %s: project cores and ram in use not measured (a read failed)\n", when)
+		return
+	}
+	fmt.Fprintf(w, "quota %s: project cores in use %d, ram in use %d MB\n", when, u.cores, u.ram)
+}
+
+// rootImage is the image that holds the root disk, and how it is obtained.
+type rootImage struct {
+	id, name string
+	snapshot bool // to create: the server is not offloaded
+}
+
+func backup(ctx context.Context, cloud string, o backupOpts, w io.Writer) error {
+	path, err := manifestTarget(o.Manifest)
+	if err != nil {
+		return err
+	}
+	c, err := connect(ctx, cloud)
+	if err != nil {
+		return err
+	}
+	srv, err := findServer(ctx, c, o.ID, o.Name)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(w, "project:", projectName(c.provider))
+	m, err := describeServer(ctx, c, srv)
+	if err != nil {
+		return err
+	}
+	root, err := pickRootImage(ctx, c, srv)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(w, "plan: back up server %s id=%s status=%s to manifest %s\n", srv.Name, srv.ID, srv.Status, path)
+	fmt.Fprintf(w, "plan: flavor=%s keypair=%s security-groups=%s volumes kept=%d\n", m.FlavorID, m.Keypair, strings.Join(m.SecurityGroups, ","), len(m.Volumes))
+	if root.snapshot {
+		fmt.Fprintf(w, "plan: snapshot the root disk to a private image %s, wait until it is active\n", root.name)
+	} else {
+		fmt.Fprintf(w, "plan: reuse the shelve image %s id=%s (active)\n", root.name, root.id)
+	}
+	fmt.Fprintf(w, "plan: DELETE server %s id=%s (its volumes and the image are kept)\n", srv.Name, srv.ID)
+	if !o.Confirm {
+		fmt.Fprintln(w, "dry run: nothing created or deleted; pass --confirm to act")
+		return nil
+	}
+	before := readUsage(ctx, c)
+	printUsage(w, "before", before)
+	if root.snapshot {
+		id, err := servers.CreateImage(ctx, c.compute, srv.ID, servers.CreateImageOpts{Name: root.name}).ExtractImageID()
+		if err != nil {
+			return fmt.Errorf("snapshot %s: %w (nothing deleted)", srv.Name, err)
+		}
+		root.id = id
+		fmt.Fprintf(w, "snapshot started: image %s id=%s\n", root.name, id)
+	}
+	if err := waitBackupImage(ctx, c, root.id, o.Timeout); err != nil {
+		return fmt.Errorf("%w (nothing deleted; image %s is kept)", err, root.id)
+	}
+	m.ImageID, m.ImageName = root.id, root.name
+	if err := saveManifest(path, m); err != nil {
+		return fmt.Errorf("%w (nothing deleted)", err)
+	}
+	fmt.Fprintf(w, "manifest written: %s\n", path)
+	if err := servers.Delete(ctx, c.compute, srv.ID).ExtractErr(); err != nil {
+		return fmt.Errorf("delete server %s: %w (the manifest %s and the image %s are kept)", srv.Name, err, path, root.id)
+	}
+	fmt.Fprintf(w, "delete sent: %s id=%s\n", srv.Name, srv.ID)
+	if o.Wait {
+		if err := waitGone(ctx, o.Timeout, "server "+srv.Name, func(ctx context.Context) error {
+			return servers.Get(ctx, c.compute, srv.ID).Err
+		}); err != nil {
+			return err
+		}
+		fmt.Fprintf(w, "server deleted: %s id=%s\n", srv.Name, srv.ID)
+	} else {
+		fmt.Fprintln(w, "deletion not awaited: pass --wait for a settled quota reading")
+	}
+	printUsage(w, "after", readUsage(ctx, c))
+	fmt.Fprintf(w, "backed up: restore with: osvm restore --manifest %s --confirm --wait\n", path)
+	return nil
+}
+
+// describeServer reads everything restore needs from the server; it changes
+// nothing, and refuses a server that backup would turn into data loss.
+func describeServer(ctx context.Context, c *clients, srv servers.Server) (*manifest, error) {
+	if srv.Image == nil {
+		return nil, fmt.Errorf("server %s boots from a volume: its root disk is a volume, not an image, and backup does not handle that: refusing", srv.Name)
+	}
+	flavor, _ := srv.Flavor["id"].(string)
+	m := &manifest{
+		Version: manifestVersion, Created: time.Now().UTC().Format(time.RFC3339), Project: projectID(c.provider),
+		Server: manifestServer{ID: srv.ID, Name: srv.Name}, FlavorID: flavor, Keypair: srv.KeyName,
+		Metadata: srv.Metadata, Volumes: []manifestVolume{},
+	}
+	if m.Metadata == nil {
+		m.Metadata = map[string]string{}
+	}
+	if flavor == "" {
+		return nil, fmt.Errorf("server %s: Nova gives no flavor id: refusing", srv.Name)
+	}
+	for _, g := range srv.SecurityGroups {
+		if n, _ := g["name"].(string); n != "" {
+			m.SecurityGroups = append(m.SecurityGroups, n)
+		}
+	}
+	nets, err := serverNetworks(ctx, c, srv)
+	if err != nil {
+		return nil, err
+	}
+	m.Networks = nets
+	vols, err := attachedVolumes(ctx, c, srv)
+	if err != nil {
+		return nil, err
+	}
+	m.Volumes = vols
+	return m, nil
+}
+
+// serverNetworks lists the server's networks with their fixed IPv4 addresses;
+// Nova names the networks, the boot request needs their ids.
+func serverNetworks(ctx context.Context, c *clients, srv servers.Server) ([]manifestNet, error) {
+	var names []string
+	for n := range srv.Addresses {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var out []manifestNet
+	for _, name := range names {
+		ns, err := collect(ctx, networks.List(c.network, networks.ListOpts{Name: name}), networks.ExtractNetworks)
+		if err != nil || len(ns) != 1 {
+			return nil, fmt.Errorf("network %q of server %s: want exactly one, got %d (%v)", name, srv.Name, len(ns), err)
+		}
+		var ips []string
+		list, _ := srv.Addresses[name].([]any)
+		for _, e := range list {
+			a, _ := e.(map[string]any)
+			addr, _ := a["addr"].(string)
+			if t, _ := a["OS-EXT-IPS:type"].(string); t != "fixed" {
+				continue
+			}
+			if p, err := netip.ParseAddr(addr); err == nil && p.Is4() {
+				ips = append(ips, addr)
+			}
+		}
+		if len(ips) == 0 {
+			ips = []string{""}
+		}
+		for _, ip := range ips {
+			out = append(out, manifestNet{Name: name, ID: ns[0].ID, FixedIP: ip})
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("server %s has no network address: refusing", srv.Name)
+	}
+	return out, nil
+}
+
+// attachedVolumes reads the attachments at microversion 2.79 and refuses any
+// whose delete_on_termination is true or unknown: the deletion would destroy
+// that volume. The listing must also agree with the server's own list.
+func attachedVolumes(ctx context.Context, c *clients, srv servers.Server) ([]manifestVolume, error) {
+	cc := *c.compute
+	cc.Microversion = volAttachMicroversion
+	as, err := collect(ctx, volumeattach.List(&cc, srv.ID), volumeattach.ExtractVolumeAttachments)
+	if err != nil {
+		return nil, fmt.Errorf("list the volume attachments of server %s: %w", srv.Name, err)
+	}
+	out := []manifestVolume{}
+	var seen []string
+	for _, a := range as {
+		if a.DeleteOnTermination == nil {
+			return nil, fmt.Errorf("volume %s of server %s: Nova does not say delete_on_termination (microversion %s needed): refusing, the deletion might destroy it", a.VolumeID, srv.Name, volAttachMicroversion)
+		}
+		if *a.DeleteOnTermination {
+			return nil, fmt.Errorf("volume %s of server %s has delete_on_termination=true: the deletion would destroy it: refusing", a.VolumeID, srv.Name)
+		}
+		dev := ""
+		if deviceRE.MatchString(a.Device) {
+			dev = a.Device
+		}
+		out = append(out, manifestVolume{ID: a.VolumeID, Device: dev})
+		seen = append(seen, a.VolumeID)
+	}
+	var claimed []string
+	for _, v := range srv.AttachedVolumes {
+		claimed = append(claimed, v.ID)
+	}
+	slices.Sort(seen)
+	slices.Sort(claimed)
+	if !slices.Equal(seen, claimed) {
+		return nil, fmt.Errorf("server %s: the attachment listing %v and the server's volumes %v differ: refusing", srv.Name, seen, claimed)
+	}
+	return out, nil
+}
+
+// pickRootImage decides how the root disk is kept; for an offloaded server it
+// finds the shelve image and checks it is active now.
+func pickRootImage(ctx context.Context, c *clients, srv servers.Server) (rootImage, error) {
+	switch srv.Status {
+	case statusOffloaded:
+		img, err := shelveImage(ctx, c, srv)
+		if err != nil {
+			return rootImage{}, err
+		}
+		if img.Status != images.ImageStatusActive {
+			return rootImage{}, fmt.Errorf("shelve image %s of %s is %q, not active: refusing", img.ID, srv.Name, img.Status)
+		}
+		return rootImage{id: img.ID, name: img.Name}, nil
+	case "ACTIVE", "SHUTOFF", "PAUSED", "SUSPENDED":
+		return rootImage{name: srv.Name + "-backup-" + time.Now().UTC().Format("20060102-150405"), snapshot: true}, nil
+	}
+	return rootImage{}, fmt.Errorf("server %s is %s: backup takes an ACTIVE, SHUTOFF, PAUSED or SUSPENDED server (it snapshots it) or a SHELVED_OFFLOADED one (it reuses its shelve image)", srv.Name, srv.Status)
+}
+
+// shelveImage finds the image Nova made when it shelved srv: the one named by
+// the shelved_image_id metadata, else the one named <name>-shelved; either way
+// it must say it belongs to this server (instance_uuid).
+func shelveImage(ctx context.Context, c *clients, srv servers.Server) (*images.Image, error) {
+	if id := srv.Metadata["shelved_image_id"]; id != "" {
+		if !serverIDPattern.MatchString(id) {
+			return nil, fmt.Errorf("shelved_image_id %q of %s is not an id: refusing", id, srv.Name)
+		}
+		img, err := images.Get(ctx, c.image, id).Extract()
+		if err != nil {
+			return nil, fmt.Errorf("shelve image %s of %s: %w", id, srv.Name, err)
+		}
+		return ownedImage(img, srv)
+	}
+	is, err := collect(ctx, images.List(c.image, images.ListOpts{Name: srv.Name + "-shelved"}), images.ExtractImages)
+	if err != nil {
+		return nil, err
+	}
+	var mine []*images.Image
+	for i := range is {
+		if is[i].Properties["instance_uuid"] == srv.ID {
+			mine = append(mine, &is[i])
+		}
+	}
+	if len(mine) != 1 {
+		return nil, fmt.Errorf("server %s: want exactly one image named %q that belongs to it, found %d: refusing", srv.Name, srv.Name+"-shelved", len(mine))
+	}
+	return mine[0], nil
+}
+
+func ownedImage(img *images.Image, srv servers.Server) (*images.Image, error) {
+	if img.Properties["instance_uuid"] != srv.ID {
+		return nil, fmt.Errorf("image %s does not say it belongs to server %s: refusing", img.ID, srv.ID)
+	}
+	return img, nil
+}
+
+// waitBackupImage polls the image until it is active; a terminal bad status
+// ends the wait at once.
+func waitBackupImage(ctx context.Context, c *clients, id string, timeout time.Duration) error {
+	dctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	last := ""
+	for {
+		img, err := images.Get(dctx, c.image, id).Extract()
+		if err == nil {
+			last = string(img.Status)
+			switch img.Status {
+			case images.ImageStatusActive:
+				return nil
+			case images.ImageStatusKilled, images.ImageStatusDeleted, images.ImageStatusDeactivated:
+				return fmt.Errorf("image %s is %s, not active", id, img.Status)
+			}
+		} else if gophercloud.ResponseCodeIs(err, 404) {
+			return fmt.Errorf("image %s does not exist (404)", id)
+		}
+		select {
+		case <-dctx.Done():
+			return fmt.Errorf("timeout after %s: image %s is %q, not active", timeout, id, last)
+		case <-time.After(shelvePoll):
+		}
+	}
+}

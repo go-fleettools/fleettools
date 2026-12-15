@@ -1,0 +1,698 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// bkCloud is the part of a cloud that backup and restore read: server s1 with
+// everything the manifest holds, its volume attachments, the images, and a
+// volume. It sits in front of the fake (override) and lets every other request
+// through.
+type bkCloud struct {
+	f  *fakeCloud
+	mu sync.Mutex
+
+	status    string // status of s1
+	image     string // JSON of the "image" field: {"id":"i0"} or "" for a volume boot
+	meta      string // JSON of the metadata
+	flavor    string
+	vols      string // JSON of os-extended-volumes:volumes_attached
+	attach    string // JSON body of the attachment listing
+	attachVer string // microversion header the listing was asked with
+	images    map[string]string
+	named     string // JSON body of the image listing by name
+
+	deletes        int
+	manifestOnDel  bool   // the manifest existed when the DELETE arrived
+	manifestPath   string // watched at DELETE time
+	deleteStatus   int    // answer of the DELETE (default 204)
+	lag            int    // reads of s1 that still answer after the DELETE
+	getsAfterDel   int
+	deleted        bool
+	buildReads     int // reads of s1 that answer BUILD before ACTIVE
+	attached       bool
+	attachFail     bool
+	volMissing     bool
+	namedFail      bool   // the image listing answers 500
+	noAddr         bool   // the server has no addresses
+	imgGone        bool   // the snapshot image answers 404
+	volStatus      string // status of volume v2 before it is attached (default available)
+	volStatusAfter string
+}
+
+const bkAttach = `{"volumeAttachments":[{"id":"v2","volumeId":"v2","serverId":"s1","device":"/dev/vdb","delete_on_termination":false}]}`
+
+func newBk(t *testing.T) *bkCloud {
+	t.Helper()
+	f := newFake(t)
+	b := &bkCloud{
+		f: f, status: "ACTIVE", image: `{"id":"i0"}`, meta: `{"owner":"me"}`, flavor: `{"id":"f1"}`,
+		vols: `[{"id":"v2"}]`, attach: bkAttach, images: map[string]string{},
+	}
+	f.override = b.handle
+	// the manifest guard knows only /tmp-like roots; the test directory is one
+	old := volatileRoots
+	volatileRoots = func() []string { return []string{"/nonexistent-volatile-root"} }
+	t.Cleanup(func() { volatileRoots = old })
+	oldPoll := deletePoll
+	deletePoll = time.Millisecond
+	t.Cleanup(func() { deletePoll = oldPoll })
+	return b
+}
+
+func (b *bkCloud) serverJSON() string {
+	meta := b.meta
+	if meta == "" {
+		meta = "{}"
+	}
+	addrs := `{"private-network":[{"addr":"192.168.1.94","OS-EXT-IPS:type":"fixed"}]}`
+	if b.noAddr {
+		addrs = `{}`
+	}
+	return `{"server":{"id":"s1","name":"vm","status":"` + b.status + `","key_name":"k","flavor":` + b.flavor + `,"image":` + b.image +
+		`,"security_groups":[{"name":"sg-a"},{"name":"sg-b"}],"metadata":` + meta +
+		`,"addresses":` + addrs + `,"os-extended-volumes:volumes_attached":` + b.vols + `}}`
+}
+
+func (b *bkCloud) handle(w http.ResponseWriter, r *http.Request) bool {
+	key := r.Method + " " + r.URL.Path
+	reply := func(code int, body string) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		fmt.Fprint(w, body)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	switch key {
+	case "GET /compute/v2.1/servers/s1":
+		if b.deleted {
+			b.getsAfterDel++
+			if b.getsAfterDel > b.lag {
+				reply(404, `{}`)
+				return true
+			}
+		}
+		body := b.serverJSON()
+		if b.buildReads > 0 {
+			b.buildReads--
+			body = strings.Replace(body, `"ACTIVE"`, `"BUILD"`, 1)
+		}
+		reply(200, body)
+		return true
+	case "DELETE /compute/v2.1/servers/s1":
+		b.deletes++
+		if b.manifestPath != "" {
+			_, err := os.Stat(b.manifestPath)
+			b.manifestOnDel = err == nil
+		}
+		if b.deleteStatus != 0 {
+			reply(b.deleteStatus, `{"conflictingRequest":{"message":"locked","code":409}}`)
+			return true
+		}
+		b.deleted = true
+		reply(204, ``)
+		return true
+	case "GET /compute/v2.1/servers/s1/os-volume_attachments":
+		b.attachVer = r.Header.Get("X-OpenStack-Nova-API-Version")
+		reply(200, b.attach)
+		return true
+	case "POST /compute/v2.1/servers/s1/os-volume_attachments":
+		if b.attachFail {
+			reply(500, `{}`)
+			return true
+		}
+		b.f.record(r)
+		b.attached = true
+		reply(200, `{"volumeAttachment":{"id":"v2","volumeId":"v2"}}`)
+		return true
+	case "GET /volume/v3/p1/volumes/v2":
+		if b.volMissing {
+			reply(404, `{}`)
+			return true
+		}
+		st := orDefault(b.volStatus, "available")
+		if b.attached {
+			st = orDefault(b.volStatusAfter, "in-use")
+		}
+		reply(200, `{"volume":{"id":"v2","name":"data","status":"`+st+`","size":8}}`)
+		return true
+	case "GET /image/v2/images":
+		if b.namedFail {
+			reply(500, `{}`)
+			return true
+		}
+		if b.named != "" {
+			reply(200, b.named)
+			return true
+		}
+	}
+	if id, ok := strings.CutPrefix(r.URL.Path, "/image/v2/images/"); ok && r.Method == "GET" {
+		if body, found := b.images[id]; found {
+			reply(200, body)
+			return true
+		}
+		if b.imgGone || id != "img1" {
+			reply(404, `{}`)
+			return true
+		}
+	}
+	return false
+}
+
+func imageBody(id, name, status, owner string) string {
+	extra := ""
+	if owner != "" {
+		extra = `,"instance_uuid":"` + owner + `"`
+	}
+	return `{"id":"` + id + `","name":"` + name + `","status":"` + status + `","visibility":"private"` + extra + `}`
+}
+
+func (b *bkCloud) bkArgs(dir string, extra ...string) []string {
+	return with([]string{cloudArg, "backup", "--server-id=s1", "--server-name=vm", "--manifest=" + filepath.Join(dir, "vm.json"), "--timeout=5s"}, extra...)
+}
+
+// nothingDeleted asserts that no delete reached the cloud, by the cloud's own
+// count and by the fake's record of mutating requests.
+func (b *bkCloud) nothingDeleted(t *testing.T) {
+	t.Helper()
+	b.mu.Lock()
+	n := b.deletes
+	b.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d DELETE reached the cloud, want none", n)
+	}
+	for _, c := range b.f.created {
+		if strings.HasPrefix(c, "DELETE") {
+			t.Fatalf("a delete was recorded: %s", c)
+		}
+	}
+}
+
+// realDir is a test directory with its symlinks resolved, the form backup
+// prints (t.TempDir is under /var, a link to /private/var, on macOS).
+func realDir(t *testing.T) string {
+	t.Helper()
+	d, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func fileExists(p string) bool {
+	_, err := os.Lstat(p)
+	return err == nil
+}
+
+func TestBackupDryRunTouchesNothing(t *testing.T) {
+	b := newBk(t)
+	dir := t.TempDir()
+	out, err := run(b.bkArgs(dir)...)
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	for _, want := range []string{"plan: back up server vm id=s1 status=ACTIVE", "plan: flavor=f1 keypair=k security-groups=sg-a,sg-b volumes kept=1", "plan: snapshot the root disk", "plan: DELETE server vm", "dry run: nothing created or deleted"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in\n%s", want, out)
+		}
+	}
+	b.nothingDeleted(t)
+	if len(b.f.created) != 0 {
+		t.Fatalf("a dry run made mutating calls: %v", b.f.created)
+	}
+	if fileExists(filepath.Join(dir, "vm.json")) {
+		t.Fatal("a dry run wrote the manifest")
+	}
+	if strings.Contains(out, "quota before") {
+		t.Fatalf("a dry run read the quota:\n%s", out)
+	}
+}
+
+func TestBackupSnapshotsWritesManifestThenDeletes(t *testing.T) {
+	b := newBk(t)
+	dir := realDir(t)
+	path := filepath.Join(dir, "vm.json")
+	b.manifestPath = path
+	b.lag = 2
+	b.f.coresSeq = []int{10, 4}
+	out, err := run(b.bkArgs(dir, "--confirm", "--wait")...)
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	for _, want := range []string{"quota before: project cores in use 10, ram in use 8192 MB", "snapshot started: image vm-backup-", "manifest written: " + path,
+		"delete sent: vm id=s1", "server deleted: vm id=s1", "quota after: project cores in use 4, ram in use 8192 MB", "restore with: osvm restore --manifest " + path} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in\n%s", want, out)
+		}
+	}
+	if !b.manifestOnDel {
+		t.Fatal("the manifest was not on disk when the server was deleted")
+	}
+	if b.deletes != 1 {
+		t.Fatalf("deletes = %d, want 1", b.deletes)
+	}
+	if b.getsAfterDel < 3 {
+		t.Fatalf("--wait read the server %d times after the delete, want it to wait for the 404", b.getsAfterDel)
+	}
+	if b.attachVer != "2.79" {
+		t.Fatalf("attachments listed at microversion %q, want 2.79", b.attachVer)
+	}
+	var snap string
+	for _, c := range b.f.created {
+		if strings.Contains(c, "createImage") {
+			snap = c
+		}
+	}
+	if !strings.Contains(snap, `"name":"vm-backup-`) {
+		t.Fatalf("no snapshot request: %v", b.f.created)
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("manifest: %v %v", fi, err)
+	}
+	m, err := readManifest(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := &manifest{
+		Version: 1, Created: m.Created, Project: "p1", Server: manifestServer{ID: "s1", Name: "vm"}, FlavorID: "f1", Keypair: "k",
+		SecurityGroups: []string{"sg-a", "sg-b"}, Networks: []manifestNet{{Name: "private-network", ID: "n1", FixedIP: "192.168.1.94"}},
+		Metadata: map[string]string{"owner": "me"}, Volumes: []manifestVolume{{ID: "v2", Device: "/dev/vdb"}}, ImageID: "img1", ImageName: m.ImageName,
+	}
+	if !reflect.DeepEqual(m, want) {
+		t.Fatalf("manifest = %+v\nwant     %+v", m, want)
+	}
+	if !strings.HasPrefix(m.ImageName, "vm-backup-") {
+		t.Fatalf("image name %q", m.ImageName)
+	}
+}
+
+func TestBackupWithoutWaitSaysSo(t *testing.T) {
+	b := newBk(t)
+	out, err := run(b.bkArgs(t.TempDir(), "--confirm")...)
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	if !strings.Contains(out, "deletion not awaited") || strings.Contains(out, "server deleted") {
+		t.Fatalf("output:\n%s", out)
+	}
+	if b.getsAfterDel != 0 {
+		t.Fatalf("the server was read %d times after the delete without --wait", b.getsAfterDel)
+	}
+}
+
+func TestBackupQuotaNotMeasured(t *testing.T) {
+	b := newBk(t)
+	b.f.fail[getQuota] = 0
+	out, err := run(b.bkArgs(t.TempDir(), "--confirm")...)
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	for _, when := range []string{"before", "after"} {
+		if !strings.Contains(out, "quota "+when+": project cores and ram in use not measured (a read failed)") {
+			t.Errorf("no %q verdict in\n%s", when, out)
+		}
+	}
+	if b.deletes != 1 {
+		t.Fatalf("deletes = %d: an unreadable quota must not block the backup", b.deletes)
+	}
+}
+
+func TestBackupReusesTheShelveImage(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(b *bkCloud)
+	}{
+		{"by metadata", func(b *bkCloud) {
+			b.meta = `{"shelved_image_id":"shelf1"}`
+			b.images["shelf1"] = imageBody("shelf1", "vm-shelved", "active", "s1")
+		}},
+		{"by name", func(b *bkCloud) {
+			b.named = `{"images":[` + imageBody("shelf2", "vm-shelved", "active", "s1") + `,` + imageBody("other", "vm-shelved", "active", "s9") + `]}`
+			b.images["shelf2"] = imageBody("shelf2", "vm-shelved", "active", "s1")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newBk(t)
+			b.status = "SHELVED_OFFLOADED"
+			tc.setup(b)
+			dir := t.TempDir()
+			out, err := run(b.bkArgs(dir, "--confirm")...)
+			if err != nil {
+				t.Fatal(err, out)
+			}
+			for _, c := range b.f.created {
+				if strings.Contains(c, "createImage") {
+					t.Fatalf("a shelved server was snapshotted: %s", c)
+				}
+			}
+			if !strings.Contains(out, "plan: reuse the shelve image vm-shelved") {
+				t.Fatalf("output:\n%s", out)
+			}
+			m, err := readManifest(filepath.Join(dir, "vm.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.ImageName != "vm-shelved" || !strings.HasPrefix(m.ImageID, "shelf") {
+				t.Fatalf("image %q %q", m.ImageID, m.ImageName)
+			}
+			if b.deletes != 1 {
+				t.Fatalf("deletes = %d", b.deletes)
+			}
+		})
+	}
+}
+
+func TestBackupRefusesBeforeAnyDelete(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(b *bkCloud)
+		args  []string
+		want  string
+	}{
+		{"delete_on_termination true", func(b *bkCloud) {
+			b.attach = strings.Replace(bkAttach, `"delete_on_termination":false`, `"delete_on_termination":true`, 1)
+		}, nil, "delete_on_termination=true"},
+		{"delete_on_termination unknown", func(b *bkCloud) {
+			b.attach = strings.Replace(bkAttach, `,"delete_on_termination":false`, ``, 1)
+		}, nil, "does not say delete_on_termination"},
+		{"attachment listing disagrees", func(b *bkCloud) { b.vols = `[{"id":"v2"},{"id":"v3"}]` }, nil, "differ"},
+		{"volume the server does not list", func(b *bkCloud) { b.vols = `[]` }, nil, "differ"},
+		{"boot from volume", func(b *bkCloud) { b.image = `""` }, nil, "boots from a volume"},
+		{"plain SHELVED", func(b *bkCloud) { b.status = "SHELVED" }, nil, "is SHELVED"},
+		{"ERROR", func(b *bkCloud) { b.status = "ERROR" }, nil, "is ERROR"},
+		{"no flavor id", func(b *bkCloud) { b.flavor = `{}` }, nil, "no flavor id"},
+		{"snapshot ends killed", func(b *bkCloud) { b.f.imgStates = []string{"queued", "killed"} }, []string{"--confirm"}, "is killed, not active"},
+		{"snapshot never active", func(b *bkCloud) { b.f.imgStates = []string{"queued"} }, []string{"--confirm", "--timeout=100ms"}, "timeout after 100ms"},
+		{"shelve image queued", func(b *bkCloud) {
+			b.status = "SHELVED_OFFLOADED"
+			b.meta = `{"shelved_image_id":"shelf1"}`
+			b.images["shelf1"] = imageBody("shelf1", "vm-shelved", "queued", "s1")
+		}, nil, `"queued", not active: refusing`},
+		{"shelve image listing fails", func(b *bkCloud) {
+			b.status = "SHELVED_OFFLOADED"
+			b.namedFail = true
+		}, nil, "but got 500"},
+		{"server without addresses", func(b *bkCloud) { b.noAddr = true }, nil, "no network address"},
+		{"snapshot image vanishes", func(b *bkCloud) { b.imgGone = true }, []string{"--confirm", "--timeout=2s"}, "does not exist (404)"},
+		{"shelve image of another server", func(b *bkCloud) {
+			b.status = "SHELVED_OFFLOADED"
+			b.meta = `{"shelved_image_id":"shelf1"}`
+			b.images["shelf1"] = imageBody("shelf1", "vm-shelved", "active", "s9")
+		}, nil, "does not say it belongs to server s1"},
+		{"shelve image without owner", func(b *bkCloud) {
+			b.status = "SHELVED_OFFLOADED"
+			b.meta = `{"shelved_image_id":"shelf1"}`
+			b.images["shelf1"] = imageBody("shelf1", "vm-shelved", "active", "")
+		}, nil, "does not say it belongs"},
+		{"shelve image id not an id", func(b *bkCloud) {
+			b.status = "SHELVED_OFFLOADED"
+			b.meta = `{"shelved_image_id":"../x"}`
+		}, nil, "is not an id"},
+		{"shelve image missing", func(b *bkCloud) {
+			b.status = "SHELVED_OFFLOADED"
+			b.meta = `{"shelved_image_id":"gone1"}`
+		}, nil, "gone1"},
+		{"two shelve images", func(b *bkCloud) {
+			b.status = "SHELVED_OFFLOADED"
+			b.named = `{"images":[` + imageBody("a1", "vm-shelved", "active", "s1") + `,` + imageBody("a2", "vm-shelved", "active", "s1") + `]}`
+		}, nil, "found 2"},
+		{"no shelve image", func(b *bkCloud) {
+			b.status = "SHELVED_OFFLOADED"
+			b.named = `{"images":[` + imageBody("a1", "vm-shelved", "active", "s9") + `]}`
+		}, nil, "found 0"},
+		{"two networks of that name", func(b *bkCloud) {
+			b.f.nets = `{"networks":[{"id":"n1","name":"private-network"},{"id":"n2","name":"private-network"}]}`
+		}, nil, "want exactly one, got 2"},
+		{"wrong name", func(b *bkCloud) {}, []string{"--server-name=other"}, `named "vm", not "other"`},
+		{"timeout is not positive", func(b *bkCloud) {}, []string{"--timeout=0s"}, shelveWaitBound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newBk(t)
+			tc.setup(b)
+			dir := t.TempDir()
+			args := b.bkArgs(dir, "--confirm")
+			if tc.args != nil {
+				args = b.bkArgs(dir, tc.args...)
+			}
+			out, err := run(args...)
+			if err == nil {
+				t.Fatalf("no refusal:\n%s", out)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %q lacks %q", err, tc.want)
+			}
+			b.nothingDeleted(t)
+			if fileExists(filepath.Join(dir, "vm.json")) {
+				t.Fatal("a refused backup left a manifest")
+			}
+		})
+	}
+}
+
+func TestBackupRefusesWhenTheManifestDoesNotReadBack(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		write func(path string, data []byte) error
+		want  string
+		left  bool
+	}{
+		{"other bytes", func(p string, d []byte) error { return os.WriteFile(p, append([]byte("x"), d...), 0o600) }, "does not read back identically", false},
+		{"truncated", func(p string, d []byte) error { return os.WriteFile(p, d[:len(d)/2], 0o600) }, "does not read back identically", false},
+		{"wrong mode", func(p string, d []byte) error { return os.WriteFile(p, d, 0o644) }, "does not read back identically (mode -rw-r--r--)", false},
+		{"write fails", func(string, []byte) error { return errors.New("disk full") }, "write manifest", false},
+		{"nothing written", func(string, []byte) error { return nil }, "read back manifest", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newBk(t)
+			old := writeManifestFile
+			writeManifestFile = tc.write
+			t.Cleanup(func() { writeManifestFile = old })
+			dir := t.TempDir()
+			out, err := run(b.bkArgs(dir, "--confirm")...)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "nothing deleted") {
+				t.Fatalf("err = %v\n%s", err, out)
+			}
+			b.nothingDeleted(t)
+			if fileExists(filepath.Join(dir, "vm.json")) {
+				t.Fatal("a manifest that does not read back was left in place")
+			}
+		})
+	}
+}
+
+func TestBackupDeleteRefusedKeepsEverything(t *testing.T) {
+	b := newBk(t)
+	b.deleteStatus = 409
+	dir := realDir(t)
+	out, err := run(b.bkArgs(dir, "--confirm")...)
+	if err == nil || !strings.Contains(err.Error(), "the manifest "+filepath.Join(dir, "vm.json")+" and the image img1 are kept") {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	if !fileExists(filepath.Join(dir, "vm.json")) {
+		t.Fatal("the manifest was removed after a failed delete")
+	}
+}
+
+func TestBackupManifestPathGuards(t *testing.T) {
+	b := newBk(t)
+	good := realDir(t)
+	if err := os.Mkdir(filepath.Join(good, "vol"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	volatileRoots = func() []string {
+		return []string{"/tmp", "/private/tmp", "/vol-env", filepath.Join(good, "vol")}
+	}
+	if err := os.WriteFile(filepath.Join(good, "old.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(good, "link")
+	if err := os.Symlink("/tmp", link); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ path, want string }{
+		{"/tmp/x.json", "does not survive"},
+		{filepath.Join(good, "vol", "x.json"), "does not survive"},
+		{filepath.Join(link, "x.json"), "does not survive"},
+		{"/vol-env", "does not survive"},
+		{filepath.Join(good, "old.json"), "already exists"},
+		{filepath.Join(good, "missing", "x.json"), "manifest directory"},
+	} {
+		got, err := manifestTarget(tc.path)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("manifestTarget(%s) = %q, %v; want error with %q", tc.path, got, err, tc.want)
+		}
+	}
+	if _, err := manifestTarget(""); err == nil {
+		t.Error("an empty path was accepted")
+	}
+	if _, err := manifestTarget(filepath.Join(good, "new.json")); err != nil {
+		t.Errorf("a durable path was refused: %v", err)
+	}
+	// a sibling whose name merely starts like a root is not under it
+	if under("/tmpfoo/x", "/tmp") || !under("/tmp/a/b", "/tmp") || !under("/tmp", "/tmp") || under("/tmp/../x", "/tmp") {
+		t.Error("under() is wrong")
+	}
+	// through the verb: refused before the cloud is asked anything
+	before := len(b.f.calls)
+	out, err := run(cloudArg, "backup", "--server-id=s1", "--server-name=vm", "--manifest=/tmp/osvm-x.json", "--confirm")
+	if err == nil || !strings.Contains(err.Error(), "does not survive") {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	if len(b.f.calls) != before {
+		t.Fatalf("the cloud was called before the path was refused: %v", b.f.calls)
+	}
+	b.nothingDeleted(t)
+}
+
+func TestVolatileRootsFollowTMPDIR(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	got := volatileRoots()
+	for _, want := range []string{"/tmp", "/var/folders", filepath.Clean(dir)} {
+		found := false
+		for _, g := range got {
+			if g == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s missing from %v", want, got)
+		}
+	}
+	if _, err := manifestTarget(filepath.Join(dir, "x.json")); err == nil {
+		t.Error("a manifest under $TMPDIR was accepted")
+	}
+}
+
+func TestManifestRoundTrip(t *testing.T) {
+	m := &manifest{
+		Version: 1, Created: "2026-12-15T10:00:00Z", Project: "p1", Server: manifestServer{ID: "s1", Name: "vm"}, FlavorID: "f1", Keypair: "k",
+		SecurityGroups: []string{"a"}, Networks: []manifestNet{{Name: "n", ID: "n1", FixedIP: "10.0.0.4"}, {Name: "n", ID: "n1"}},
+		Metadata: map[string]string{"k": "v"}, Volumes: []manifestVolume{{ID: "v1", Device: "/dev/vdb"}, {ID: "v2"}}, ImageID: "i1", ImageName: "img",
+	}
+	path := filepath.Join(t.TempDir(), "m.json")
+	if err := saveManifest(path, m); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("%v %v", fi, err)
+	}
+	got, err := readManifest(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, m) {
+		t.Fatalf("got %+v\nwant %+v", got, m)
+	}
+	ents, _ := os.ReadDir(filepath.Dir(path))
+	if len(ents) != 1 {
+		t.Fatalf("a temporary file was left: %v", ents)
+	}
+	a, _ := m.encode()
+	b2, _ := got.encode()
+	if !bytes.Equal(a, b2) || a[len(a)-1] != '\n' {
+		t.Fatal("encoding is not stable")
+	}
+}
+
+func okManifest() manifest {
+	return manifest{Version: 1, Server: manifestServer{ID: "s1", Name: "vm"}, FlavorID: "f1", ImageID: "i1",
+		Networks: []manifestNet{{Name: "n", ID: "n1", FixedIP: "10.0.0.4"}}, Volumes: []manifestVolume{{ID: "v1", Device: "/dev/vdb"}}}
+}
+
+func TestManifestCheckRefusals(t *testing.T) {
+	if m := okManifest(); m.check() != nil {
+		t.Fatal(m.check())
+	}
+	for name, tc := range map[string]struct {
+		mut  func(m *manifest)
+		want string
+	}{
+		"version":        {func(m *manifest) { m.Version = 2 }, "manifest version 2"},
+		"server id":      {func(m *manifest) { m.Server.ID = "a/b" }, "is not an id"},
+		"empty id":       {func(m *manifest) { m.ImageID = "" }, "is not an id"},
+		"flavor":         {func(m *manifest) { m.FlavorID = "f 1" }, "is not an id"},
+		"network id":     {func(m *manifest) { m.Networks[0].ID = "n?" }, "is not an id"},
+		"volume id":      {func(m *manifest) { m.Volumes[0].ID = "../v" }, "is not an id"},
+		"fixed ip":       {func(m *manifest) { m.Networks[0].FixedIP = "fe80::1" }, "not an IPv4"},
+		"fixed ip junk":  {func(m *manifest) { m.Networks[0].FixedIP = "10.0.0.4; drop" }, "not an IPv4"},
+		"device":         {func(m *manifest) { m.Volumes[0].Device = "/etc/passwd" }, "not a device path"},
+		"no name":        {func(m *manifest) { m.Server.Name = "" }, "server name and at least one network"},
+		"no network":     {func(m *manifest) { m.Networks = nil }, "server name and at least one network"},
+		"keep empty dev": {func(m *manifest) { m.Volumes[0].Device = "" }, ""},
+	} {
+		m := okManifest()
+		tc.mut(&m)
+		err := m.check()
+		switch {
+		case tc.want == "" && err != nil:
+			t.Errorf("%s: %v", name, err)
+		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
+		}
+	}
+}
+
+func TestReadManifestRefusals(t *testing.T) {
+	dir := t.TempDir()
+	good := okManifest()
+	enc, _ := good.encode()
+	write := func(name string, data []byte) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	if _, err := readManifest(write("ok.json", enc)); err != nil {
+		t.Fatal(err)
+	}
+	huge := append(append([]byte{}, enc...), bytes.Repeat([]byte(" "), manifestMax)...)
+	exact := append(append([]byte{}, enc...), bytes.Repeat([]byte(" "), manifestMax-len(enc))...)
+	if _, err := readManifest(write("exact.json", exact)); err != nil {
+		t.Errorf("a manifest of exactly the cap was refused: %v", err)
+	}
+	for name, tc := range map[string]struct {
+		data []byte
+		want string
+	}{
+		"huge":    {huge, "larger than"},
+		"unknown": {[]byte(strings.Replace(string(enc), `"version": 1,`, `"version": 1, "extra": 1,`, 1)), "unknown field"},
+		"junk":    {[]byte("not json"), "invalid character"},
+		"version": {[]byte(strings.Replace(string(enc), `"version": 1`, `"version": 7`, 1)), "version 7"},
+	} {
+		_, err := readManifest(write(name+".json", tc.data))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
+		}
+	}
+	if _, err := readManifest(filepath.Join(dir, "absent.json")); err == nil {
+		t.Error("a missing manifest was read")
+	}
+}
+
+func TestBackupFlagsRequired(t *testing.T) {
+	newBk(t)
+	for _, args := range [][]string{
+		{"backup", "--server-id=s1", "--server-name=vm", "--manifest=/x"},
+		{cloudArg, "backup", "--server-name=vm", "--manifest=/x"},
+		{cloudArg, "backup", "--server-id=s1", "--manifest=/x"},
+		{cloudArg, "backup", "--server-id=s1", "--server-name=vm"},
+	} {
+		if _, err := run(args...); err == nil {
+			t.Errorf("%v: no refusal", args)
+		}
+	}
+}
