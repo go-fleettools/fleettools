@@ -179,8 +179,10 @@ func kindOf(name string) string {
 		return "yaml"
 	case ".mk":
 		return "make"
-	case ".sh", ".bash", ".zsh", ".toml", ".rb", ".bats":
+	case ".sh", ".bash", ".zsh", ".bats":
 		return "hash"
+	case ".toml", ".rb":
+		return "hashany"
 	case ".md":
 		return "md"
 	case ".html", ".htm", ".gohtml", ".tmpl", ".tpl", ".xml", ".svg":
@@ -247,11 +249,17 @@ func blocksOf(kind string, src []byte) []block {
 	}
 	switch kind {
 	case "hash":
-		segs = hashLike(hashOpts{})
+		// POSIX 2.3 starts a comment at the start of a token, and a ; | & ( ) ends
+		// one (`a;# c`, `(# c`) as a blank does. `a#b` and `${#x}` are no comment.
+		segs = hashLike(hashOpts{shellOps: true})
+	case "hashany":
+		// TOML (Comments) and Ruby start a comment at a # outside a string
+		// wherever it stands (`k = 1# c`).
+		segs = hashLike(hashOpts{anyHash: true})
 	case "make":
-		// A make or just file: a quote does not protect a # (GNU make 3.7,
-		// "Comments"; the text after # is a comment wherever it stands), so no
-		// quote opens a string and a # anywhere starts a comment.
+		// A make or just file: a quote does not protect a # (GNU make 3.1, "What
+		// Makefiles Contain"; the text after # is a comment wherever it stands), so
+		// no quote opens a string and a # anywhere starts a comment.
 		segs = hashLike(hashOpts{anyHash: true, noquote: true})
 	case "yaml":
 		segs = hashLike(hashOpts{yaml: true})
@@ -415,7 +423,10 @@ func leadEnd(l string) int {
 // starts.
 //
 // noquote says that no quote opens a string (make: a quote protects no #).
-type hashOpts struct{ slashes, anyHash, triple, yaml, noquote bool }
+//
+// shellOps says that a # also starts a comment right after one of ; | & ( )
+// (POSIX Shell Command Language 2.3: a # begins a comment at a token start).
+type hashOpts struct{ slashes, anyHash, triple, yaml, noquote, shellOps bool }
 
 // yamlState says whether a quote opens a quoted scalar. YAML 1.2
 // (7.3 Flow Scalar Styles, 7.3.3 Plain Style) lets a quote start a quoted scalar
@@ -569,13 +580,20 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 	var str lineSet
 	inBlock := false
 	inTriple := ""
-	inSingle := false // inside a single-quoted string that began on an earlier line
-	held := 0         // the segments of the line it began on, withdrawn if it closes
+	inStr := byte(0)  // the quote of a string that began on an earlier line and may go on
+	mkCont := false   // make: the lines now read continue a comment (a trailing backslash)
 	doc := false      // the triple-quoted string we are in is a docstring
 	yBlock := false   // YAML: the lines now read are the text of a block scalar
 	yBlockIndent := 0 // and the indentation of the line that opened it
 	var fs []fframe
 	for n, l := range lines {
+		if mkCont {
+			// GNU make 3.1: a trailing backslash not escaped by another one
+			// continues the comment on the next line.
+			segs.add(segment{n + 1, strings.TrimSpace(l)})
+			mkCont = oddBackslashEnd(l)
+			continue
+		}
 		if inTriple != "" {
 			str.add(n + 1)
 			if doc && len(l) == 0 {
@@ -601,18 +619,29 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 		if len(fs) > 0 && !fs[len(fs)-1].field {
 			str.add(n + 1)
 		}
-		base := -1 // segments before this line's first single quote that did not close
+		openQ := byte(0) // the first quote of this line that did not close on it
+		naiveAt := -1    // the first # of a line that begins inside a string, read as a comment
+		if inStr != 0 {
+			// The lexer is not sure that the string it holds open is one (an
+			// apostrophe in a here-document, a regex, a plain scalar), so the first #
+			// of the line is read as a comment whatever the quote state says: a
+			// comment is never lost to a quote that the lexer cannot verify. At worst
+			// the text of a real string is refused, and a rewrite costs less than a
+			// missed claim.
+			if h := strings.IndexByte(l, '#'); h >= 0 {
+				naiveAt = h
+				segs.add(segment{n + 1, strings.TrimLeft(l[h:], "# \t")})
+			}
+		}
 		for i := 0; i < len(l); {
-			if inSingle {
-				end := strings.IndexByte(l[i:], '\'')
+			if inStr != 0 {
+				end := closeIn(l[i:], inStr)
 				if end < 0 {
 					break
 				}
-				i += end + 1
-				inSingle = false
+				i += end
+				inStr = 0
 				ys.plain = false
-				segs.pop(held)
-				held = 0
 				continue
 			}
 			if len(fs) > 0 {
@@ -693,19 +722,17 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 				raw := l[i] == '\'' && !o.triple && !o.slashes
 				end, closed = skipQuotedRaw(l, i, raw)
 				failed[q] = !closed
-				if !closed && raw && !(i > 0 && isWord(l[i-1])) {
-					// A single-quoted string that goes on past the line (awk '{ ...,
-					// jq, python3 -c, a TOML ''' string): the next ' on a later line
-					// closes it, and what follows that one is code again.
+				if !closed && !o.triple && !o.slashes && !(i > 0 && isWord(l[i-1])) && openQ == 0 {
+					// A string that goes on past the line (awk '{ ..., jq, python3 -c,
+					// a double-quoted shell string): the next quote on a later line
+					// closes it, and what follows that one is code again (POSIX 2.2.2,
+					// 2.2.3; YAML 1.2.2 7.3.2).
 					//
-					// The rest of this line is still read as if no string opened, and
-					// its comment is held: a later ' that closes the string withdraws
-					// it (it was inside the string), and a file that never closes it
-					// keeps it, since a claim is refused rather than lost to a quote
-					// that has no end.
-					if base < 0 {
-						base = segs.n
-					}
+					// Nothing is skipped or withdrawn on a guess: the rest of this line
+					// is read as if no string opened, and every line inside it keeps
+					// its first # as a comment (see naiveAt), so a quote the lexer has
+					// wrong costs a false refusal and never a lost claim.
+					openQ = l[i]
 				}
 				if !closed && o.triple && (prefixed || i == 0 || !isWord(l[i-1]) || pyKeywords[wordBefore(l, i)]) {
 					if contEnd(l[i+1:]) {
@@ -726,8 +753,13 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 			case closed && !(l[i] == '\'' && i > 0 && isWord(l[i-1]) && !prefixed && o.triple && !pyKeywords[wordBefore(l, i)]):
 				i = end
 				ys.plain = false
-			case l[i] == '#' && (o.anyHash || i == 0 || l[i-1] == ' ' || l[i-1] == '\t'):
-				segs.add(segment{n + 1, strings.TrimLeft(l[i:], "# \t")})
+			case l[i] == '#' && (o.anyHash || i == 0 || l[i-1] == ' ' || l[i-1] == '\t' || (o.shellOps && strings.IndexByte(";|&()", l[i-1]) >= 0)):
+				if i != naiveAt {
+					segs.add(segment{n + 1, strings.TrimLeft(l[i:], "# \t")})
+				}
+				if o.noquote {
+					mkCont = oddBackslashEnd(l)
+				}
 				i = len(l)
 			case o.slashes && strings.HasPrefix(l[i:], "//"):
 				segs.add(segment{n + 1, strings.TrimLeft(l[i+2:], "/ \t")})
@@ -743,8 +775,8 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 				i++
 			}
 		}
-		if base >= 0 {
-			inSingle, held = true, segs.n-base
+		if openQ != 0 {
+			inStr = openQ
 		}
 		if inBlock && len(l) == 0 {
 			segs.add(segment{n + 1, ""})
@@ -764,6 +796,37 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 		problem = "the file ends inside a multi-line string"
 	}
 	return segs.all(), str, problem
+}
+
+// closeIn returns the length of s up to and including the quote q that closes a
+// string held open from an earlier line, or -1. A single quote has no escape
+// (POSIX 2.2.2); a double quote has the backslash (2.2.3).
+func closeIn(s string, q byte) int {
+	if q == '\'' {
+		if e := strings.IndexByte(s, '\''); e >= 0 {
+			return e + 1
+		}
+		return -1
+	}
+	for j := 0; j < len(s); j++ {
+		switch s[j] {
+		case '\\':
+			j++
+		case q:
+			return j + 1
+		}
+	}
+	return -1
+}
+
+// oddBackslashEnd reports whether l ends in a backslash that no other backslash
+// escapes.
+func oddBackslashEnd(l string) bool {
+	n := 0
+	for i := len(l) - 1; i >= 0 && l[i] == '\\'; i-- {
+		n++
+	}
+	return n%2 == 1
 }
 
 // pyKeywords are the words after which a string can start with no space.

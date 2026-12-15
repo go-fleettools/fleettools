@@ -23,7 +23,7 @@ func TestR15Probes(t *testing.T) {
 		{"sh python -c over lines", "a.sh", "python3 -c 'import os\nprint(1)\n' # " + claim + ", it doesn't fail open\n", "refuse"},
 		{"ruby single quote over lines", "a.rb", "x = 'a\nb' # " + claim + ", it doesn't fail open\n", "refuse"},
 		{"toml literal multi-line string", "a.toml", "k = '''\na\n''' # " + claim + ", it doesn't fail open\n", "refuse"},
-		{"sh text in a string over lines stays hidden", "a.sh", "echo 'a\n # " + claim + "\n'\n", "clean"},
+		{"sh text in a string over lines is refused, fail closed", "a.sh", "echo 'a\n # " + claim + "\n'\n", "refuse"},
 		// H3: a backslash is not an escape in a literal string.
 		{"sh backslash closes a single quote", "a.sh", "tr -d '\\' # " + claim + ", it doesn't\n", "refuse"},
 		{"yaml backslash closes a single quote", "a.yml", "k: 'C:\\' # " + claim + ", it doesn't\n", "refuse"},
@@ -32,7 +32,7 @@ func TestR15Probes(t *testing.T) {
 		// A quote that never closes keeps the comment, and one that closes later
 		// withdraws it.
 		{"sh unclosed quote keeps the comment", "a.sh", "echo a 'b # " + claim + "\n", "refuse"},
-		{"sh closing quote later withdraws the comment", "a.sh", "echo a 'b # " + claim + "\nc'\n", "clean"},
+		{"sh closing quote later never withdraws the comment", "a.sh", "echo a 'b # " + claim + "\nc'\n", "refuse"},
 		// M4: Make has no quoting before a comment.
 		{"make double quote then hash", "Makefile", "MSG = \"a # " + claim + "\"\n", "refuse"},
 		{"make single quote then hash", "Makefile", "X = 'a # " + claim + "'\n", "refuse"},
