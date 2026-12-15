@@ -178,6 +178,18 @@ func TestGitSource(t *testing.T) {
 		}
 	})
 
+	t.Run("stderr is kept up to its bound", func(t *testing.T) {
+		w := &capWriter{max: 8}
+		for _, p := range []string{"abcde", "fghij", "klm"} {
+			if n, err := w.Write([]byte(p)); n != len(p) || err != nil {
+				t.Fatalf("Write(%q) = %d, %v", p, n, err)
+			}
+		}
+		if got := w.String(); got != "abcdefgh" {
+			t.Errorf("kept %q, want abcdefgh", got)
+		}
+	})
+
 	t.Run("a file over the bound is unread", func(t *testing.T) {
 		old := maxFile
 		maxFile = 4

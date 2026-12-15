@@ -26,6 +26,13 @@ type segment struct {
 // A list that drops keeps the last segment only, for a reader that wants the
 // verdict of the lexer and not its comments (lexCheck, stringLines): a 16 MiB file
 // of one-line comments would otherwise be held whole to be thrown away.
+//
+// What is enforced, and what is only measured: the input is bounded by maxFile
+// (16 MiB, larger is refused as unread), and the peak of one analysis is the input,
+// the segments of one pass (at most segChunk held while counting) and one slice of
+// exactly the count. That the hook stays inside a 2 GiB address space on a 16 MiB
+// file of `#a` lines is a measurement, held by TestR11SegmentBombAnalyze under
+// R11_AS_MB in CI; no code refuses a file for its segment count.
 type segList struct {
 	chunks [][]segment
 	n      int

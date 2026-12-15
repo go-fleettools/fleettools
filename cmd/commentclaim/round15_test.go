@@ -15,6 +15,8 @@ import (
 func TestR15Probes(t *testing.T) {
 	const claim = "this guard always refuses, no escape"
 	for _, c := range []struct{ name, file, src, want string }{
+		// Control: a plain comment after code is read.
+		{"sh plain comment is caught", "a.sh", "x=1 # " + claim + ", it doesn't fail open\n", "refuse"},
 		// H2: a single-quoted string spans lines in shell, Ruby and TOML.
 		{"sh awk program over lines", "a.sh", "awk '{\n print $1\n}' f # " + claim + ", it doesn't fail open\n", "refuse"},
 		{"sh jq filter over lines", "a.sh", "jq '.a\n | .b' f # " + claim + ", it doesn't fail open\n", "refuse"},

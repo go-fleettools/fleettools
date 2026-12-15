@@ -58,14 +58,37 @@ func (w *limitWriter) Write(p []byte) (int, error) {
 	return w.buf.Write(p)
 }
 
+// maxGitErr bounds what is kept of a git command's stderr, which is only
+// quoted in an error message.
+var maxGitErr = 64 << 10
+
+// capWriter keeps the first max bytes written and drops the rest, reporting
+// the whole write as done so the command is not blocked or failed by it.
+type capWriter struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (w *capWriter) Write(p []byte) (int, error) {
+	if room := w.max - w.buf.Len(); room > 0 {
+		if len(p) < room {
+			room = len(p)
+		}
+		w.buf.Write(p[:room])
+	}
+	return len(p), nil
+}
+
+func (w *capWriter) String() string { return w.buf.String() }
+
 // gitLimit runs a git command in dir and refuses an output over max bytes.
 func gitLimit(dir string, max int, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
 	out := &limitWriter{max: max, cancel: cancel}
-	var errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = out, &errb
+	errb := &capWriter{max: maxGitErr}
+	cmd.Stdout, cmd.Stderr = out, errb
 	err := cmd.Run()
 	if out.over {
 		return nil, fmt.Errorf("git %s: %w (%d bytes allowed)", strings.Join(args, " "), errOverBound, max)
