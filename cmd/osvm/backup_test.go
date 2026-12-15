@@ -538,7 +538,7 @@ func TestBackupRefusesBeforeAnyDelete(t *testing.T) {
 		{"started again", func(b *bkCloud) {
 			b.changeAt = 2
 			b.change = func(b *bkCloud) { b.status = "ACTIVE" }
-		}, nil, "was SHUTOFF and is now ACTIVE"},
+		}, nil, "was SHUTOFF and is now ACTIVE: refusing"},
 		{"started just before the delete", func(b *bkCloud) {
 			b.changeAt = 3
 			b.change = func(b *bkCloud) { b.status = "ACTIVE" }
