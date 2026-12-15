@@ -185,11 +185,8 @@ func scrub(err error) string {
 		return ""
 	}
 	s := err.Error()
-	h, e := os.UserHomeDir()
-	if e != nil {
-		return s
-	}
-	hc := filepath.Clean(h) // an empty HOME cleans to "."
+	h, _ := os.UserHomeDir() // "" on error
+	hc := filepath.Clean(h)  // and "" cleans to "."
 	if hc == string(filepath.Separator) || hc == "." {
 		return s
 	}
