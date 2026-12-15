@@ -31,7 +31,9 @@ func restoreCmd(cloud *string) *cobra.Command {
 			"prints the plan. A fixed IP that another port holds is reported and REFUSED unless --any-ip lets Nova pick another address on that\n" +
 			"network. With --confirm it boots the server, then reattaches the volumes (on their old device names) once it is ACTIVE: Nova\n" +
 			"attaches to an ACTIVE server only, so a manifest with volumes always waits for ACTIVE. The project's cores and ram in use are\n" +
-			"printed before and after. Booting needs the cores backup freed: Nova answers 403 when the quota has no room.\n" +
+			"printed before and after. Booting needs the cores backup freed: Nova answers 403 when the quota has no room. The server boots in\n" +
+			"the availability zone of the manifest. NOT RESTORED: floating IPs, user data, tags, server groups and scheduler hints, config\n" +
+			"drive, the server description, port settings, ephemeral and swap disks, and the content of memory.\n" +
 			"Nova API: https://docs.openstack.org/api-ref/compute/#create-server and #attach-a-volume-to-an-instance",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -122,7 +124,7 @@ func restore(ctx context.Context, cloud string, o restoreOpts, w io.Writer) erro
 	printUsage(w, "before", readUsage(ctx, c))
 	copts := servers.CreateOpts{
 		Name: m.Server.Name, FlavorRef: m.FlavorID, ImageRef: m.ImageID,
-		Networks: nets, SecurityGroups: m.SecurityGroups, Metadata: m.Metadata,
+		Networks: nets, SecurityGroups: m.SecurityGroups, Metadata: m.Metadata, AvailabilityZone: m.Zone,
 	}
 	srv, err := servers.Create(ctx, c.compute, keypairs.CreateOptsExt{CreateOptsBuilder: copts, KeyName: m.Keypair}, nil).Extract()
 	if err != nil {

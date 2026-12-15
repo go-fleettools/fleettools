@@ -12,7 +12,7 @@ func rsManifest(t *testing.T, mut func(m *manifest)) string {
 	m := &manifest{
 		Version: 1, Created: "2026-12-15T10:00:00Z", Project: "p1", Server: manifestServer{ID: "s1", Name: "vm"}, FlavorID: "f1", Keypair: "k",
 		SecurityGroups: []string{"sg-a", "sg-b"}, Networks: []manifestNet{{Name: "private-network", ID: "n1", FixedIP: "192.168.1.94"}},
-		Metadata: map[string]string{"owner": "me"}, Volumes: []manifestVolume{{ID: "v2", Device: "/dev/vdb"}}, ImageID: "ib1", ImageName: "vm-backup",
+		Zone: "nova", Metadata: map[string]string{"owner": "me"}, Volumes: []manifestVolume{{ID: "v2", Device: "/dev/vdb"}}, ImageID: "ib1", ImageName: "vm-backup",
 	}
 	if mut != nil {
 		mut(m)
@@ -26,6 +26,7 @@ func rsManifest(t *testing.T, mut func(m *manifest)) string {
 
 func rsReady(t *testing.T) *bkCloud {
 	b := newBk(t)
+	b.status = "ACTIVE" // the booted server, not the stopped one backup reads
 	b.images["ib1"] = imageBody("ib1", "vm-backup", "active", "")
 	b.f.portsBody = `{"ports":[]}`
 	return b
@@ -79,7 +80,7 @@ func TestRestoreBootsThenAttaches(t *testing.T) {
 		}
 	}
 	c := b.created()
-	for _, want := range []string{`"name":"vm"`, `"flavorRef":"f1"`, `"imageRef":"ib1"`, `"key_name":"k"`, `"sg-a"`, `"sg-b"`, `"fixed_ip":"192.168.1.94"`, `"uuid":"n1"`, `"owner":"me"`} {
+	for _, want := range []string{`"name":"vm"`, `"flavorRef":"f1"`, `"imageRef":"ib1"`, `"key_name":"k"`, `"sg-a"`, `"sg-b"`, `"fixed_ip":"192.168.1.94"`, `"uuid":"n1"`, `"owner":"me"`, `"availability_zone":"nova"`} {
 		if !strings.Contains(c, want) {
 			t.Errorf("boot request lacks %s:\n%s", want, c)
 		}

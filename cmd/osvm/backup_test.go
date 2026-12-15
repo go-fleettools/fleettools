@@ -50,6 +50,21 @@ type bkCloud struct {
 	listFail       bool   // the attachment listing answers 500
 	volStatus      string // status of volume v2 before it is attached (default available)
 	volStatusAfter string
+
+	// Nova's _delete() removes the image named by the shelved_image_id of a
+	// SHELVED server unless the image service protects it; shelfID is that image.
+	shelfID        string
+	protected      map[string]bool
+	protectFail    bool   // the image update answers 500
+	protectIgnored bool   // the image update answers 200 and protects nothing
+	afterDelStatus string // status the shelve image answers once the server is deleted
+	afterDelCode   int    // HTTP code the shelve image answers once the server is deleted
+	ephemeral      int    // ephemeral disk of flavor f1, GB
+	swap           string // JSON of the swap of flavor f1 ("" in Nova means none)
+	flavorFail     bool   // the flavor read answers 500
+	srvReads       int    // reads of s1
+	changeAt       int    // the read of s1 (counted from 1) after which change is applied
+	change         func(b *bkCloud)
 }
 
 const bkAttach = `{"volumeAttachments":[{"id":"v2","volumeId":"v2","serverId":"s1","device":"/dev/vdb","delete_on_termination":false}]}`
@@ -58,8 +73,8 @@ func newBk(t *testing.T) *bkCloud {
 	t.Helper()
 	f := newFake(t)
 	b := &bkCloud{
-		f: f, status: "ACTIVE", image: `{"id":"i0"}`, meta: `{"owner":"me"}`, flavor: `{"id":"f1"}`,
-		vols: `[{"id":"v2"}]`, attach: bkAttach, images: map[string]string{},
+		f: f, status: "SHUTOFF", image: `{"id":"i0"}`, meta: `{"owner":"me"}`, flavor: `{"id":"f1"}`,
+		vols: `[{"id":"v2"}]`, attach: bkAttach, images: map[string]string{}, protected: map[string]bool{}, swap: `""`,
 	}
 	f.override = b.handle
 	// the manifest guard knows only /tmp-like roots; the test directory is one
@@ -81,7 +96,7 @@ func (b *bkCloud) serverJSON() string {
 	if b.noAddr {
 		addrs = `{}`
 	}
-	return `{"server":{"id":"s1","name":"vm","status":"` + b.status + `","key_name":"k","flavor":` + b.flavor + `,"image":` + b.image +
+	return `{"server":{"id":"s1","name":"vm","status":"` + b.status + `","OS-EXT-AZ:availability_zone":"nova","key_name":"k","flavor":` + b.flavor + `,"image":` + b.image +
 		`,"security_groups":[{"name":"sg-a"},{"name":"sg-b"}],"metadata":` + meta +
 		`,"addresses":` + addrs + `,"os-extended-volumes:volumes_attached":` + b.vols + `}}`
 }
@@ -104,6 +119,10 @@ func (b *bkCloud) handle(w http.ResponseWriter, r *http.Request) bool {
 				return true
 			}
 		}
+		b.srvReads++
+		if b.change != nil && b.srvReads == b.changeAt {
+			b.change(b)
+		}
 		body := b.serverJSON()
 		if b.buildReads > 0 {
 			b.buildReads--
@@ -122,7 +141,17 @@ func (b *bkCloud) handle(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		b.deleted = true
+		if strings.HasPrefix(b.status, "SHELVED") && b.shelfID != "" && !b.protected[b.shelfID] {
+			delete(b.images, b.shelfID) // what Nova's _delete() does to the shelve image
+		}
 		reply(204, ``)
+		return true
+	case "GET /compute/v2.1/flavors/f1", "GET /compute/v2.1/flavors/f2":
+		if b.flavorFail {
+			reply(500, `{}`)
+			return true
+		}
+		reply(200, `{"flavor":{"id":"f1","name":"vd.1","ram":2048,"vcpus":1,"disk":10,"OS-FLV-EXT-DATA:ephemeral":`+fmt.Sprint(b.ephemeral)+`,"swap":`+b.swap+`}}`)
 		return true
 	case "GET /compute/v2.1/servers/s1/os-volume_attachments":
 		b.attachVer = r.Header.Get("X-OpenStack-Nova-API-Version")
@@ -167,9 +196,28 @@ func (b *bkCloud) handle(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 	}
+	if id, ok := strings.CutPrefix(r.URL.Path, "/image/v2/images/"); ok && r.Method == "PATCH" {
+		_, found := b.images[id]
+		switch {
+		case b.protectFail:
+			reply(500, `{}`)
+		case !found:
+			reply(404, `{}`)
+		default:
+			if !b.protectIgnored {
+				b.protected[id] = true
+			}
+			reply(200, b.imageJSON(id))
+		}
+		return true
+	}
 	if id, ok := strings.CutPrefix(r.URL.Path, "/image/v2/images/"); ok && r.Method == "GET" {
-		if body, found := b.images[id]; found {
-			reply(200, body)
+		if _, found := b.images[id]; found {
+			if b.deleted && id == b.shelfID && b.afterDelCode != 0 {
+				reply(b.afterDelCode, `{}`)
+				return true
+			}
+			reply(200, b.imageJSON(id))
 			return true
 		}
 		if b.imgGone || id != "img1" {
@@ -178,6 +226,19 @@ func (b *bkCloud) handle(w http.ResponseWriter, r *http.Request) bool {
 		}
 	}
 	return false
+}
+
+// imageJSON is the image as the image service answers it now: protected once
+// asked to be, and with the status the test wants after the server is deleted.
+func (b *bkCloud) imageJSON(id string) string {
+	body := b.images[id]
+	if b.protected[id] {
+		body = strings.Replace(body, `"visibility":"private"`, `"visibility":"private","protected":true`, 1)
+	}
+	if b.deleted && id == b.shelfID && b.afterDelStatus != "" {
+		body = strings.Replace(body, `"status":"active"`, `"status":"`+b.afterDelStatus+`"`, 1)
+	}
+	return body
 }
 
 func imageBody(id, name, status, owner string) string {
@@ -232,7 +293,7 @@ func TestBackupDryRunTouchesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, out)
 	}
-	for _, want := range []string{"plan: back up server vm id=s1 status=ACTIVE", "plan: flavor=f1 keypair=k security-groups=sg-a,sg-b volumes kept=1", "plan: snapshot the root disk", "plan: DELETE server vm", "dry run: nothing created or deleted"} {
+	for _, want := range []string{"plan: back up server vm id=s1 status=SHUTOFF", "plan: flavor=f1 keypair=k security-groups=sg-a,sg-b volumes kept=1", "plan: snapshot the root disk", "plan: DELETE server vm", "dry run: nothing created or deleted"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in\n%s", want, out)
 		}
@@ -296,7 +357,7 @@ func TestBackupSnapshotsWritesManifestThenDeletes(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := &manifest{
-		Version: 1, Created: m.Created, Project: "p1", Server: manifestServer{ID: "s1", Name: "vm"}, FlavorID: "f1", Keypair: "k",
+		Version: 1, Created: m.Created, Project: "p1", Server: manifestServer{ID: "s1", Name: "vm"}, Zone: "nova", FlavorID: "f1", Keypair: "k",
 		SecurityGroups: []string{"sg-a", "sg-b"}, Networks: []manifestNet{{Name: "private-network", ID: "n1", FixedIP: "192.168.1.94"}},
 		Metadata: map[string]string{"owner": "me"}, Volumes: []manifestVolume{{ID: "v2", Device: "/dev/vdb"}}, ImageID: "img1", ImageName: m.ImageName,
 	}
@@ -305,6 +366,9 @@ func TestBackupSnapshotsWritesManifestThenDeletes(t *testing.T) {
 	}
 	if !strings.HasPrefix(m.ImageName, "vm-backup-") {
 		t.Fatalf("image name %q", m.ImageName)
+	}
+	if len(b.protected) != 0 {
+		t.Fatalf("a snapshot, which Nova does not delete, was protected: %v", b.protected)
 	}
 }
 
@@ -347,10 +411,12 @@ func TestBackupReusesTheShelveImage(t *testing.T) {
 		{"by metadata", func(b *bkCloud) {
 			b.meta = `{"shelved_image_id":"shelf1"}`
 			b.images["shelf1"] = imageBody("shelf1", "vm-shelved", "active", "s1")
+			b.shelfID = "shelf1"
 		}},
 		{"by name", func(b *bkCloud) {
 			b.named = `{"images":[` + imageBody("shelf2", "vm-shelved", "active", "s1") + `,` + imageBody("other", "vm-shelved", "active", "s9") + `]}`
 			b.images["shelf2"] = imageBody("shelf2", "vm-shelved", "active", "s1")
+			b.shelfID = "shelf2"
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -380,8 +446,24 @@ func TestBackupReusesTheShelveImage(t *testing.T) {
 			if b.deletes != 1 {
 				t.Fatalf("deletes = %d", b.deletes)
 			}
+			// Nova's delete removes the shelve image of a shelved server unless it
+			// is protected: the image the manifest names must have outlived it.
+			if _, there := b.images[m.ImageID]; !there {
+				t.Fatalf("the delete removed the image %s the manifest names", m.ImageID)
+			}
+			if !b.protected[m.ImageID] || !strings.Contains(out, "shelve image protected: "+m.ImageID) {
+				t.Fatalf("image %s was not protected before the delete:\n%s", m.ImageID, out)
+			}
 		})
 	}
+}
+
+// shelvedBk makes s1 a SHELVED_OFFLOADED server whose shelve image is shelf1.
+func shelvedBk(b *bkCloud) {
+	b.status = "SHELVED_OFFLOADED"
+	b.meta = `{"shelved_image_id":"shelf1"}`
+	b.images["shelf1"] = imageBody("shelf1", "vm-shelved", "active", "s1")
+	b.shelfID = "shelf1"
 }
 
 func TestBackupRefusesBeforeAnyDelete(t *testing.T) {
@@ -402,6 +484,37 @@ func TestBackupRefusesBeforeAnyDelete(t *testing.T) {
 		{"boot from volume", func(b *bkCloud) { b.image = `""` }, nil, "boots from a volume"},
 		{"plain SHELVED", func(b *bkCloud) { b.status = "SHELVED" }, nil, "is SHELVED"},
 		{"ERROR", func(b *bkCloud) { b.status = "ERROR" }, nil, "is ERROR"},
+		{"ACTIVE", func(b *bkCloud) { b.status = "ACTIVE" }, nil, "is ACTIVE: backup takes a SHUTOFF server (stop it first"},
+		{"PAUSED", func(b *bkCloud) { b.status = "PAUSED" }, nil, "is PAUSED"},
+		{"SUSPENDED", func(b *bkCloud) { b.status = "SUSPENDED" }, nil, "is SUSPENDED"},
+		{"ephemeral disk", func(b *bkCloud) { b.ephemeral = 20 }, nil, "20 GB ephemeral disk"},
+		{"swap disk", func(b *bkCloud) { b.swap = `512` }, nil, "512 MB swap disk"},
+		{"flavor unreadable", func(b *bkCloud) { b.flavorFail = true }, nil, "flavor f1 of server vm"},
+		{"id restore would refuse", func(b *bkCloud) {
+			b.f.nets = `{"networks":[{"id":"n?","name":"private-network"}]}`
+		}, nil, `"n?" is not an id`},
+		{"shelve image protection fails", func(b *bkCloud) { shelvedBk(b); b.protectFail = true }, nil, "protect the shelve image shelf1"},
+		{"shelve image not protected", func(b *bkCloud) { shelvedBk(b); b.protectIgnored = true }, nil, "is not protected after the request"},
+		{"server gone before the delete", func(b *bkCloud) {
+			b.changeAt = 1 // answers the first read, and the server is gone for the second
+			b.change = func(b *bkCloud) { b.deleted = true }
+		}, nil, "no server has id"},
+		{"volumes unreadable before the delete", func(b *bkCloud) {
+			b.changeAt = 2
+			b.change = func(b *bkCloud) { b.listFail = true }
+		}, nil, "read the server again before deleting it: list the volume attachments"},
+		{"a volume went away", func(b *bkCloud) {
+			b.changeAt = 2
+			b.change = func(b *bkCloud) { b.attach, b.vols = `{"volumeAttachments":[]}`, `[]` }
+		}, nil, "changed while it was being backed up"},
+		{"flavor changed", func(b *bkCloud) {
+			b.changeAt = 2
+			b.change = func(b *bkCloud) { b.flavor = `{"id":"f2"}` }
+		}, nil, "changed while it was being backed up"},
+		{"started again", func(b *bkCloud) {
+			b.changeAt = 2
+			b.change = func(b *bkCloud) { b.status = "ACTIVE" }
+		}, nil, "was SHUTOFF and is now ACTIVE"},
 		{"no flavor id", func(b *bkCloud) { b.flavor = `{}` }, nil, "no flavor id"},
 		{"snapshot ends killed", func(b *bkCloud) { b.f.imgStates = []string{"queued", "killed"} }, []string{"--confirm"}, "is killed, not active"},
 		{"snapshot never active", func(b *bkCloud) { b.f.imgStates = []string{"queued"} }, []string{"--confirm", "--timeout=100ms"}, "timeout after 100ms"},
@@ -512,6 +625,33 @@ func TestBackupDeleteRefusedKeepsEverything(t *testing.T) {
 	}
 	if !fileExists(filepath.Join(dir, "vm.json")) {
 		t.Fatal("the manifest was removed after a failed delete")
+	}
+}
+
+// TestBackupFailsLoudlyWhenTheImageDoesNotSurviveTheDelete: the image is read
+// again after the delete, and a server deleted beside a lost image is an error.
+func TestBackupFailsLoudlyWhenTheImageDoesNotSurviveTheDelete(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(b *bkCloud)
+		want  string
+	}{
+		{"image unreadable", func(b *bkCloud) { b.afterDelCode = 500 }, "THE SERVER IS DELETED and image shelf1 cannot be read"},
+		{"image no longer active", func(b *bkCloud) { b.afterDelStatus = "deactivated" }, `THE SERVER IS DELETED and image shelf1 is "deactivated", not active`},
+		{"image removed", func(b *bkCloud) { b.protectIgnored = false; b.afterDelCode = 404 }, "THE SERVER IS DELETED and image shelf1 cannot be read"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newBk(t)
+			shelvedBk(b)
+			tc.setup(b)
+			out, err := run(b.bkArgs(realDir(t), "--confirm")...)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q\n%s", err, tc.want, out)
+			}
+			if b.deletes != 1 {
+				t.Fatalf("deletes = %d", b.deletes)
+			}
+		})
 	}
 }
 
@@ -741,9 +881,9 @@ var errSeam = errors.New("seam failure")
 // seamsRestored puts every file-operation variable back when the test ends.
 func seamsRestored(t *testing.T) {
 	t.Helper()
-	m, c, ch, w, s, cl, rn, rm, od, rf, st := marshalManifest, createTemp, chmodFile, writeFile, syncFile, closeFile, renameFile, removeFile, openDir, readFile, statFile
+	m, c, ch, w, s, cl, ln, rm, od, rf, st := marshalManifest, createTemp, chmodFile, writeFile, syncFile, closeFile, linkFile, removeFile, openDir, readFile, statFile
 	t.Cleanup(func() {
-		marshalManifest, createTemp, chmodFile, writeFile, syncFile, closeFile, renameFile, removeFile, openDir, readFile, statFile = m, c, ch, w, s, cl, rn, rm, od, rf, st
+		marshalManifest, createTemp, chmodFile, writeFile, syncFile, closeFile, linkFile, removeFile, openDir, readFile, statFile = m, c, ch, w, s, cl, ln, rm, od, rf, st
 	})
 }
 
@@ -768,7 +908,7 @@ func TestWriteManifestFileEachStepFails(t *testing.T) {
 			}
 		}, false},
 		{"close", func() { closeFile = func(f *os.File) error { f.Close(); return errSeam } }, false},
-		{"rename", func() { renameFile = func(string, string) error { return errSeam } }, false},
+		{"link", func() { linkFile = func(string, string) error { return errSeam } }, false},
 		{"open directory", func() { openDir = func(string) (*os.File, error) { return nil, errSeam } }, true},
 		{"sync directory", func() {
 			n := 0
@@ -835,6 +975,52 @@ func TestSaveManifestFailures(t *testing.T) {
 				t.Fatalf("manifest present = %v, want %v", fileExists(path), tc.left)
 			}
 		})
+	}
+}
+
+// TestWriteManifestFileNeverReplaces: a manifest that appeared since the plan
+// (another backup of the same name) is refused with EEXIST and left untouched;
+// rename(2) would have replaced it.
+func TestWriteManifestFileNeverReplaces(t *testing.T) {
+	dir := realDir(t)
+	path := filepath.Join(dir, "m.json")
+	if err := os.WriteFile(path, []byte("earlier"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeManifestFile(path, []byte("later")); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("err = %v, want EEXIST", err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != "earlier" {
+		t.Fatalf("the existing manifest now holds %q", b)
+	}
+	if ents, _ := os.ReadDir(dir); len(ents) != 1 {
+		t.Fatalf("a temporary file was left: %v", ents)
+	}
+	// published: the temporary name is gone and the data is under the final one
+	fresh := filepath.Join(dir, "n.json")
+	if err := writeManifestFile(fresh, []byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(fresh); string(b) != "data" {
+		t.Fatalf("published file holds %q", b)
+	}
+	if ents, _ := os.ReadDir(dir); len(ents) != 2 {
+		t.Fatalf("the temporary name stayed: %v", ents)
+	}
+}
+
+// TestSaveManifestRefusesWhatRestoreWouldRefuse: the bytes are read back through
+// restore's own decoding, and a manifest it would refuse is removed.
+func TestSaveManifestRefusesWhatRestoreWouldRefuse(t *testing.T) {
+	path := filepath.Join(realDir(t), "m.json")
+	m := okManifest()
+	m.Server.Name = ""
+	err := saveManifest(path, &m)
+	if err == nil || !strings.Contains(err.Error(), "would be refused by restore") {
+		t.Fatalf("err = %v", err)
+	}
+	if fileExists(path) {
+		t.Fatal("a manifest restore would refuse was left in place")
 	}
 }
 

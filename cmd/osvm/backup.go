@@ -10,12 +10,14 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/gophercloud/gophercloud/v2"
+	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/flavors"
 	cquotas "github.com/gophercloud/gophercloud/v2/openstack/compute/v2/quotasets"
 	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/servers"
 	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/volumeattach"
@@ -41,6 +43,7 @@ type manifest struct {
 	Created        string            `json:"created"`
 	Project        string            `json:"project"`
 	Server         manifestServer    `json:"server"`
+	Zone           string            `json:"availability_zone"`
 	FlavorID       string            `json:"flavor_id"`
 	Keypair        string            `json:"keypair"`
 	SecurityGroups []string          `json:"security_groups"`
@@ -86,7 +89,7 @@ var (
 	writeFile       = func(f *os.File, b []byte) error { _, err := f.Write(b); return err }
 	syncFile        = func(f *os.File) error { return f.Sync() }
 	closeFile       = func(f *os.File) error { return f.Close() }
-	renameFile      = os.Rename
+	linkFile        = os.Link
 	removeFile      = os.Remove
 	openDir         = os.Open
 	readFile        = os.ReadFile
@@ -135,6 +138,12 @@ func readManifest(path string) (*manifest, error) {
 	if err != nil {
 		return nil, err
 	}
+	return decodeManifest(b, path)
+}
+
+// decodeManifest is the one reading of a manifest's bytes, shared by restore
+// and by the read-back of backup: size cap, strict decoding, check.
+func decodeManifest(b []byte, path string) (*manifest, error) {
 	if len(b) > manifestMax {
 		return nil, fmt.Errorf("manifest %s is larger than %d bytes: refusing", path, manifestMax)
 	}
@@ -203,8 +212,10 @@ func manifestTarget(p string) (string, error) {
 var absPath = filepath.Abs
 
 // writeManifestFile writes data durably: a temporary file in the same
-// directory (mode 0600), fsync, rename, fsync of the directory. A variable so a
-// test can make the disk lie.
+// directory (mode 0600), fsync, a hard link to the final name (link(2) fails
+// with EEXIST when the name exists, where rename would replace it silently),
+// removal of the temporary name, fsync of the directory. A variable so a test
+// can make the disk lie.
 var writeManifestFile = func(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	tmp, err := createTemp(dir, ".manifest-*")
@@ -231,10 +242,11 @@ var writeManifestFile = func(path string, data []byte) error {
 		removeFile(name)
 		return err
 	}
-	if err := renameFile(name, path); err != nil {
+	if err := linkFile(name, path); err != nil {
 		removeFile(name)
 		return err
 	}
+	removeFile(name) // best effort: the data is in place under its final name
 	d, err := openDir(dir)
 	if err != nil {
 		return err
@@ -265,6 +277,11 @@ func saveManifest(path string, m *manifest) error {
 		removeFile(path)
 		return fmt.Errorf("manifest %s does not read back identically (mode %v): removed it", path, fi.Mode().Perm())
 	}
+	// the bytes restore will read must pass the checks restore applies
+	if _, err := decodeManifest(got, path); err != nil {
+		removeFile(path)
+		return fmt.Errorf("manifest %s would be refused by restore: %w: removed it", path, err)
+	}
 	return nil
 }
 
@@ -280,13 +297,18 @@ func backupCmd(cloud *string) *cobra.Command {
 		Short: "write a manifest, keep the root disk as an image, then DELETE one server (volumes and image kept) to free its project quota; dry run unless --confirm",
 		Long: "Backup frees a server's cores and ram on a cloud where shelving does not (Nova counts a shelved server unless the operator set\n" +
 			"[quota] count_usage_from_placement). It writes a JSON manifest (flavor, keypair, security groups, networks and fixed IPs, metadata,\n" +
-			"attached volumes with their devices, root image) durably with mode 0600, keeps the root disk as an image (a SHELVED_OFFLOADED server\n" +
-			"reuses its shelve image, found by the shelved_image_id metadata or by the image named <name>-shelved of this server; any other\n" +
-			"ACTIVE, SHUTOFF, PAUSED or SUSPENDED server is snapshotted and the image waited on until active), and only then deletes the server,\n" +
-			"keeping its volumes. It refuses BEFORE any deletion when a volume has delete_on_termination set (or Nova cannot say: it needs\n" +
-			"compute microversion 2.79), when the image is not active, when the manifest does not read back identically, and for a server that\n" +
-			"boots from a volume. The manifest path may not be under /tmp, $TMPDIR or /var/folders, and an existing file is never overwritten.\n" +
-			"Floating IPs are not kept, and neither are user data or tags. The project's cores and ram in use are printed before and after.\n" +
+			"attached volumes with their devices, availability zone, root image) durably with mode 0600, keeps the root disk as an image, and\n" +
+			"only then deletes the server, keeping its volumes. Only a SHUTOFF or a SHELVED_OFFLOADED server is accepted: stop a running\n" +
+			"server first (a snapshot of a running disk is not consistent and its memory is lost). A SHUTOFF server is snapshotted and the image\n" +
+			"waited on until active; a SHELVED_OFFLOADED server reuses its shelve image (the image named <name>-shelved that says it belongs\n" +
+			"to this server), which backup PROTECTS before the deletion because Nova's delete of a shelved server removes it otherwise, and\n" +
+			"checks again after. It refuses BEFORE any deletion when a volume has delete_on_termination set (or Nova cannot say: it needs\n" +
+			"compute microversion 2.79), when the image is not active, when the flavor has an ephemeral or swap disk, when the server or its\n" +
+			"volumes changed while the snapshot ran, when the manifest does not read back identically and pass restore's checks, and for a\n" +
+			"server that boots from a volume. The manifest path may not be under /tmp, $TMPDIR or /var/folders, and an existing file is never\n" +
+			"overwritten. NOT KEPT: floating IPs, user data, tags, server groups and scheduler hints, config drive, the server description,\n" +
+			"port settings (security groups of the port, MAC, QoS), ephemeral and swap disks, and the content of memory. The project's cores\n" +
+			"and ram in use are printed before and after.\n" +
 			"Undo with osvm restore. Nova API: https://docs.openstack.org/api-ref/compute/#create-image-createimage-action and #delete-server",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -385,6 +407,35 @@ func backup(ctx context.Context, cloud string, o backupOpts, w io.Writer) error 
 		return fmt.Errorf("%w (nothing deleted; image %s is kept)", err, root.id)
 	}
 	m.ImageID, m.ImageName = root.id, root.name
+	// The server may have changed while the snapshot ran: read it and its
+	// volumes again and refuse unless they still say what the manifest says.
+	again, err := findServer(ctx, c, o.ID, o.Name)
+	if err != nil {
+		return fmt.Errorf("read the server again before deleting it: %w (nothing deleted)", err)
+	}
+	fresh, err := describeServer(ctx, c, again)
+	if err != nil {
+		return fmt.Errorf("read the server again before deleting it: %w (nothing deleted)", err)
+	}
+	fresh.Created, fresh.ImageID, fresh.ImageName = m.Created, m.ImageID, m.ImageName
+	if !reflect.DeepEqual(fresh, m) {
+		return fmt.Errorf("server %s changed while it was being backed up (its description or its volumes differ from the manifest): refusing, nothing deleted", srv.Name)
+	}
+	if again.Status != srv.Status {
+		return fmt.Errorf("server %s was %s and is now %s: refusing, nothing deleted", srv.Name, srv.Status, again.Status)
+	}
+	if !root.snapshot {
+		// Nova's delete removes the shelve image of a shelved server; a protected
+		// image survives it. Say so to the image service before the delete.
+		img, err := images.Update(ctx, c.image, root.id, images.UpdateOpts{images.ReplaceImageProtected{NewProtected: true}}).Extract()
+		if err != nil {
+			return fmt.Errorf("protect the shelve image %s: %w (nothing deleted)", root.id, err)
+		}
+		if !img.Protected {
+			return fmt.Errorf("the shelve image %s is not protected after the request: refusing, nothing deleted (the delete would remove it)", root.id)
+		}
+		fmt.Fprintf(w, "shelve image protected: %s\n", root.id)
+	}
 	if err := saveManifest(path, m); err != nil {
 		return fmt.Errorf("%w (nothing deleted)", err)
 	}
@@ -393,6 +444,13 @@ func backup(ctx context.Context, cloud string, o backupOpts, w io.Writer) error 
 		return fmt.Errorf("delete server %s: %w (the manifest %s and the image %s are kept)", srv.Name, err, path, root.id)
 	}
 	fmt.Fprintf(w, "delete sent: %s id=%s\n", srv.Name, srv.ID)
+	kept, err := images.Get(ctx, c.image, root.id).Extract()
+	if err != nil {
+		return fmt.Errorf("THE SERVER IS DELETED and image %s cannot be read: %w (manifest %s)", root.id, err, path)
+	}
+	if kept.Status != images.ImageStatusActive {
+		return fmt.Errorf("THE SERVER IS DELETED and image %s is %q, not active (manifest %s)", root.id, kept.Status, path)
+	}
 	if o.Wait {
 		if err := waitGone(ctx, o.Timeout, "server "+srv.Name, func(ctx context.Context) error {
 			return servers.Get(ctx, c.compute, srv.ID).Err
@@ -417,7 +475,7 @@ func describeServer(ctx context.Context, c *clients, srv servers.Server) (*manif
 	flavor, _ := srv.Flavor["id"].(string)
 	m := &manifest{
 		Version: manifestVersion, Created: time.Now().UTC().Format(time.RFC3339), Project: projectID(c.provider),
-		Server: manifestServer{ID: srv.ID, Name: srv.Name}, FlavorID: flavor, Keypair: srv.KeyName,
+		Server: manifestServer{ID: srv.ID, Name: srv.Name}, Zone: srv.AvailabilityZone, FlavorID: flavor, Keypair: srv.KeyName,
 		Metadata: srv.Metadata, Volumes: []manifestVolume{},
 	}
 	if m.Metadata == nil {
@@ -425,6 +483,16 @@ func describeServer(ctx context.Context, c *clients, srv servers.Server) (*manif
 	}
 	if flavor == "" {
 		return nil, fmt.Errorf("server %s: Nova gives no flavor id: refusing", srv.Name)
+	}
+	fl, err := flavors.Get(ctx, c.compute, flavor).Extract()
+	if err != nil {
+		return nil, fmt.Errorf("flavor %s of server %s: %w", flavor, srv.Name, err)
+	}
+	if fl.Ephemeral > 0 {
+		return nil, fmt.Errorf("flavor %s of server %s has a %d GB ephemeral disk, which backup does not keep: refusing", flavor, srv.Name, fl.Ephemeral)
+	}
+	if fl.Swap > 0 {
+		return nil, fmt.Errorf("flavor %s of server %s has a %d MB swap disk, which backup does not keep: refusing", flavor, srv.Name, fl.Swap)
 	}
 	for _, g := range srv.SecurityGroups {
 		if n, _ := g["name"].(string); n != "" {
@@ -441,6 +509,13 @@ func describeServer(ctx context.Context, c *clients, srv servers.Server) (*manif
 		return nil, err
 	}
 	m.Volumes = vols
+	// Refuse now what restore would refuse later, with the one check restore
+	// uses. The image id is only known once the snapshot exists: stand in for it.
+	probe := *m
+	probe.ImageID = "pending"
+	if err := probe.check(); err != nil {
+		return nil, fmt.Errorf("server %s: %w: refusing", srv.Name, err)
+	}
 	return m, nil
 }
 
@@ -534,10 +609,10 @@ func pickRootImage(ctx context.Context, c *clients, srv servers.Server) (rootIma
 			return rootImage{}, fmt.Errorf("shelve image %s of %s is %q, not active: refusing", img.ID, srv.Name, img.Status)
 		}
 		return rootImage{id: img.ID, name: img.Name}, nil
-	case "ACTIVE", "SHUTOFF", "PAUSED", "SUSPENDED":
+	case "SHUTOFF":
 		return rootImage{name: srv.Name + "-backup-" + time.Now().UTC().Format("20060102-150405"), snapshot: true}, nil
 	}
-	return rootImage{}, fmt.Errorf("server %s is %s: backup takes an ACTIVE, SHUTOFF, PAUSED or SUSPENDED server (it snapshots it) or a SHELVED_OFFLOADED one (it reuses its shelve image)", srv.Name, srv.Status)
+	return rootImage{}, fmt.Errorf("server %s is %s: backup takes a SHUTOFF server (stop it first: a snapshot of a running disk is not consistent, and its memory is lost) or a SHELVED_OFFLOADED one (it reuses its shelve image)", srv.Name, srv.Status)
 }
 
 // shelveImage finds the image Nova made when it shelved srv: the one named by
