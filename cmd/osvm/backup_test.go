@@ -46,6 +46,8 @@ type bkCloud struct {
 	namedFail      bool   // the image listing answers 500
 	noAddr         bool   // the server has no addresses
 	imgGone        bool   // the snapshot image answers 404
+	createFail     bool   // the createImage action answers 500
+	listFail       bool   // the attachment listing answers 500
 	volStatus      string // status of volume v2 before it is attached (default available)
 	volStatusAfter string
 }
@@ -124,8 +126,17 @@ func (b *bkCloud) handle(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	case "GET /compute/v2.1/servers/s1/os-volume_attachments":
 		b.attachVer = r.Header.Get("X-OpenStack-Nova-API-Version")
+		if b.listFail {
+			reply(500, `{}`)
+			return true
+		}
 		reply(200, b.attach)
 		return true
+	case "POST /compute/v2.1/servers/s1/action":
+		if b.createFail {
+			reply(500, `{}`)
+			return true
+		}
 	case "POST /compute/v2.1/servers/s1/os-volume_attachments":
 		if b.attachFail {
 			reply(500, `{}`)
@@ -600,8 +611,8 @@ func TestManifestRoundTrip(t *testing.T) {
 	if len(ents) != 1 {
 		t.Fatalf("a temporary file was left: %v", ents)
 	}
-	a, _ := m.encode()
-	b2, _ := got.encode()
+	a := m.encode()
+	b2 := got.encode()
 	if !bytes.Equal(a, b2) || a[len(a)-1] != '\n' {
 		t.Fatal("encoding is not stable")
 	}
@@ -648,7 +659,7 @@ func TestManifestCheckRefusals(t *testing.T) {
 func TestReadManifestRefusals(t *testing.T) {
 	dir := t.TempDir()
 	good := okManifest()
-	enc, _ := good.encode()
+	enc := good.encode()
 	write := func(name string, data []byte) string {
 		p := filepath.Join(dir, name)
 		if err := os.WriteFile(p, data, 0o600); err != nil {
@@ -681,12 +692,89 @@ func TestReadManifestRefusals(t *testing.T) {
 	if _, err := readManifest(filepath.Join(dir, "absent.json")); err == nil {
 		t.Error("a missing manifest was read")
 	}
+	if _, err := readManifest(dir); err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Errorf("a directory was read as a manifest: %v", err)
+	}
+}
+
+func TestManifestTargetRequiresAPath(t *testing.T) {
+	if _, err := manifestTarget(""); err == nil || !strings.Contains(err.Error(), "--manifest is required") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestManifestTargetLstatFailure(t *testing.T) {
+	old := volatileRoots
+	volatileRoots = func() []string { return nil }
+	defer func() { volatileRoots = old }()
+	dir := realDir(t)
+	f := filepath.Join(dir, "plain")
+	if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// a file used as a directory: Lstat answers ENOTDIR, not "does not exist"
+	if _, err := manifestTarget(filepath.Join(f, "m.json")); err == nil {
+		t.Error("a path below a file was accepted")
+	}
+}
+
+func TestManifestTargetNoWorkingDirectory(t *testing.T) {
+	old := absPath
+	defer func() { absPath = old }()
+	absPath = func(string) (string, error) { return "", errors.New("no working directory") }
+	if _, err := manifestTarget("m.json"); err == nil || !strings.Contains(err.Error(), "no working directory") {
+		t.Error("a relative path was resolved without a working directory")
+	}
+}
+
+func TestWriteManifestFileFailures(t *testing.T) {
+	dir := realDir(t)
+	if err := writeManifestFile(filepath.Join(dir, "no", "such", "m.json"), []byte("x")); err == nil {
+		t.Error("a missing directory was written to")
+	}
+	// renaming a file over a non-empty directory fails; the temporary file must not stay
+	target := filepath.Join(dir, "m.json")
+	if err := os.MkdirAll(filepath.Join(target, "inside"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeManifestFile(target, []byte("x")); err == nil {
+		t.Error("a file replaced a directory")
+	}
+	ents, _ := os.ReadDir(dir)
+	if len(ents) != 1 {
+		t.Errorf("a temporary file was left: %v", ents)
+	}
+}
+
+func TestBackupCloudAndApiFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(b *bkCloud)
+		args  []string
+		want  string
+	}{
+		{"authentication refused", func(b *bkCloud) { b.f.denyAuth = true }, nil, "authenticate"},
+		{"snapshot refused", func(b *bkCloud) { b.createFail = true }, nil, "snapshot vm: "},
+		{"attachments unreadable", func(b *bkCloud) { b.listFail = true }, nil, "list the volume attachments"},
+		{"server never gone", func(b *bkCloud) { b.lag = 1 << 20 }, []string{"--wait", "--timeout=300ms"}, "server vm"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newBk(t)
+			tc.setup(b)
+			out, err := run(b.bkArgs(realDir(t), append([]string{"--confirm"}, tc.args...)...)...)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q\n%s", err, tc.want, out)
+			}
+		})
+	}
 }
 
 func TestBackupFlagsRequired(t *testing.T) {
 	newBk(t)
+	if _, err := run("backup", "--server-id=s1", "--server-name=vm", "--manifest=/x"); err == nil || !strings.Contains(err.Error(), "--cloud is required") {
+		t.Errorf("err = %v", err)
+	}
 	for _, args := range [][]string{
-		{"backup", "--server-id=s1", "--server-name=vm", "--manifest=/x"},
 		{cloudArg, "backup", "--server-name=vm", "--manifest=/x"},
 		{cloudArg, "backup", "--server-id=s1", "--manifest=/x"},
 		{cloudArg, "backup", "--server-id=s1", "--server-name=vm"},
