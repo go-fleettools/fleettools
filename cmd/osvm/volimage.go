@@ -179,6 +179,10 @@ func transient(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errBodyTooLarge) {
 		return false
 	}
+	var pm *portMoved
+	if errors.As(err, &pm) {
+		return false
+	}
 	var rc interface{ GetStatusCode() int }
 	if errors.As(err, &rc) {
 		return rc.GetStatusCode() >= 500
