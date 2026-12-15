@@ -79,6 +79,43 @@ func TestPlanGateCostIsLinearOnContinuedLines(t *testing.T) {
 	}
 }
 
+// The scanners the gate relies on, asserted one by one.
+func TestScannerEdges(t *testing.T) {
+	if !awkExits("awk 'BEGIN{exit 1}'") || awkExits("awk 'BEGIN{print 1}'") {
+		t.Errorf("awkExits does not tell an exit from a print")
+	}
+	if f, sw := stepFails(rawSegments("[ a = b ] || awk 'BEGIN{exit 1}'")); !f || sw != "" {
+		t.Errorf("an awk exit after || was judged fails=%v swallowed=%q", f, sw)
+	}
+	if got := withoutSingles("a 'b $x"); got != "a " {
+		t.Errorf("an unclosed quote: withoutSingles = %q, want %q", got, "a ")
+	}
+	if got := withoutSingles("a 'b' $x"); got != "a   $x" {
+		t.Errorf("withoutSingles = %q", got)
+	}
+	if n := testing.AllocsPerRun(20, func() { _ = withoutSingles("a $x b") }); n != 0 {
+		t.Errorf("a text with no quote allocated %v times: the fast path is gone", n)
+	}
+	begin := map[string]bool{
+		"awk 'BEGIN{x=1}'": true, "gawk 'BEGIN{x=1}'": true, "awk '{print}'": false,
+		"awk 'END{print}'": false, "awk 'BEGIN{x=1} END{print x}'": false,
+		"grep 'BEGIN' f": false,
+	}
+	for cmd, want := range begin {
+		if got := beginOnly(rawSegments(cmd)[0]); got != want {
+			t.Errorf("beginOnly(%q) = %v, want %v", cmd, got, want)
+		}
+	}
+	for _, c := range []struct {
+		s    string
+		i, w int
+	}{{`'a'`, 0, 2}, {`$'a\'b'`, 1, 6}, {`x'a\'b'`, 1, 4}, {`x'ab`, 1, -1}, {`$'ab\'`, 1, -1}} {
+		if got := closeSingle(c.s, c.i); got != c.w {
+			t.Errorf("closeSingle(%q, %d) = %d, want %d", c.s, c.i, got, c.w)
+		}
+	}
+}
+
 func TestSegmentsAndScanners(t *testing.T) {
 	// a quote opened by $' closes at the first unescaped quote
 	if got := skeleton(`echo $'a\'b' exit 1`); strings.Contains(got, "'") || !strings.Contains(got, "exit 1") {
