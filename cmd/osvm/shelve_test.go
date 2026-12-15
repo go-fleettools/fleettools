@@ -77,7 +77,7 @@ func TestShelveWaitSaysCoresNotReleasedWhenTheyDoNotDrop(t *testing.T) {
 	if err != nil || len(actions(f)) != 1 {
 		t.Fatalf("%v\n%s %v", err, out, actions(f))
 	}
-	for _, want := range []string{"vm is SHELVED:", "project cores in use 8 -> 8", "NOT released"} {
+	for _, want := range []string{"vm is SHELVED:", "project cores in use 8 -> 8", "NOT released", "(--offload frees the compute host)"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q:\n%s", want, out)
 		}
@@ -92,7 +92,7 @@ func TestShelveWaitOffloadedByNovaReportsTheDrop(t *testing.T) {
 	if err != nil || len(actions(f)) != 1 {
 		t.Fatalf("%v\n%s %v", err, out, actions(f))
 	}
-	if !strings.Contains(out, "vm is SHELVED_OFFLOADED:") || !strings.Contains(out, "cores in use 8 -> 2: the quota is released") || strings.Contains(out, "NOT") {
+	if !strings.Contains(out, "vm is SHELVED_OFFLOADED:") || !strings.Contains(out, "cores in use 8 -> 2: the quota is released") || strings.Contains(out, "NOT") || strings.Contains(out, "frees the compute host") {
 		t.Errorf("state or cores not said:\n%s", out)
 	}
 }

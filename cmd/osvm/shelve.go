@@ -163,19 +163,20 @@ func shelve(ctx context.Context, cloud string, o shelveOpts, w io.Writer) error 
 		return err
 	}
 	send := true
-	switch srv.Status {
-	case "ACTIVE", "SHUTOFF", "PAUSED", "SUSPENDED":
-	case statusShelved:
+	if srv.Status == statusOffloaded {
+		fmt.Fprintf(w, "%s is already %s: nothing to do\n", srv.Name, srv.Status)
+		return nil
+	}
+	if srv.Status == statusShelved {
 		if !o.Offload {
 			fmt.Fprintf(w, "%s is already %s: nothing sent; pass --offload to offload it\n", srv.Name, srv.Status)
 			return nil
 		}
 		send = false
-	case statusOffloaded:
-		fmt.Fprintf(w, "%s is already %s: nothing to do\n", srv.Name, srv.Status)
-		return nil
-	default:
-		return fmt.Errorf("server %s is %s: %s", srv.Name, srv.Status, shelveStates)
+	} else if srv.Status != "PAUSED" && srv.Status != "SUSPENDED" {
+		if srv.Status != "ACTIVE" && srv.Status != "SHUTOFF" {
+			return fmt.Errorf("server %s is %s: %s", srv.Name, srv.Status, shelveStates)
+		}
 	}
 	fmt.Fprintf(w, "plan: shelve server %s id=%s status=%s offload=%t\n", srv.Name, srv.ID, srv.Status, o.Offload)
 	if !o.Confirm {
@@ -223,7 +224,12 @@ func shelve(ctx context.Context, cloud string, o shelveOpts, w io.Writer) error 
 		}
 	}
 	after, aErr := usedCores(ctx, c)
-	fmt.Fprintf(w, "shelved: %s is %s: %s\n", srv.Name, got, coresVerdict(before, after, bErr, aErr))
+	verdict := coresVerdict(before, after, bErr, aErr)
+	if got == statusOffloaded {
+		fmt.Fprintf(w, "shelved: %s is %s: %s\n", srv.Name, got, verdict)
+		return nil
+	}
+	fmt.Fprintf(w, "shelved: %s is %s: %s (--offload frees the compute host)\n", srv.Name, got, verdict)
 	return nil
 }
 
