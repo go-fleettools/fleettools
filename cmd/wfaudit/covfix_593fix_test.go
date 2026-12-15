@@ -114,7 +114,13 @@ func TestAwkProgramsReadsOnlyTheProgramOfAnUnquotedAwk(t *testing.T) {
 		{"awk '{a}' ; awk '{b", []string{"{a}"}},
 	}
 	for _, c := range cases {
-		if got := awkPrograms(c.in); strings.Join(got, "|") != strings.Join(c.want, "|") {
+		got, crashed := func() (g []string, crashed any) {
+			defer func() { crashed = recover() }()
+			return awkPrograms(c.in), nil
+		}()
+		if crashed != nil {
+			t.Errorf("awkPrograms(%q) panicked on an unterminated quote: %v", c.in, crashed)
+		} else if strings.Join(got, "|") != strings.Join(c.want, "|") {
 			t.Errorf("awkPrograms(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
