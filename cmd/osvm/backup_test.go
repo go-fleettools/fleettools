@@ -662,21 +662,29 @@ func TestBackupFailsLoudlyWhenTheImageDoesNotSurviveTheDelete(t *testing.T) {
 func TestBackupManifestPathGuards(t *testing.T) {
 	b := newBk(t)
 	good := realDir(t)
-	if err := os.Mkdir(filepath.Join(good, "vol"), 0o700); err != nil {
-		t.Fatal(err)
+	// t.TempDir is itself under /tmp on Linux, so the default roots would refuse
+	// every path below: the roots are replaced by directories of this fixture.
+	// The default list is asserted in TestVolatileRootsFollowTMPDIR.
+	fakeTmp := filepath.Join(good, "faketmp")
+	for _, d := range []string{"vol", "faketmp"} {
+		if err := os.Mkdir(filepath.Join(good, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
+	old := volatileRoots
+	t.Cleanup(func() { volatileRoots = old })
 	volatileRoots = func() []string {
-		return []string{"/tmp", "/private/tmp", "/vol-env", filepath.Join(good, "vol")}
+		return []string{fakeTmp, "/vol-env", filepath.Join(good, "vol")}
 	}
 	if err := os.WriteFile(filepath.Join(good, "old.json"), []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(good, "link")
-	if err := os.Symlink("/tmp", link); err != nil {
+	if err := os.Symlink(fakeTmp, link); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ path, want string }{
-		{"/tmp/x.json", "does not survive"},
+		{filepath.Join(fakeTmp, "x.json"), "does not survive"},
 		{filepath.Join(good, "vol", "x.json"), "does not survive"},
 		{filepath.Join(link, "x.json"), "does not survive"},
 		{"/vol-env", "does not survive"},
@@ -700,7 +708,7 @@ func TestBackupManifestPathGuards(t *testing.T) {
 	}
 	// through the verb: refused before the cloud is asked anything
 	before := len(b.f.calls)
-	out, err := run(cloudArg, "backup", "--server-id=s1", "--server-name=vm", "--manifest=/tmp/osvm-x.json", "--confirm")
+	out, err := run(cloudArg, "backup", "--server-id=s1", "--server-name=vm", "--manifest="+filepath.Join(fakeTmp, "osvm-x.json"), "--confirm")
 	if err == nil || !strings.Contains(err.Error(), "does not survive") {
 		t.Fatalf("err = %v\n%s", err, out)
 	}
