@@ -23,6 +23,7 @@ func TestFixCoverGateReview593cRefusals(t *testing.T) {
 		{"J awk print to a variable pipe", step("go tool cover -func=cover.out | awk 'BEGIN{c=\"sh\"} /total/{print \"touch x\" | c; if ($3+0<100) exit 1}'"), "awk program writes"},
 		{"K && exit 0 advisory", step("[ "+pctExpr+" = \"100.0%\" ] && exit 0") + step("echo after"), "only warns"},
 		{"N $'..' does not end at an escaped quote", step("if [ " + pctExpr + " != \"100.0%\" ]; then echo $'don\\'t exit 1 now'; fi"), "only warns"},
+		{"P a variable read but never set", step("t="+pctExpr) + step("[ \"$t\" = \"100.0%\" ] || [ \"$t\" = \"$WANT\" ] || exit 1"), "which it does not set"},
 		{"awk program not a single-quoted word", step("go tool cover -func=cover.out | awk \"/total/{if (\\$3+0<100) exit 1}\""), "single-quoted word"},
 	}
 	for _, c := range cases {
