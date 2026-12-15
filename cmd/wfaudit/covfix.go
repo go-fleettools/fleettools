@@ -63,7 +63,10 @@ var (
 	assignWord = regexp.MustCompile(`^[A-Za-z_]\w*=`)
 
 	// failRE: an exit that can be non-zero (exit 1, exit !(...), exit $x).
-	failRE = regexp.MustCompile(`\bexit\s*(?:[1-9]|!|\(|\$)`)
+	// It is matched against the skeleton, so a quoted argument reads as Q.
+	failRE = regexp.MustCompile(`\bexit\s*(?:[1-9]|!|\(|\$|Q)`)
+	// exitWordRE: the command word exit, outside quotes (skeleton).
+	exitWordRE = regexp.MustCompile(`(?:^|[\s;&|({])exit\b`)
 	// bareTestRE: a test/[ command, which fails the step by its status when it
 	// is not the condition of an if (ifRE).
 	bareTestRE = regexp.MustCompile(`(?:^|[;&|(]|\$\()\s*(?:test|\[\[?)\s`)
@@ -272,12 +275,108 @@ func assignedVars(skel string) []string {
 
 // refsVar reports whether text reads one of vars: $name or ${name...}.
 func refsVar(text string, vars map[string]bool) bool {
-	for v := range vars {
-		if regexp.MustCompile(`\$\{?` + regexp.QuoteMeta(v) + `\b`).MatchString(text) {
+	for _, n := range refNames(text) {
+		if vars[n] {
 			return true
 		}
 	}
 	return false
+}
+
+var varRefRE = regexp.MustCompile(`\$\{?([A-Za-z_]\w*)`)
+
+// refNames is the variable names text reads ($name, ${name...}), found in one
+// pass: the cost of a lookup is the length of the text, not the number of
+// variables.
+func refNames(text string) []string {
+	var out []string
+	for _, m := range varRefRE.FindAllStringSubmatch(text, -1) {
+		out = append(out, m[1])
+	}
+	return out
+}
+
+// awkPrograms returns the programs of the awk commands of s: the first
+// single-quoted word after an unquoted awk/gawk. A program is code, so an exit
+// in it is a real exit; every other quoted string is data (POSIX XCU 2.2: text
+// inside quotes is not a command, and 2.3: only unquoted words are tokens that
+// can name a command).
+func awkPrograms(s string) []string {
+	var progs []string
+	inAwk := false
+	for i := 0; i < len(s); {
+		c := s[i]
+		switch {
+		case c == '\'':
+			j := strings.IndexByte(s[i+1:], '\'')
+			if j < 0 {
+				return progs
+			}
+			if inAwk && (i == 0 || s[i-1] != '=') {
+				progs = append(progs, s[i+1:i+1+j])
+				inAwk = false
+			}
+			i += j + 2
+		case c == '"':
+			for i++; i < len(s) && s[i] != '"'; i++ {
+				if s[i] == '\\' {
+					i++
+				}
+			}
+			i++
+		case c == '\\':
+			i += 2
+		case c == ';' || c == '|' || c == '&' || c == '\n':
+			inAwk = false
+			i++
+		case isWordByte(c) && (i == 0 || !isWordByte(s[i-1])):
+			j := i
+			for j < len(s) && isWordByte(s[j]) {
+				j++
+			}
+			if w := s[i:j]; w == "awk" || w == "gawk" {
+				inAwk = true
+			}
+			i = j
+		default:
+			i++
+		}
+	}
+	return progs
+}
+
+func isWordByte(c byte) bool {
+	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+var (
+	sedWriteRE = regexp.MustCompile(`(?:^|[\s;{}'"0-9$/])[we]\s+[\w./]|/[gp0-9]*w\s*[\w./]`)
+	awkSideRE  = regexp.MustCompile(`\b(?:print|printf)\b[^;}\n]*>>?\s*[("$\w/.]|\bsystem\s*\(|\|\s*getline|\b(?:print|printf)\b[^;}\n]*\|\s*"`)
+	sedFlagRE  = regexp.MustCompile(`^-[A-Za-z]*i|^--in-place`)
+)
+
+// sideEffect names what a sed or awk command of a gate does besides printing:
+// edit a file in place, write to a file or run a command. A gate that does it
+// cannot be replaced, because the replacement would drop that work.
+func sideEffect(gt string, segs [][]string) string {
+	for _, w := range segs {
+		switch w[0] {
+		case "sed":
+			for _, a := range w[1:] {
+				if sedFlagRE.MatchString(a) {
+					return "sed " + a + " edits a file"
+				}
+			}
+			if sedWriteRE.MatchString(gt) {
+				return "a sed command writes or runs something"
+			}
+		case "awk", "gawk":
+			if awkSideRE.MatchString(gt) {
+				return "an awk program writes a file or runs a command"
+			}
+		}
+	}
+	return ""
 }
 
 // gatePlan is where a gate sits in its script and what replaces it.
@@ -319,16 +418,31 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 	}
 	// the units that read what the gate computed are the gate's: the pick of the
 	// total and the comparison with 100
-	for grew := true; grew; {
-		grew = false
-		for ui, u := range units {
-			if gate[ui] || !(coverTotalRE.MatchString(u.text) || (coverCmpRE.MatchString(u.text) && !strings.Contains(u.text, "covblocks"))) {
+	// the candidates and the names they read are computed once; each pass then
+	// costs a map lookup per name, so a long script is not scanned per variable
+	readers := map[string][]int{} // variable -> candidate units that read it
+	for ui, u := range units {
+		if !gate[ui] && (coverTotalRE.MatchString(u.text) || (coverCmpRE.MatchString(u.text) && !strings.Contains(u.text, "covblocks"))) {
+			for _, n := range refNames(u.text) {
+				readers[n] = append(readers[n], ui)
+			}
+		}
+	}
+	// a worklist over the variables: each variable is expanded once, so the
+	// work is linear in the size of the script
+	var queue []string
+	for v := range vars {
+		queue = append(queue, v)
+	}
+	for len(queue) > 0 {
+		v := queue[0]
+		queue = queue[1:]
+		for _, ui := range readers[v] {
+			if gate[ui] {
 				continue
 			}
-			if refsVar(u.text, vars) {
-				join(ui)
-				grew = true
-			}
+			join(ui)
+			queue = append(queue, assignedVars(units[ui].skel)...)
 		}
 	}
 	// an if whose condition is in the gate takes its body, up to its fi
@@ -472,15 +586,30 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 	if heredocRE.MatchString(gt) {
 		return gatePlan{}, "the gate holds a heredoc"
 	}
+	if why := sideEffect(gt, segments(gs)); why != "" {
+		return gatePlan{}, "the gate shares its lines with unrelated work (" + why + ")"
+	}
+	// a variable the gate reads but does not set is a switch from outside (a
+	// bypass such as ALLOW_LOW_COVERAGE): covblocks --max 0 has none, and
+	// dropping it silently would change who can merge
+	for _, n := range refNames(gt) {
+		if !vars[n] {
+			return gatePlan{}, "the gate reads $" + n + ", which it does not set: a bypass or switch that covblocks --max 0 would drop"
+		}
+	}
 
 	// 7: the gate must fail the step. covblocks --max 0 always does, so a check
 	// that only warns (no non-zero exit, `|| true`, `|| echo`) would become a
 	// blocking one, which is a change of the repository's policy
-	if !failRE.MatchString(gt) && !(bareTestRE.MatchString(gs) && !ifRE.MatchString(gs)) {
+	// read from the skeleton, where quoted text is gone: an `exit 1` inside a
+	// message is not an exit (POSIX XCU 2.2 quoting, 2.3 token recognition)
+	// (an awk program is code in quotes: its exit counts)
+	failText := gs + "\n" + strings.Join(awkPrograms(gt), "\n")
+	if !failRE.MatchString(failText) && !(bareTestRE.MatchString(gs) && !ifRE.MatchString(gs)) {
 		return gatePlan{}, "nothing in it exits non-zero, so it only warns and covblocks --max 0 would make it blocking"
 	}
 	for _, m := range orRE.FindAllStringSubmatch(gs, -1) {
-		if !strings.Contains(m[1], "exit") && !strings.HasPrefix(strings.TrimSpace(m[1]), "{") {
+		if !exitWordRE.MatchString(m[1]) && !failRE.MatchString(strings.Join(awkPrograms(m[1]), "\n")) && !strings.HasPrefix(strings.TrimSpace(m[1]), "{") {
 			return gatePlan{}, "its failure is swallowed (|| " + strings.TrimSpace(m[1]) + "), so it only warns and covblocks --max 0 would make it blocking"
 		}
 	}
