@@ -691,9 +691,10 @@ func shelveImage(ctx context.Context, c *clients, srv servers.Server) (*images.I
 		if is[i].Name != srv.Name+"-shelved" {
 			continue
 		}
-		if _, err := ownedImage(&is[i], srv); err == nil {
-			mine = append(mine, &is[i])
+		if _, err := ownedImage(&is[i], srv); err != nil {
+			continue
 		}
+		mine = append(mine, &is[i])
 	}
 	if len(mine) != 1 {
 		return nil, fmt.Errorf("server %s: want exactly one image named %q that belongs to it, found %d: refusing", srv.Name, srv.Name+"-shelved", len(mine))
