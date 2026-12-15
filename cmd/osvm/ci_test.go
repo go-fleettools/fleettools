@@ -144,6 +144,9 @@ func TestAllowFromJSONURLRefusals(t *testing.T) {
 	}{
 		{"world v4", `{"hooks":["0.0.0.0/0"]}`, 200, "world-open"},
 		{"world v6", `{"hooks":["::/0"]}`, 200, "world-open"},
+		{"half the v4 space", `{"hooks":["0.0.0.0/1"]}`, 200, "world-open"},
+		{"v4 4in6 world", `{"hooks":["::ffff:0.0.0.0/96"]}`, 200, "world-open"},
+		{"v6 spelled 0::/0", `{"hooks":["0::/0"]}`, 200, "world-open"},
 		{"malformed", `{"hooks":["not-a-cidr"]}`, 200, "--from-json-url"},
 		{"absent key", `{"web":["1.2.3.4/32"]}`, 200, `no key "hooks"`},
 		{"empty list", `{"hooks":[]}`, 200, "is empty"},
