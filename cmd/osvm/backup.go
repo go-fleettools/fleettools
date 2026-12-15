@@ -647,6 +647,9 @@ func pickRootImage(ctx context.Context, c *clients, srv servers.Server) (rootIma
 		if err != nil {
 			return rootImage{}, err
 		}
+		if img.Status != images.ImageStatusActive {
+			return rootImage{}, fmt.Errorf("shelve image %s of %s is %q, not active: refusing", img.ID, srv.Name, img.Status)
+		}
 		if err := imageSound(img); err != nil {
 			return rootImage{}, fmt.Errorf("shelve image of %s: %w: refusing", srv.Name, err)
 		}
