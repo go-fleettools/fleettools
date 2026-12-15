@@ -55,24 +55,62 @@ var (
 
 	displayRE  = regexp.MustCompile(`(?i)GITHUB_(STEP_SUMMARY|OUTPUT|ENV|PATH)|badge`)
 	redirectRE = regexp.MustCompile(`\d*>>?\s*([^=\s]\S*)`)
-	fdDupRE    = regexp.MustCompile(`\d*>&\d+|&>`)
+	// fdDupRE is a file-descriptor copy (2>&1), which writes to no file. &>file
+	// is not one: it writes file, and redirectRE must see it.
+	fdDupRE    = regexp.MustCompile(`\d*>&\d+`)
 	assignRE   = regexp.MustCompile(`(?:^|[;&|\s({])([A-Za-z_]\w*)=`)
 	ifRE       = regexp.MustCompile(`(?:^|[;&|\s{(])if\s`)
 	fiRE       = regexp.MustCompile(`(?:^|[;&|\s{(])fi(?:$|[;&|\s})])`)
 	segSplitRE = regexp.MustCompile(`[;|&\n]+`)
 	assignWord = regexp.MustCompile(`^[A-Za-z_]\w*=`)
 
-	// failRE: an exit that can be non-zero (exit 1, exit !(...), exit $x).
-	// It is matched against the skeleton, so a quoted argument reads as Q.
-	failRE = regexp.MustCompile(`\bexit\s*(?:[1-9]|!|\(|\$|Q)`)
-	// exitWordRE: the command word exit, outside quotes (skeleton).
-	exitWordRE = regexp.MustCompile(`(?:^|[\s;&|({])exit\b`)
-	// bareTestRE: a test/[ command, which fails the step by its status when it
-	// is not the condition of an if (ifRE).
-	bareTestRE = regexp.MustCompile(`(?:^|[;&|(]|\$\()\s*(?:test|\[\[?)\s`)
-	// orRE: what follows a || up to the end of its line.
-	orRE = regexp.MustCompile(`\|\|([^\n]*)`)
+	// failRE: an exit that can be non-zero (exit 1, exit !(...), exit $x), in the
+	// text of an awk program, where exit is a statement.
+	failRE = regexp.MustCompile(`\bexit\s*(?:[1-9]|!|\(|\$)`)
+	// failArgRE: the argument of a shell command word exit that can be non-zero;
+	// a quoted argument reads as Q.
+	failArgRE = regexp.MustCompile(`^(?:[1-9]|!|\(|\$|Q)`)
 )
+
+// stepFails reports whether a gate stops the step when it fails, and the first
+// command that lets a failure through: what only warns, and what a || list
+// swallows, would become blocking under covblocks --max 0. A command is judged
+// by what it is, not by the words it prints: `echo "CI will exit 1"` is an echo.
+func stepFails(segs []rawSeg) (fails bool, swallowed string) {
+	for _, s := range segs {
+		if len(s.words) == 0 {
+			continue
+		}
+		w := s.words[0]
+		switch {
+		case w == "exit" && len(s.words) > 1 && failArgRE.MatchString(s.words[1]):
+			fails = true
+		case (w == "test" || w == "[" || w == "[[") && !s.cond && s.after != "&&" && s.after != "||":
+			// a test that ends its list fails the step by its status; one that
+			// has an && or || after it does not (the shell's errexit ignores the
+			// failure of a command in an AND-OR list other than its last)
+			fails = true
+		}
+		for _, p := range awkPrograms(s.raw) {
+			if failRE.MatchString(p) {
+				fails = true
+			}
+		}
+		if s.before == "||" && !s.group && w != "exit" && !awkExits(s.raw) && swallowed == "" {
+			swallowed = strings.Join(s.words, " ")
+		}
+	}
+	return fails, swallowed
+}
+
+func awkExits(raw string) bool {
+	for _, p := range awkPrograms(raw) {
+		if failRE.MatchString(p) {
+			return true
+		}
+	}
+	return false
+}
 
 // displayOnly reports whether a unit only prints the cover table: go tool
 // cover -func, alone or piped to tail/head, setting nothing and testing nothing.
@@ -108,75 +146,126 @@ var shellKeywords = map[string]bool{
 // commands inside $( ) kept, each opening a new segment: what is left is the
 // commands and their unquoted words, which is all the vocabulary check reads.
 func skeleton(s string) string {
-	var b strings.Builder
-	stack := []byte{'c'}
-	skip := func(i int, term string) int {
-		if j := strings.Index(s[i:], term); j >= 0 {
-			return i + j + len(term) - 1
-		}
-		return len(s)
+	var sc skelScanner
+	sc.feed(s)
+	return sc.b.String()
+}
+
+// skelScanner is skeleton as a state machine that can be fed a script one line
+// at a time: the quote, the $( ) nesting and the skipped ${ } it is in carry
+// from one feed to the next, so the cost of a unit of N lines is N feeds, not
+// N prefixes.
+type skelScanner struct {
+	b     strings.Builder
+	stack []byte // 'c' command, 'd' inside "...", 'p' inside ( ) or $( )
+	mode  byte   // 0 normal; '\'' inside '...'; '$' inside $'...'; '}' skipping to }; '{' skipping to }}
+	// a backslash at the end of a feed escapes the character of the next feed
+	esc bool
+}
+
+func (sc *skelScanner) feed(s string) {
+	if sc.stack == nil {
+		sc.stack = []byte{'c'}
 	}
+	b := &sc.b
+	// quoted spans and skipped expansions are consumed here, wherever the
+	// feed ends inside them
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		top := stack[len(stack)-1]
+		switch sc.mode {
+		case '\'':
+			if c == '\'' {
+				sc.mode = 0
+			}
+			continue
+		case '$':
+			// $'...': a backslash escape never ends it (POSIX XCU 2.2.4)
+			switch {
+			case sc.esc:
+				sc.esc = false
+			case c == '\\':
+				sc.esc = true
+			case c == '\'':
+				sc.mode = 0
+			}
+			continue
+		case '}':
+			if c == '}' {
+				sc.mode = 0
+			}
+			continue
+		case '{':
+			if strings.HasPrefix(s[i:], "}}") {
+				sc.mode = 0
+				i++
+			}
+			continue
+		}
+		if sc.esc {
+			sc.esc = false
+			continue
+		}
+		top := sc.stack[len(sc.stack)-1]
 		if top == 'd' {
 			switch {
 			case c == '\\':
-				i++
+				sc.esc = true
 			case c == '"':
-				stack = stack[:len(stack)-1]
+				sc.stack = sc.stack[:len(sc.stack)-1]
 			case c == '`':
 				b.WriteString(" BACKTICK ")
 			case strings.HasPrefix(s[i:], "$("):
-				stack = append(stack, 'p')
+				sc.stack = append(sc.stack, 'p')
 				b.WriteString(" ; ")
 				i++
 			case strings.HasPrefix(s[i:], "${{"):
-				i = skip(i, "}}")
+				sc.mode = '{'
+				i += 2
 			case strings.HasPrefix(s[i:], "${"):
-				i = skip(i, "}")
+				sc.mode = '}'
+				i++
 			}
 			continue
 		}
 		switch {
 		case c == '\\':
 			b.WriteByte(' ')
-			i++
+			sc.esc = true
 		case c == '\'':
-			if j := strings.IndexByte(s[i+1:], '\''); j < 0 {
-				i = len(s)
-			} else {
-				i += j + 1
+			sc.mode = '\''
+			if i > 0 && s[i-1] == '$' {
+				sc.mode = '$'
 			}
 			b.WriteByte('Q')
 		case c == '"':
-			stack = append(stack, 'd')
+			sc.stack = append(sc.stack, 'd')
 			b.WriteByte('Q')
 		case c == '`':
 			b.WriteString(" BACKTICK ")
 		case strings.HasPrefix(s[i:], "$("):
-			stack = append(stack, 'p')
+			sc.stack = append(sc.stack, 'p')
 			b.WriteString(" ; ")
 			i++
 		case strings.HasPrefix(s[i:], "${{"):
-			i = skip(i, "}}")
+			sc.mode = '{'
+			i += 2
 			b.WriteByte('Q')
 		case strings.HasPrefix(s[i:], "${"):
-			i = skip(i, "}")
+			sc.mode = '}'
+			i++
 			b.WriteByte('Q')
 		case c == '(':
-			stack = append(stack, 'p')
+			sc.stack = append(sc.stack, 'p')
 			b.WriteString(" ; ")
 		case c == ')':
-			if top == 'p' && len(stack) > 1 {
-				stack = stack[:len(stack)-1]
+			if top == 'p' && len(sc.stack) > 1 {
+				sc.stack = sc.stack[:len(sc.stack)-1]
 			}
 			b.WriteByte(' ')
 		default:
 			b.WriteByte(c)
 		}
 	}
-	return b.String()
 }
 
 // segments splits a skeleton into simple commands, each as its words with the
@@ -208,12 +297,16 @@ type unit struct {
 func logicalUnits(code []string) []unit {
 	var us []unit
 	for i := 0; i < len(code); {
+		var cs contScan
 		j := i
-		for j+1 < len(code) && continues(strings.Join(code[i:j+1], "\n")) {
+		for {
+			cs.feed(code[j], j > i)
+			if j+1 >= len(code) || !cs.wantsMore(code[j]) {
+				break
+			}
 			j++
 		}
-		text := strings.Join(code[i:j+1], "\n")
-		us = append(us, unit{i, j, text, skeleton(text)})
+		us = append(us, unit{i, j, strings.Join(code[i:j+1], "\n"), cs.sk.b.String()})
 		i = j + 1
 	}
 	return us
@@ -221,34 +314,88 @@ func logicalUnits(code []string) []unit {
 
 // continues reports whether the command read so far wants another line.
 func continues(s string) bool {
-	t := strings.TrimRight(s, " \t")
+	var cs contScan
+	cs.feed(s, false)
+	last := s
+	if k := strings.LastIndexByte(s, '\n'); k >= 0 {
+		last = s[k+1:]
+	}
+	return cs.wantsMore(last)
+}
+
+// contScan decides, line by line, whether a command goes on: it keeps what it
+// has read of the unit (its skeleton, its open quote, its brace balance), so
+// feeding a line costs the length of that line.
+type contScan struct {
+	sk       skelScanner
+	q        byte // open quote of the raw text: 0, '\'', '"' or '$' for $'...'
+	esc      bool
+	opens    int
+	closes   int
+	skelDone int // how much of sk's output the brace counts have seen
+}
+
+// feed reads one more line; newline says it is joined to the previous one.
+func (c *contScan) feed(line string, newline bool) {
+	if newline {
+		c.sk.feed("\n")
+		c.scanQuote("\n")
+	}
+	c.sk.feed(line)
+	c.scanQuote(line)
+	// count the braces of what the skeleton gained, from two bytes back so a
+	// token that straddles the two feeds is seen once
+	out := c.sk.b.String()
+	from := max(c.skelDone-2, 0)
+	seen, now := out[from:c.skelDone], out[from:]
+	c.skelDone = len(out)
+	count := func(pat string) int { return strings.Count(now, pat) - strings.Count(seen, pat) }
+	c.opens += count(" { ") + count("{ ")
+	c.closes += count("}") + count(" }") + count("; }")
+}
+
+func (c *contScan) scanQuote(s string) {
+	for i := 0; i < len(s); i++ {
+		switch {
+		case c.esc:
+			c.esc = false
+		case c.q == '\'':
+			if s[i] == '\'' {
+				c.q = 0
+			}
+		case c.q == '$':
+			if s[i] == '\\' {
+				c.esc = true
+			} else if s[i] == '\'' {
+				c.q = 0
+			}
+		case c.q == '"':
+			if s[i] == '\\' {
+				c.esc = true
+			} else if s[i] == '"' {
+				c.q = 0
+			}
+		case s[i] == '\\':
+			c.esc = true
+		case s[i] == '\'':
+			c.q = '\''
+			if i > 0 && s[i-1] == '$' {
+				c.q = '$'
+			}
+		case s[i] == '"':
+			c.q = '"'
+		}
+	}
+}
+
+// wantsMore: the last line ended in a backslash, | or &&, a quote is open, or a
+// { group is.
+func (c *contScan) wantsMore(last string) bool {
+	t := strings.TrimRight(last, " \t")
 	if strings.HasSuffix(t, "\\") || strings.HasSuffix(t, "|") || strings.HasSuffix(t, "&&") {
 		return true
 	}
-	var q byte
-	for i := 0; i < len(s); i++ {
-		switch {
-		case q == '\'':
-			if s[i] == '\'' {
-				q = 0
-			}
-		case q == '"':
-			if s[i] == '\\' {
-				i++
-			} else if s[i] == '"' {
-				q = 0
-			}
-		case s[i] == '\\':
-			i++
-		case s[i] == '\'' || s[i] == '"':
-			q = s[i]
-		}
-	}
-	if q != 0 {
-		return true
-	}
-	sk := skeleton(s)
-	return strings.Count(sk, " { ")+strings.Count(sk, "{ ") > strings.Count(sk, "}")+strings.Count(sk, " }")+strings.Count(sk, "; }")
+	return c.q != 0 || c.opens > c.closes
 }
 
 func ifDepth(skel string) int {
@@ -290,17 +437,53 @@ var varRefRE = regexp.MustCompile(`\$\{?([A-Za-z_]\w*)`)
 // variables.
 func refNames(text string) []string {
 	var out []string
-	for _, m := range varRefRE.FindAllStringSubmatch(text, -1) {
+	for _, m := range varRefRE.FindAllStringSubmatch(withoutSingles(text), -1) {
 		out = append(out, m[1])
 	}
 	return out
 }
 
+// withoutSingles blanks the single-quoted text of s (and $'...'), outside double
+// quotes: nothing in it is expanded (POSIX XCU 2.2.2), so the $NF of an awk
+// program is not a variable of the shell.
+func withoutSingles(s string) string {
+	if !strings.Contains(s, "'") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			b.WriteString(s[i:min(i+2, len(s))])
+			i++
+		case '"':
+			j := i + 1
+			for j < len(s) && s[j] != '"' {
+				if s[j] == '\\' {
+					j++
+				}
+				j++
+			}
+			b.WriteString(s[i:min(j+1, len(s))])
+			i = j
+		case '\'':
+			j := closeSingle(s, i)
+			if j < 0 {
+				return b.String()
+			}
+			b.WriteByte(' ')
+			i = j
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
 // awkPrograms returns the programs of the awk commands of s: the first
 // single-quoted word after an unquoted awk/gawk. A program is code, so an exit
 // in it is a real exit; every other quoted string is data (POSIX XCU 2.2: text
-// inside quotes is not a command, and 2.3: only unquoted words are tokens that
-// can name a command).
+// inside quotes is not a command).
 func awkPrograms(s string) []string {
 	var progs []string
 	inAwk := false
@@ -308,15 +491,15 @@ func awkPrograms(s string) []string {
 		c := s[i]
 		switch {
 		case c == '\'':
-			j := strings.IndexByte(s[i+1:], '\'')
+			j := closeSingle(s, i)
 			if j < 0 {
 				return progs
 			}
-			if inAwk && (i == 0 || s[i-1] != '=') {
-				progs = append(progs, s[i+1:i+1+j])
+			if inAwk && (i == 0 || s[i-1] == ' ' || s[i-1] == '\t' || s[i-1] == '\n') {
+				progs = append(progs, s[i+1:j])
 				inAwk = false
 			}
-			i += j + 2
+			i = j + 1
 		case c == '"':
 			for i++; i < len(s) && s[i] != '"'; i++ {
 				if s[i] == '\\' {
@@ -350,29 +533,101 @@ func isWordByte(c byte) bool {
 }
 
 var (
-	sedWriteRE = regexp.MustCompile(`(?:^|[\s;{}'"0-9$/])[we]\s+[\w./]|/[gp0-9]*w\s*[\w./]`)
-	awkSideRE  = regexp.MustCompile(`\b(?:print|printf)\b[^;}\n]*>>?\s*[("$\w/.]|\bsystem\s*\(|\|\s*getline|\b(?:print|printf)\b[^;}\n]*\|\s*"`)
+	// sed commands that write (w, W) or run (e, and the e flag of s///) something
+	sedWriteRE = regexp.MustCompile(`(?:^|[\s;{}'"0-9$/])[weWE]\s+[\w./]|/[gpe0-9]*[weWE](?:\s|$|;|}|'|")|(?:^|[;{'"])\s*e\s*(?:$|[;}'"])`)
 	sedFlagRE  = regexp.MustCompile(`^-[A-Za-z]*i|^--in-place`)
+	// an awk program that sends output to a command (print ... | cmd, | var)
+	awkPipeRE   = regexp.MustCompile(`\b(?:print|printf)\b[^;}\n|]*\|(?:[^|]|$)`)
+	awkSystemRE = regexp.MustCompile(`\bsystem\s*\(|\|\s*getline`)
+	awkWriteRE  = regexp.MustCompile(`\b(?:print|printf)\b[^;}\n]*?>>?\s*"?([^\s;}"]*)`)
 )
 
 // sideEffect names what a sed or awk command of a gate does besides printing:
 // edit a file in place, write to a file or run a command. A gate that does it
 // cannot be replaced, because the replacement would drop that work.
-func sideEffect(gt string, segs [][]string) string {
-	for _, w := range segs {
-		switch w[0] {
+func sideEffect(segs []rawSeg) string {
+	for _, s := range segs {
+		if len(s.words) == 0 {
+			continue
+		}
+		switch s.words[0] {
 		case "sed":
-			for _, a := range w[1:] {
+			for _, a := range s.words[1:] {
 				if sedFlagRE.MatchString(a) {
 					return "sed " + a + " edits a file"
 				}
 			}
-			if sedWriteRE.MatchString(gt) {
+			if sedWriteRE.MatchString(s.raw) {
 				return "a sed command writes or runs something"
 			}
 		case "awk", "gawk":
-			if awkSideRE.MatchString(gt) {
-				return "an awk program writes a file or runs a command"
+			for _, a := range s.words[1:] {
+				if a == "-i" || a == "-l" || a == "-f" || strings.HasPrefix(a, "-f") && !strings.HasPrefix(a, "-F") ||
+					strings.HasPrefix(a, "--include") || strings.HasPrefix(a, "--load") || strings.HasPrefix(a, "--file") {
+					return "awk " + a + " loads a program or an extension"
+				}
+			}
+			progs := awkPrograms(s.raw)
+			if len(progs) == 0 {
+				return "an awk program is not a single-quoted word, so what it does is unknown"
+			}
+			for _, p := range progs {
+				if awkPipeRE.MatchString(p) || awkSystemRE.MatchString(p) {
+					return "an awk program writes a file or runs a command"
+				}
+				for _, m := range awkWriteRE.FindAllStringSubmatch(p, -1) {
+					if m[1] != "/dev/stderr" && m[1] != "/dev/stdout" && m[1] != "/dev/null" {
+						return "an awk program writes a file or runs a command"
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// filters are the commands that only read their input and print: with nothing
+// piped into them they read a file or the terminal, a check of its own.
+var filters = map[string]bool{
+	"grep": true, "egrep": true, "sed": true, "awk": true, "gawk": true,
+	"cut": true, "tail": true, "head": true, "bc": true,
+}
+
+// beginOnly reports whether s is an awk whose programs are all BEGIN blocks: it
+// reads no input (sideEffect has already refused getline), so it is arithmetic.
+func beginOnly(s rawSeg) bool {
+	if s.words[0] != "awk" && s.words[0] != "gawk" {
+		return false
+	}
+	progs := awkPrograms(s.raw)
+	for _, p := range progs {
+		if !strings.HasPrefix(strings.TrimSpace(p), "BEGIN") || strings.Contains(p, "END") {
+			return false
+		}
+	}
+	return len(progs) > 0
+}
+
+// foreignCheck refuses what covblocks --max 0 would drop with the gate: a test
+// that reads no variable of the gate (an independent check, a bypass such as
+// `|| [ -f .allow-low-coverage ]`), and a filter with no pipe in front of it
+// (it reads a file, so it is a check of the file, e.g. `grep -q FAIL test.log`).
+func foreignCheck(segs []rawSeg, vars map[string]bool) string {
+	for _, s := range segs {
+		if len(s.words) == 0 {
+			continue
+		}
+		switch w := s.words[0]; {
+		case w == "[" || w == "[[" || w == "test":
+			if !refsVar(s.raw, vars) && !strings.Contains(s.raw, "go tool cover") {
+				return "the gate holds a test that does not read the total (" + strings.TrimSpace(s.raw) + "): an independent check or a bypass that covblocks --max 0 would drop"
+			}
+		case filters[w]:
+			if beginOnly(s) {
+				continue // reads no input at all
+			}
+			if !s.piped && !strings.Contains(s.raw, "<<<") && !strings.Contains(s.raw, "go tool cover") {
+				return "the gate holds a " + w + " that reads a file, not the total (" + strings.TrimSpace(s.raw) + "): an independent check that covblocks --max 0 would drop"
 			}
 		}
 	}
@@ -556,6 +811,7 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 			return gatePlan{}, "the total is also displayed (tee), and the rewrite would drop that"
 		}
 	}
+	// only a descriptor copy (2>&1) is no write: &>file is one
 	for _, m := range redirectRE.FindAllStringSubmatch(fdDupRE.ReplaceAllString(gs, ""), -1) {
 		if m[1] != "/dev/null" {
 			return gatePlan{}, "the total is also written to " + m[1]
@@ -586,8 +842,12 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 	if heredocRE.MatchString(gt) {
 		return gatePlan{}, "the gate holds a heredoc"
 	}
-	if why := sideEffect(gt, segments(gs)); why != "" {
+	rawSegs := rawSegments(gt)
+	if why := sideEffect(rawSegs); why != "" {
 		return gatePlan{}, "the gate shares its lines with unrelated work (" + why + ")"
+	}
+	if why := foreignCheck(rawSegs, vars); why != "" {
+		return gatePlan{}, why
 	}
 	// a variable the gate reads but does not set is a switch from outside (a
 	// bypass such as ALLOW_LOW_COVERAGE): covblocks --max 0 has none, and
@@ -602,16 +862,16 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 	// that only warns (no non-zero exit, `|| true`, `|| echo`) would become a
 	// blocking one, which is a change of the repository's policy
 	// read from the skeleton, where quoted text is gone: an `exit 1` inside a
-	// message is not an exit (POSIX XCU 2.2 quoting, 2.3 token recognition)
+	// message is not an exit (quoting is XCU 2.2; a reserved word is recognised only unquoted, XCU 2.4)
 	// (an awk program is code in quotes: its exit counts)
-	failText := gs + "\n" + strings.Join(awkPrograms(gt), "\n")
-	if !failRE.MatchString(failText) && !(bareTestRE.MatchString(gs) && !ifRE.MatchString(gs)) {
+	// each command is judged as a command (rawSegments), not by the words in the
+	// text: an `exit 1` in an echo is not an exit
+	fails, swallowed := stepFails(rawSegs)
+	if !fails {
 		return gatePlan{}, "nothing in it exits non-zero, so it only warns and covblocks --max 0 would make it blocking"
 	}
-	for _, m := range orRE.FindAllStringSubmatch(gs, -1) {
-		if !exitWordRE.MatchString(m[1]) && !failRE.MatchString(strings.Join(awkPrograms(m[1]), "\n")) && !strings.HasPrefix(strings.TrimSpace(m[1]), "{") {
-			return gatePlan{}, "its failure is swallowed (|| " + strings.TrimSpace(m[1]) + "), so it only warns and covblocks --max 0 would make it blocking"
-		}
+	if swallowed != "" {
+		return gatePlan{}, "its failure is swallowed (|| " + swallowed + "), so it only warns and covblocks --max 0 would make it blocking"
 	}
 
 	// 5, again: a line outside the gate that reads what the gate computed

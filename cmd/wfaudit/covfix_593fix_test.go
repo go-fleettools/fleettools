@@ -52,8 +52,9 @@ func TestFixCoverGateReview593Refusals(t *testing.T) {
 	cases := []struct{ name, body, reason string }{
 		{"exit 1 in a single-quoted message", "          if [ " + pctExpr + " != \"100.0%\" ]; then echo '::warning::coverage low (CI will exit 1 later)'; fi\n", "only warns"},
 		{"exit 1 in a double-quoted message", "          if [ " + pctExpr + " != \"100.0%\" ]; then echo \"::warning::coverage low (CI will exit 1 later)\"; fi\n", "only warns"},
-		{"|| echo 'exit' single", "          test " + pctExpr + " = \"100.0%\" || echo 'exit 1'\n", "swallowed"},
-		{"|| echo \"exit\" double", "          test " + pctExpr + " = \"100.0%\" || echo \"exit 1\"\n", "swallowed"},
+		{"|| echo 'exit' single", "          test " + pctExpr + " = \"100.0%\" || echo 'exit 1'\n", "only warns"},
+		{"|| echo \"exit\" double", "          test " + pctExpr + " = \"100.0%\" || echo \"exit 1\"\n", "only warns"},
+		{"|| echo beside a real exit", "          test " + pctExpr + " = \"100.0%\" || echo low\n          if [ " + pctExpr + " != \"100.0%\" ]; then exit 1; fi\n", "swallowed"},
 		{"sed -i in the success branch", "          if [ " + pctExpr + " != \"100.0%\" ]; then exit 1; else sed -i 's/unknown/100/' docs/coverage.txt; fi\n", "sed -i edits a file"},
 		{"awk writes a file", "          go tool cover -func=cover.out | tail -1 | awk '{print $3 > \"coverage.txt\"; if ($3+0 < 100) exit 1}'\n", "awk program writes"},
 		{"ALLOW_LOW_COVERAGE bypass", "          [ " + pctExpr + " = \"100.0%\" ] || [ -n \"$ALLOW_LOW_COVERAGE\" ] || exit 1\n", "$ALLOW_LOW_COVERAGE"},
