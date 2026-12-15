@@ -69,11 +69,29 @@ type manifestVolume struct {
 
 // encode is the one serialisation of a manifest: what is written, read back
 // and compared.
-func (m *manifest) encode() []byte {
-	// a struct of strings and integers cannot fail to marshal
-	b, _ := json.MarshalIndent(m, "", "  ")
-	return append(b, '\n')
+func (m *manifest) encode() ([]byte, error) {
+	b, err := marshalManifest(m, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
 }
+
+// The file operations of the manifest write, one variable each so a test can
+// make every step fail on its own.
+var (
+	marshalManifest = json.MarshalIndent
+	createTemp      = os.CreateTemp
+	chmodFile       = func(f *os.File, mode os.FileMode) error { return f.Chmod(mode) }
+	writeFile       = func(f *os.File, b []byte) error { _, err := f.Write(b); return err }
+	syncFile        = func(f *os.File) error { return f.Sync() }
+	closeFile       = func(f *os.File) error { return f.Close() }
+	renameFile      = os.Rename
+	removeFile      = os.Remove
+	openDir         = os.Open
+	readFile        = os.ReadFile
+	statFile        = os.Stat
+)
 
 // check refuses a manifest that restore should not act on: every id goes into
 // a URL path or a request body, so only the id alphabet is accepted.
@@ -189,50 +207,62 @@ var absPath = filepath.Abs
 // test can make the disk lie.
 var writeManifestFile = func(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".manifest-*")
+	tmp, err := createTemp(dir, ".manifest-*")
 	if err != nil {
 		return err
 	}
 	name := tmp.Name()
-	err = tmp.Chmod(0o600)
-	if err == nil {
-		_, err = tmp.Write(data)
-	}
-	if err == nil {
-		err = tmp.Sync()
-	}
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(name, path)
-	}
-	if err != nil {
-		os.Remove(name)
+	if err := chmodFile(tmp, 0o600); err != nil {
+		tmp.Close()
+		removeFile(name)
 		return err
 	}
-	d, err := os.Open(dir)
-	if err == nil {
-		err = d.Sync()
-		d.Close()
+	if err := writeFile(tmp, data); err != nil {
+		tmp.Close()
+		removeFile(name)
+		return err
 	}
-	return err
+	if err := syncFile(tmp); err != nil {
+		tmp.Close()
+		removeFile(name)
+		return err
+	}
+	if err := closeFile(tmp); err != nil {
+		removeFile(name)
+		return err
+	}
+	if err := renameFile(name, path); err != nil {
+		removeFile(name)
+		return err
+	}
+	d, err := openDir(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return syncFile(d)
 }
 
 // saveManifest writes the manifest and reads it back: only a file that holds
 // exactly the bytes meant, with mode 0600, lets the deletion go on.
 func saveManifest(path string, m *manifest) error {
-	want := m.encode()
+	want, err := m.encode()
+	if err != nil {
+		return fmt.Errorf("encode manifest: %w", err)
+	}
 	if err := writeManifestFile(path, want); err != nil {
 		return fmt.Errorf("write manifest %s: %w", path, err)
 	}
-	got, rerr := os.ReadFile(path)
-	fi, serr := os.Stat(path)
-	if err := errors.Join(rerr, serr); err != nil {
+	got, err := readFile(path)
+	if err != nil {
+		return fmt.Errorf("read back manifest %s: %w", path, err)
+	}
+	fi, err := statFile(path)
+	if err != nil {
 		return fmt.Errorf("read back manifest %s: %w", path, err)
 	}
 	if !bytes.Equal(got, want) || fi.Mode().Perm() != 0o600 {
-		os.Remove(path)
+		removeFile(path)
 		return fmt.Errorf("manifest %s does not read back identically (mode %v): removed it", path, fi.Mode().Perm())
 	}
 	return nil

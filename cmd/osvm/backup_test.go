@@ -611,8 +611,14 @@ func TestManifestRoundTrip(t *testing.T) {
 	if len(ents) != 1 {
 		t.Fatalf("a temporary file was left: %v", ents)
 	}
-	a := m.encode()
-	b2 := got.encode()
+	a, err := m.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := got.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !bytes.Equal(a, b2) || a[len(a)-1] != '\n' {
 		t.Fatal("encoding is not stable")
 	}
@@ -659,7 +665,10 @@ func TestManifestCheckRefusals(t *testing.T) {
 func TestReadManifestRefusals(t *testing.T) {
 	dir := t.TempDir()
 	good := okManifest()
-	enc := good.encode()
+	enc, err := good.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
 	write := func(name string, data []byte) string {
 		p := filepath.Join(dir, name)
 		if err := os.WriteFile(p, data, 0o600); err != nil {
@@ -725,6 +734,120 @@ func TestManifestTargetNoWorkingDirectory(t *testing.T) {
 	if _, err := manifestTarget("m.json"); err == nil || !strings.Contains(err.Error(), "no working directory") {
 		t.Error("a relative path was resolved without a working directory")
 	}
+}
+
+var errSeam = errors.New("seam failure")
+
+// seamsRestored puts every file-operation variable back when the test ends.
+func seamsRestored(t *testing.T) {
+	t.Helper()
+	m, c, ch, w, s, cl, rn, rm, od, rf, st := marshalManifest, createTemp, chmodFile, writeFile, syncFile, closeFile, renameFile, removeFile, openDir, readFile, statFile
+	t.Cleanup(func() {
+		marshalManifest, createTemp, chmodFile, writeFile, syncFile, closeFile, renameFile, removeFile, openDir, readFile, statFile = m, c, ch, w, s, cl, rn, rm, od, rf, st
+	})
+}
+
+// TestWriteManifestFileEachStepFails makes every step of the durable write
+// fail on its own: the error comes back unchanged and no temporary file stays.
+func TestWriteManifestFileEachStepFails(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		break_  func()
+		renamed bool // the manifest is already in place when the step fails
+	}{
+		{"create", func() { createTemp = func(string, string) (*os.File, error) { return nil, errSeam } }, false},
+		{"chmod", func() { chmodFile = func(*os.File, os.FileMode) error { return errSeam } }, false},
+		{"write", func() { writeFile = func(*os.File, []byte) error { return errSeam } }, false},
+		{"sync", func() {
+			n := 0
+			syncFile = func(f *os.File) error {
+				if n++; n == 1 {
+					return errSeam
+				}
+				return f.Sync()
+			}
+		}, false},
+		{"close", func() { closeFile = func(f *os.File) error { f.Close(); return errSeam } }, false},
+		{"rename", func() { renameFile = func(string, string) error { return errSeam } }, false},
+		{"open directory", func() { openDir = func(string) (*os.File, error) { return nil, errSeam } }, true},
+		{"sync directory", func() {
+			n := 0
+			syncFile = func(f *os.File) error {
+				if n++; n == 2 {
+					return errSeam
+				}
+				return f.Sync()
+			}
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seamsRestored(t)
+			tc.break_()
+			dir := realDir(t)
+			path := filepath.Join(dir, "m.json")
+			if err := writeManifestFile(path, []byte("x")); !errors.Is(err, errSeam) {
+				t.Fatalf("err = %v", err)
+			}
+			ents, _ := os.ReadDir(dir)
+			want := 0
+			if tc.renamed {
+				want = 1
+			}
+			if len(ents) != want {
+				t.Fatalf("directory holds %v, want %d entries", ents, want)
+			}
+		})
+	}
+}
+
+// TestSaveManifestFailures: every failure of the save returns its own error and
+// the manifest is not left behind when its content cannot be trusted.
+func TestSaveManifestFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		break_ func()
+		want   string
+		left   bool
+	}{
+		{"encode", func() {
+			marshalManifest = func(any, string, string) ([]byte, error) { return nil, errSeam }
+		}, "encode manifest", false},
+		{"read back", func() { readFile = func(string) ([]byte, error) { return nil, errSeam } }, "read back manifest", true},
+		{"stat", func() { statFile = func(string) (os.FileInfo, error) { return nil, errSeam } }, "read back manifest", true},
+		{"remove of a bad copy", func() {
+			readFile = func(string) ([]byte, error) { return []byte("other"), nil }
+		}, "does not read back identically", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seamsRestored(t)
+			tc.break_()
+			dir := realDir(t)
+			path := filepath.Join(dir, "m.json")
+			m := okManifest()
+			err := saveManifest(path, &m)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+			if tc.name != "remove of a bad copy" && !errors.Is(err, errSeam) {
+				t.Fatalf("err = %v does not wrap the cause", err)
+			}
+			if fileExists(path) != tc.left {
+				t.Fatalf("manifest present = %v, want %v", fileExists(path), tc.left)
+			}
+		})
+	}
+}
+
+func TestBackupDeletesNothingWhenTheManifestCannotBeEncoded(t *testing.T) {
+	seamsRestored(t)
+	marshalManifest = func(any, string, string) ([]byte, error) { return nil, errSeam }
+	b := newBk(t)
+	dir := t.TempDir()
+	out, err := run(b.bkArgs(dir, "--confirm")...)
+	if err == nil || !strings.Contains(err.Error(), "encode manifest") || !strings.Contains(err.Error(), "nothing deleted") {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	b.nothingDeleted(t)
 }
 
 func TestWriteManifestFileFailures(t *testing.T) {
