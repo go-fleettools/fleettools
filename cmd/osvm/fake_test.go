@@ -76,6 +76,25 @@ type fakeCloud struct {
 	// override answers a request itself when it returns true (a test's own
 	// Neutron); nil for the default fake.
 	override func(w http.ResponseWriter, r *http.Request) bool
+	// shelveTo, offloadTo and unshelveTo are the statuses s1 shows after the
+	// matching action ("" = SHELVED, SHELVED_OFFLOADED, ACTIVE); unshelveQuota
+	// makes the unshelve answer 403 (cores quota).
+	shelveTo, offloadTo, unshelveTo string
+	unshelveQuota                   bool
+	// taskSeq scripts OS-EXT-STS:task_state of successive GETs of s1 ("" = none;
+	// the last entry repeats); offload409 makes shelveOffload answer 409 (Nova
+	// offloading by itself) while s1 turns SHELVED_OFFLOADED; coresSeq scripts
+	// the cores in use of the quota detail (default 4; the last repeats).
+	taskSeq    []string
+	offload409 bool
+	coresSeq   []int
+}
+
+func orDefault(s, def string) string {
+	if s == "" {
+		return def
+	}
+	return s
 }
 
 const (
@@ -269,23 +288,32 @@ func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		f.mu.Unlock()
-		if scripted != "" {
-			reply(200, strings.Replace(serverBody, `"ACTIVE"`, strconv.Quote(scripted), 1))
-			return
+		f.mu.Lock()
+		task := ""
+		if len(f.taskSeq) > 0 {
+			task = f.taskSeq[0]
+			if len(f.taskSeq) > 1 {
+				f.taskSeq = f.taskSeq[1:]
+			}
 		}
-		if reb {
+		f.mu.Unlock()
+		body := serverBody
+		switch {
+		case scripted != "":
+			body = strings.Replace(serverBody, `"ACTIVE"`, strconv.Quote(scripted), 1)
+		case reb:
 			shown := "REBOOT"
 			if f.rebootStatus != "" {
 				shown = f.rebootStatus
 			}
-			reply(200, strings.Replace(serverBody, `"ACTIVE"`, strconv.Quote(shown), 1))
-			return
+			body = strings.Replace(serverBody, `"ACTIVE"`, strconv.Quote(shown), 1)
+		case f.srvStatus != "":
+			body = strings.Replace(serverBody, `"ACTIVE"`, strconv.Quote(f.srvStatus), 1)
 		}
-		if f.srvStatus != "" {
-			reply(200, strings.Replace(serverBody, `"ACTIVE"`, strconv.Quote(f.srvStatus), 1))
-			return
+		if task != "" {
+			body = strings.Replace(body, `"key_name"`, `"OS-EXT-STS:task_state":`+strconv.Quote(task)+`,"key_name"`, 1)
 		}
-		reply(200, serverBody)
+		reply(200, body)
 	case "GET /compute/v2.1/servers/s1/os-instance-actions/req-reboot1":
 		f.mu.Lock()
 		pending := f.rebootStatus != "" && !f.actionEarly && f.rebooting >= 0
@@ -334,6 +362,33 @@ func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 			reply(202, ``)
 			return
 		}
+		switch {
+		case strings.Contains(b.String(), `"shelve":`), strings.Contains(b.String(), `"shelveOffload":`), strings.Contains(b.String(), `"unshelve":`):
+			body := b.String()
+			f.mu.Lock()
+			f.created = append(f.created, "POST "+r.URL.Path+" "+body)
+			switch {
+			case strings.Contains(body, `"shelveOffload":`):
+				f.statusSeq, f.taskSeq, f.srvStatus = nil, nil, orDefault(f.offloadTo, statusOffloaded)
+				if f.offload409 {
+					f.mu.Unlock()
+					reply(409, `{"conflictingRequest":{"code":409,"message":"Cannot 'shelveOffload' instance s1 while it is in task_state shelving_offloading"}}`)
+					return
+				}
+			case strings.Contains(body, `"unshelve":`):
+				if f.unshelveQuota {
+					f.mu.Unlock()
+					reply(403, `{"forbidden":{"code":403,"message":"Quota exceeded for cores: Requested 6, but already used 298 of 300 cores"}}`)
+					return
+				}
+				f.srvStatus = orDefault(f.unshelveTo, "ACTIVE")
+			default:
+				f.srvStatus = orDefault(f.shelveTo, statusShelved)
+			}
+			f.mu.Unlock()
+			reply(202, ``)
+			return
+		}
 		if strings.Contains(b.String(), `"resize"`) || strings.Contains(b.String(), `"confirmResize"`) {
 			f.mu.Lock()
 			f.created = append(f.created, "POST "+r.URL.Path+" "+b.String())
@@ -362,7 +417,16 @@ func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 	case "GET /image/v2/images/img1":
 		reply(200, f.imageStatus())
 	case "GET /compute/v2.1/os-quota-sets/p1/detail":
-		reply(200, `{"quota_set":{"id":"p1","instances":{"in_use":1,"reserved":0,"limit":10},"cores":{"in_use":4,"reserved":0,"limit":64},"ram":{"in_use":8192,"reserved":0,"limit":131072}}}`)
+		f.mu.Lock()
+		cores := 4
+		if len(f.coresSeq) > 0 {
+			cores = f.coresSeq[0]
+			if len(f.coresSeq) > 1 {
+				f.coresSeq = f.coresSeq[1:]
+			}
+		}
+		f.mu.Unlock()
+		reply(200, `{"quota_set":{"id":"p1","instances":{"in_use":1,"reserved":0,"limit":10},"cores":{"in_use":`+strconv.Itoa(cores)+`,"reserved":0,"limit":64},"ram":{"in_use":8192,"reserved":0,"limit":131072}}}`)
 	case "GET /volume/v3/p1/os-quota-sets/p1":
 		reply(200, `{"quota_set":{"id":"p1","volumes":{"in_use":0,"reserved":0,"limit":10},"gigabytes":{"in_use":0,"reserved":0,"limit":1000}}}`)
 	case "POST /volume/v3/p1/volumes":
