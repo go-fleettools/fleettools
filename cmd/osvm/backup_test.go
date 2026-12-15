@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gophercloud/gophercloud/v2/openstack/image/v2/images"
 )
 
 // bkCloud is the part of a cloud that backup and restore read: server s1 with
@@ -63,6 +65,9 @@ type bkCloud struct {
 	swap           string // JSON of the swap of flavor f1 ("" in Nova means none)
 	flavorFail     bool   // the flavor read answers 500
 	srvReads       int    // reads of s1
+	serversFail    bool   // the server listing answers 500
+	existing       string // JSON array answered by the server listing (default none)
+	afterDelImage  string // body of img1 once the server is deleted ("" keeps the normal one)
 	changeAt       int    // the read of s1 (counted from 1) after which change is applied
 	change         func(b *bkCloud)
 }
@@ -146,6 +151,17 @@ func (b *bkCloud) handle(w http.ResponseWriter, r *http.Request) bool {
 		}
 		reply(204, ``)
 		return true
+	case "GET /compute/v2.1/servers", "GET /compute/v2.1/servers/detail":
+		if b.serversFail {
+			reply(500, `{}`)
+			return true
+		}
+		body := b.existing
+		if body == "" {
+			body = `[]`
+		}
+		reply(200, `{"servers":`+body+`}`)
+		return true
 	case "GET /compute/v2.1/flavors/f1", "GET /compute/v2.1/flavors/f2":
 		if b.flavorFail {
 			reply(500, `{}`)
@@ -220,6 +236,10 @@ func (b *bkCloud) handle(w http.ResponseWriter, r *http.Request) bool {
 			reply(200, b.imageJSON(id))
 			return true
 		}
+		if id == "img1" && b.deleted && b.afterDelImage != "" && !b.imgGone {
+			reply(200, b.afterDelImage)
+			return true
+		}
 		if b.imgGone || id != "img1" {
 			reply(404, `{}`)
 			return true
@@ -246,7 +266,7 @@ func imageBody(id, name, status, owner string) string {
 	if owner != "" {
 		extra = `,"instance_uuid":"` + owner + `"`
 	}
-	return `{"id":"` + id + `","name":"` + name + `","status":"` + status + `","visibility":"private"` + extra + `}`
+	return `{"id":"` + id + `","name":"` + name + `","status":"` + status + `","visibility":"private","size":1024,"checksum":"abc123"` + extra + `}`
 }
 
 func (b *bkCloud) bkArgs(dir string, extra ...string) []string {
@@ -359,7 +379,7 @@ func TestBackupSnapshotsWritesManifestThenDeletes(t *testing.T) {
 	want := &manifest{
 		Version: 1, Created: m.Created, Project: "p1", Server: manifestServer{ID: "s1", Name: "vm"}, Zone: "nova", FlavorID: "f1", Keypair: "k",
 		SecurityGroups: []string{"sg-a", "sg-b"}, Networks: []manifestNet{{Name: "private-network", ID: "n1", FixedIP: "192.168.1.94"}},
-		Metadata: map[string]string{"owner": "me"}, Volumes: []manifestVolume{{ID: "v2", Device: "/dev/vdb"}}, ImageID: "img1", ImageName: m.ImageName,
+		Metadata: map[string]string{"owner": "me"}, Volumes: []manifestVolume{{ID: "v2", Device: "/dev/vdb"}}, ImageID: "img1", ImageName: m.ImageName, ImageSize: 1024, ImageChecksum: "abc123",
 	}
 	if !reflect.DeepEqual(m, want) {
 		t.Fatalf("manifest = %+v\nwant     %+v", m, want)
@@ -519,6 +539,24 @@ func TestBackupRefusesBeforeAnyDelete(t *testing.T) {
 			b.changeAt = 2
 			b.change = func(b *bkCloud) { b.status = "ACTIVE" }
 		}, nil, "was SHUTOFF and is now ACTIVE"},
+		{"started just before the delete", func(b *bkCloud) {
+			b.changeAt = 3
+			b.change = func(b *bkCloud) { b.status = "ACTIVE" }
+		}, nil, "was SHUTOFF and is now ACTIVE just before the delete"},
+		{"server unreadable just before the delete", func(b *bkCloud) {
+			b.changeAt = 2 // the re-read is served, the next one answers 404
+			b.change = func(b *bkCloud) { b.deleted = true }
+		}, nil, "read the server just before deleting it"},
+		{"snapshot is empty", func(b *bkCloud) { b.f.imgEmpty = true }, nil, "is active but empty (size 0)"},
+		{"snapshot has no checksum", func(b *bkCloud) { b.f.imgNoSum = true }, nil, "carries no checksum"},
+		{"shelve image is empty", func(b *bkCloud) {
+			shelvedBk(b)
+			b.images["shelf1"] = strings.Replace(b.images["shelf1"], `"size":1024`, `"size":0`, 1)
+		}, nil, "shelve image of vm: image shelf1 is active but empty"},
+		{"shelve image has no checksum", func(b *bkCloud) {
+			shelvedBk(b)
+			b.images["shelf1"] = strings.Replace(b.images["shelf1"], `"checksum":"abc123"`, `"checksum":""`, 1)
+		}, nil, "shelve image of vm: image shelf1 is active but carries no checksum"},
 		{"no flavor id", func(b *bkCloud) { b.flavor = `{}` }, nil, "no flavor id"},
 		{"snapshot ends killed", func(b *bkCloud) { b.f.imgStates = []string{"queued", "killed"} }, []string{"--confirm"}, "is killed, not active"},
 		{"snapshot never active", func(b *bkCloud) { b.f.imgStates = []string{"queued"} }, []string{"--confirm", "--timeout=100ms"}, "timeout after 100ms"},
@@ -659,6 +697,74 @@ func TestBackupFailsLoudlyWhenTheImageDoesNotSurviveTheDelete(t *testing.T) {
 	}
 }
 
+// TestBackupSnapshotMustBeTheSameAfterTheDelete: size and checksum recorded in
+// the manifest are compared with the image read after the delete.
+func TestBackupSnapshotMustBeTheSameAfterTheDelete(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"smaller", `{"id":"img1","name":"new","status":"active","size":10,"checksum":"abc123"}`, "is no longer what the manifest says (size 10"},
+		{"other checksum", `{"id":"img1","name":"new","status":"active","size":1024,"checksum":"ffff"}`, `checksum "ffff"`},
+		{"checksum gone", `{"id":"img1","name":"new","status":"active","size":1024}`, "is no longer what the manifest says"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newBk(t)
+			b.afterDelImage = tc.body
+			out, err := run(b.bkArgs(realDir(t), "--confirm")...)
+			if err == nil || !strings.Contains(err.Error(), "THE SERVER IS DELETED") || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q\n%s", err, tc.want, out)
+			}
+		})
+	}
+}
+
+// TestBackupRecordsTheImageInTheManifest: the size and checksum Glance reports
+// are what restore compares.
+func TestBackupRecordsTheImageInTheManifest(t *testing.T) {
+	b := newBk(t)
+	dir := realDir(t)
+	if out, err := run(b.bkArgs(dir, "--confirm")...); err != nil {
+		t.Fatal(err, out)
+	}
+	m, err := readManifest(filepath.Join(dir, "vm.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.ImageSize != 1024 || m.ImageChecksum != "abc123" || m.Project != "p1" {
+		t.Fatalf("manifest = %+v", m)
+	}
+}
+
+func TestDiscardManifestSaysWhatHappened(t *testing.T) {
+	dir := realDir(t)
+	p := filepath.Join(dir, "m.json")
+	if err := os.WriteFile(p, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := discardManifest(p); got != "; manifest removed" {
+		t.Errorf("got %q", got)
+	}
+	if _, err := os.Stat(p); err == nil {
+		t.Error("the manifest is still there")
+	}
+	rm := removeFile
+	t.Cleanup(func() { removeFile = rm })
+	removeFile = func(string) error { return errors.New("busy") }
+	if got := discardManifest(p); !strings.Contains(got, "could not be removed: busy") {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestImageHashFallsBackToTheMultihash(t *testing.T) {
+	if got := imageHash(&images.Image{Checksum: "md5v", Properties: map[string]any{"os_hash_value": "sha"}}); got != "md5v" {
+		t.Errorf("hash = %q", got)
+	}
+	if got := imageHash(&images.Image{Properties: map[string]any{"os_hash_value": "sha"}}); got != "sha" {
+		t.Errorf("hash = %q", got)
+	}
+	if got := imageHash(&images.Image{}); got != "" {
+		t.Errorf("hash = %q", got)
+	}
+}
+
 func TestBackupManifestPathGuards(t *testing.T) {
 	b := newBk(t)
 	good := realDir(t)
@@ -670,6 +776,10 @@ func TestBackupManifestPathGuards(t *testing.T) {
 		if err := os.Mkdir(filepath.Join(good, d), 0o700); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// the default macOS volume does not tell Vol from vol: the guard must not either
+	if err := os.MkdirAll(filepath.Join(good, "Vol"), 0o700); err != nil {
+		t.Fatal(err)
 	}
 	old := volatileRoots
 	t.Cleanup(func() { volatileRoots = old })
@@ -687,6 +797,8 @@ func TestBackupManifestPathGuards(t *testing.T) {
 		{filepath.Join(fakeTmp, "x.json"), "does not survive"},
 		{filepath.Join(good, "vol", "x.json"), "does not survive"},
 		{filepath.Join(link, "x.json"), "does not survive"},
+		{filepath.Join(good, "Vol", "x.json"), "does not survive"},
+		{"/VOL-ENV", "does not survive"},
 		{"/vol-env", "does not survive"},
 		{filepath.Join(good, "old.json"), "already exists"},
 		{filepath.Join(good, "missing", "x.json"), "manifest directory"},
@@ -722,7 +834,7 @@ func TestVolatileRootsFollowTMPDIR(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("TMPDIR", dir)
 	got := volatileRoots()
-	for _, want := range []string{"/tmp", "/var/folders", filepath.Clean(dir)} {
+	for _, want := range []string{"/tmp", "/var/folders", "/dev/shm", "/run", filepath.Clean(dir)} {
 		found := false
 		for _, g := range got {
 			if g == want {
@@ -743,6 +855,7 @@ func TestManifestRoundTrip(t *testing.T) {
 		Version: 1, Created: "2026-12-15T10:00:00Z", Project: "p1", Server: manifestServer{ID: "s1", Name: "vm"}, FlavorID: "f1", Keypair: "k",
 		SecurityGroups: []string{"a"}, Networks: []manifestNet{{Name: "n", ID: "n1", FixedIP: "10.0.0.4"}, {Name: "n", ID: "n1"}},
 		Metadata: map[string]string{"k": "v"}, Volumes: []manifestVolume{{ID: "v1", Device: "/dev/vdb"}, {ID: "v2"}}, ImageID: "i1", ImageName: "img",
+		ImageSize: 4096, ImageChecksum: "d41d8cd98f00b204e9800998ecf8427e",
 	}
 	path := filepath.Join(t.TempDir(), "m.json")
 	if err := saveManifest(path, m); err != nil {
@@ -777,7 +890,7 @@ func TestManifestRoundTrip(t *testing.T) {
 }
 
 func okManifest() manifest {
-	return manifest{Version: 1, Server: manifestServer{ID: "s1", Name: "vm"}, FlavorID: "f1", ImageID: "i1",
+	return manifest{Version: 1, Project: "p1", Server: manifestServer{ID: "s1", Name: "vm"}, FlavorID: "f1", ImageID: "i1", ImageSize: 1, ImageChecksum: "abc",
 		Networks: []manifestNet{{Name: "n", ID: "n1", FixedIP: "10.0.0.4"}}, Volumes: []manifestVolume{{ID: "v1", Device: "/dev/vdb"}}}
 }
 
@@ -800,6 +913,11 @@ func TestManifestCheckRefusals(t *testing.T) {
 		"device":         {func(m *manifest) { m.Volumes[0].Device = "/etc/passwd" }, "not a device path"},
 		"no name":        {func(m *manifest) { m.Server.Name = "" }, "server name and at least one network"},
 		"no network":     {func(m *manifest) { m.Networks = nil }, "server name and at least one network"},
+		"empty image":    {func(m *manifest) { m.ImageSize = 0 }, "an empty image cannot hold a root disk"},
+		"negative image": {func(m *manifest) { m.ImageSize = -5 }, "an empty image cannot hold a root disk"},
+		"no checksum":    {func(m *manifest) { m.ImageChecksum = "" }, "no image checksum"},
+		"odd checksum":   {func(m *manifest) { m.ImageChecksum = "a/b" }, "is not an id"},
+		"no project":     {func(m *manifest) { m.Project = "" }, "no project"},
 		"keep empty dev": {func(m *manifest) { m.Volumes[0].Device = "" }, ""},
 	} {
 		m := okManifest()

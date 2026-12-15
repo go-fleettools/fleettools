@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"time"
 
 	"github.com/gophercloud/gophercloud/v2/openstack/blockstorage/v3/volumes"
@@ -27,7 +28,8 @@ func restoreCmd(cloud *string) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "restore",
 		Short: "boot a server again from a manifest written by backup: same image, flavor, keypair, groups, network and fixed IP; reattach its volumes; dry run unless --confirm",
-		Long: "Restore reads the manifest, checks that the image is active, that every volume is available and that each fixed IP is free, and\n" +
+		Long: "Restore reads the manifest, checks that it was written in the project of the token, that the image is active, was made from the\n" +
+			"manifest's server and has the size and checksum the manifest records, that no server of that name exists yet, that every volume is available and that each fixed IP is free, and\n" +
 			"prints the plan. A fixed IP that another port holds is reported and REFUSED unless --any-ip lets Nova pick another address on that\n" +
 			"network. With --confirm it boots the server, then reattaches the volumes (on their old device names) once it is ACTIVE: Nova\n" +
 			"attaches to an ACTIVE server only, so a manifest with volumes always waits for ACTIVE. The project's cores and ram in use are\n" +
@@ -75,6 +77,24 @@ func restore(ctx context.Context, cloud string, o restoreOpts, w io.Writer) erro
 	if img.Status != images.ImageStatusActive {
 		return fmt.Errorf("image %s is %q, not active: refusing", m.ImageID, img.Status)
 	}
+	if p := projectID(c.provider); m.Project != p {
+		return fmt.Errorf("the manifest was written in project %q and this token is for project %q: refusing", m.Project, p)
+	}
+	if owner, _ := img.Properties["instance_uuid"].(string); owner != m.Server.ID {
+		return fmt.Errorf("image %s does not say it was made from server %s (instance_uuid %q): refusing", m.ImageID, m.Server.ID, owner)
+	}
+	if img.SizeBytes != m.ImageSize || imageHash(img) != m.ImageChecksum {
+		return fmt.Errorf("image %s is not the one the manifest was written with (size %d, checksum %q; manifest %d, %q): refusing", m.ImageID, img.SizeBytes, imageHash(img), m.ImageSize, m.ImageChecksum)
+	}
+	same, err := collect(ctx, servers.List(c.compute, servers.ListOpts{Name: "^" + regexp.QuoteMeta(m.Server.Name) + "$"}), servers.ExtractServers)
+	if err != nil {
+		return fmt.Errorf("look for a server already named %q: %w", m.Server.Name, err)
+	}
+	for _, s := range same {
+		if s.Name == m.Server.Name {
+			return fmt.Errorf("a server named %q already exists (id %s): the manifest was restored already? refusing to boot a second one", m.Server.Name, s.ID)
+		}
+	}
 	if len(m.Volumes) > 0 && c.volume == nil {
 		return errors.New("the manifest has volumes and the catalog has no block storage service: refusing")
 	}
@@ -109,7 +129,7 @@ func restore(ctx context.Context, cloud string, o restoreOpts, w io.Writer) erro
 	if len(taken) > 0 && !o.AnyIP {
 		return fmt.Errorf("%d fixed IP(s) of the manifest are taken: refusing (pass --any-ip to take another address)", len(taken))
 	}
-	fmt.Fprintf(w, "plan: boot server %s from image %s (%s) flavor=%s keypair=%s security-groups=%v networks=%d\n", m.Server.Name, m.ImageName, m.ImageID, m.FlavorID, m.Keypair, m.SecurityGroups, len(nets))
+	fmt.Fprintf(w, "plan: boot server %q from image %q (%s) flavor=%s keypair=%q security-groups=%q networks=%d\n", m.Server.Name, m.ImageName, m.ImageID, m.FlavorID, m.Keypair, m.SecurityGroups, len(nets))
 	for _, v := range m.Volumes {
 		dev := v.Device
 		if dev == "" {

@@ -39,6 +39,7 @@ type fakeCloud struct {
 	attachedVolume         bool   // GET of v1 reports it in use
 	unnamedVolume          bool   // GET of v1 reports an empty name
 	imgVisibility          string // GET of img1 reports it (default "private")
+	imgEmpty, imgNoSum     bool   // GET of img1 reports size 0, or no checksum
 	// srvStatus replaces the status GET of server s1 answers (default ACTIVE).
 	srvStatus string
 	// rebooting is how many more GETs of s1 answer REBOOT; rebootStuck never
@@ -477,7 +478,14 @@ func (f *fakeCloud) imageStatus() string {
 			f.imgStates = f.imgStates[1:]
 		}
 	}
-	return `{"id":"img1","name":"new","status":"` + st + `","visibility":"` + f.imgVisibility + `","owner":"p1"}`
+	size, sum := `1024`, `"abc123"`
+	if f.imgEmpty {
+		size = `0`
+	}
+	if f.imgNoSum {
+		sum = `null`
+	}
+	return `{"id":"img1","name":"new","status":"` + st + `","visibility":"` + f.imgVisibility + `","owner":"p1","instance_uuid":"s1","size":` + size + `,"checksum":` + sum + `}`
 }
 
 func (f *fakeCloud) record(r *http.Request) {

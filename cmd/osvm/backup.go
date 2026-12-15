@@ -52,6 +52,8 @@ type manifest struct {
 	Volumes        []manifestVolume  `json:"volumes"`
 	ImageID        string            `json:"image_id"`
 	ImageName      string            `json:"image_name"`
+	ImageSize      int64             `json:"image_size"`
+	ImageChecksum  string            `json:"image_checksum"`
 }
 
 type manifestServer struct {
@@ -102,7 +104,16 @@ func (m *manifest) check() error {
 	if m.Version != manifestVersion {
 		return fmt.Errorf("manifest version %d: this osvm reads version %d", m.Version, manifestVersion)
 	}
-	ids := []string{m.Server.ID, m.ImageID, m.FlavorID}
+	if m.ImageSize <= 0 {
+		return fmt.Errorf("manifest: image size %d: an empty image cannot hold a root disk", m.ImageSize)
+	}
+	if m.ImageChecksum == "" {
+		return errors.New("manifest: no image checksum: the image's content could not be verified")
+	}
+	if m.Project == "" {
+		return errors.New("manifest: no project: restore could not tell whose server this was")
+	}
+	ids := []string{m.Server.ID, m.ImageID, m.FlavorID, m.ImageChecksum}
 	for _, n := range m.Networks {
 		ids = append(ids, n.ID)
 		if n.FixedIP != "" {
@@ -163,7 +174,7 @@ func decodeManifest(b []byte, path string) (*manifest, error) {
 // a cleaner removes them, and the manifest is the only record of the server. A
 // variable so a test can point the guard away from its own temporary directory.
 var volatileRoots = func() []string {
-	r := []string{"/tmp", "/private/tmp", "/var/folders", "/private/var/folders"}
+	r := []string{"/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/dev/shm", "/run", "/var/run", "/private/var/run"}
 	if t := os.Getenv("TMPDIR"); t != "" {
 		r = append(r, filepath.Clean(t))
 		if e, err := filepath.EvalSymlinks(t); err == nil {
@@ -173,8 +184,11 @@ var volatileRoots = func() []string {
 	return r
 }
 
+// under compares without regard to case: the default macOS volume is case
+// insensitive, so /TMP/x is /tmp/x there. On a case-sensitive system this
+// refuses a few more directories, which is the safe side.
 func under(path, root string) bool {
-	rel, err := filepath.Rel(root, path)
+	rel, err := filepath.Rel(strings.ToLower(root), strings.ToLower(path))
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
@@ -303,12 +317,15 @@ func backupCmd(cloud *string) *cobra.Command {
 			"waited on until active; a SHELVED_OFFLOADED server reuses its shelve image (the image named <name>-shelved that says it belongs\n" +
 			"to this server), which backup PROTECTS before the deletion because Nova's delete of a shelved server removes it otherwise, and\n" +
 			"checks again after. It refuses BEFORE any deletion when a volume has delete_on_termination set (or Nova cannot say: it needs\n" +
-			"compute microversion 2.79), when the image is not active, when the flavor has an ephemeral or swap disk, when the server or its\n" +
+			"compute microversion 2.79), when the image is not active or is empty or has no checksum (its size and checksum go into the manifest\n" +
+			"and are compared again after the deletion), when the flavor has an ephemeral or swap disk, when the server or its\n" +
 			"volumes changed while the snapshot ran, when the manifest does not read back identically and pass restore's checks, and for a\n" +
 			"server that boots from a volume. The manifest path may not be under /tmp, $TMPDIR or /var/folders, and an existing file is never\n" +
-			"overwritten. NOT KEPT: floating IPs, user data, tags, server groups and scheduler hints, config drive, the server description,\n" +
-			"port settings (security groups of the port, MAC, QoS), ephemeral and swap disks, and the content of memory. The project's cores\n" +
-			"and ram in use are printed before and after.\n" +
+			"overwritten. The server's status is read once more right before the DELETE; the API has no compare-and-delete, so a start sent in\n" +
+			"the few milliseconds between that read and the DELETE is not caught: do not start the server while backup runs. NOT KEPT: floating\n" +
+			"IPs, user data, tags, server groups and scheduler hints, config drive, the server description, port settings (security groups of\n" +
+			"the port, MAC, QoS), ephemeral and swap disks, and the content of memory; a port with several fixed IPs on one network comes\n" +
+			"back as one port per IP. The project's cores and ram in use are printed before and after.\n" +
 			"Undo with osvm restore. Nova API: https://docs.openstack.org/api-ref/compute/#create-image-createimage-action and #delete-server",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -403,10 +420,12 @@ func backup(ctx context.Context, cloud string, o backupOpts, w io.Writer) error 
 		root.id = id
 		fmt.Fprintf(w, "snapshot started: image %s id=%s\n", root.name, id)
 	}
-	if err := waitBackupImage(ctx, c, root.id, o.Timeout); err != nil {
+	ready, err := waitBackupImage(ctx, c, root.id, o.Timeout)
+	if err != nil {
 		return fmt.Errorf("%w (nothing deleted; image %s is kept)", err, root.id)
 	}
 	m.ImageID, m.ImageName = root.id, root.name
+	m.ImageSize, m.ImageChecksum = ready.SizeBytes, imageHash(ready)
 	// The server may have changed while the snapshot ran: read it and its
 	// volumes again and refuse unless they still say what the manifest says.
 	again, err := findServer(ctx, c, o.ID, o.Name)
@@ -418,6 +437,7 @@ func backup(ctx context.Context, cloud string, o backupOpts, w io.Writer) error 
 		return fmt.Errorf("read the server again before deleting it: %w (nothing deleted)", err)
 	}
 	fresh.Created, fresh.ImageID, fresh.ImageName = m.Created, m.ImageID, m.ImageName
+	fresh.ImageSize, fresh.ImageChecksum = m.ImageSize, m.ImageChecksum
 	if !reflect.DeepEqual(fresh, m) {
 		return fmt.Errorf("server %s changed while it was being backed up (its description or its volumes differ from the manifest): refusing, nothing deleted", srv.Name)
 	}
@@ -440,6 +460,15 @@ func backup(ctx context.Context, cloud string, o backupOpts, w io.Writer) error 
 		return fmt.Errorf("%w (nothing deleted)", err)
 	}
 	fmt.Fprintf(w, "manifest written: %s\n", path)
+	// The last look: the API has no compare-and-delete, so the window between
+	// this read and the DELETE is what remains of the race with a start.
+	last, err := findServer(ctx, c, o.ID, o.Name)
+	if err != nil {
+		return fmt.Errorf("read the server just before deleting it: %w (nothing deleted; image %s kept%s)", err, root.id, discardManifest(path))
+	}
+	if last.Status != srv.Status {
+		return fmt.Errorf("server %s was %s and is now %s just before the delete: refusing, nothing deleted (image %s kept%s)", srv.Name, srv.Status, last.Status, root.id, discardManifest(path))
+	}
 	if err := servers.Delete(ctx, c.compute, srv.ID).ExtractErr(); err != nil {
 		return fmt.Errorf("delete server %s: %w (the manifest %s and the image %s are kept)", srv.Name, err, path, root.id)
 	}
@@ -450,6 +479,9 @@ func backup(ctx context.Context, cloud string, o backupOpts, w io.Writer) error 
 	}
 	if kept.Status != images.ImageStatusActive {
 		return fmt.Errorf("THE SERVER IS DELETED and image %s is %q, not active (manifest %s)", root.id, kept.Status, path)
+	}
+	if kept.SizeBytes != m.ImageSize || imageHash(kept) != m.ImageChecksum {
+		return fmt.Errorf("THE SERVER IS DELETED and image %s is no longer what the manifest says (size %d, checksum %q; manifest %d, %q) (manifest %s)", root.id, kept.SizeBytes, imageHash(kept), m.ImageSize, m.ImageChecksum, path)
 	}
 	if o.Wait {
 		if err := waitGone(ctx, o.Timeout, "server "+srv.Name, func(ctx context.Context) error {
@@ -464,6 +496,16 @@ func backup(ctx context.Context, cloud string, o backupOpts, w io.Writer) error 
 	printUsage(w, "after", readUsage(ctx, c))
 	fmt.Fprintf(w, "backed up: restore with: osvm restore --manifest %s --confirm --wait\n", path)
 	return nil
+}
+
+// discardManifest removes the manifest of a backup that stopped before the
+// delete (the server still exists, and a left file would block the next try);
+// it returns the words to add to the error.
+func discardManifest(path string) string {
+	if err := removeFile(path); err != nil {
+		return fmt.Sprintf("; manifest %s could not be removed: %v", path, err)
+	}
+	return "; manifest removed"
 }
 
 // describeServer reads everything restore needs from the server; it changes
@@ -512,7 +554,7 @@ func describeServer(ctx context.Context, c *clients, srv servers.Server) (*manif
 	// Refuse now what restore would refuse later, with the one check restore
 	// uses. The image id is only known once the snapshot exists: stand in for it.
 	probe := *m
-	probe.ImageID = "pending"
+	probe.ImageID, probe.ImageSize, probe.ImageChecksum = "pending", 1, "pending"
 	if err := probe.check(); err != nil {
 		return nil, fmt.Errorf("server %s: %w: refusing", srv.Name, err)
 	}
@@ -605,8 +647,8 @@ func pickRootImage(ctx context.Context, c *clients, srv servers.Server) (rootIma
 		if err != nil {
 			return rootImage{}, err
 		}
-		if img.Status != images.ImageStatusActive {
-			return rootImage{}, fmt.Errorf("shelve image %s of %s is %q, not active: refusing", img.ID, srv.Name, img.Status)
+		if err := imageSound(img); err != nil {
+			return rootImage{}, fmt.Errorf("shelve image of %s: %w: refusing", srv.Name, err)
 		}
 		return rootImage{id: img.ID, name: img.Name}, nil
 	case "SHUTOFF":
@@ -645,6 +687,32 @@ func shelveImage(ctx context.Context, c *clients, srv servers.Server) (*images.I
 	return mine[0], nil
 }
 
+// imageHash is the checksum the image service reports: the v2 checksum, else
+// the multihash value.
+func imageHash(img *images.Image) string {
+	if img.Checksum != "" {
+		return img.Checksum
+	}
+	h, _ := img.Properties["os_hash_value"].(string)
+	return h
+}
+
+// imageSound says whether an image can stand for a root disk: active, not
+// empty, and carrying a checksum (an active image of size 0 is what an
+// interrupted upload can leave, and a restore from it boots nothing).
+func imageSound(img *images.Image) error {
+	if img.Status != images.ImageStatusActive {
+		return fmt.Errorf("image %s is %q, not active", img.ID, img.Status)
+	}
+	if img.SizeBytes <= 0 {
+		return fmt.Errorf("image %s is active but empty (size %d): it cannot hold a root disk", img.ID, img.SizeBytes)
+	}
+	if imageHash(img) == "" {
+		return fmt.Errorf("image %s is active but carries no checksum: its content cannot be verified", img.ID)
+	}
+	return nil
+}
+
 func ownedImage(img *images.Image, srv servers.Server) (*images.Image, error) {
 	if img.Properties["instance_uuid"] != srv.ID {
 		return nil, fmt.Errorf("image %s does not say it belongs to server %s: refusing", img.ID, srv.ID)
@@ -654,7 +722,7 @@ func ownedImage(img *images.Image, srv servers.Server) (*images.Image, error) {
 
 // waitBackupImage polls the image until it is active; a terminal bad status
 // ends the wait at once.
-func waitBackupImage(ctx context.Context, c *clients, id string, timeout time.Duration) error {
+func waitBackupImage(ctx context.Context, c *clients, id string, timeout time.Duration) (*images.Image, error) {
 	dctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	last := ""
@@ -664,16 +732,19 @@ func waitBackupImage(ctx context.Context, c *clients, id string, timeout time.Du
 			last = string(img.Status)
 			switch img.Status {
 			case images.ImageStatusActive:
-				return nil
+				if err := imageSound(img); err != nil {
+					return nil, err
+				}
+				return img, nil
 			case images.ImageStatusKilled, images.ImageStatusDeleted, images.ImageStatusDeactivated:
-				return fmt.Errorf("image %s is %s, not active", id, img.Status)
+				return nil, fmt.Errorf("image %s is %s, not active", id, img.Status)
 			}
 		} else if gophercloud.ResponseCodeIs(err, 404) {
-			return fmt.Errorf("image %s does not exist (404)", id)
+			return nil, fmt.Errorf("image %s does not exist (404)", id)
 		}
 		select {
 		case <-dctx.Done():
-			return fmt.Errorf("timeout after %s: image %s is %q, not active", timeout, id, last)
+			return nil, fmt.Errorf("timeout after %s: image %s is %q, not active", timeout, id, last)
 		case <-time.After(shelvePoll):
 		}
 	}

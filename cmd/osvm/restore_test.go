@@ -13,6 +13,7 @@ func rsManifest(t *testing.T, mut func(m *manifest)) string {
 		Version: 1, Created: "2026-12-15T10:00:00Z", Project: "p1", Server: manifestServer{ID: "s1", Name: "vm"}, FlavorID: "f1", Keypair: "k",
 		SecurityGroups: []string{"sg-a", "sg-b"}, Networks: []manifestNet{{Name: "private-network", ID: "n1", FixedIP: "192.168.1.94"}},
 		Zone: "nova", Metadata: map[string]string{"owner": "me"}, Volumes: []manifestVolume{{ID: "v2", Device: "/dev/vdb"}}, ImageID: "ib1", ImageName: "vm-backup",
+		ImageSize: 1024, ImageChecksum: "abc123",
 	}
 	if mut != nil {
 		mut(m)
@@ -27,7 +28,7 @@ func rsManifest(t *testing.T, mut func(m *manifest)) string {
 func rsReady(t *testing.T) *bkCloud {
 	b := newBk(t)
 	b.status = "ACTIVE" // the booted server, not the stopped one backup reads
-	b.images["ib1"] = imageBody("ib1", "vm-backup", "active", "")
+	b.images["ib1"] = imageBody("ib1", "vm-backup", "active", "s1")
 	b.f.portsBody = `{"ports":[]}`
 	return b
 }
@@ -44,7 +45,7 @@ func TestRestoreDryRunCreatesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, out)
 	}
-	for _, want := range []string{"plan: boot server vm from image vm-backup (ib1) flavor=f1 keypair=k security-groups=[sg-a sg-b] networks=1", "plan: reattach volume v2 as /dev/vdb", "dry run: nothing created"} {
+	for _, want := range []string{`plan: boot server "vm" from image "vm-backup" (ib1) flavor=f1 keypair="k" security-groups=["sg-a" "sg-b"] networks=1`, "plan: reattach volume v2 as /dev/vdb", "dry run: nothing created"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in\n%s", want, out)
 		}
@@ -177,6 +178,13 @@ func TestRestoreRefusals(t *testing.T) {
 	}{
 		{"image not active", func(b *bkCloud) { b.images["ib1"] = imageBody("ib1", "vm-backup", "queued", "") }, nil, `is "queued", not active`},
 		{"image missing", func(b *bkCloud) { delete(b.images, "ib1") }, nil, "image ib1"},
+		{"manifest of another project", nil, func(m *manifest) { m.Project = "p9" }, `project "p9" and this token is for project "p1"`},
+		{"image of another server", func(b *bkCloud) { b.images["ib1"] = imageBody("ib1", "vm-backup", "active", "s9") }, nil, "does not say it was made from server s1"},
+		{"image without server", func(b *bkCloud) { b.images["ib1"] = imageBody("ib1", "vm-backup", "active", "") }, nil, "does not say it was made from server s1"},
+		{"image size changed", nil, func(m *manifest) { m.ImageSize = 2048 }, "is not the one the manifest was written with"},
+		{"image checksum changed", nil, func(m *manifest) { m.ImageChecksum = "ffff" }, "is not the one the manifest was written with"},
+		{"server of that name exists", func(b *bkCloud) { b.existing = `[{"id":"s7","name":"vm"}]` }, func(m *manifest) { m.Volumes = []manifestVolume{} }, `a server named "vm" already exists`},
+		{"servers unreadable", func(b *bkCloud) { b.serversFail = true }, nil, `look for a server already named "vm"`},
 		{"volume in use", func(b *bkCloud) { b.volStatus = "in-use" }, nil, `volume v2 is "in-use", not available`},
 		{"volume missing", func(b *bkCloud) { b.volMissing = true }, nil, "volume v2: "},
 		{"authentication refused", func(b *bkCloud) { b.f.denyAuth = true }, nil, "authenticate"},
@@ -186,7 +194,9 @@ func TestRestoreRefusals(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := rsReady(t)
-			tc.setup(b)
+			if tc.setup != nil {
+				tc.setup(b)
+			}
 			out, err := run(rsArgs(rsManifest(t, tc.mut), "--confirm")...)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want %q\n%s", err, tc.want, out)
