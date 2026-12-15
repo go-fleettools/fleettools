@@ -150,11 +150,17 @@ func hasProseWord(s string) bool {
 // (`cd C:\Users\Jean Dupont`); a Unix one only when every word is capitalised and
 // a separator follows. A generic first word is never extended.
 func spacedWords(text string, l []int) (words []string, end int) {
+	return spacedWordsWin(text, l, strings.ContainsAny(text[l[0]:l[2]], `\:`))
+}
+
+// spacedWordsWin is spacedWords with the Windows reading decided by the caller,
+// so a caller that walks many accounts of one line scans the prefix once
+// (Round 13: rescanning it from the start of the tail was quadratic).
+func spacedWordsWin(text string, l []int, win bool) (words []string, end int) {
 	account := trimAccount(text[l[2]:l[3]])
 	if account == "" || genericAccounts[account] || l[3] >= len(text) || text[l[3]] != ' ' {
 		return nil, l[3]
 	}
-	win := strings.ContainsAny(text[l[0]:l[2]], `\:`)
 	first, _ := utf8.DecodeRuneInString(account)
 	var m []int
 	rest := text[l[3]:]
@@ -377,27 +383,42 @@ func homeScanRe(re *regexp.Regexp, text string) []homeHit {
 		// reach a second multi-word account, so the read repeats while the last
 		// component is an account; every pass consumes at least one word, so the
 		// passes are bounded by the length of the text.
-		var extra []string
-		pos := tailE
-		for endsInAccount && pos < len(text) && len(raw) > 0 {
-			lastComp := raw[len(raw)-1]
-			as := pos - len(lastComp)
-			if as < tailS || text[as:pos] != lastComp {
-				break
+		// The walk over the components and the Windows test are carried from pass to
+		// pass, so the whole loop is linear in the line.
+		if endsInAccount && tailE < len(text) && len(raw) > 0 {
+			var w levelWalk
+			for _, c := range raw {
+				w.feed(c)
 			}
-			ws, wEnd := spacedWords(text, []int{tailS, tailS, as, pos})
-			if len(ws) == 0 {
-				break
+			var extra []string
+			pos, scanned, win := tailE, tailS, false
+			for w.lastAcct && pos < len(text) {
+				lastComp := raw[len(raw)-1]
+				as := pos - len(lastComp)
+				if as < tailS || text[as:pos] != lastComp {
+					break
+				}
+				if as > scanned {
+					win = win || strings.ContainsAny(text[scanned:as], `\:`)
+					scanned = as
+				}
+				ws, wEnd := spacedWordsWin(text, []int{as, as, as, pos}, win)
+				if len(ws) == 0 {
+					break
+				}
+				t := tr.FindStringIndex(text[wEnd:])
+				more := tailComponents(text[wEnd : wEnd+t[1]])
+				raw = append(raw, more...)
+				for _, c := range more {
+					w.feed(c)
+				}
+				extra = append(extra, ws...)
+				pos = wEnd + t[1]
+				end = pos
+				h.end = end
 			}
-			t := tr.FindStringIndex(text[wEnd:])
-			raw = append(raw, tailComponents(text[wEnd:wEnd+t[1]])...)
-			extra = append(extra, ws...)
-			pos = wEnd + t[1]
-			end = pos
-			h.end = end
-			h.comps, h.escaped, endsInAccount = tailLevels(raw)
+			h.comps, h.escaped = w.kept, append(w.accounts, extra...)
 		}
-		h.escaped = append(h.escaped, extra...)
 		if len(h.words) == 0 && len(h.escaped) == 0 && len(h.comps) > 0 && !genericAccounts[account] && !genericAccounts[strings.ToLower(account)] && domainLike(account) && !genericName(h.comps[0]) {
 			// `/home/CONTOSO/jdupont/…` (winbind): the first component is the
 			// account, the one before it is only the realm.
@@ -474,30 +495,43 @@ func tailLevels(comps []string) (kept, accounts []string, lastIsAccount bool) {
 	// the account position is an account, so `share` and `doc` stay words of prose.
 	// When no account follows, the tail is not rebuilt and the name stays in the
 	// printed path (`~/../../srv/x`): a name under `/srv` is not a home.
-	level := 0
-	for i, c := range comps {
-		lastIsAccount = false
-		switch {
-		case c == ".":
-		case c == "..":
-			if level == 0 && len(kept) > 0 {
-				kept = kept[:len(kept)-1]
-			} else if level > -2 {
-				level--
-			}
-		case level == -2:
-			if homeRootName(c) {
-				level = -1
-			}
-		case level == -1:
-			accounts = append(accounts, c)
-			level = 0
-			lastIsAccount = i == len(comps)-1
-		default:
-			kept = append(kept, c)
-		}
+	var w levelWalk
+	for _, c := range comps {
+		w.feed(c)
 	}
-	return kept, accounts, lastIsAccount
+	return w.kept, w.accounts, w.lastAcct
+}
+
+// levelWalk is the second half of tailLevels as a state that takes one component
+// at a time, so a caller that extends the tail reads each component once.
+type levelWalk struct {
+	level    int
+	kept     []string
+	accounts []string
+	lastAcct bool // the component just fed was an account
+}
+
+func (w *levelWalk) feed(c string) {
+	w.lastAcct = false
+	switch {
+	case c == ".":
+	case c == "..":
+		if w.level == 0 && len(w.kept) > 0 {
+			w.kept = w.kept[:len(w.kept)-1]
+		} else if w.level > -2 {
+			w.level--
+		}
+	case w.level == -2:
+		if homeRootName(c) {
+			w.level = -1
+		}
+	case w.level == -1:
+		w.accounts = append(w.accounts, c)
+		w.level = 0
+		w.lastAcct = true
+	default:
+		w.kept = append(w.kept, c)
+	}
 }
 
 // homeRootName reports whether c is the POSIX directory that holds the homes.

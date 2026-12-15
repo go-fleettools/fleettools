@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // tempFile is what a temporary file must do; it is an interface so a test can
@@ -66,31 +69,145 @@ func tildeHome(p string) string {
 	}
 	// ⛔ A path that starts with the home but climbs out of it (~/../bob/x) no
 	// longer matches once cleaned, and printing it as typed would name the account.
-	// Round 13: the prefix is found at EVERY separator whose cleaned head is the
-	// home, so `//`, `/./` and a leading `//` spellings are covered too.
-	for i := 1; i < len(p); i++ {
-		if p[i] == filepath.Separator && filepath.Clean(p[:i]) == hc {
-			return "~" + p[i:]
-		}
+	// Round 13: ONE lexical walk of the path (linear, not a Clean per separator)
+	// finds every point where the path is the home again, whatever the spelling
+	// (`//`, `/./`, a leading `//`, a climb back into the home), and the LAST one
+	// wins, so what follows the `~` never spells the home a second time.
+	if i := lastHomeEnd(p, hc); i >= 0 {
+		return "~" + p[i:]
 	}
 	return p
 }
 
+// isSep reports whether b separates path components: the OS separator, and `/`.
+func isSep(b byte) bool { return b == '/' || b == filepath.Separator }
+
+// pathNames splits a path into its non-empty components and says whether it starts
+// with a separator.
+func pathNames(p string) (names []string, abs bool) {
+	abs = p != "" && isSep(p[0])
+	for i := 0; i < len(p); {
+		j := i
+		for j < len(p) && !isSep(p[j]) {
+			j++
+		}
+		if j > i {
+			names = append(names, p[i:j])
+		}
+		i = j + 1
+	}
+	return names, abs
+}
+
+// lastHomeEnd walks p once, keeping the lexical stack of its components, and
+// returns the end offset of the last component after which the stack is the
+// cleaned home hc; -1 when it never is.
+func lastHomeEnd(p, hc string) int {
+	hn, habs := pathNames(hc)
+	var stack []string
+	abs := p != "" && isSep(p[0])
+	last := -1
+	for i := 0; i < len(p); {
+		j := i
+		for j < len(p) && !isSep(p[j]) {
+			j++
+		}
+		if j > i {
+			switch name := p[i:j]; name {
+			case ".":
+			case "..":
+				if n := len(stack); n > 0 && stack[n-1] != ".." {
+					stack = stack[:n-1]
+				} else if !abs {
+					stack = append(stack, name)
+				}
+			default:
+				stack = append(stack, name)
+			}
+			if abs == habs && len(stack) == len(hn) && equalNames(stack, hn) {
+				last = j
+			}
+		}
+		i = j + 1
+	}
+	return last
+}
+
+func equalNames(a, b []string) bool {
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// homeRe matches the home directory in any unclean spelling (repeated separators,
+// `.` components between the names), so an OS error that echoes the path as typed
+// is scrubbed like the clean one.
+func homeRe(hc string) *regexp.Regexp {
+	names, abs := pathNames(hc)
+	sep := "/"
+	if filepath.Separator == '\\' {
+		sep = `[/\\]`
+	}
+	gap := sep + `+(?:\.` + sep + `+)*`
+	var b strings.Builder
+	for i, n := range names {
+		if i > 0 || abs {
+			b.WriteString(gap)
+		}
+		b.WriteString(regexp.QuoteMeta(n))
+	}
+	return regexp.MustCompile(b.String())
+}
+
+// continuesName reports whether the text at s[i:] continues a name: a match of the
+// home followed by it is another directory (`<home>2`), not the home.
+func continuesName(s string, i int) bool {
+	if i >= len(s) {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(s[i:])
+	switch {
+	case unicode.IsLetter(r), unicode.IsDigit(r), strings.ContainsRune("_-@+~", r):
+		return true
+	case r == '.' && i+1 < len(s):
+		n, _ := utf8.DecodeRuneInString(s[i+1:])
+		return unicode.IsLetter(n) || unicode.IsDigit(n)
+	}
+	return false
+}
+
 // scrub is err's text with the home directory written as "~": an OS error
 // carries the path it failed on, and the output of a tool that protects the
-// home directory must not print it.
+// home directory must not print it. Round 13: the home is found in its unclean
+// spellings too, and only where it ends a name (`<home>2` is another directory).
 func scrub(err error) string {
 	if err == nil {
 		return ""
 	}
 	s := err.Error()
-	if h, e := os.UserHomeDir(); e == nil && h != "" {
-		// cleaned like tildeHome: a HOME written with a trailing slash still matches
-		if h = filepath.Clean(h); h != string(filepath.Separator) {
-			s = strings.ReplaceAll(s, h, "~")
-		}
+	h, e := os.UserHomeDir()
+	if e != nil || h == "" {
+		return s
 	}
-	return s
+	hc := filepath.Clean(h)
+	if hc == string(filepath.Separator) || hc == "." {
+		return s
+	}
+	var b strings.Builder
+	last := 0
+	for _, m := range homeRe(hc).FindAllStringIndex(s, -1) {
+		if m[0] < last || continuesName(s, m[1]) {
+			continue
+		}
+		b.WriteString(s[last:m[0]])
+		b.WriteString("~")
+		last = m[1]
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 // inPlaceFile is the part of *os.File writeInPlace uses, so a test can fail each
