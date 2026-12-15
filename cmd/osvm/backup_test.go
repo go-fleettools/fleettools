@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -68,6 +69,7 @@ type bkCloud struct {
 	serversFail    bool   // the server listing answers 500
 	existing       string // JSON array answered by the server listing (default none)
 	afterDelImage  string // body of img1 once the server is deleted ("" keeps the normal one)
+	task           string // OS-EXT-STS:task_state of s1 ("" = none)
 	changeAt       int    // the read of s1 (counted from 1) after which change is applied
 	change         func(b *bkCloud)
 }
@@ -101,7 +103,11 @@ func (b *bkCloud) serverJSON() string {
 	if b.noAddr {
 		addrs = `{}`
 	}
-	return `{"server":{"id":"s1","name":"vm","status":"` + b.status + `","OS-EXT-AZ:availability_zone":"nova","key_name":"k","flavor":` + b.flavor + `,"image":` + b.image +
+	task := `null`
+	if b.task != "" {
+		task = strconv.Quote(b.task)
+	}
+	return `{"server":{"id":"s1","name":"vm","status":"` + b.status + `","OS-EXT-STS:task_state":` + task + `,"OS-EXT-AZ:availability_zone":"nova","key_name":"k","flavor":` + b.flavor + `,"image":` + b.image +
 		`,"security_groups":[{"name":"sg-a"},{"name":"sg-b"}],"metadata":` + meta +
 		`,"addresses":` + addrs + `,"os-extended-volumes:volumes_attached":` + b.vols + `}}`
 }
@@ -209,6 +215,17 @@ func (b *bkCloud) handle(w http.ResponseWriter, r *http.Request) bool {
 		}
 		if b.named != "" {
 			reply(200, b.named)
+			return true
+		}
+		// the listing is by name: the images a test registered under the shelve name
+		var shelved []string
+		for _, body := range b.images {
+			if strings.Contains(body, `"name":"vm-shelved"`) {
+				shelved = append(shelved, body)
+			}
+		}
+		if len(shelved) > 0 {
+			reply(200, `{"images":[`+strings.Join(shelved, ",")+`]}`)
 			return true
 		}
 	}
@@ -539,6 +556,25 @@ func TestBackupRefusesBeforeAnyDelete(t *testing.T) {
 			b.changeAt = 2
 			b.change = func(b *bkCloud) { b.status = "ACTIVE" }
 		}, nil, "was SHUTOFF and is now ACTIVE: refusing"},
+		{"task in progress at the start", func(b *bkCloud) { b.task = "powering-on" }, nil, `has a task in progress (OS-EXT-STS:task_state "powering-on", status SHUTOFF): wait`},
+		{"unshelving at the start", func(b *bkCloud) { shelvedBk(b); b.task = "unshelving" }, nil, `task_state "unshelving", status SHELVED_OFFLOADED): wait`},
+		{"task begins during the snapshot", func(b *bkCloud) {
+			b.changeAt = 2
+			b.change = func(b *bkCloud) { b.task = "powering-on" }
+		}, nil, `since the backup began: refusing, nothing deleted`},
+		{"task begins just before the delete", func(b *bkCloud) {
+			b.changeAt = 3
+			b.change = func(b *bkCloud) { b.task = "powering-on" }
+		}, nil, `just before the delete: refusing, nothing deleted (image`},
+		{"shelve image named differently", func(b *bkCloud) {
+			b.status = "SHELVED_OFFLOADED"
+			b.named = `{"images":[` + imageBody("old1", "vm-backup-20260101", "active", "s1") + `]}`
+		}, nil, "found 0"},
+		{"metadata names an older snapshot", func(b *bkCloud) {
+			shelvedBk(b)
+			b.meta = `{"shelved_image_id":"old1"}`
+			b.images["old1"] = imageBody("old1", "vm-backup-20260101", "active", "s1")
+		}, nil, `shelved_image_id of vm says old1 but the image named "vm-shelved" that belongs to it is shelf1: refusing`},
 		{"started just before the delete", func(b *bkCloud) {
 			b.changeAt = 3
 			b.change = func(b *bkCloud) { b.status = "ACTIVE" }
@@ -575,20 +611,20 @@ func TestBackupRefusesBeforeAnyDelete(t *testing.T) {
 			b.status = "SHELVED_OFFLOADED"
 			b.meta = `{"shelved_image_id":"shelf1"}`
 			b.images["shelf1"] = imageBody("shelf1", "vm-shelved", "active", "s9")
-		}, nil, "does not say it belongs to server s1"},
+		}, nil, "found 0"},
 		{"shelve image without owner", func(b *bkCloud) {
 			b.status = "SHELVED_OFFLOADED"
 			b.meta = `{"shelved_image_id":"shelf1"}`
 			b.images["shelf1"] = imageBody("shelf1", "vm-shelved", "active", "")
-		}, nil, "does not say it belongs"},
+		}, nil, "found 0"},
 		{"shelve image id not an id", func(b *bkCloud) {
-			b.status = "SHELVED_OFFLOADED"
+			shelvedBk(b)
 			b.meta = `{"shelved_image_id":"../x"}`
 		}, nil, "is not an id"},
 		{"shelve image missing", func(b *bkCloud) {
-			b.status = "SHELVED_OFFLOADED"
+			shelvedBk(b)
 			b.meta = `{"shelved_image_id":"gone1"}`
-		}, nil, "gone1"},
+		}, nil, "says gone1 but"},
 		{"two shelve images", func(b *bkCloud) {
 			b.status = "SHELVED_OFFLOADED"
 			b.named = `{"images":[` + imageBody("a1", "vm-shelved", "active", "s1") + `,` + imageBody("a2", "vm-shelved", "active", "s1") + `]}`
@@ -1252,6 +1288,24 @@ func TestBackupFlagsRequired(t *testing.T) {
 	} {
 		if _, err := run(args...); err == nil {
 			t.Errorf("%v: no refusal", args)
+		}
+	}
+}
+
+// The --help names every directory the guard refuses, and the task check.
+func TestBackupHelpListsTheVolatileRoots(t *testing.T) {
+	out, err := run("backup", "--help")
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	for _, r := range volatileBase {
+		if !strings.Contains(out, r) {
+			t.Errorf("the help does not name %s", r)
+		}
+	}
+	for _, want := range []string{"/dev/shm", "/run", "OS-EXT-STS:task_state"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the help lacks %q", want)
 		}
 	}
 }

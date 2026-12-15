@@ -170,11 +170,14 @@ func decodeManifest(b []byte, path string) (*manifest, error) {
 	return &m, nil
 }
 
+// volatileBase is the fixed part of the list, and the one the --help prints.
+var volatileBase = []string{"/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/dev/shm", "/run", "/var/run", "/private/var/run"}
+
 // volatileRoots are the directories a manifest must never live in: a reboot or
 // a cleaner removes them, and the manifest is the only record of the server. A
 // variable so a test can point the guard away from its own temporary directory.
 var volatileRoots = func() []string {
-	r := []string{"/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/dev/shm", "/run", "/var/run", "/private/var/run"}
+	r := slices.Clone(volatileBase)
 	if t := os.Getenv("TMPDIR"); t != "" {
 		r = append(r, filepath.Clean(t))
 		if e, err := filepath.EvalSymlinks(t); err == nil {
@@ -320,9 +323,12 @@ func backupCmd(cloud *string) *cobra.Command {
 			"compute microversion 2.79), when the image is not active or is empty or has no checksum (its size and checksum go into the manifest\n" +
 			"and are compared again after the deletion), when the flavor has an ephemeral or swap disk, when the server or its\n" +
 			"volumes changed while the snapshot ran, when the manifest does not read back identically and pass restore's checks, and for a\n" +
-			"server that boots from a volume. The manifest path may not be under /tmp, $TMPDIR or /var/folders, and an existing file is never\n" +
-			"overwritten. The server's status is read once more right before the DELETE; the API has no compare-and-delete, so a start sent in\n" +
-			"the few milliseconds between that read and the DELETE is not caught: do not start the server while backup runs. NOT KEPT: floating\n" +
+			"server that boots from a volume. The manifest path may not be under " + strings.Join(volatileBase, ", ") + " or $TMPDIR (compared\n" +
+			"without regard to case), and an existing file is never overwritten. The server's status AND its Nova task\n" +
+			"(OS-EXT-STS:task_state, which must be empty) are read at the start, again after the snapshot, and once more right before the DELETE;\n" +
+			"the API has no compare-and-delete, so a start sent between that last read and the DELETE is not caught (a window of a request\n" +
+			"round trip, not a guaranteed few milliseconds): do not start or unshelve the server while backup runs. A backup that stops\n" +
+			"after protecting a shelve image leaves it protected: unprotect it with the image service when the backup is abandoned. NOT KEPT: floating\n" +
 			"IPs, user data, tags, server groups and scheduler hints, config drive, the server description, port settings (security groups of\n" +
 			"the port, MAC, QoS), ephemeral and swap disks, and the content of memory; a port with several fixed IPs on one network comes\n" +
 			"back as one port per IP. The project's cores and ram in use are printed before and after.\n" +
@@ -389,6 +395,9 @@ func backup(ctx context.Context, cloud string, o backupOpts, w io.Writer) error 
 	if err != nil {
 		return err
 	}
+	if srv.TaskState != "" {
+		return fmt.Errorf("server %s has a task in progress (OS-EXT-STS:task_state %q, status %s): wait until it ends, then try again", srv.Name, srv.TaskState, srv.Status)
+	}
 	fmt.Fprintln(w, "project:", projectName(c.provider))
 	m, err := describeServer(ctx, c, srv)
 	if err != nil {
@@ -444,6 +453,9 @@ func backup(ctx context.Context, cloud string, o backupOpts, w io.Writer) error 
 	if again.Status != srv.Status {
 		return fmt.Errorf("server %s was %s and is now %s: refusing, nothing deleted", srv.Name, srv.Status, again.Status)
 	}
+	if again.TaskState != "" {
+		return fmt.Errorf("server %s has a task in progress (OS-EXT-STS:task_state %q, status %s) since the backup began: refusing, nothing deleted", srv.Name, again.TaskState, again.Status)
+	}
 	if !root.snapshot {
 		// Nova's delete removes the shelve image of a shelved server; a protected
 		// image survives it. Say so to the image service before the delete.
@@ -468,6 +480,9 @@ func backup(ctx context.Context, cloud string, o backupOpts, w io.Writer) error 
 	}
 	if last.Status != srv.Status {
 		return fmt.Errorf("server %s was %s and is now %s just before the delete: refusing, nothing deleted (image %s kept%s)", srv.Name, srv.Status, last.Status, root.id, discardManifest(path))
+	}
+	if last.TaskState != "" {
+		return fmt.Errorf("server %s has a task in progress (OS-EXT-STS:task_state %q, status %s) just before the delete: refusing, nothing deleted (image %s kept%s)", srv.Name, last.TaskState, last.Status, root.id, discardManifest(path))
 	}
 	if err := servers.Delete(ctx, c.compute, srv.ID).ExtractErr(); err != nil {
 		return fmt.Errorf("delete server %s: %w (the manifest %s and the image %s are kept)", srv.Name, err, path, root.id)
@@ -660,32 +675,36 @@ func pickRootImage(ctx context.Context, c *clients, srv servers.Server) (rootIma
 	return rootImage{}, fmt.Errorf("server %s is %s: backup takes a SHUTOFF server (stop it first: a snapshot of a running disk is not consistent, and its memory is lost) or a SHELVED_OFFLOADED one (it reuses its shelve image)", srv.Name, srv.Status)
 }
 
-// shelveImage finds the image Nova made when it shelved srv: the one named by
-// the shelved_image_id metadata, else the one named <name>-shelved; either way
-// it must say it belongs to this server (instance_uuid).
+// shelveImage finds the image Nova made when it shelved srv: the one image
+// named <name>-shelved that says it belongs to this server (instance_uuid). The
+// shelved_image_id metadata is only a user-visible property, not Nova's own
+// record, so it is never trusted to pick an image (an older snapshot of the
+// same server would carry the same instance_uuid): when it is set it must name
+// that very image, else the two disagree and the backup refuses.
 func shelveImage(ctx context.Context, c *clients, srv servers.Server) (*images.Image, error) {
-	if id := srv.Metadata["shelved_image_id"]; id != "" {
-		if !serverIDPattern.MatchString(id) {
-			return nil, fmt.Errorf("shelved_image_id %q of %s is not an id: refusing", id, srv.Name)
-		}
-		img, err := images.Get(ctx, c.image, id).Extract()
-		if err != nil {
-			return nil, fmt.Errorf("shelve image %s of %s: %w", id, srv.Name, err)
-		}
-		return ownedImage(img, srv)
-	}
 	is, err := collect(ctx, images.List(c.image, images.ListOpts{Name: srv.Name + "-shelved"}), images.ExtractImages)
 	if err != nil {
 		return nil, err
 	}
 	var mine []*images.Image
 	for i := range is {
-		if is[i].Properties["instance_uuid"] == srv.ID {
+		if is[i].Name != srv.Name+"-shelved" {
+			continue
+		}
+		if _, err := ownedImage(&is[i], srv); err == nil {
 			mine = append(mine, &is[i])
 		}
 	}
 	if len(mine) != 1 {
 		return nil, fmt.Errorf("server %s: want exactly one image named %q that belongs to it, found %d: refusing", srv.Name, srv.Name+"-shelved", len(mine))
+	}
+	if id := srv.Metadata["shelved_image_id"]; id != "" {
+		if !serverIDPattern.MatchString(id) {
+			return nil, fmt.Errorf("shelved_image_id %q of %s is not an id: refusing", id, srv.Name)
+		}
+		if id != mine[0].ID {
+			return nil, fmt.Errorf("shelved_image_id of %s says %s but the image named %q that belongs to it is %s: refusing (which one holds the disk is unknown)", srv.Name, id, srv.Name+"-shelved", mine[0].ID)
+		}
 	}
 	return mine[0], nil
 }
