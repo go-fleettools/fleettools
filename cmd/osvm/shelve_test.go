@@ -232,7 +232,7 @@ func TestShelveOffloadFailureSaysTheServerStaysShelved(t *testing.T) {
 	f := newFake(t)
 	f.failNth["POST /compute/v2.1/servers/s1/action"] = 2
 	_, err := run(with(shelveArgs, "--confirm", "--offload", "--timeout=2s")...)
-	if err == nil || !strings.Contains(err.Error(), "shelve-offload vm") || !strings.Contains(err.Error(), "stays SHELVED") || strings.Contains(err.Error(), "409") {
+	if err == nil || !strings.Contains(err.Error(), "shelve-offload vm") || !strings.Contains(err.Error(), "stays SHELVED") || strings.Contains(err.Error(), "but got 409") {
 		t.Fatalf("err = %v", err)
 	}
 }

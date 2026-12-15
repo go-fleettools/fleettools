@@ -29,6 +29,16 @@
 // allow refuses a group that more than one server carries unless --allow-shared
 // is given: a rule there opens every one of them.
 //
+//	osvm --cloud NAME backup --server-id ID --server-name N --manifest FILE [--confirm] [--wait]
+//	osvm --cloud NAME restore --manifest FILE [--any-ip] [--confirm] [--wait]
+//
+// backup frees a server's quota where shelving does not: it writes a manifest
+// (flavor, keypair, groups, networks and fixed IPs, metadata, volumes, root
+// image), keeps the root disk as an image, and only then deletes the server,
+// keeping its volumes; restore boots it again from the manifest. Both are dry
+// runs without --confirm and print the project's cores and ram in use before
+// and after.
+//
 // References (read 2026-11-22):
 //
 //	https://pkg.go.dev/github.com/gophercloud/utils/v2/openstack/clientconfig  clouds.yaml loading
@@ -255,7 +265,7 @@ func RootCmd() *cobra.Command {
 	f.IntVar(&o.VolumeGB, "volume-gb", 0, "create and attach a data volume of this many GB (0: none)")
 	f.BoolVar(&o.DryRun, "dry-run", false, "resolve everything, create nothing")
 	root.AddCommand(create)
-	root.AddCommand(imageCmd(&cloud), quotaCmd(&cloud), hostKeysCmd(&cloud), groupCmd(&cloud), imageBuildCmd(&cloud), resizeCmd(&cloud), deleteCmd(&cloud), floatingCmd(&cloud), rebootCmd(&cloud), shelveCmd(&cloud), unshelveCmd(&cloud), imageBuildWindowsCmd(&cloud), volumeDeleteCmd(&cloud), imageDeleteCmd(&cloud), imageDownloadCmd(&cloud), imageBuildWindowsKVMCmd(&cloud), volumeFromImageCmd(&cloud), volumeSnapshotCmd(&cloud), serverVolumesCmd(&cloud), volumeAttachCmd(&cloud))
+	root.AddCommand(imageCmd(&cloud), quotaCmd(&cloud), hostKeysCmd(&cloud), groupCmd(&cloud), imageBuildCmd(&cloud), resizeCmd(&cloud), deleteCmd(&cloud), floatingCmd(&cloud), rebootCmd(&cloud), shelveCmd(&cloud), unshelveCmd(&cloud), backupCmd(&cloud), restoreCmd(&cloud), imageBuildWindowsCmd(&cloud), volumeDeleteCmd(&cloud), imageDeleteCmd(&cloud), imageDownloadCmd(&cloud), imageBuildWindowsKVMCmd(&cloud), volumeFromImageCmd(&cloud), volumeSnapshotCmd(&cloud), serverVolumesCmd(&cloud), volumeAttachCmd(&cloud))
 	root.AddCommand(screenTimelineCmd(&cloud))
 	return root
 }
