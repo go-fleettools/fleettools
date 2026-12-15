@@ -369,23 +369,35 @@ func homeScanRe(re *regexp.Regexp, text string) []homeHit {
 		raw := tailComponents(h.tail)
 		var endsInAccount bool
 		h.comps, h.escaped, endsInAccount = tailLevels(raw)
-		if endsInAccount && tailE < len(text) && len(raw) > 0 {
-			// ⛔ Round 10: an account reached by climbing out of the home may be several
-			// words (`/Users/a/../Jean Dupont/x`); the tail pattern stops at the space,
-			// so the same multi-word reading as for a direct account applies here.
-			// The words and what follows them are read again as the rest of the tail.
+		// ⛔ Round 10: an account reached by climbing out of the home may be several
+		// words (`/Users/a/../Jean Dupont/x`); the tail pattern stops at the space,
+		// so the same multi-word reading as for a direct account applies here.
+		// The words and what follows them are read again as the rest of the tail.
+		// ⛔ Round 13: ONCE was not enough. The re-read tail may climb again and
+		// reach a second multi-word account, so the read repeats while the last
+		// component is an account; every pass consumes at least one word, so the
+		// passes are bounded by the length of the text.
+		var extra []string
+		pos := tailE
+		for endsInAccount && pos < len(text) && len(raw) > 0 {
 			lastComp := raw[len(raw)-1]
-			if as := tailE - len(lastComp); as >= tailS && text[as:tailE] == lastComp {
-				if ws, wEnd := spacedWords(text, []int{tailS, tailS, as, tailE}); len(ws) > 0 {
-					t := tr.FindStringIndex(text[wEnd:])
-					raw = append(raw, tailComponents(text[wEnd:wEnd+t[1]])...)
-					h.comps, h.escaped, _ = tailLevels(raw)
-					h.escaped = append(h.escaped, ws...)
-					end = wEnd + t[1]
-					h.end = end
-				}
+			as := pos - len(lastComp)
+			if as < tailS || text[as:pos] != lastComp {
+				break
 			}
+			ws, wEnd := spacedWords(text, []int{tailS, tailS, as, pos})
+			if len(ws) == 0 {
+				break
+			}
+			t := tr.FindStringIndex(text[wEnd:])
+			raw = append(raw, tailComponents(text[wEnd:wEnd+t[1]])...)
+			extra = append(extra, ws...)
+			pos = wEnd + t[1]
+			end = pos
+			h.end = end
+			h.comps, h.escaped, endsInAccount = tailLevels(raw)
 		}
+		h.escaped = append(h.escaped, extra...)
 		if len(h.words) == 0 && len(h.escaped) == 0 && len(h.comps) > 0 && !genericAccounts[account] && !genericAccounts[strings.ToLower(account)] && domainLike(account) && !genericName(h.comps[0]) {
 			// `/home/CONTOSO/jdupont/…` (winbind): the first component is the
 			// account, the one before it is only the realm.
@@ -457,10 +469,11 @@ func tailLevels(comps []string) (kept, accounts []string, lastIsAccount bool) {
 	// level 0: inside a home; -1: in the home root (`/home`), the next name is an
 	// account; -2: at `/`, where POSIX 4.16 lets `..` refer to the root itself, so
 	// any number of further climbs stays here. At `/` a `home` or `Users` is the
-	// home root again; any other name is dropped from the output (nothing at `/` is
-	// kept public, and the account may hide behind it: `/mnt/home/b`) but is NOT
-	// hunted: only the name in the account position is an account, so `share` and
-	// `doc` stay words of prose.
+	// home root again; any other name is skipped while looking for that root (the
+	// account may hide behind it: `/mnt/home/b`) but is NOT hunted: only the name in
+	// the account position is an account, so `share` and `doc` stay words of prose.
+	// When no account follows, the tail is not rebuilt and the name stays in the
+	// printed path (`~/../../srv/x`): a name under `/srv` is not a home.
 	level := 0
 	for i, c := range comps {
 		lastIsAccount = false
