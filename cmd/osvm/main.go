@@ -45,10 +45,12 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"os/signal"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/go-fleettools/fleettools/internal/fleet"
@@ -76,10 +78,20 @@ var osExit = os.Exit
 
 func main() {
 	fleet.WarnIfStale(os.Stderr)
-	if err := RootCmd().Execute(); err != nil {
+	ctx, stop := notifyContext()
+	err := RootCmd().ExecuteContext(ctx)
+	stop()
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "osvm:", cleanText(err.Error()))
 		osExit(1)
 	}
+}
+
+// notifyContext is cancelled by Ctrl-C (SIGINT) or SIGTERM, so a wait in
+// progress ends through its cancel path instead of the process dying with the
+// operation half-reported.
+func notifyContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 }
 
 // RootCmd builds the command tree.
@@ -243,7 +255,7 @@ func RootCmd() *cobra.Command {
 	f.IntVar(&o.VolumeGB, "volume-gb", 0, "create and attach a data volume of this many GB (0: none)")
 	f.BoolVar(&o.DryRun, "dry-run", false, "resolve everything, create nothing")
 	root.AddCommand(create)
-	root.AddCommand(imageCmd(&cloud), quotaCmd(&cloud), hostKeysCmd(&cloud), groupCmd(&cloud), imageBuildCmd(&cloud), resizeCmd(&cloud), deleteCmd(&cloud), floatingCmd(&cloud), rebootCmd(&cloud), imageBuildWindowsCmd(&cloud), volumeDeleteCmd(&cloud), imageDeleteCmd(&cloud), imageDownloadCmd(&cloud), imageBuildWindowsKVMCmd(&cloud), volumeFromImageCmd(&cloud), volumeSnapshotCmd(&cloud), serverVolumesCmd(&cloud), volumeAttachCmd(&cloud))
+	root.AddCommand(imageCmd(&cloud), quotaCmd(&cloud), hostKeysCmd(&cloud), groupCmd(&cloud), imageBuildCmd(&cloud), resizeCmd(&cloud), deleteCmd(&cloud), floatingCmd(&cloud), rebootCmd(&cloud), shelveCmd(&cloud), unshelveCmd(&cloud), imageBuildWindowsCmd(&cloud), volumeDeleteCmd(&cloud), imageDeleteCmd(&cloud), imageDownloadCmd(&cloud), imageBuildWindowsKVMCmd(&cloud), volumeFromImageCmd(&cloud), volumeSnapshotCmd(&cloud), serverVolumesCmd(&cloud), volumeAttachCmd(&cloud))
 	root.AddCommand(screenTimelineCmd(&cloud))
 	return root
 }
