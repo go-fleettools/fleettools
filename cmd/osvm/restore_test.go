@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // rsManifest writes a manifest to a fresh directory and returns its path.
@@ -252,6 +253,51 @@ func TestRestoreServerNeverActive(t *testing.T) {
 	}
 	if b.attached {
 		t.Fatal("a volume was attached to a server that never became ACTIVE")
+	}
+}
+
+// A server that goes to ERROR is reported at once, not after --timeout.
+func TestRestoreServerInErrorStopsAtOnce(t *testing.T) {
+	b := rsReady(t)
+	b.status = "ERROR"
+	start := time.Now()
+	out, err := run(rsArgs(rsManifest(t, nil), "--confirm", "--wait", "--timeout=1m")...)
+	if err == nil || !strings.Contains(err.Error(), "is in status ERROR") {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("took %s: it waited for the timeout", d)
+	}
+	if b.attached {
+		t.Fatal("a volume was attached to a server in ERROR")
+	}
+}
+
+// Backup must refuse whatever restore would refuse: what backup wrote and the
+// image it kept are exactly what restore accepts.
+func TestRestoreAcceptsWhatBackupWrote(t *testing.T) {
+	b := newBk(t)
+	dir := realDir(t)
+	if out, err := run(b.bkArgs(dir, "--confirm")...); err != nil {
+		t.Fatal(err, out)
+	}
+	if b.deletes != 1 {
+		t.Fatalf("deletes = %d, want 1", b.deletes)
+	}
+	// the server is gone; restore boots it again from the image backup kept
+	b.mu.Lock()
+	b.deleted, b.status = false, "ACTIVE"
+	b.f.portsBody = `{"ports":[]}`
+	b.mu.Unlock()
+	out, err := run(rsArgs(filepath.Join(dir, "vm.json"), "--confirm", "--wait")...)
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	if !strings.Contains(out, "restored: vm id=s1") || !b.attached {
+		t.Fatalf("attached=%v\n%s", b.attached, out)
+	}
+	if !strings.Contains(b.created(), `"imageRef":"img1"`) {
+		t.Fatalf("the boot did not use the backup image:\n%s", b.created())
 	}
 }
 

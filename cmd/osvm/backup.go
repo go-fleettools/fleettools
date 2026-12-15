@@ -325,10 +325,14 @@ func backupCmd(cloud *string) *cobra.Command {
 			"volumes changed while the snapshot ran, when the manifest does not read back identically and pass restore's checks, and for a\n" +
 			"server that boots from a volume. The manifest path may not be under " + strings.Join(volatileBase, ", ") + " or $TMPDIR (compared\n" +
 			"without regard to case), and an existing file is never overwritten. The server's status AND its Nova task\n" +
-			"(OS-EXT-STS:task_state, which must be empty) are read at the start, again after the snapshot, and once more right before the DELETE;\n" +
-			"the API has no compare-and-delete, so a start sent between that last read and the DELETE is not caught (a window of a request\n" +
-			"round trip, not a guaranteed few milliseconds): do not start or unshelve the server while backup runs. A backup that stops\n" +
-			"after protecting a shelve image leaves it protected: unprotect it with the image service when the backup is abandoned. NOT KEPT: floating\n" +
+			"(OS-EXT-STS:task_state, which must be empty) are read at the start, again after the snapshot, and once more right before the DELETE,\n" +
+			"where the server is also described again and compared to the manifest (a volume attached meanwhile, which Nova does with no task, is\n" +
+			"refused); the image must say it was made from this server (instance_uuid), as restore requires. The API has no compare-and-delete,\n" +
+			"so a start sent between that last read and the DELETE is not caught (a window of a request round trip, not a guaranteed few\n" +
+			"milliseconds), and neither is a start followed by a stop that both happen after the image upload ends: do not start or unshelve the\n" +
+			"server while backup runs. The image is PROTECTED before the delete (a snapshot too): a backup that stops afterwards, and a\n" +
+			"finished one, leave it protected, so unprotect it with the image service before deleting it. A cloud whose image service reports no checksum\n" +
+			"(some Ceph/RBD setups) has every backup refused, safely. NOT KEPT: floating\n" +
 			"IPs, user data, tags, server groups and scheduler hints, config drive, the server description, port settings (security groups of\n" +
 			"the port, MAC, QoS), ephemeral and swap disks, and the content of memory; a port with several fixed IPs on one network comes\n" +
 			"back as one port per IP. The project's cores and ram in use are printed before and after.\n" +
@@ -433,6 +437,11 @@ func backup(ctx context.Context, cloud string, o backupOpts, w io.Writer) error 
 	if err != nil {
 		return fmt.Errorf("%w (nothing deleted; image %s is kept)", err, root.id)
 	}
+	// restore refuses an image that does not say it was made from this server:
+	// refuse it now, while the server is still there.
+	if _, err := ownedImage(ready, srv); err != nil {
+		return fmt.Errorf("%w (restore would refuse it; nothing deleted; image %s is kept)", err, root.id)
+	}
 	m.ImageID, m.ImageName = root.id, root.name
 	m.ImageSize, m.ImageChecksum = ready.SizeBytes, imageHash(ready)
 	// The server may have changed while the snapshot ran: read it and its
@@ -441,13 +450,11 @@ func backup(ctx context.Context, cloud string, o backupOpts, w io.Writer) error 
 	if err != nil {
 		return fmt.Errorf("read the server again before deleting it: %w (nothing deleted)", err)
 	}
-	fresh, err := describeServer(ctx, c, again)
+	differs, err := differsFromManifest(ctx, c, again, m)
 	if err != nil {
 		return fmt.Errorf("read the server again before deleting it: %w (nothing deleted)", err)
 	}
-	fresh.Created, fresh.ImageID, fresh.ImageName = m.Created, m.ImageID, m.ImageName
-	fresh.ImageSize, fresh.ImageChecksum = m.ImageSize, m.ImageChecksum
-	if !reflect.DeepEqual(fresh, m) {
+	if differs {
 		return fmt.Errorf("server %s changed while it was being backed up (its description or its volumes differ from the manifest): refusing, nothing deleted", srv.Name)
 	}
 	if again.Status != srv.Status {
@@ -456,18 +463,22 @@ func backup(ctx context.Context, cloud string, o backupOpts, w io.Writer) error 
 	if again.TaskState != "" {
 		return fmt.Errorf("server %s has a task in progress (OS-EXT-STS:task_state %q, status %s) since the backup began: refusing, nothing deleted", srv.Name, again.TaskState, again.Status)
 	}
+	// Nova's delete removes the shelve image of a shelved server; a protected
+	// image survives it. Say so to the image service before the delete, and do
+	// the same for the snapshot of a stopped server, so that nothing the delete
+	// or a later cleanup does can remove the only copy of the disk.
+	kind := "backup"
 	if !root.snapshot {
-		// Nova's delete removes the shelve image of a shelved server; a protected
-		// image survives it. Say so to the image service before the delete.
-		img, err := images.Update(ctx, c.image, root.id, images.UpdateOpts{images.ReplaceImageProtected{NewProtected: true}}).Extract()
-		if err != nil {
-			return fmt.Errorf("protect the shelve image %s: %w (nothing deleted)", root.id, err)
-		}
-		if !img.Protected {
-			return fmt.Errorf("the shelve image %s is not protected after the request: refusing, nothing deleted (the delete would remove it)", root.id)
-		}
-		fmt.Fprintf(w, "shelve image protected: %s\n", root.id)
+		kind = "shelve"
 	}
+	img, err := images.Update(ctx, c.image, root.id, images.UpdateOpts{images.ReplaceImageProtected{NewProtected: true}}).Extract()
+	if err != nil {
+		return fmt.Errorf("protect the %s image %s: %w (nothing deleted)", kind, root.id, err)
+	}
+	if !img.Protected {
+		return fmt.Errorf("the %s image %s is not protected after the request: refusing, nothing deleted", kind, root.id)
+	}
+	fmt.Fprintf(w, "%s image protected: %s\n", kind, root.id)
 	if err := saveManifest(path, m); err != nil {
 		return fmt.Errorf("%w (nothing deleted)", err)
 	}
@@ -483,6 +494,15 @@ func backup(ctx context.Context, cloud string, o backupOpts, w io.Writer) error 
 	}
 	if last.TaskState != "" {
 		return fmt.Errorf("server %s has a task in progress (OS-EXT-STS:task_state %q, status %s) just before the delete: refusing, nothing deleted (image %s kept%s)", srv.Name, last.TaskState, last.Status, root.id, discardManifest(path))
+	}
+	// Nova attaches a volume to a stopped or offloaded server with no task_state:
+	// only the description and the volumes tell it.
+	lastDiffers, err := differsFromManifest(ctx, c, last, m)
+	if err != nil {
+		return fmt.Errorf("describe the server just before deleting it: %w (nothing deleted; image %s kept%s)", err, root.id, discardManifest(path))
+	}
+	if lastDiffers {
+		return fmt.Errorf("server %s differs from the manifest (its description or its volumes) just before the delete: refusing, nothing deleted (image %s kept%s)", srv.Name, root.id, discardManifest(path))
 	}
 	if err := servers.Delete(ctx, c.compute, srv.ID).ExtractErr(); err != nil {
 		return fmt.Errorf("delete server %s: %w (the manifest %s and the image %s are kept)", srv.Name, err, path, root.id)
@@ -525,6 +545,18 @@ func discardManifest(path string) string {
 
 // describeServer reads everything restore needs from the server; it changes
 // nothing, and refuses a server that backup would turn into data loss.
+// differsFromManifest describes the server s again and reports whether it
+// still says what the manifest m says (attachments included).
+func differsFromManifest(ctx context.Context, c *clients, s servers.Server, m *manifest) (bool, error) {
+	fresh, err := describeServer(ctx, c, s)
+	if err != nil {
+		return false, err
+	}
+	fresh.Created, fresh.ImageID, fresh.ImageName = m.Created, m.ImageID, m.ImageName
+	fresh.ImageSize, fresh.ImageChecksum = m.ImageSize, m.ImageChecksum
+	return !reflect.DeepEqual(fresh, m), nil
+}
+
 func describeServer(ctx context.Context, c *clients, srv servers.Server) (*manifest, error) {
 	if srv.Image == nil {
 		return nil, fmt.Errorf("server %s boots from a volume: its root disk is a volume, not an image, and backup does not handle that: refusing", srv.Name)

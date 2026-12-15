@@ -234,6 +234,13 @@ func (b *bkCloud) handle(w http.ResponseWriter, r *http.Request) bool {
 		switch {
 		case b.protectFail:
 			reply(500, `{}`)
+		case id == "img1": // the snapshot, which the shared fake serves
+			body := b.f.imageStatus()
+			if !b.protectIgnored {
+				b.protected[id] = true
+				body = strings.Replace(body, `"owner":"p1"`, `"owner":"p1","protected":true`, 1)
+			}
+			reply(200, body)
 		case !found:
 			reply(404, `{}`)
 		default:
@@ -404,8 +411,8 @@ func TestBackupSnapshotsWritesManifestThenDeletes(t *testing.T) {
 	if !strings.HasPrefix(m.ImageName, "vm-backup-") {
 		t.Fatalf("image name %q", m.ImageName)
 	}
-	if len(b.protected) != 0 {
-		t.Fatalf("a snapshot, which Nova does not delete, was protected: %v", b.protected)
+	if !b.protected["img1"] || !strings.Contains(out, "backup image protected: img1") {
+		t.Fatalf("the snapshot was not protected before the delete (%v):\n%s", b.protected, out)
 	}
 }
 
@@ -583,6 +590,24 @@ func TestBackupRefusesBeforeAnyDelete(t *testing.T) {
 			b.changeAt = 2 // the re-read is served, the next one answers 404
 			b.change = func(b *bkCloud) { b.deleted = true }
 		}, nil, "read the server just before deleting it"},
+		{"volume attached just before the delete", func(b *bkCloud) {
+			b.changeAt = 3
+			b.change = func(b *bkCloud) {
+				b.attach = `{"volumeAttachments":[{"id":"v2","volumeId":"v2","serverId":"s1","device":"/dev/vdb","delete_on_termination":false},{"id":"v9","volumeId":"v9","serverId":"s1","device":"/dev/vdc","delete_on_termination":false}]}`
+				b.vols = `[{"id":"v2"},{"id":"v9"}]`
+			}
+		}, nil, "differs from the manifest (its description or its volumes) just before the delete"},
+		{"volume to delete with the server attached just before the delete", func(b *bkCloud) {
+			b.changeAt = 3
+			b.change = func(b *bkCloud) {
+				b.attach = `{"volumeAttachments":[{"id":"v2","volumeId":"v2","serverId":"s1","device":"/dev/vdb","delete_on_termination":false},{"id":"v9","volumeId":"v9","serverId":"s1","device":"/dev/vdc","delete_on_termination":true}]}`
+				b.vols = `[{"id":"v2"},{"id":"v9"}]`
+			}
+		}, nil, "describe the server just before deleting it"},
+		{"snapshot without instance_uuid", func(b *bkCloud) { b.f.imgNoOwner = true }, nil, "restore would refuse it"},
+		{"snapshot of another server", func(b *bkCloud) { b.f.imgOwner = "s9" }, nil, "does not say it belongs to server s1"},
+		{"snapshot protection fails", func(b *bkCloud) { b.protectFail = true }, nil, "protect the backup image img1"},
+		{"snapshot not protected", func(b *bkCloud) { b.protectIgnored = true }, nil, "the backup image img1 is not protected after the request"},
 		{"snapshot is empty", func(b *bkCloud) { b.f.imgEmpty = true }, nil, "is active but empty (size 0)"},
 		{"snapshot has no checksum", func(b *bkCloud) { b.f.imgNoSum = true }, nil, "carries no checksum"},
 		{"shelve image is empty", func(b *bkCloud) {
