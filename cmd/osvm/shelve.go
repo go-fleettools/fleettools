@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/gophercloud/gophercloud/v2"
@@ -25,6 +26,7 @@ const (
 	shelveWaitBound = "--timeout must be positive"
 	shelveNeedsBoth = "--server-id and --server-name are required: a server is %s by its id AND its name"
 	shelveBadID     = "--server-id %q is not a server id: only letters, digits, '-' and '_' are accepted"
+	shelveNoWild    = "--server-id and --server-name are exact: no wildcard"
 	shelveStates    = "only an ACTIVE, SHUTOFF, PAUSED or SUSPENDED server is shelved"
 )
 
@@ -44,6 +46,12 @@ type shelveOpts struct {
 func (o shelveOpts) validate(verb string) error {
 	if o.ID == "" || o.Name == "" {
 		return fmt.Errorf(shelveNeedsBoth, verb)
+	}
+	// Refused as in delete, reboot and floating: a server really named "web*"
+	// would otherwise pass the exact compare, and the fleet's rule is that an
+	// osvm selector never looks like a pattern.
+	if strings.ContainsAny(o.ID+o.Name, "*?[]") {
+		return errors.New(shelveNoWild)
 	}
 	if !serverIDPattern.MatchString(o.ID) {
 		return fmt.Errorf(shelveBadID, o.ID)
