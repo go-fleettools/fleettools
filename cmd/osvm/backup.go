@@ -703,7 +703,11 @@ func shelveImage(ctx context.Context, c *clients, srv servers.Server) (*images.I
 		if !serverIDPattern.MatchString(id) {
 			return nil, fmt.Errorf("shelved_image_id %q of %s is not an id: refusing", id, srv.Name)
 		}
-		if id != mine[0].ID {
+		named, err := images.Get(ctx, c.image, id).Extract()
+		if err != nil {
+			return nil, fmt.Errorf("shelved_image_id %s of %s cannot be read: %w: refusing", id, srv.Name, err)
+		}
+		if named.ID != mine[0].ID {
 			return nil, fmt.Errorf("shelved_image_id of %s says %s but the image named %q that belongs to it is %s: refusing (which one holds the disk is unknown)", srv.Name, id, srv.Name+"-shelved", mine[0].ID)
 		}
 	}

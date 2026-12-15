@@ -624,7 +624,7 @@ func TestBackupRefusesBeforeAnyDelete(t *testing.T) {
 		{"shelve image missing", func(b *bkCloud) {
 			shelvedBk(b)
 			b.meta = `{"shelved_image_id":"gone1"}`
-		}, nil, "says gone1 but"},
+		}, nil, "shelved_image_id gone1 of vm cannot be read"},
 		{"two shelve images", func(b *bkCloud) {
 			b.status = "SHELVED_OFFLOADED"
 			b.named = `{"images":[` + imageBody("a1", "vm-shelved", "active", "s1") + `,` + imageBody("a2", "vm-shelved", "active", "s1") + `]}`
