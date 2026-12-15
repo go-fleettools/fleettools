@@ -73,6 +73,9 @@ type fakeCloud struct {
 	attachments, fips string
 	volNames          map[string]string // volume id -> name
 	snapsBody         string            // answer of the snapshot listing (default: none)
+	// override answers a request itself when it returns true (a test's own
+	// Neutron); nil for the default fake.
+	override func(w http.ResponseWriter, r *http.Request) bool
 }
 
 const (
@@ -126,6 +129,9 @@ func (f *fakeCloud) token() string {
 
 func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 	key := r.Method + " " + r.URL.Path
+	if f.override != nil && f.override(w, r) {
+		return
+	}
 	f.mu.Lock()
 	f.calls[key]++
 	n := f.calls[key]
