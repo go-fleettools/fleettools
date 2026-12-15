@@ -564,7 +564,7 @@ func TestBackupRefusesBeforeAnyDelete(t *testing.T) {
 			b.status = "SHELVED_OFFLOADED"
 			b.meta = `{"shelved_image_id":"shelf1"}`
 			b.images["shelf1"] = imageBody("shelf1", "vm-shelved", "queued", "s1")
-		}, nil, `"queued", not active: refusing`},
+		}, nil, `shelve image shelf1 of vm is "queued", not active: refusing`},
 		{"shelve image listing fails", func(b *bkCloud) {
 			b.status = "SHELVED_OFFLOADED"
 			b.namedFail = true
@@ -750,6 +750,30 @@ func TestDiscardManifestSaysWhatHappened(t *testing.T) {
 	removeFile = func(string) error { return errors.New("busy") }
 	if got := discardManifest(p); !strings.Contains(got, "could not be removed: busy") {
 		t.Errorf("got %q", got)
+	}
+}
+
+// TestImageSoundRefusals: each refusal of imageSound is asserted on its own,
+// not through a caller that checks the same thing first.
+func TestImageSoundRefusals(t *testing.T) {
+	ok := images.Image{ID: "i", Status: images.ImageStatusActive, SizeBytes: 1, Checksum: "c"}
+	if err := imageSound(&ok); err != nil {
+		t.Fatalf("sound image refused: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*images.Image)
+		want string
+	}{
+		{"queued", func(i *images.Image) { i.Status = images.ImageStatusQueued }, `image i is "queued", not active`},
+		{"empty", func(i *images.Image) { i.SizeBytes = 0 }, "is active but empty"},
+		{"no checksum", func(i *images.Image) { i.Checksum = "" }, "carries no checksum"},
+	} {
+		img := ok
+		tc.edit(&img)
+		if err := imageSound(&img); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", tc.name, err, tc.want)
+		}
 	}
 }
 
