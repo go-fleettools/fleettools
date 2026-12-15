@@ -472,7 +472,7 @@ func withoutSingles(s string) string {
 				return b.String()
 			}
 			b.WriteByte(' ')
-			i = j
+			i = max(j, i) // j is past i when found; never step back, so a wrong j cannot loop
 		default:
 			b.WriteByte(s[i])
 		}
@@ -596,9 +596,8 @@ var filters = map[string]bool{
 // beginOnly reports whether s is an awk whose programs are all BEGIN blocks: it
 // reads no input (sideEffect has already refused getline), so it is arithmetic.
 func beginOnly(s rawSeg) bool {
-	if s.words[0] != "awk" && s.words[0] != "gawk" {
-		return false
-	}
+	// awkPrograms finds a program only after an awk word, so any other command
+	// has none and is not a BEGIN-only awk
 	progs := awkPrograms(s.raw)
 	for _, p := range progs {
 		if !strings.HasPrefix(strings.TrimSpace(p), "BEGIN") || strings.Contains(p, "END") {
