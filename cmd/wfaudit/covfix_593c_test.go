@@ -75,8 +75,21 @@ func TestPlanGateCostIsLinearOnContinuedLines(t *testing.T) {
 		planGate(s, coverTotalLines(s), "")
 		return time.Since(start)
 	}
-	if d := time1(32000); d > 1500*time.Millisecond {
-		t.Errorf("32000 continued lines took %v; it must be linear", d)
+	// Absolute times move with the runner (-race, a loaded host), so the
+	// SHAPE is asserted: 4x the lines costs about 4x when linear and about
+	// 16x when quadratic. The best of three runs of each size is compared.
+	best := func(n int) time.Duration {
+		m := time1(n)
+		for i := 0; i < 2; i++ {
+			if d := time1(n); d < m {
+				m = d
+			}
+		}
+		return m
+	}
+	small, large := best(8000), best(32000)
+	if large > 9*small {
+		t.Errorf("8000 continued lines took %v and 32000 took %v: more than 9x for 4x the lines, it must be linear", small, large)
 	}
 }
 
