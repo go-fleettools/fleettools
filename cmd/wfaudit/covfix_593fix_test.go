@@ -99,3 +99,37 @@ func TestFixCoverGateIsIdempotentWithAKeptTableLine(t *testing.T) {
 		t.Errorf("second run changed %v pinned %v:\n%s\n%s", changed, pinned, out2.String(), twice)
 	}
 }
+
+func TestAwkProgramsReadsOnlyTheProgramOfAnUnquotedAwk(t *testing.T) {
+	cases := []struct {
+		in   string
+		want []string
+	}{
+		{"awk '{exit 1}'", []string{"{exit 1}"}},
+		{"awk -v p='x' 'BEGIN{exit 1}'", []string{"BEGIN{exit 1}"}},
+		{"echo 'awk exit 1'", nil},
+		{"echo \"awk 'exit 1'\"", nil},
+		{"awk '{exit 1}' | sed 's/a/b/'", []string{"{exit 1}"}},
+		{"awk '{exit 1", nil},
+		{"awk '{a}' ; awk '{b", []string{"{a}"}},
+	}
+	for _, c := range cases {
+		if got := awkPrograms(c.in); strings.Join(got, "|") != strings.Join(c.want, "|") {
+			t.Errorf("awkPrograms(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestFixCoverGateRefusesASedThatWritesAFile(t *testing.T) {
+	for _, sed := range []string{
+		"sed -n '/total/w out.txt'",
+		"sed 's/x/y/w out.txt'",
+	} {
+		body := "          go tool cover -func=cover.out | " + sed + " | tail -1\n          test \"$(go tool cover -func=cover.out | tail -1 | awk '{print $3}')\" = \"100.0%\" || exit 1\n"
+		wf := covWorkflow(covStep(body))
+		_, out, got := fixCov593(t, wf)
+		if got != wf || !strings.Contains(out, "a sed command writes or runs something") {
+			t.Errorf("%s: output %q, changed %v", sed, out, got != wf)
+		}
+	}
+}
