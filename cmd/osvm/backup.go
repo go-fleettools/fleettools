@@ -700,13 +700,11 @@ func imageHash(img *images.Image) string {
 	return h
 }
 
-// imageSound says whether an image can stand for a root disk: active, not
-// empty, and carrying a checksum (an active image of size 0 is what an
-// interrupted upload can leave, and a restore from it boots nothing).
+// imageSound says whether an ACTIVE image (the callers have checked the
+// status) can stand for a root disk: not empty, and carrying a checksum (an
+// active image of size 0 is what an interrupted upload can leave, and a
+// restore from it boots nothing).
 func imageSound(img *images.Image) error {
-	if img.Status != images.ImageStatusActive {
-		return fmt.Errorf("image %s is %q, not active", img.ID, img.Status)
-	}
 	if img.SizeBytes <= 0 {
 		return fmt.Errorf("image %s is active but empty (size %d): it cannot hold a root disk", img.ID, img.SizeBytes)
 	}
