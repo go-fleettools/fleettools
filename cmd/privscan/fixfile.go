@@ -165,10 +165,7 @@ func homeRe(hc string) *regexp.Regexp {
 // continuesName reports whether the text at s[i:] continues a name: a match of the
 // home followed by it is another directory (`<home>2`), not the home.
 func continuesName(s string, i int) bool {
-	if i >= len(s) {
-		return false
-	}
-	r, _ := utf8.DecodeRuneInString(s[i:])
+	r, _ := utf8.DecodeRuneInString(s[i:]) // RuneError at the end: not a name rune
 	switch {
 	case unicode.IsLetter(r), unicode.IsDigit(r), strings.ContainsRune("_-@+~", r):
 		return true
@@ -189,10 +186,10 @@ func scrub(err error) string {
 	}
 	s := err.Error()
 	h, e := os.UserHomeDir()
-	if e != nil || h == "" {
+	if e != nil {
 		return s
 	}
-	hc := filepath.Clean(h)
+	hc := filepath.Clean(h) // an empty HOME cleans to "."
 	if hc == string(filepath.Separator) || hc == "." {
 		return s
 	}

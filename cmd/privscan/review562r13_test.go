@@ -72,7 +72,7 @@ func TestTildeHomeIsLinear(t *testing.T) {
 	mk := func(n int) string { return "/Users/bobby/" + strings.Repeat("a/", n) }
 	best := func(p string) time.Duration {
 		b := time.Duration(1 << 62)
-		for i := 0; i < 3; i++ {
+		for i := 0; i < 9; i++ {
 			t0 := time.Now()
 			tildeHome(p)
 			if d := time.Since(t0); d < b {
@@ -84,6 +84,21 @@ func TestTildeHomeIsLinear(t *testing.T) {
 	small, large := best(mk(4000)), best(mk(16000))
 	if ratio := float64(large) / float64(small+1); ratio > 9 {
 		t.Errorf("4x the path took %.1fx the time (%v -> %v): not linear", ratio, small, large)
+	}
+}
+
+// A home that is the root, or is empty, names nothing private: scrub leaves the text.
+func TestScrubLeavesTextWhenHomeIsRootOrEmpty(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX separators")
+	}
+	for _, h := range []string{"/", "//", ""} {
+		t.Setenv("HOME", h)
+		for _, in := range []string{"open /x/y: denied", "open ./x: denied", "open x"} {
+			if got := scrub(errors.New(in)); got != in {
+				t.Errorf("HOME=%q: scrub(%q) = %q, want it unchanged", h, in, got)
+			}
+		}
 	}
 }
 
