@@ -181,6 +181,12 @@ jobs:
         run: |
           go test --count=1 --coverprofile=cover-initcost.out ./cmd/initcost
           go run ./cmd/covblocks --max 0 cover-initcost.out
+      - name: replystamp start-up init cost (initcost gate, fleettools#555)
+        run: |
+          go build -o "$RUNNER_TEMP/replystamp" ./cmd/replystamp
+          go run ./cmd/initcost check --baseline cmd/replystamp/initcost.json \
+            --pkg ./cmd/replystamp --deny net/http,crypto/tls,github.com/go-fleettools/fleettools/internal/fleet \
+            "$RUNNER_TEMP/replystamp" -- --help
 
       # ⛔ THE govulncheck GATE LIVES IN vuln.yml NOW, AND IT MOVED RATHER THAN
       # BEING COPIED. It was here, under the same job name -- "govulncheck,
