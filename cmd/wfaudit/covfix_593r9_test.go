@@ -103,6 +103,14 @@ func TestGateStepShape593r9(t *testing.T) {
 	}
 }
 
+// An awk with no command before it reads no pipe: refused, never an index of an
+// empty pipeline.
+func TestGateWholeStepNoFeed593r9(t *testing.T) {
+	guardCase(t, "awk alone", func() any {
+		return strings.Contains(gateWholeStep(rawSegments(`awk '{ exit 1 }'`)), "it reads no go tool cover -func pipe")
+	}, true)
+}
+
 // gateWholeStep, one shape at a time, without the rest of the check.
 func TestGateWholeStepShapes593r9(t *testing.T) {
 	for _, c := range []struct {
