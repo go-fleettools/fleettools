@@ -96,8 +96,9 @@ func TestPlanGateCostIsLinearOnContinuedLines(t *testing.T) {
 	var large time.Duration
 	select {
 	case large = <-done:
-	case <-time.After(30*small + time.Second):
-		t.Fatalf("32000 continued lines took more than 30x the %v of 8000: planGate is not linear", small)
+	case <-time.After(100*small + 20*time.Second):
+		// the channel is buffered: the measuring goroutine ends by itself
+		t.Fatalf("32000 continued lines took more than 100x the %v of 8000 plus 20s: planGate is not linear", small)
 	}
 	if large > 9*small {
 		t.Errorf("8000 continued lines took %v and 32000 took %v: more than 9x for 4x the lines, it must be linear", small, large)
@@ -127,8 +128,12 @@ func TestScannerEdges(t *testing.T) {
 		"grep 'BEGIN' f": false,
 	}
 	for cmd, want := range begin {
-		if got := beginOnly(rawSegments(cmd)[0]); got != want {
-			t.Errorf("beginOnly(%q) = %v, want %v", cmd, got, want)
+		cw, why := cmdWords(rawSegments(cmd)[0])
+		if why != "" {
+			t.Fatalf("cmdWords(%q): %s", cmd, why)
+		}
+		if _, got, _, why := filterShape(cw); why != "" || got != want {
+			t.Errorf("filterShape(%q) begin = %v (%s), want %v", cmd, got, why, want)
 		}
 	}
 	for _, c := range []struct {

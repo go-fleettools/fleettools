@@ -36,25 +36,49 @@ func TestFixCoverGateReview593r3Refusals(t *testing.T) {
 
 func TestScannerEdges593r3(t *testing.T) {
 	for _, c := range []struct {
-		w    string
-		args []string
-		want int
+		src  string
+		want int // files read; -1: the shape is refused
 	}{
-		{"grep", []string{"grep", "-q", "PASS", "results.txt"}, 1},
-		{"grep", []string{"grep", "-q", "PASS"}, 0},
-		{"grep", []string{"grep", "-e", "PASS", "-e", "OK"}, 0},
-		{"grep", []string{"grep", "-ePASS", "a", "b"}, 2},
-		{"grep", []string{"grep", "-q", "--", "-x", "f"}, 1},
-		{"awk", []string{"awk", "{print $3}"}, 0},
-		{"awk", []string{"awk", "-F:", "{print $3}", "x.txt"}, 1},
-		{"awk", []string{"awk", "{print v}", "v=1"}, 0},
-		{"head", []string{"head", "-n", "1"}, 0},
-		{"head", []string{"head", "-n", "1", "f"}, 1},
-		{"grep", []string{"grep", "-q", "PASS", "<f"}, 0},
-		{"grep", []string{"grep", "-q", "PASS", "<<<", "$t"}, 0},
+		{`grep -q PASS results.txt`, 1},
+		{`grep -q PASS`, 0},
+		{`grep -e PASS -e OK`, 0},
+		{`grep -e PASS a b`, 2},
+		{`grep -q -- -x f`, -1},
+		{`awk '{print $3}'`, 0},
+		{`awk -F: '{print $3}' x.txt`, 1},
+		{`awk -F:  '{print $3}'`, 0},
+		{`awk '{print v}' v=1`, 0},
+		{`head -n 1`, 0},
+		{`head -n 1 f`, 1},
+		{`head -1`, 0},
+		{`grep -q PASS <f`, -1},
+		{`grep -q PASS <<< "$t"`, 0},
+		{`grep -q --regexp=PASS results.txt`, -1},
+		{`grep -q '-a' f`, -1},
+		{`grep -r PASS .`, -1},
+		{`sed -n '1p'`, 0},
+		{`sed -n '1p' f`, 1},
+		{`sed -n -e '1p' -e '$p'`, 0},
+		{`sed -n 'w out.txt'`, -1},
+		{`sed -f prog.sed`, -1},
+		{`sed -n "$p"`, -1},
+		{`cut -d: -f2`, 0},
+		{`cut -d: -f2 file`, 1},
+		{`tr -d x`, 0},
+		{`tr -d x <want.txt`, -1},
+		{`bc -l`, 0},
+		{`awk --source='BEGIN{system("x")}'`, -1},
 	} {
-		if got := fileOperands(c.w, c.args); got != c.want {
-			t.Errorf("fileOperands(%v) = %d, want %d", c.args, got, c.want)
+		cw, why := cmdWords(rawSegments(c.src)[0])
+		if why != "" {
+			t.Fatalf("cmdWords(%s): %s", c.src, why)
+		}
+		got, _, _, why := filterShape(cw)
+		if why != "" {
+			got = -1
+		}
+		if got != c.want {
+			t.Errorf("filterShape(%s) = %d (%s), want %d", c.src, got, why, c.want)
 		}
 	}
 	for _, c := range []struct {
@@ -64,13 +88,20 @@ func TestScannerEdges593r3(t *testing.T) {
 		{`[ "$t" = "100.0%" ]`, false},
 		{`[ "$t" -eq 100 ]`, false},
 		{`[ "$t" = x -a -f y ]`, true},
+		{`[ "$t" = x '-a' '-f' y ]`, true},
+		{`[ "$t" = x "-o" "-f" y ]`, true},
 		{`[ -z "$t" ]`, true},
+		{`[ ! "$t" = x ]`, true},
 		{`[[ "$t" = x ]]`, false},
 		{`[[ "$t" = x -o -n y ]]`, true},
+		{`test "$t" = x`, false},
 	} {
-		got := testPrimaries(rawSegments(c.src)[0]) != ""
-		if got != c.want {
-			t.Errorf("testPrimaries(%s) refused=%v, want %v", c.src, got, c.want)
+		cw, why := cmdWords(rawSegments(c.src)[0])
+		if why != "" {
+			t.Fatalf("cmdWords(%s): %s", c.src, why)
+		}
+		if got := cmpShape(cw) != ""; got != c.want {
+			t.Errorf("cmpShape(%s) refused=%v, want %v", c.src, got, c.want)
 		}
 	}
 }
@@ -83,8 +114,12 @@ func TestForeignCheckEdges593r3(t *testing.T) {
 	if len(cut) < 2 {
 		t.Fatalf("a [[ cut by && gave %d segments", len(cut))
 	}
-	if testPrimaries(cut[0]) == "" {
-		t.Errorf("a [[ whose ]] is in another segment was accepted by testPrimaries")
+	cw, why := cmdWords(cut[0])
+	if why != "" {
+		t.Fatalf("cmdWords: %s", why)
+	}
+	if cmpShape(cw) == "" {
+		t.Errorf("a [[ whose ]] is in another segment was accepted by cmpShape")
 	}
 	if foreignCheck(cut[1:], vars) == "" {
 		t.Errorf("the tail of a [[ cut by && was accepted by foreignCheck")

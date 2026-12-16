@@ -588,6 +588,17 @@ func sideEffect(segs []rawSeg) string {
 				}
 			}
 		}
+		// the checks above name what is known to be wrong; this one reads the
+		// command in full and refuses whatever it does not understand
+		if s.words[0] == "sed" || s.words[0] == "awk" || s.words[0] == "gawk" {
+			cw, why := cmdWords(s)
+			if why != "" {
+				return "a " + s.words[0] + " the check cannot read: " + why
+			}
+			if _, _, _, why := filterShape(cw); why != "" {
+				return why
+			}
+		}
 	}
 	return ""
 }
@@ -596,104 +607,7 @@ func sideEffect(segs []rawSeg) string {
 // piped into them they read a file or the terminal, a check of its own.
 var filters = map[string]bool{
 	"grep": true, "egrep": true, "sed": true, "awk": true, "gawk": true,
-	"cut": true, "tail": true, "head": true, "bc": true,
-}
-
-// beginOnly reports whether s is an awk whose programs are all BEGIN blocks: it
-// reads no input (sideEffect has already refused getline), so it is arithmetic.
-func beginOnly(s rawSeg) bool {
-	// s.raw holds the commands nested in it, so `grep f $(awk 'BEGIN{}')` has an
-	// awk program: the command itself must be the awk
-	if s.words[0] != "awk" && s.words[0] != "gawk" {
-		return false
-	}
-	progs := awkPrograms(s.raw)
-	for _, p := range progs {
-		if !strings.HasPrefix(strings.TrimSpace(p), "BEGIN") || strings.Contains(p, "END") {
-			return false
-		}
-	}
-	return len(progs) > 0
-}
-
-// testNumOps are the operators of a test that compare two values; any other
-// word of a test that starts with a dash is a primary (-f, -z, -n, -e ...) or a
-// connective (-a, -o), which tests something besides the total.
-var testNumOps = map[string]bool{"-eq": true, "-ne": true, "-lt": true, "-le": true, "-gt": true, "-ge": true}
-
-var testPrimaryRE = regexp.MustCompile(`^-[A-Za-z]+$`)
-
-// testPrimaries refuses a test that holds more than a comparison: a file test,
-// a string test, or a -a / -o that joins the comparison to one. Reading the
-// total in one primary does not make the others the gate's.
-func testPrimaries(s rawSeg) string {
-	if s.words[0] == "[[" && s.words[len(s.words)-1] != "]]" {
-		return "the gate holds a [[ ]] test cut by && or ||, so a primary of it is not checked (" + strings.TrimSpace(s.raw) + ")"
-	}
-	for _, a := range s.words[1:] {
-		if testPrimaryRE.MatchString(a) && !testNumOps[a] {
-			return "the gate holds a test with a " + a + " primary besides the comparison (" + strings.TrimSpace(s.raw) + "): an independent check or a bypass that covblocks --max 0 would drop"
-		}
-	}
-	return ""
-}
-
-// filterOpts describes the options of a filter: those that take the next word
-// as their value (args), those among them that supply the program or the
-// pattern (prog), and whether the first operand is the program or pattern.
-var filterOpts = map[string]struct {
-	args, prog map[string]bool
-	firstProg  bool
-}{
-	"grep":  {map[string]bool{"-e": true, "-f": true, "-m": true, "-A": true, "-B": true, "-C": true, "-d": true, "-D": true}, map[string]bool{"-e": true, "-f": true}, true},
-	"egrep": {map[string]bool{"-e": true, "-f": true, "-m": true, "-A": true, "-B": true, "-C": true, "-d": true, "-D": true}, map[string]bool{"-e": true, "-f": true}, true},
-	"sed":   {map[string]bool{"-e": true, "-f": true, "-l": true}, map[string]bool{"-e": true, "-f": true}, true},
-	"awk":   {map[string]bool{"-v": true, "-F": true, "-f": true}, map[string]bool{"-f": true}, true},
-	"gawk":  {map[string]bool{"-v": true, "-F": true, "-f": true}, map[string]bool{"-f": true}, true},
-	"cut":   {map[string]bool{"-d": true, "-f": true, "-c": true, "-b": true}, nil, false},
-	"head":  {map[string]bool{"-n": true, "-c": true}, nil, false},
-	"tail":  {map[string]bool{"-n": true, "-c": true}, nil, false},
-	"bc":    {nil, nil, false},
-}
-
-// fileOperands counts what a filter is given to read besides its input: the
-// operands that are neither its program or pattern nor an option's value, and a
-// grep -r. A `<` redirection counts through the word it names.
-func fileOperands(w string, words []string) int {
-	o := filterOpts[w]
-	n, skip, ddash, prog := 0, false, false, o.firstProg
-	for _, a := range words[1:] {
-		switch {
-		case skip:
-			skip = false
-		case ddash || !strings.HasPrefix(a, "-") || a == "-":
-			switch {
-			case a == "<<<":
-				skip = true // the here-string is input, not a file
-			case strings.HasPrefix(a, "<"):
-			case (w == "awk" || w == "gawk") && assignWord.MatchString(a):
-			case prog:
-				prog = false
-			default:
-				n++
-			}
-		case a == "--":
-			ddash = true
-		case o.args[a]:
-			skip = true
-			if o.prog[a] {
-				prog = false
-			}
-		default:
-			if len(a) > 2 && o.prog[a[:2]] {
-				prog = false // -ePATTERN
-			}
-			if (w == "grep" || w == "egrep") && !strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], "rR") {
-				n++ // a recursive grep reads a tree
-			}
-		}
-	}
-	return n
+	"cut": true, "tail": true, "head": true, "bc": true, "tr": true,
 }
 
 // foreignCheck refuses what covblocks --max 0 would drop with the gate: a test
@@ -711,22 +625,34 @@ func foreignCheck(segs []rawSeg, vars map[string]bool) string {
 		}
 		switch {
 		case w == "[" || w == "[[" || w == "test":
-			if why := testPrimaries(s); why != "" {
+			cw, why := cmdWords(s)
+			if why != "" {
+				return "the gate holds a " + w + " test the check cannot read (" + why + ")"
+			}
+			if why := cmpShape(cw); why != "" {
 				return why
 			}
 			if !refsVar(s.raw, vars) && !strings.Contains(s.raw, "go tool cover") {
 				return "the gate holds a test that does not read the total (" + strings.TrimSpace(s.raw) + "): an independent check or a bypass that covblocks --max 0 would drop"
 			}
 		case filters[w]:
-			if beginOnly(s) {
-				continue // reads no input at all
+			cw, why := cmdWords(s)
+			if why != "" {
+				return "the gate holds a " + w + " the check cannot read (" + why + "): " + strings.TrimSpace(s.raw)
+			}
+			files, begin, herestr, why := filterShape(cw)
+			if why != "" {
+				return "the gate holds a " + w + " that is not a filter the check fully understands: " + why + " (" + strings.TrimSpace(s.raw) + ")"
 			}
 			// a file operand wins over the pipe: `echo | grep -q FAIL test.log`
 			// checks test.log
-			if fileOperands(w, s.words) > 0 {
+			if files > 0 {
 				return "the gate holds a " + w + " that reads a file, not the total (" + strings.TrimSpace(s.raw) + "): an independent check that covblocks --max 0 would drop"
 			}
-			if !s.piped && !strings.Contains(s.raw, "<<<") && !strings.Contains(s.raw, "go tool cover") {
+			if begin {
+				continue // BEGIN blocks only: reads no input at all
+			}
+			if !s.piped && !herestr && !strings.Contains(s.raw, "go tool cover") {
 				return "the gate holds a " + w + " that reads a file, not the total (" + strings.TrimSpace(s.raw) + "): an independent check that covblocks --max 0 would drop"
 			}
 		}
@@ -972,7 +898,7 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 	// (a gate that exits explicitly still stops it: only a bare test relies on errexit)
 	errexit := true
 	for _, s := range rawSegments(strings.Join(code, "\n")) {
-		if len(s.words) > 1 && s.words[0] == "set" && (slices.Contains(s.words[1:], "+e") || slices.Contains(s.words[1:], "errexit") && slices.Contains(s.words[1:], "+o")) {
+		if len(s.words) > 1 && s.words[0] == "set" && (slices.ContainsFunc(s.words[1:], setPlusE.MatchString) || slices.Contains(s.words[1:], "errexit") && slices.Contains(s.words[1:], "+o")) {
 			errexit = false
 		}
 	}
