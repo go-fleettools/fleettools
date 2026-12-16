@@ -75,7 +75,7 @@ func TestFixCoverGateGolden(t *testing.T) {
 		{
 			"grep total then awk",
 			covStep("          pct=$(go tool cover -func=cover.out | grep '^total:' | awk '{print $3}' | sed 's/%//')\n" +
-				"          awk -v p=\"$pct\" 'BEGIN { if (p < 100) { print \"coverage \" p \"%\"; exit 1 } }'\n"),
+				"          awk -v p=\"$pct\" 'BEGIN { if (p+0 < 100) exit 1 }'\n"),
 			covStep("          " + covCmd + "\n"),
 		},
 		{
@@ -198,7 +198,7 @@ func TestFixCoverGateRefusals(t *testing.T) {
 		{"step summary", covWorkflow(covStep("          test \"$(go tool cover -func=cover.out | tail -1 | awk '{print $3}')\" = \"100.0%\" || echo bad >> \"$GITHUB_STEP_SUMMARY\"\n")), "GITHUB_STEP_SUMMARY"},
 		{"badge", covWorkflow(covStep("          test \"$(go tool cover -func=cover.out | tail -1 | awk '{print $3}')\" = \"100.0%\" || echo badge\n")), "badge"},
 		{"redirect to a file", covWorkflow(covStep("          test \"$(go tool cover -func=cover.out | tail -1 | awk '{print $3}')\" = \"100.0%\" 2>err.txt\n")), "written to err.txt"},
-		{"total used afterwards", covWorkflow(covStep("          pct=$(go tool cover -func=cover.out | grep '^total:' | awk '{print $3}' | sed 's/%//')\n          awk -v p=\"$pct\" 'BEGIN { if (p < 100) exit 1 }'\n          echo \"coverage is $pct\"\n")), "reads a variable the gate sets"},
+		{"total used afterwards", covWorkflow(covStep("          pct=$(go tool cover -func=cover.out | grep '^total:' | awk '{print $3}' | sed 's/%//')\n          awk -v p=\"$pct\" 'BEGIN { if (p+0 < 100) exit 1 }'\n          echo \"coverage is $pct\"\n")), "reads a variable the gate sets"},
 		{"expression in the gate", covWorkflow(covStep("          test \"$(go tool cover -func=cover.out | tail -1 | awk '{print $3}')\" = \"100.0%\" || echo \"${{ github.sha }}\"\n")), "${{ }} expression"},
 		{"reusable workflow", "on: workflow_call\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n" + covStep(gate), "reusable"},
 		{"no checkout", "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n" + covStep(gate), "no actions/checkout"},

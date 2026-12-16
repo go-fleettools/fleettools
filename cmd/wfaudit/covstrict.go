@@ -545,7 +545,7 @@ const (
 	awkStrLit = `"[A-Za-z0-9 %:._-]*"`
 	awkValue  = `(?:` + awkAtom + `|` + awkStrLit + `)`
 	awkArgs   = awkValue + `(?: ` + awkValue + `)*`
-	awkSimple = `(?:print(?: ` + awkArgs + `)?(?: > "/dev/(?:stderr|stdout|null)")?|exit(?: [0-9]+)?|[a-z][a-z0-9]* ?= ?` + awkValue + `)`
+	awkSimple = `(?:print(?: ` + awkArgs + `)?(?: > "/dev/(?:stderr|stdout|null)")?|[a-z][a-z0-9]* ?= ?` + awkValue + `)`
 	awkSeq    = awkSimple + `(?: ?; ?` + awkSimple + `)*(?: ?;)?`
 	// awkNum: a comparison is numeric only if each side is a number or has +0; a
 	// bare $3 holding 85.0% is a string, compared as text with 100 (POSIX awk,
@@ -565,10 +565,56 @@ var (
 	awkWordRE  = regexp.MustCompile(`getline|system|ENVIRON|ARGV|ARGC`)
 	awkPrintRE = regexp.MustCompile(`\bprintf?\b[^;}]*>`)
 	awkSpaceRE = regexp.MustCompile(`\s+`)
-	// awkExitOddRE: exit glued to an identifier (exit1 is a variable, not an exit),
-	// or exit and its number on two lines (awk ends the statement at the newline).
-	awkExitOddRE = regexp.MustCompile(`\bexit[A-Za-z0-9_]|\bexit[ \t]*\n\s*[0-9]`)
+	// A program that contains the text exit is a gate, and a gate is accepted only
+	// if it is exactly one of the three shapes the fleet writes, each one comparison
+	// of two coerced numbers (a field or a -v variable with +0, or a literal):
+	//
+	//	{ if (A < B) exit 1 }       A is the measure, B the threshold (or the mirror)
+	//	{ exit !(A >= B) }          exits 1 when A is below B
+	//	{ exit (A >= B) ? 0 : 1 }
+	//
+	// with an optional BEGIN before the block. No END block, no assignment, no other
+	// statement: any of them can make the gate unable to fail, and no round of
+	// refusing them one by one has ended.
+	gateNum = `(\$(?:[0-9]+|NF)\+0|[a-z][a-z0-9]*\+0|[0-9]+(?:\.[0-9]+)?)`
+	gatePre = `^(?:BEGIN ?|/[A-Za-z0-9:^$._ -]+/ ?)?\{ ?;? ?`
+	// awkNewlineRE: the white space around a newline (a statement end in awk).
+	awkNewlineRE = regexp.MustCompile(`[ \t]*\n\s*`)
+	gateIfRE     = regexp.MustCompile(gatePre + `if ?\( ?` + gateNum + ` ?(<=|<|>=|>) ?` + gateNum + ` ?\) ?exit 1 ?;? ?\}$`)
+	gateNotRE    = regexp.MustCompile(gatePre + `exit ?! ?\( ?` + gateNum + ` ?(>=|>) ?` + gateNum + ` ?\) ?;? ?\}$`)
+	gateTernRE   = regexp.MustCompile(gatePre + `exit ?\( ?` + gateNum + ` ?(>=|>) ?` + gateNum + ` ?\) ?\? ?0 ?: ?1 ?;? ?\}$`)
 )
+
+func isNumLit(s string) bool { return s != "" && s[0] >= '0' && s[0] <= '9' }
+
+// gateWhy judges t, a program (white space collapsed) that contains exit, against
+// the closed list of gate shapes: the measure is the operand with +0 and the gate
+// must exit 1 when the measure is BELOW the other operand.
+func gateWhy(t string) string {
+	var m []string
+	ifForm := false
+	switch {
+	case gateIfRE.MatchString(t):
+		m, ifForm = gateIfRE.FindStringSubmatch(t), true
+	case gateNotRE.MatchString(t):
+		m = gateNotRE.FindStringSubmatch(t)
+	case gateTernRE.MatchString(t):
+		m = gateTernRE.FindStringSubmatch(t)
+	default:
+		return "an awk program with an exit that is not one of the gate shapes the check can judge ({ if (x+0 < n) exit 1 }, { exit !(x+0 >= n) }, { exit (x+0 >= n) ? 0 : 1 }): a second block, an assignment, an END or another statement can make it unable to fail"
+	}
+	if isNumLit(m[1]) && isNumLit(m[3]) {
+		return "an awk gate compares two literals: it never depends on the coverage"
+	}
+	below := !isNumLit(m[1]) && (m[2] == "<" || m[2] == "<=" || !ifForm)
+	if ifForm && isNumLit(m[1]) && (m[2] == ">" || m[2] == ">=") {
+		below = true
+	}
+	if !below {
+		return "an awk gate exits 1 when its measure is ABOVE the threshold (" + t + "), or compares them in a direction the check cannot read: it can never fail a minimum"
+	}
+	return ""
+}
 
 // awkProgramWhy reads an awk program as code and refuses what a filter that only
 // computes and prints must not do: read a file or a command (getline, ARGV),
@@ -591,14 +637,19 @@ func awkProgramWhy(p string) (why string, begin bool) {
 	if strings.Contains(p, "|") {
 		return "an awk program writes a file or runs a command (a pipe)", false
 	}
-	if awkExitOddRE.MatchString(p) {
-		return "an awk program has an identifier that starts with exit, or an exit cut from its number by a newline: it reads as an exit to the check and is not one to awk", false
-	}
 	t := strings.TrimSpace(awkSpaceRE.ReplaceAllString(p, " "))
-	if !awkProgRE.MatchString(t) {
-		if awkPrintRE.MatchString(t) && !strings.Contains(t, `> "/dev/`) {
-			return "an awk program writes a file or runs a command (a print redirection)", false
+	if awkPrintRE.MatchString(t) && !strings.Contains(t, `> "/dev/`) {
+		return "an awk program writes a file or runs a command (a print redirection)", false
+	}
+	if strings.Contains(p, "exit") {
+		// a newline ends a statement in awk, so it is read as ;: exit and its 1 on
+		// two lines is an exit with no number, which exits 0
+		if why := gateWhy(awkSpaceRE.ReplaceAllString(awkNewlineRE.ReplaceAllString(strings.TrimSpace(p), " ; "), " ")); why != "" {
+			return why, false
 		}
+		return "", strings.HasPrefix(t, "BEGIN")
+	}
+	if !awkProgRE.MatchString(t) {
 		return "an awk program that is none of the known gate templates (a pattern and a block of print, exit, assignments and if (a op b)): refused, whatever it does", false
 	}
 	return "", onlyBegin(t)

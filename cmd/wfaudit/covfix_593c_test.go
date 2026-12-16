@@ -40,14 +40,14 @@ func TestFixCoverGateReview593cRefusals(t *testing.T) {
 	}
 }
 
-// Harmless programs stay rewritten: an awk field $NF is not a shell variable, a
-// print to stderr writes no file, an awk before a head is a filter in a pipe.
+// Harmless programs stay rewritten: an awk field $NF is not a shell variable, the
+// exit !(...) form is a gate, an awk before a head is a filter in a pipe.
 func TestFixCoverGateReview593cStillRewrites(t *testing.T) {
 	step := func(s string) string { return "          " + s + "\n" }
 	cases := []struct{ name, body string }{
 		{"L awk $NF", step("go tool cover -func=cover.out | grep total | awk '{if ($NF+0 < 100) exit 1}'")},
-		{"M print to stderr", step("go tool cover -func=cover.out | awk '/total/{if ($3+0<100){print \"low\" > \"/dev/stderr\"; exit 1}}'")},
-		{"O awk pipe then head", step("go tool cover -func=cover.out | awk '/total/{if ($3+0<100) exit 1; print}' | head -1")},
+		{"M exit !(...) form", step("go tool cover -func=cover.out | awk '/total/{exit !($3+0 >= 100)}'")},
+		{"O awk pipe then head", step("go tool cover -func=cover.out | awk '/total/{if ($3+0<100) exit 1}' | head -1")},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

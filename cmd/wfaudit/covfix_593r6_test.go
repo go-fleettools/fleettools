@@ -10,8 +10,8 @@ func TestFixCoverGateReview593r6Refusals(t *testing.T) {
 	step := func(s string) string { return "          " + s + "\n" }
 	ok := "[ " + pctExpr + " = \"100.0%\" ] || exit 1; "
 	pAwk := "awk -v p=\"$(go tool cover -func=cover.out | tail -1 | awk '{print $3+0}')\" "
-	const tmpl = "none of the known gate templates"
-	const exitOdd = "starts with exit"
+	const tmpl = "not one of the gate shapes"
+	const exitOdd = "not one of the gate shapes"
 	cases := []struct{ name, body, reason string }{
 		{"1 grep file glued to >", step(ok + "true | grep -q FAIL build.log>/dev/null && exit 1"), "glued to a file name"},
 		{"1c awk file glued to >", step(ok + "true | awk '/FAIL/ {exit 1}' build.log>/dev/null"), "glued to a file name"},
@@ -84,7 +84,7 @@ func TestAwkProgramWhy593r6(t *testing.T) {
 	}{
 		{"{if ($3+0 < 100) exit 1}", true},
 		{"{if ($NF+0 < 100) exit 1}", true},
-		{"BEGIN { if (p < 100) { print p; exit 1 } }", true},
+		{"BEGIN { if (p < 100) { print p; exit 1 } }", false},
 		{"{if ($3 < 100) exit 1}", false},
 		{"{if ($NF < 100) exit 1}", false},
 		{"{if (100 > $3) exit 1}", false},

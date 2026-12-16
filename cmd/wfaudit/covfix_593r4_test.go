@@ -15,14 +15,14 @@ func TestFixCoverGateReview593r4Refusals(t *testing.T) {
 		{"2a < redirection", step(ok + "true | grep -q PASS <results.txt || exit 1"), "< redirection"},
 		{"2b < redirection nested", step(ok + "[ \"$t$(true | grep -c FAIL <test.log)\" = x ] || exit 1"), "< redirection"},
 		{"3 grep --regexp", step(ok + "true | grep -q --regexp=PASS results.txt || exit 1"), "option --regexp=PASS"},
-		{"4 BEGIN then a main rule", step(ok + "awk 'BEGIN{FS=\":\"} /FAIL/{exit 1}' test.log"), "none of the known gate templates"},
+		{"4 BEGIN then a main rule", step(ok + "awk 'BEGIN{FS=\":\"} /FAIL/{exit 1}' test.log"), "not one of the gate shapes"},
 		{"5 ARGV[ARGC++]", step(ok + "true | awk 'BEGIN{ARGV[ARGC++]=\"test.log\"} /FAIL/{exit 1}'"), "ARGV"},
 		{"6a print piped after ||", step(ok + "go tool cover -func=cover.out | awk '{print $1 || 0 | \"sh\"}'"), "writes a file or runs a command"},
 		{"6b gawk --source", step(ok + "go tool cover -func=cover.out | gawk --source='BEGIN{system(\"touch x\")}'"), "is not one the check understands"},
 		{"6c sed program in a variable", step("p='w out.txt'") + step(ok+"go tool cover -func=cover.out | sed -n \"$p\""), "single-quoted word"},
 		{"7a sed -f", step(ok + "go tool cover -func=cover.out | sed -f prog.sed"), "option -f"},
 		{"7b set +eu", step("set +eu") + step("[ "+pctExpr+" = \"100.0%\" ]"), "set +e"},
-		{"7c ; inside an awk string", step("go tool cover -func=cover.out | awk '{print \"a;b\" > \"out.txt\"; if ($3+0 < 100) exit 1}'"), "none of the known gate templates"},
+		{"7c ; inside an awk string", step("go tool cover -func=cover.out | awk '{print \"a;b\" > \"out.txt\"; if ($3+0 < 100) exit 1}'"), "not one of the gate shapes"},
 		{"8 tr reads a file", step(ok + "true | tr -d x <want.txt || exit 1"), "< redirection"},
 	}
 	for _, c := range cases {
