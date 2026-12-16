@@ -536,13 +536,6 @@ var (
 	// sed commands that write (w, W) or run (e, and the e flag of s///) something
 	sedWriteRE = regexp.MustCompile(`(?:^|[\s;{}'"0-9$/])[weWE]\s+[\w./]|/[gpe0-9]*[weWE](?:\s|$|;|}|'|")|(?:^|[;{'"])\s*e\s*(?:$|[;}'"])`)
 	sedFlagRE  = regexp.MustCompile(`^-[A-Za-z]*i|^--in-place`)
-	// an awk program that sends output to a command (print ... | cmd, | var)
-	awkPipeRE = regexp.MustCompile(`\b(?:print|printf)\b[^;}\n|]*\|(?:[^|]|$)`)
-	// getline in any form (`getline < file`, `cmd | getline`, a bare getline)
-	// reads a file, a command or the input
-	awkSystemRE = regexp.MustCompile(`\bsystem\s*\(|\bgetline\b`)
-	awkEnvRE    = regexp.MustCompile(`\bENVIRON\b`)
-	awkWriteRE  = regexp.MustCompile(`\b(?:print|printf)\b[^;}\n]*?>>?\s*"?([^\s;}"]*)`)
 )
 
 // sideEffect names what a sed or awk command of a gate does besides printing:
@@ -568,23 +561,6 @@ func sideEffect(segs []rawSeg) string {
 				if a == "-i" || a == "-l" || a == "-f" || strings.HasPrefix(a, "-f") && !strings.HasPrefix(a, "-F") ||
 					strings.HasPrefix(a, "--include") || strings.HasPrefix(a, "--load") || strings.HasPrefix(a, "--file") {
 					return "awk " + a + " loads a program or an extension"
-				}
-			}
-			progs := awkPrograms(s.raw)
-			if len(progs) == 0 {
-				return "an awk program is not a single-quoted word, so what it does is unknown"
-			}
-			for _, p := range progs {
-				if awkEnvRE.MatchString(p) {
-					return "an awk program reads the environment (ENVIRON): a switch from outside that covblocks --max 0 would drop"
-				}
-				if awkPipeRE.MatchString(p) || awkSystemRE.MatchString(p) {
-					return "an awk program writes a file or runs a command"
-				}
-				for _, m := range awkWriteRE.FindAllStringSubmatch(p, -1) {
-					if m[1] != "/dev/stderr" && m[1] != "/dev/stdout" && m[1] != "/dev/null" {
-						return "an awk program writes a file or runs a command"
-					}
 				}
 			}
 		}

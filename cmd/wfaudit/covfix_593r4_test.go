@@ -18,7 +18,7 @@ func TestFixCoverGateReview593r4Refusals(t *testing.T) {
 		{"4 BEGIN then a main rule", step(ok + "awk 'BEGIN{FS=\":\"} /FAIL/{exit 1}' test.log"), "reads a file"},
 		{"5 ARGV[ARGC++]", step(ok + "true | awk 'BEGIN{ARGV[ARGC++]=\"test.log\"} /FAIL/{exit 1}'"), "ARGV"},
 		{"6a print piped after ||", step(ok + "go tool cover -func=cover.out | awk '{print $1 || 0 | \"sh\"}'"), "writes a file or runs a command"},
-		{"6b gawk --source", step(ok + "go tool cover -func=cover.out | gawk --source='BEGIN{system(\"touch x\")}'"), "single-quoted word"},
+		{"6b gawk --source", step(ok + "go tool cover -func=cover.out | gawk --source='BEGIN{system(\"touch x\")}'"), "is not one the check understands"},
 		{"6c sed program in a variable", step("p='w out.txt'") + step(ok+"go tool cover -func=cover.out | sed -n \"$p\""), "single-quoted word"},
 		{"7a sed -f", step(ok + "go tool cover -func=cover.out | sed -f prog.sed"), "option -f"},
 		{"7b set +eu", step("set +eu") + step("[ "+pctExpr+" = \"100.0%\" ]"), "set +e"},
