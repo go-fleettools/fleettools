@@ -255,7 +255,7 @@ func blocksOf(kind string, src []byte) []block {
 	case "hashany":
 		// TOML (Comments) and Ruby start a comment at a # outside a string
 		// wherever it stands (`k = 1# c`).
-		segs = hashLike(hashOpts{anyHash: true})
+		segs = hashLike(hashOpts{anyHash: true, rbBlock: true})
 	case "make":
 		// A make or just file: a quote does not protect a # (GNU make 3.1, "What
 		// Makefiles Contain"; the text after # is a comment wherever it stands), so
@@ -426,7 +426,7 @@ func leadEnd(l string) int {
 //
 // shellOps says that a # also starts a comment right after one of ; | & ( )
 // (POSIX Shell Command Language 2.3: a # begins a comment at a token start).
-type hashOpts struct{ slashes, anyHash, triple, yaml, noquote, shellOps bool }
+type hashOpts struct{ slashes, anyHash, triple, yaml, noquote, shellOps, rbBlock bool }
 
 // yamlState says whether a quote opens a quoted scalar. YAML 1.2
 // (7.3 Flow Scalar Styles, 7.3.3 Plain Style) lets a quote start a quoted scalar
@@ -582,17 +582,40 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 	inTriple := ""
 	inStr := byte(0)  // the quote of a string that began on an earlier line and may go on
 	mkCont := false   // make: the lines now read continue a comment (a trailing backslash)
+	rbBlock := false  // Ruby: the lines now read are inside =begin ... =end
 	doc := false      // the triple-quoted string we are in is a docstring
 	yBlock := false   // YAML: the lines now read are the text of a block scalar
 	yBlockIndent := 0 // and the indentation of the line that opened it
 	var fs []fframe
+	yPrev := "" // YAML: the last line that was not blank
 	for n, l := range lines {
+		yCont := o.yaml && yamlMayContinue(yPrev, l)
+		if o.yaml {
+			if _, blank := indentOf(l); !blank {
+				yPrev = l
+			}
+		}
 		if mkCont {
 			// GNU make 3.1: a trailing backslash not escaped by another one
 			// continues the comment on the next line.
 			segs.add(segment{n + 1, strings.TrimSpace(l)})
 			mkCont = oddBackslashEnd(l)
 			continue
+		}
+		if o.rbBlock {
+			// Ruby =begin ... =end (syntax, comments): the lines between the two
+			// markers, which start in column 0, are a comment (a TOML file has no
+			// such line, and reading it as one is the failing-closed side).
+			if rbBlock {
+				segs.add(segment{n + 1, strings.TrimSpace(l)})
+				rbBlock = !rbEnd(l)
+				continue
+			}
+			if rbBegin(l) {
+				rbBlock = true
+				segs.add(segment{n + 1, strings.TrimSpace(l)})
+				continue
+			}
 		}
 		if inTriple != "" {
 			str.add(n + 1)
@@ -627,7 +650,7 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 				return
 			}
 			covered = j
-			segs.add(segment{n + 1, strings.TrimLeft(l[j:], "# \t")})
+			segs.add(segment{n + 1, strings.TrimLeft(l[j:], "#/* \t")})
 		}
 		if inStr != 0 {
 			// The lexer is not sure that the string it holds open is one (an
@@ -728,7 +751,7 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 			if q := quoteIndex(l[i]); q >= 0 && !o.noquote && !failed[q] && !(o.yaml && !ys.opens()) {
 				raw := l[i] == '\'' && !o.triple && !o.slashes
 				end, closed = skipQuotedRaw(l, i, raw)
-				if closed && uncAt < 0 && uncertainSpan(o, l, i, end) {
+				if closed && uncAt < 0 && uncertainSpan(o, l, i, end, yCont) {
 					uncAt = i
 				}
 				failed[q] = !closed
@@ -789,7 +812,7 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 			// after it, whatever precedes the #, is read as a comment too, so a
 			// guess about a quote cannot hide a claim. The cost is a false refusal
 			// on a # inside a real string that carries a claim word.
-			if h := strings.IndexByte(l[uncAt:], '#'); h >= 0 {
+			if h := commentStart(o, l[uncAt:]); h >= 0 {
 				addHash(uncAt + h)
 			}
 		}
@@ -827,20 +850,103 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 //     (Ruby syntax, literals), none of which is a string the lexer follows;
 //   - YAML: a quote that starts a line may continue a multi-line plain scalar
 //     (YAML 1.2.2 7.3.3, s-ns-plain-next-line), where a quote is a plain character.
-func uncertainSpan(o hashOpts, l string, i, end int) bool {
+func uncertainSpan(o hashOpts, l string, i, end int, yCont bool) bool {
 	switch {
 	case o.yaml:
-		return strings.TrimLeft(l[:i], " \t") == ""
+		return yCont && yamlIndicatorsOnly(l[:i])
+	case o.slashes && o.anyHash && !o.triple:
+		// HCL: a template ${ } or %{ } nests quotes (HCL spec, "Templates").
+		return strings.Contains(l, "${") || strings.Contains(l, "%{")
 	case o.anyHash && !o.slashes && !o.triple:
-		return strings.ContainsAny(l, "/%?")
+		// Ruby and TOML: a literal the lexer does not follow may be on the line. A
+		// regexp /a'b/, %q(it's), %w[don't], ?' ; a #{ } interpolation, which nests
+		// quotes; a $' or $" global; a TOML '''..''' or """.."""  string.
+		return strings.ContainsAny(l, "/%?$") || strings.Contains(l, "#{") ||
+			strings.Contains(l, `"""`) || strings.Contains(l, "'''")
 	case o.shellOps:
 		if l[i] == '\'' {
 			return i > 0 && l[i-1] == '$'
 		}
-		s := l[i:end]
-		return strings.Contains(s, "$(") || strings.Contains(s, "${") || strings.IndexByte(s, '`') >= 0
+		return strings.ContainsAny(l[i:end], "$`")
 	}
 	return false
+}
+
+// commentStart is where the first comment opener of s is: a # and, in HCL, a //
+// or a /*. It is -1 when there is none.
+func commentStart(o hashOpts, s string) int {
+	h := strings.IndexByte(s, '#')
+	if o.slashes {
+		for _, m := range []string{"//", "/*"} {
+			if j := strings.Index(s, m); j >= 0 && (h < 0 || j < h) {
+				h = j
+			}
+		}
+	}
+	return h
+}
+
+// yamlMayContinue reports whether line l may continue a multi-line plain scalar
+// that the last non-blank line prev left open (YAML 1.2.2 7.3.3): prev ends in
+// plain text, not in an indicator, a quote or a bracket, and l is indented deeper.
+// A sibling list item, or the first item under "key:", is not a continuation.
+func yamlMayContinue(prev, l string) bool {
+	if prev == "" {
+		return false
+	}
+	t := prev
+	if h := strings.Index(t, " #"); h >= 0 {
+		t = t[:h]
+	}
+	t = strings.TrimRight(t, " \t")
+	if t == "" || strings.HasPrefix(strings.TrimLeft(t, " \t"), "#") {
+		return false
+	}
+	switch t[len(t)-1] {
+	case ':', '|', '>', '-', '"', '\'', ']', '}', '?', '[', '{':
+		return false
+	}
+	pi, _ := indentOf(prev)
+	li, _ := indentOf(l)
+	return li > pi
+}
+
+// yamlIndicatorsOnly reports whether s holds nothing but YAML indicators and node
+// properties: - ? : , [ { and &anchor !tag. A quote after them starts a quoted
+// scalar when the line starts a node, and is a plain character when the line
+// continues a multi-line plain scalar (YAML 1.2.2 7.3.3), which a line cannot tell.
+func yamlIndicatorsOnly(s string) bool {
+	for {
+		s = strings.TrimLeft(s, " \t")
+		if s == "" {
+			return true
+		}
+		switch s[0] {
+		case '[', '{', ',':
+			s = s[1:]
+		case '-', '?', ':':
+			if len(s) > 1 && s[1] != ' ' && s[1] != '\t' {
+				return false
+			}
+			s = s[1:]
+		case '&', '!':
+			j := strings.IndexAny(s, " \t")
+			if j < 0 {
+				return true
+			}
+			s = s[j:]
+		default:
+			return false
+		}
+	}
+}
+
+// rbBegin and rbEnd say whether l is a Ruby =begin or =end line: the marker is
+// in column 0 and is followed by a blank or the end of the line.
+func rbBegin(l string) bool { return rbMarker(l, "=begin") }
+func rbEnd(l string) bool   { return rbMarker(l, "=end") }
+func rbMarker(l, m string) bool {
+	return strings.HasPrefix(l, m) && (len(l) == len(m) || l[len(m)] == ' ' || l[len(m)] == '\t')
 }
 
 // closeIn returns the length of s up to and including the quote q that closes a

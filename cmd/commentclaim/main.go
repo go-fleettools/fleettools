@@ -29,7 +29,7 @@ const longHelp = `Refuses added comments that claim an absolute and name nothing
 
 Languages: Go, C-family, JavaScript and TypeScript (JSX too), Rust, Java,
 Swift and Kotlin (// and /* */, with each language's strings), HCL (#, // and
-/* */), # (YAML, shell, Python, Make), HTML and Hugo ({{/* */}}, <!-- -->).
+/* */), # (YAML, shell, Python, Ruby, TOML, Make), HTML and Hugo ({{/* */}}, <!-- -->).
 Other files are not read, except Markdown for the dependency-count rule below.
 
 A claim is a comment line ADDED by the diff (a changed line counts as added)
@@ -89,7 +89,7 @@ opens an f-string is read as PEP 701 reads it, fields may span lines; a field
 string that does not close, or an f-string that never closes, is refused), was not
 understood by the lexer, and is refused as "could not lex FILE", exit 2, and
 never read as having no claim. The # languages other than Python (shell, YAML,
-Make, HCL) have no such check. Swift extended delimiters (#"…"#, #"""…"""#,
+Make, HCL, Ruby, TOML) have no such check. Swift extended delimiters (#"…"#, #"""…"""#,
 #/…/# with any number of #) and JavaScript template literals with nested ${…}
 are read; a Kotlin """ string has no escapes, a Java or Swift one has. Rust
 strings that span lines, C++ R"delim(...)delim" raw strings, and strings that a

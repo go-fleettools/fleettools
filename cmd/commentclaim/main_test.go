@@ -180,11 +180,18 @@ func FuzzExtract(f *testing.F) {
 		"# a\necho \"# b\" $# ${#x} # c\n",
 		"<!-- a\n b --><!-- c -->{{/* d */}}\n{{- /* e",
 		"'\\'' \"\\\" // \n/*/ */ ",
+		"a = \"\"\"x\"y\"\"\" # c 'd\n=begin\n=end\nputs \"#{h[\"it's\"]}\" # e\n",
+		"k: a\n  - 'b # c 'd\n- \"e # f\"\n",
+		"x = \"${upper(\"it's\")}\" // c\n/* d */ %{ e }\n",
+		"x = f\"{d[\"it's\"]}\" # c\n\"\"\"d\n# e\n\"\"\"\n",
+		"a: b # c\n\tdef: \\\n\tg\n",
 	} {
 		f.Add(uint8(i), []byte(s))
 	}
 	f.Fuzz(func(t *testing.T, k uint8, data []byte) {
-		kind := []string{"c", "hash", "html", ""}[k%4]
+		// every kind kindOf can return, so that each lexer is reached
+		kinds := []string{"c", "hash", "html", "", "hashany", "yaml", "hcl", "py", "make", "md", "rust"}
+		kind := kinds[int(k)%len(kinds)]
 		lines := strings.Count(string(data), "\n") + 1
 		for _, b := range blocksOf(kind, data) {
 			if len(b.segs) == 0 {
