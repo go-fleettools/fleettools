@@ -72,6 +72,8 @@ func TestWordRedirs593r5(t *testing.T) {
 		{`>f`, false, true}, {`2>&1`, false, true}, {`&>f`, false, true}, {`<<<`, true, false},
 		{`"a<b"`, false, false}, {`'a>b'`, false, false}, {`"$(x <f)"`, false, false},
 		{"`x <f`", false, false}, {`$(x >f)`, false, false}, {`a\<b`, false, false},
+		// a word the scan cannot close is read as both, never as neither
+		{`'a`, true, true}, {`"a`, true, true}, {"`a", true, true}, {`$(a`, true, true},
 	} {
 		in, out := wordRedirs(c.src)
 		if in != c.in || out != c.out {

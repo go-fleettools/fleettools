@@ -248,25 +248,25 @@ func wordRedirs(src string) (in, out bool) {
 		case c == '\'':
 			j := closeSingle(src, i)
 			if j < 0 {
-				return in, out
+				return true, true
 			}
 			i = max(i, j)
 		case c == '"':
 			j, _ := scanDouble(src, i+1)
 			if j < 0 {
-				return in, out
+				return true, true
 			}
 			i = max(i, j)
 		case c == '`':
 			j := strings.IndexByte(src[i+1:], '`')
 			if j < 0 {
-				return in, out
+				return true, true
 			}
 			i += 1 + j
 		case c == '$' && i+1 < len(src) && src[i+1] == '(':
 			j := skipParen(src, i+1)
 			if j < 0 {
-				return in, out
+				return true, true
 			}
 			i = max(i, j-1)
 		case c == '<':
