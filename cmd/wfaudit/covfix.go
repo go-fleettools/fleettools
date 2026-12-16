@@ -668,6 +668,8 @@ func fileOperands(w string, words []string) int {
 			skip = false
 		case ddash || !strings.HasPrefix(a, "-") || a == "-":
 			switch {
+			case a == "<<<":
+				skip = true // the here-string is input, not a file
 			case strings.HasPrefix(a, "<"):
 			case (w == "awk" || w == "gawk") && assignWord.MatchString(a):
 			case prog:

@@ -51,6 +51,7 @@ func TestScannerEdges593r3(t *testing.T) {
 		{"head", []string{"head", "-n", "1"}, 0},
 		{"head", []string{"head", "-n", "1", "f"}, 1},
 		{"grep", []string{"grep", "-q", "PASS", "<f"}, 0},
+		{"grep", []string{"grep", "-q", "PASS", "<<<", "$t"}, 0},
 	} {
 		if got := fileOperands(c.w, c.args); got != c.want {
 			t.Errorf("fileOperands(%v) = %d, want %d", c.args, got, c.want)
@@ -70,6 +71,39 @@ func TestScannerEdges593r3(t *testing.T) {
 		got := testPrimaries(rawSegments(c.src)[0]) != ""
 		if got != c.want {
 			t.Errorf("testPrimaries(%s) refused=%v, want %v", c.src, got, c.want)
+		}
+	}
+}
+
+// foreignCheck and testPrimaries one by one, so that each guard is held by an
+// assertion of its own and not by the refusal of another line.
+func TestForeignCheckEdges593r3(t *testing.T) {
+	vars := map[string]bool{"t": true}
+	cut := rawSegments(`[[ "$t" = "100.0%" && -f build/ok ]]`)
+	if len(cut) < 2 {
+		t.Fatalf("a [[ cut by && gave %d segments", len(cut))
+	}
+	if testPrimaries(cut[0]) == "" {
+		t.Errorf("a [[ whose ]] is in another segment was accepted by testPrimaries")
+	}
+	if foreignCheck(cut[1:], vars) == "" {
+		t.Errorf("the tail of a [[ cut by && was accepted by foreignCheck")
+	}
+	for _, c := range []struct {
+		src  string
+		want bool
+	}{
+		{`[ a = b ]`, true},
+		{`[ "$t" = 100.0% ]`, false},
+		{`test "$(go tool cover -func=cover.out)" = x`, false},
+		{`grep -q PASS`, true},
+		{`grep -q PASS <<< "$t"`, false},
+		{`echo "$t" | grep -q PASS`, false},
+		{`awk 'BEGIN{print 1}'`, false},
+	} {
+		got := foreignCheck(rawSegments(c.src), vars) != ""
+		if got != c.want {
+			t.Errorf("foreignCheck(%s) refused=%v, want %v", c.src, got, c.want)
 		}
 	}
 }
