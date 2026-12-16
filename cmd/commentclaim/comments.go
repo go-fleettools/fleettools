@@ -587,11 +587,11 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 	yBlock := false   // YAML: the lines now read are the text of a block scalar
 	yBlockIndent := 0 // and the indentation of the line that opened it
 	var fs []fframe
-	yBase := yNone // YAML: the indentation a plain scalar still open must exceed
+	ySt := newYamlCont() // YAML: the plain scalar still open, and the enclosing openers
 	for n, l := range lines {
 		yCont := false
 		if o.yaml {
-			yCont, yBase = yamlStep(yBase, l)
+			yCont = yamlStep(ySt, l)
 		}
 		if mkCont {
 			// GNU make 3.1: a trailing backslash not escaped by another one
@@ -784,7 +784,7 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 			case closed && !(l[i] == '\'' && i > 0 && isWord(l[i-1]) && !prefixed && o.triple && !pyKeywords[wordBefore(l, i)]):
 				i = end
 				ys.plain = false
-			case l[i] == '#' && (o.anyHash || i == 0 || l[i-1] == ' ' || l[i-1] == '\t' || (o.shellOps && strings.IndexByte(";|&()", l[i-1]) >= 0)):
+			case l[i] == '#' && (o.anyHash || i == 0 || l[i-1] == ' ' || l[i-1] == '\t' || o.yaml || (o.shellOps && strings.IndexByte(";|&()", l[i-1]) >= 0)):
 				addHash(i)
 				if o.noquote {
 					mkCont = oddBackslashEnd(l)
@@ -852,7 +852,7 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 func uncertainSpan(o hashOpts, l string, i, end int, yCont bool) bool {
 	switch {
 	case o.yaml:
-		return strings.TrimLeft(l[:i], " \t") == "" || (yCont && yamlIndicatorsOnly(l[:i]))
+		return strings.TrimLeft(l[:i], " \t") == "" || yCont
 	case o.slashes && o.anyHash && !o.triple:
 		// HCL: a template ${ } or %{ } nests quotes (HCL spec, "Templates").
 		return strings.Contains(l, "${") || strings.Contains(l, "%{")
@@ -891,12 +891,18 @@ func commentStart(o hashOpts, s string) int {
 // the indentation l must exceed, or yNone. The scalar is judged from the line that
 // OPENED it, not from the previous line, and stays open across continuation lines.
 // A sibling list item, or the first item under "key:", is not a continuation.
-func yamlStep(base int, l string) (bool, int) {
+func yamlStep(s *yamlCont, l string) bool {
 	ind, blank := indentOf(l)
 	if blank {
-		return false, base
+		return false
 	}
-	cont := base != yNone && ind > base
+	if s.blk != yNone {
+		if ind > s.blk {
+			return false // block scalar content: the lexer reads it as text
+		}
+		s.blk = yNone
+	}
+	cont := s.base != yNone && ind > s.base
 	t := l
 	if h := strings.Index(t, " #"); h >= 0 {
 		t = t[:h]
@@ -904,21 +910,67 @@ func yamlStep(base int, l string) (bool, int) {
 	t = strings.TrimRight(t, " \t")
 	body := strings.TrimLeft(t, " \t")
 	if body == "" || strings.HasPrefix(body, "#") {
-		return cont, yNone // a comment line ends the scalar
+		s.base = yNone // a comment line ends the scalar
+		return cont
 	}
 	if cont {
-		return true, base // inside a plain scalar every word is text
+		return true // inside a plain scalar every word is text
 	}
+	// The enclosing nodes: openers (a key or a "- " entry) shallower than this line.
+	for len(s.open) > 0 && s.open[len(s.open)-1] >= ind {
+		s.open = s.open[:len(s.open)-1]
+	}
+	opener := strings.Contains(body, ": ") || strings.HasSuffix(body, ":") || body == "-" || strings.HasPrefix(body, "- ")
+	parent := -1 // top level, or unknown: the scalar continues at any indentation
+	if len(s.open) > 0 {
+		parent = s.open[len(s.open)-1]
+	}
+	if opener {
+		s.open = append(s.open, ind)
+	}
+	s.base = yNone
 	if !yamlOpensPlain(t) {
-		return false, yNone
+		if w := t[strings.LastIndexAny(t, " \t")+1:]; blockHeader(w) {
+			// A block scalar: its content is deeper than the key that owns it, which
+			// sits after any leading "- " entries.
+			s.blk = ind
+			if strings.Contains(body, ": ") {
+				s.blk = ind + yamlDashWidth(body)
+			}
+		}
+		return false
 	}
-	// A line that is a bare scalar sits one level below its own indentation (a
-	// top-level scalar continues at column 0); a key or a "- " entry continues
-	// deeper than its own indentation.
-	if !strings.Contains(body, ": ") && body != "-" && !strings.HasPrefix(body, "- ") {
-		return false, ind - 1
+	// A key or a "- " entry continues deeper than its own indentation; a bare
+	// scalar continues deeper than the node that encloses it (YAML 1.2.2 8.2.3),
+	// not than the line that opened it.
+	if opener {
+		s.base = ind
+	} else {
+		s.base = parent
 	}
-	return false, ind
+	return false
+}
+
+// yamlCont is the state yamlStep carries: the indentation a plain scalar still
+// open must be exceeded by, and the indentations of the enclosing openers.
+type yamlCont struct {
+	base int
+	blk  int // a block scalar is open: its content is deeper than this
+	open []int
+}
+
+func newYamlCont() *yamlCont { return &yamlCont{base: yNone, blk: yNone} }
+
+// yamlDashWidth is the width of the leading "- " entries of body.
+func yamlDashWidth(body string) int {
+	n := 0
+	for strings.HasPrefix(body[n:], "- ") {
+		n += 2
+		for n < len(body) && body[n] == ' ' {
+			n++
+		}
+	}
+	return n
 }
 
 // yNone is the yamlStep state of a line that opens no plain scalar.

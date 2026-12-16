@@ -24,6 +24,16 @@ func TestR21FailClosed(t *testing.T) {
 		{"opening line deeper", "a.yml", "k: a\n    b\n" + item, "refuse"},
 		{"opening line anchor", "a.yml", "k: a\n  b\n  &x 'c # " + r19claim + " 'd\n", "refuse"},
 		{"opening line top level", "a.yml", "a\n- 'b # " + r19claim + " 'c\n", "refuse"},
+		// round-21 review: a bare scalar continues below the enclosing node's indent
+		{"bare scalar under key", "a.yml", "k:\n  foo\n - 'x # " + r19claim + "'\n", "refuse"},
+		{"bare scalar under dash key", "a.yml", "- k:\n    foo\n   - 'x # " + r19claim + "'\n", "refuse"},
+		{"bare scalar indented top level", "a.yml", "  a\n- a\n- 'x # " + r19claim + "'\n", "refuse"},
+		{"bare scalar then anchor", "a.yml", "k:\n    foo\n   &y 'x # " + r19claim + "'\n", "refuse"},
+		{"glued hash after header", "a.yml", "k: |#" + r19claim + "\n", "refuse"},
+		{"glued hash after header digit", "a.yml", "k: |1#" + r19claim + "\n", "refuse"},
+		{"glued hash after quote", "a.yml", "k: ''#" + r19claim + "\n", "refuse"},
+		{"glued hash after bare CR", "a.yml", "a\r#" + r19claim + "\n", "refuse"},
+		{"quote on continuation line", "a.yml", "0\n* ' #" + r19claim + "'\n", "refuse"},
 		// real headers open no plain scalar: the next lines are block text or items
 		{"header >2- then items", "a.yml", "k: >2-\n  a\nj:\n  - a\n  - \"b # " + r19claim + "\"\n", "clean"},
 		{"sibling items", "a.yml", "k:\n  - a\n  - \"b # " + r19claim + "\"\n", "clean"},

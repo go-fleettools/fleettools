@@ -85,8 +85,9 @@ func TestR19Helpers(t *testing.T) {
 		{"k: a #", "  - x", true}, {"k: |-", "  - x", false}, {"-", "  - x", false},
 		{"k: ?", "  - x", false}, {"k: -", "  - x", false}, {"k: [", "  - x", false},
 	} {
-		_, base := yamlStep(yNone, c.prev)
-		if got, _ := yamlStep(base, c.l); got != c.want {
+		st := newYamlCont()
+		yamlStep(st, c.prev)
+		if got := yamlStep(st, c.l); got != c.want {
 			t.Errorf("yamlStep(%q then %q) = %v, want %v", c.prev, c.l, got, c.want)
 		}
 	}
