@@ -326,15 +326,15 @@ func TestAwkProgramReasons593r4b(t *testing.T) {
 		{`{x}`, "none of the known gate templates", false},
 		{`BEGIN{x = 1}`, "", true},
 		{`BEGIN{exit 1}`, "not one of the gate shapes", false},
-		{`BEGIN{if (p+0 < 100) exit 1}`, "", true},
+		{`BEGIN{if (p+0 < 100) exit 1}`, "not one of the gate shapes", false},
 		{`BEGIN{x = 1} {print $3}`, "", false},
 		{`/^total:/ {print $3}`, "", false},
 		{`/a/b/ {print}`, "none of the known gate templates", false},
-		{"/total/ {\n if ($3+0 < 100) exit 1\n}", "", false},
+		{"/^total:/ {\n if ($3+0 < 100) exit 1\n}", "", false},
 		{`END{print $NF}`, "", false},
 		{`{print $3+0}`, "", false},
 	} {
-		why, begin := awkProgramWhy(c.p)
+		why, begin := awkProgramWhy(c.p, awkCall{})
 		if (c.why == "") != (why == "") || !strings.Contains(why, c.why) || (why == "" && begin != c.begin) {
 			t.Errorf("awkProgramWhy(%q) = %q,%v; want %q,%v", c.p, why, begin, c.why, c.begin)
 		}

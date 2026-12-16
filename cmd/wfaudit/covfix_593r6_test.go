@@ -94,7 +94,7 @@ func TestAwkProgramWhy593r6(t *testing.T) {
 		{"{if ($3+0 < 100) exit \n 1}", false},
 		{"{if ($3+0 < 100) exit 1\n}", true},
 	} {
-		why, _ := awkProgramWhy(c.p)
+		why, _ := awkProgramWhy(c.p, awkCall{})
 		if (why == "") != c.okay {
 			t.Errorf("awkProgramWhy(%q) = %q; want accepted=%v", c.p, why, c.okay)
 		}

@@ -402,6 +402,11 @@ func filterShape(cw []lword) (files int, begin, herestr bool, why string) {
 		}
 		files = len(ops)
 	case "awk", "gawk":
+		var call awkCall
+		addVar := func(s string) {
+			name, _, _ := strings.Cut(s, "=")
+			call.vars = append(call.vars, name)
+		}
 		for k := 0; k < len(args); k++ {
 			a := args[k]
 			isOpt, w := optionOf(a)
@@ -411,10 +416,21 @@ func filterShape(cw []lword) (files int, begin, herestr bool, why string) {
 			case !isOpt:
 				ops = append(ops, a)
 			case (a.val == "-F" || a.val == "-v") && !a.quoted:
-				if _, ok := needsValue(&k); !ok {
+				v, ok := needsValue(&k)
+				if !ok {
 					return 0, false, herestr, "awk " + a.val + " has no value"
 				}
+				if a.val == "-v" {
+					addVar(v.val)
+				} else {
+					call.fs = true
+				}
 			case len(a.val) > 2 && (strings.HasPrefix(a.val, "-F") || strings.HasPrefix(a.val, "-v")) && !strings.HasPrefix(a.val, "-v-"):
+				if a.val[1] == 'v' {
+					addVar(a.val[2:])
+				} else {
+					call.fs = true
+				}
 			default:
 				return 0, false, herestr, bad(a)
 			}
@@ -422,14 +438,16 @@ func filterShape(cw []lword) (files int, begin, herestr bool, why string) {
 		if len(ops) == 0 || !ops[0].single {
 			return 0, false, herestr, "an awk program is not a single-quoted word, so what it does is unknown"
 		}
-		why, begin = awkProgramWhy(ops[0].val)
-		if why != "" {
-			return 0, false, herestr, why
-		}
 		for _, o := range ops[1:] {
-			if !assignWord.MatchString(o.src) {
+			if assignWord.MatchString(o.src) {
+				call.assigns = true
+			} else {
 				files++
 			}
+		}
+		why, begin = awkProgramWhy(ops[0].val, call)
+		if why != "" {
+			return 0, false, herestr, why
 		}
 	case "cut":
 		for k := 0; k < len(args); k++ {
@@ -576,42 +594,63 @@ var (
 	// with an optional BEGIN before the block. No END block, no assignment, no other
 	// statement: any of them can make the gate unable to fail, and no round of
 	// refusing them one by one has ended.
-	gateNum = `(\$(?:[0-9]+|NF)\+0|[a-z][a-z0-9]*\+0|[0-9]+(?:\.[0-9]+)?)`
-	gatePre = `^(?:BEGIN ?|/[A-Za-z0-9:^$._ -]+/ ?)?\{ ?;? ?`
+	gateMeas = `\$(?:[0-9]+|NF)\+0`
+	gateThr  = `(?:[0-9]+(?:\.[0-9]+)?|([a-z][a-z0-9]*)\+0)`
+	// the only pattern prefix: it matches the line go tool cover -func prints for
+	// the total, which starts with total:
+	gatePre      = `^(?:/\^total:/ ?)?\{ ?;? ?`
+	gateTotalPre = `^/\^total:/ ?\{ ?;? ?`
 	// awkNewlineRE: the white space around a newline (a statement end in awk).
 	awkNewlineRE = regexp.MustCompile(`[ \t]*\n\s*`)
-	gateIfRE     = regexp.MustCompile(gatePre + `if ?\( ?` + gateNum + ` ?(<=|<|>=|>) ?` + gateNum + ` ?\) ?exit 1 ?;? ?\}$`)
-	gateNotRE    = regexp.MustCompile(gatePre + `exit ?! ?\( ?` + gateNum + ` ?(>=|>) ?` + gateNum + ` ?\) ?;? ?\}$`)
-	gateTernRE   = regexp.MustCompile(gatePre + `exit ?\( ?` + gateNum + ` ?(>=|>) ?` + gateNum + ` ?\) ?\? ?0 ?: ?1 ?;? ?\}$`)
+	// an exit that passes ends awk at the FIRST line it runs on, so the two exit
+	// forms judge the total only if the pattern lets nothing else through: they
+	// take the /^total:/ prefix, not an optional one (found by running them on a
+	// table of two lines)
+	gateIfRE   = regexp.MustCompile(gatePre + `if ?\( ?` + gateMeas + ` ?< ?` + gateThr + ` ?\) ?exit 1 ?;? ?\}$`)
+	gateNotRE  = regexp.MustCompile(gateTotalPre + `exit ?! ?\( ?` + gateMeas + ` ?>= ?` + gateThr + ` ?\) ?;? ?\}$`)
+	gateTernRE = regexp.MustCompile(gateTotalPre + `exit ?\( ?` + gateMeas + ` ?>= ?` + gateThr + ` ?\) ?\? ?0 ?: ?1 ?;? ?\}$`)
 )
 
-func isNumLit(s string) bool { return s != "" && s[0] >= '0' && s[0] <= '9' }
+// awkCall is what the command line of an awk gives its program: the names of the
+// -v variables, whether -F changes the field separator, and whether an operand
+// assigns a variable (awk '...' c=100).
+type awkCall struct {
+	vars    []string
+	fs      bool
+	assigns bool
+}
+
+// gateShapes is the one list of what the check accepts, for the message.
+const gateShapes = `{ if ($N+0 < T) exit 1 } (optionally after /^total:/), /^total:/ { exit !($N+0 >= T) }, /^total:/ { exit ($N+0 >= T) ? 0 : 1 }, where $N is a field of the input line ($3, $NF) and T a number or the one -v variable of the command`
 
 // gateWhy judges t, a program (white space collapsed) that contains exit, against
-// the closed list of gate shapes: the measure is the operand with +0 and the gate
-// must exit 1 when the measure is BELOW the other operand.
-func gateWhy(t string) string {
+// the closed list of gate shapes. The meaning is fixed by the shape: the measure
+// is a field of the input line (never a variable, never a literal), the threshold
+// a number or the one -v variable, and the gate exits 1 when the measure is below
+// the threshold. The field separator is the default, and no operand assigns.
+func gateWhy(t string, c awkCall) string {
 	var m []string
-	ifForm := false
 	switch {
 	case gateIfRE.MatchString(t):
-		m, ifForm = gateIfRE.FindStringSubmatch(t), true
+		m = gateIfRE.FindStringSubmatch(t)
 	case gateNotRE.MatchString(t):
 		m = gateNotRE.FindStringSubmatch(t)
 	case gateTernRE.MatchString(t):
 		m = gateTernRE.FindStringSubmatch(t)
 	default:
-		return "an awk program with an exit that is not one of the gate shapes the check can judge ({ if (x+0 < n) exit 1 }, { exit !(x+0 >= n) }, { exit (x+0 >= n) ? 0 : 1 }): a second block, an assignment, an END or another statement can make it unable to fail"
+		return "an awk program with an exit that is not one of the gate shapes (accepted: " + gateShapes + "): " + t
 	}
-	if isNumLit(m[1]) && isNumLit(m[3]) {
-		return "an awk gate compares two literals: it never depends on the coverage"
+	if c.fs || c.assigns {
+		return "an awk gate with -F or an operand assignment: the field or the threshold may not be what the program says (accepted: " + gateShapes + ")"
 	}
-	below := !isNumLit(m[1]) && (m[2] == "<" || m[2] == "<=" || !ifForm)
-	if ifForm && isNumLit(m[1]) && (m[2] == ">" || m[2] == ">=") {
-		below = true
+	if m[1] == "" {
+		if len(c.vars) > 0 {
+			return "an awk gate with a -v variable its program does not use as the threshold (accepted: " + gateShapes + ")"
+		}
+		return ""
 	}
-	if !below {
-		return "an awk gate exits 1 when its measure is ABOVE the threshold (" + t + "), or compares them in a direction the check cannot read: it can never fail a minimum"
+	if len(c.vars) != 1 || c.vars[0] != m[1] {
+		return "an awk gate whose threshold " + m[1] + " is not the one -v variable of the command (accepted: " + gateShapes + ")"
 	}
 	return ""
 }
@@ -621,7 +660,7 @@ func gateWhy(t string) string {
 // run one (system, a pipe), write a file (print >), read the environment, or
 // load something (@). begin reports a program of BEGIN blocks only, which reads
 // no input.
-func awkProgramWhy(p string) (why string, begin bool) {
+func awkProgramWhy(p string, call awkCall) (why string, begin bool) {
 	if m := awkWordRE.FindString(p); m != "" {
 		switch m {
 		case "ENVIRON":
@@ -644,10 +683,10 @@ func awkProgramWhy(p string) (why string, begin bool) {
 	if strings.Contains(p, "exit") {
 		// a newline ends a statement in awk, so it is read as ;: exit and its 1 on
 		// two lines is an exit with no number, which exits 0
-		if why := gateWhy(awkSpaceRE.ReplaceAllString(awkNewlineRE.ReplaceAllString(strings.TrimSpace(p), " ; "), " ")); why != "" {
+		if why := gateWhy(awkSpaceRE.ReplaceAllString(awkNewlineRE.ReplaceAllString(strings.TrimSpace(p), " ; "), " "), call); why != "" {
 			return why, false
 		}
-		return "", strings.HasPrefix(t, "BEGIN")
+		return "", false
 	}
 	if !awkProgRE.MatchString(t) {
 		return "an awk program that is none of the known gate templates (a pattern and a block of print, exit, assignments and if (a op b)): refused, whatever it does", false

@@ -75,7 +75,7 @@ func TestFixCoverGateGolden(t *testing.T) {
 		{
 			"grep total then awk",
 			covStep("          pct=$(go tool cover -func=cover.out | grep '^total:' | awk '{print $3}' | sed 's/%//')\n" +
-				"          awk -v p=\"$pct\" 'BEGIN { if (p+0 < 100) exit 1 }'\n"),
+				"          echo \"$pct\" | awk '{ if ($1+0 < 100) exit 1 }'\n"),
 			covStep("          " + covCmd + "\n"),
 		},
 		{
@@ -185,7 +185,7 @@ func TestFixCoverGateRefusals(t *testing.T) {
 		{"two profiles", covWorkflow("      - name: cover\n        run: |\n          go test -coverprofile=a.out ./a\n          go test -coverprofile=b.out ./b\n" + gate), "more than one coverprofile"},
 		{"coverprofile with a space is still one", covWorkflow("      - name: cover\n        run: |\n          go test -coverprofile cover.out ./a\n          go test --coverprofile=cover.out ./b\n          test \"$(go tool cover -func=other.out | tail -1 | awk '{print $3}')\" = \"100.0%\"\n"), "reads other.out, not the profile cover.out"},
 		{"profile is not a plain path", covWorkflow("      - name: cover\n        run: |\n          go test -coverprofile=$OUT ./...\n" + gate), "is not a plain path"},
-		{"threshold 90", covWorkflow(covStep("          awk -v p=\"$(go tool cover -func=cover.out | tail -1 | awk '{print $3+0}')\" 'BEGIN { if (p < 90) exit 1 }'\n")), "threshold is 90"},
+		{"threshold 90", covWorkflow(covStep("          go tool cover -func=cover.out | tail -1 | awk '{ if ($3+0 < 90) exit 1 }'\n")), "threshold is 90"},
 		{"threshold 99.5 string", covWorkflow(covStep("          test \"$(go tool cover -func=cover.out | tail -1 | awk '{print $3}')\" = \"99.5%\"\n")), "threshold is 99.5"},
 		{"threshold variable", covWorkflow(covStep("          test \"$(go tool cover -func=cover.out | tail -1 | awk '{print $3+0}')\" -ge \"$MIN\" || exit 1\n")), "threshold is a variable"},
 		{"no comparison with 100", covWorkflow(covStep("          go tool cover -func=cover.out | tail -1\n")), "only print the table"},
@@ -198,7 +198,7 @@ func TestFixCoverGateRefusals(t *testing.T) {
 		{"step summary", covWorkflow(covStep("          test \"$(go tool cover -func=cover.out | tail -1 | awk '{print $3}')\" = \"100.0%\" || echo bad >> \"$GITHUB_STEP_SUMMARY\"\n")), "GITHUB_STEP_SUMMARY"},
 		{"badge", covWorkflow(covStep("          test \"$(go tool cover -func=cover.out | tail -1 | awk '{print $3}')\" = \"100.0%\" || echo badge\n")), "badge"},
 		{"redirect to a file", covWorkflow(covStep("          test \"$(go tool cover -func=cover.out | tail -1 | awk '{print $3}')\" = \"100.0%\" 2>err.txt\n")), "written to err.txt"},
-		{"total used afterwards", covWorkflow(covStep("          pct=$(go tool cover -func=cover.out | grep '^total:' | awk '{print $3}' | sed 's/%//')\n          awk -v p=\"$pct\" 'BEGIN { if (p+0 < 100) exit 1 }'\n          echo \"coverage is $pct\"\n")), "reads a variable the gate sets"},
+		{"total used afterwards", covWorkflow(covStep("          pct=$(go tool cover -func=cover.out | grep '^total:' | awk '{print $3}' | sed 's/%//')\n          echo \"$pct\" | awk '{ if ($1+0 < 100) exit 1 }'\n          echo \"coverage is $pct\"\n")), "reads a variable the gate sets"},
 		{"expression in the gate", covWorkflow(covStep("          test \"$(go tool cover -func=cover.out | tail -1 | awk '{print $3}')\" = \"100.0%\" || echo \"${{ github.sha }}\"\n")), "${{ }} expression"},
 		{"reusable workflow", "on: workflow_call\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n" + covStep(gate), "reusable"},
 		{"no checkout", "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n" + covStep(gate), "no actions/checkout"},

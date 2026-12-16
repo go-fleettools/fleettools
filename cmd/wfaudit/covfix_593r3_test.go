@@ -17,7 +17,7 @@ func TestFixCoverGateReview593r3Refusals(t *testing.T) {
 		{"3a awk getline from a file", step("go tool cover -func=cover.out | awk 'BEGIN{while (getline l < \"test.log\") if (l ~ /FAIL/) exit 1} /total/{if ($3+0 < 100) exit 1}'"), "awk program writes a file or runs a command"},
 		{"3b awk nested in a substitution", step("[ " + pctExpr + " = \"100.0%\" ] || exit 1; grep -q PASS results.txt $(awk 'BEGIN{print \"\"}') || exit 1"), "unquoted expansion or glob"},
 		{"4a ENVIRON switch", step("go tool cover -func=cover.out | awk '/total/{if ($3+0 < 100 && ENVIRON[\"ALLOW\"] == \"\") exit 1}'"), "ENVIRON"},
-		{"4b gate in the background", step("go tool cover -func=cover.out | awk '/total/{if ($3+0<100) exit 1}' &"), "background"},
+		{"4b gate in the background", step("go tool cover -func=cover.out | awk '{ if ($3+0<100) exit 1 }' &"), "background"},
 		{"4c set +e then a bare test", step("set +e") + step("[ "+pctExpr+" = \"100.0%\" ]"), "set +e"},
 	}
 	for _, c := range cases {

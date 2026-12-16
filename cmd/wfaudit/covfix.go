@@ -91,9 +91,13 @@ func stepFails(segs []rawSeg, errexit bool) (fails bool, swallowed string) {
 			// failure of a command in an AND-OR list other than its last)
 			fails = true
 		}
-		for _, p := range awkPrograms(s.raw) {
-			if failRE.MatchString(p) {
-				fails = true
+		// the status of a pipeline is its last command's (the default bash has no
+		// pipefail): an awk that a | follows cannot fail the step
+		if s.after != "|" {
+			for _, p := range awkPrograms(s.raw) {
+				if failRE.MatchString(p) {
+					fails = true
+				}
 			}
 		}
 		if s.before == "||" && !s.group && w != "exit" && !awkExits(s.raw) && swallowed == "" {
@@ -870,6 +874,9 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 	}
 	rawSegs := rawSegments(gt)
 	if why := sideEffect(rawSegs); why != "" {
+		if strings.HasPrefix(why, "an awk ") {
+			return gatePlan{}, why // names the program and the accepted shapes alone
+		}
 		return gatePlan{}, "the gate shares its lines with unrelated work (" + why + ")"
 	}
 	if why := foreignCheck(rawSegs, vars); why != "" {

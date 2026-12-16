@@ -71,7 +71,7 @@ func TestAwkProgramWhy593r4(t *testing.T) {
 		{`{print "open`, true, false},
 		{`/open`, true, false},
 	} {
-		why, begin := awkProgramWhy(c.p)
+		why, begin := awkProgramWhy(c.p, awkCall{})
 		if (why != "") != c.want || (why == "" && begin != c.begin) {
 			t.Errorf("awkProgramWhy(%q) = %q, begin=%v; want refused=%v begin=%v", c.p, why, begin, c.want, c.begin)
 		}
