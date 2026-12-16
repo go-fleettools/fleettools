@@ -77,7 +77,7 @@ func TestR19Helpers(t *testing.T) {
 	}{
 		{"k: a", "  - x", true}, {"k: a", "- x", false}, {"k:", "  - x", false},
 		{"k: 'a'", "  - x", true}, {"k: a # c", "  - x", true}, {"", "  - x", false},
-		{"# c", "  - x", false}, {"k: [", "  - x", false}, {"k: a |", "  - x", false},
+		{"# c", "  - x", false}, {"k: [", "  - x", false}, {"k: a |", "  - x", true},
 		{"- a", "  - x", true}, {"k: a,", "  - x", true}, {"k: a?", "  - x", true},
 		{"k: a-", "  - x", true}, {"k: >", "  - x", false}, {"k: a>", "  - x", true},
 		{"k: a}", "  - x", true}, {"k: a]", "  - x", true}, {"k: {", "  - x", false},
@@ -85,8 +85,9 @@ func TestR19Helpers(t *testing.T) {
 		{"k: a #", "  - x", true}, {"k: |-", "  - x", false}, {"-", "  - x", false},
 		{"k: ?", "  - x", false}, {"k: -", "  - x", false}, {"k: [", "  - x", false},
 	} {
-		if got := yamlMayContinue(c.prev, c.l); got != c.want {
-			t.Errorf("yamlMayContinue(%q, %q) = %v, want %v", c.prev, c.l, got, c.want)
+		_, base := yamlStep(yNone, c.prev)
+		if got, _ := yamlStep(base, c.l); got != c.want {
+			t.Errorf("yamlStep(%q then %q) = %v, want %v", c.prev, c.l, got, c.want)
 		}
 	}
 	hcl := hashOpts{slashes: true, anyHash: true}

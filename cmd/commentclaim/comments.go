@@ -587,13 +587,11 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 	yBlock := false   // YAML: the lines now read are the text of a block scalar
 	yBlockIndent := 0 // and the indentation of the line that opened it
 	var fs []fframe
-	yPrev := "" // YAML: the last line that was not blank
+	yBase := yNone // YAML: the indentation a plain scalar still open must exceed
 	for n, l := range lines {
-		yCont := o.yaml && yamlMayContinue(yPrev, l)
+		yCont := false
 		if o.yaml {
-			if _, blank := indentOf(l); !blank {
-				yPrev = l
-			}
+			yCont, yBase = yamlStep(yBase, l)
 		}
 		if mkCont {
 			// GNU make 3.1: a trailing backslash not escaped by another one
@@ -888,30 +886,82 @@ func commentStart(o hashOpts, s string) int {
 	return h
 }
 
-// yamlMayContinue reports whether line l may continue a multi-line plain scalar
-// that the last non-blank line prev left open (YAML 1.2.2 7.3.3): prev ends in
-// plain text, not in an indicator, a quote or a bracket, and l is indented deeper.
+// yamlStep reports whether line l may continue a multi-line plain scalar that an
+// earlier line opened (YAML 1.2.2 7.3.3), and returns the state for the next line:
+// the indentation l must exceed, or yNone. The scalar is judged from the line that
+// OPENED it, not from the previous line, and stays open across continuation lines.
 // A sibling list item, or the first item under "key:", is not a continuation.
-func yamlMayContinue(prev, l string) bool {
-	t := prev
+func yamlStep(base int, l string) (bool, int) {
+	ind, blank := indentOf(l)
+	if blank {
+		return false, base
+	}
+	cont := base != yNone && ind > base
+	t := l
 	if h := strings.Index(t, " #"); h >= 0 {
 		t = t[:h]
 	}
 	t = strings.TrimRight(t, " \t")
-	if body := strings.TrimLeft(t, " \t"); body == "" || strings.HasPrefix(body, "#") {
+	body := strings.TrimLeft(t, " \t")
+	if body == "" || strings.HasPrefix(body, "#") {
+		return cont, yNone // a comment line ends the scalar
+	}
+	if cont {
+		return true, base // inside a plain scalar every word is text
+	}
+	if !yamlOpensPlain(t) {
+		return false, yNone
+	}
+	// A line that is a bare scalar sits one level below its own indentation (a
+	// top-level scalar continues at column 0); a key or a "- " entry continues
+	// deeper than its own indentation.
+	if !strings.Contains(body, ": ") && body != "-" && !strings.HasPrefix(body, "- ") {
+		return false, ind - 1
+	}
+	return false, ind
+}
+
+// yNone is the yamlStep state of a line that opens no plain scalar.
+const yNone = -2
+
+// yamlOpensPlain reports whether the line t (no comment, no trailing blank) ends
+// in plain text that a following line may continue: it does not end in a key's
+// colon, and its last word is not an indicator or a block scalar header in value
+// position (after nothing, a colon, or only indicators and node properties). The
+// same word inside a plain scalar (a |, x >y, a >2) is text.
+func yamlOpensPlain(t string) bool {
+	if strings.HasSuffix(t, ":") {
 		return false
 	}
-	// A key, or a last word that is itself an indicator or a block scalar header,
-	// opens no plain scalar; a word that merely ends in one (a?, a-, a>, a}, a])
-	// is plain text.
-	last := t[strings.LastIndexAny(t, " \t")+1:]
-	if strings.HasSuffix(t, ":") || strings.HasPrefix(last, "|") || strings.HasPrefix(last, ">") ||
-		last == "-" || last == "?" || last == "[" || last == "{" {
+	i := strings.LastIndexAny(t, " \t") + 1
+	w, before := t[i:], strings.TrimRight(t[:i], " \t")
+	if w == "-" || w == "?" || w == "[" || w == "{" || blockHeader(w) {
+		if before == "" || strings.HasSuffix(before, ":") || yamlIndicatorsOnly(before) {
+			return false
+		}
+	}
+	return true
+}
+
+// blockHeader reports whether w is a block scalar header: | or > with an optional
+// indentation digit 1-9 and an optional chomping + or -, in either order (YAML
+// 1.2.2 8.1.1).
+func blockHeader(w string) bool {
+	if w == "" || (w[0] != '|' && w[0] != '>') {
 		return false
 	}
-	pi, _ := indentOf(prev)
-	li, _ := indentOf(l)
-	return li > pi
+	digit, chomp := false, false
+	for _, c := range []byte(w[1:]) {
+		switch {
+		case c >= '1' && c <= '9' && !digit:
+			digit = true
+		case (c == '+' || c == '-') && !chomp:
+			chomp = true
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // yamlIndicatorsOnly reports whether s holds nothing but YAML indicators and node
