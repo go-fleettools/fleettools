@@ -206,7 +206,11 @@ func TestFilterShapeReasons593r4b(t *testing.T) {
 		{`wc -l`, 0, false, "wc is not a filter"},
 		{`grep -q x <f`, 0, false, "< redirection"},
 		{`grep "-q" x`, 0, false, "a quoted word that reads as an option"},
-		{`grep -e x ` + "`a`", 1, false, ""},
+		{`grep -e x ` + "`a`", 0, false, "unquoted expansion or glob"},
+		{`grep -q $p`, 0, false, "unquoted expansion or glob"},
+		{`grep -q "$p"`, 0, false, ""},
+		{`grep -q x *.log`, 0, false, "unquoted expansion or glob"},
+		{`grep -q x "*.log"`, 1, false, ""},
 	} {
 		files, begin, _, why := shape(c.src)
 		if files != c.files || begin != c.begin || (c.why == "") != (why == "") || !strings.Contains(why, c.why) {
@@ -226,10 +230,11 @@ func TestCmpShapeReasons593r4b(t *testing.T) {
 		src string
 		ok  bool
 	}{
-		{`[ "$a" = b ]`, true}, {`[[ $a -eq 1 ]]`, true}, {`test $a -ge 1`, true}, {`[ $a != b ]`, true},
+		{`[ "$a" = b ]`, true}, {`[[ "$a" -eq 1 ]]`, true}, {`test "$a" -ge 1`, true}, {`[ "$a" != b ]`, true},
+		{`[ $a = b ]`, false}, {`[ "$a" = $b ]`, false}, {`[ "$a" = *.x ]`, false},
 		{`[ $a = b`, false}, {`[ $a = b ] x`, false}, {`[ ]`, false}, {`[`, false},
 		{`[ -f x ]`, false}, {`[ $a = b -a c ]`, false}, {`[ $a "=" b ]`, false}, {`[ $a $o b ]`, false},
-		{`[ $a -foo b ]`, false}, {`[ $a = b <f ]`, false}, {`test $a = b <f`, false},
+		{`[ $a -foo b ]`, false}, {`[ "$a" = b <f ]`, false}, {`test "$a" = b <f`, false},
 		{`test $a = b -a`, false}, {`test $a`, false},
 	} {
 		ws, why := lwords(c.src)
@@ -246,50 +251,17 @@ func TestCmpShapeReasons593r4b(t *testing.T) {
 	}
 }
 
-func TestAwkStrip593r4b(t *testing.T) {
-	for _, c := range []struct {
-		p, code, why string
-	}{
-		{`{print "a"}`, "{print \x01}", ""},
-		{`{print "/dev/stderr"}`, "{print \x03}", ""},
-		{`{print "/dev/stdout"}`, "{print \x03}", ""},
-		{`{print "/dev/null"}`, "{print \x03}", ""},
-		{`/a/ {x}`, "\x02 {x}", ""},
-		{`{x = 1 / 2 / 3}`, "{x = 1 / 2 / 3}", ""},
-		{`{print /a/}`, "{print \x02}", ""},
-		{"{x # c\ny}", "{x \ny}", ""},
-		{`/[/]/ {x}`, "\x02 {x}", ""},
-		{`/[^/]/ {x}`, "\x02 {x}", ""},
-		{`/[]/]/ {x}`, "\x02 {x}", ""},
-		{`/[\]/]/ {x}`, "\x02 {x}", ""},
-		{`/a\/b/ {x}`, "\x02 {x}", ""},
-		{"{print \"a\nb\"}", "", "runs over a line"},
-		{"{print \"a\\\nb\"}", "", "runs over a line"},
-		{`{print "a\"b"}`, "{print \x01}", ""},
-		{`{print "a`, "", "does not close"},
-		{`{print "a\`, "", "does not close"},
-		{"/a\nb/", "", "runs over a line"},
-		{`/a`, "", "does not close"},
-		{`/[a/`, "", "does not close"},
-		{`/a\`, "", "does not close"},
-	} {
-		code, why := awkStrip(c.p)
-		if code != c.code || (c.why == "") != (why == "") || !strings.Contains(why, c.why) {
-			t.Errorf("awkStrip(%q) = %q, %q; want %q, %q", c.p, code, why, c.code, c.why)
-		}
-	}
-}
-
 func TestOnlyBegin593r4b(t *testing.T) {
 	for _, c := range []struct {
 		t    string
 		want bool
 	}{
-		{"BEGIN{x}", true}, {"BEGIN {x}", true}, {"BEGIN{a}\nBEGIN{b}", true}, {"BEGIN{a};BEGIN{b}", true},
-		{"BEGIN{a{b}c}", true}, {"", false}, {" ; ", false}, {"{x}", false}, {"END{x}", false},
+		{"BEGIN{x}", true}, {"BEGIN {x}", true}, {"BEGIN{a} BEGIN{b}", true},
+		{"BEGIN{if (a < 1) {x}}", true}, {"BEGIN{a{b}c}", true}, {"", false}, {"{x}", false}, {"END{x}", false},
 		{"BEGINx{}", false}, {"BEGIN", false}, {"BEGIN ", false}, {"BEGIN x{}", false},
 		{"BEGIN{x", false}, {"BEGIN{a{b}", false}, {"BEGIN{x} {y}", false}, {"BEGIN{x} END{y}", false},
-		{"BEGIN{x} y", false}, {"xxxxx{a}", false}, {"ENDED{x}", false}, {"BEGIN{a} ENDED{b}", false},
+		{"xxxxx{a}", false}, {"ENDED{x}", false}, {"BEGIN{a} ENDED{b}", false},
+		{"BEGIN{a} /x/ {b}", false},
 	} {
 		if got := onlyBegin(c.t); got != c.want {
 			t.Errorf("onlyBegin(%q) = %v, want %v", c.t, got, c.want)
@@ -324,7 +296,7 @@ func TestAwkProgramReasons593r4b(t *testing.T) {
 		p, why string
 		begin  bool
 	}{
-		{`{print "a}`, "cannot read", false},
+		{`{print "a}`, "none of the known gate templates", false},
 		{`{x = ENVIRON["A"]}`, "ENVIRON", false},
 		{`{x = ARGV[1]}`, "ARGV/ARGC", false},
 		{`{x = ARGC}`, "ARGV/ARGC", false},
@@ -332,25 +304,34 @@ func TestAwkProgramReasons593r4b(t *testing.T) {
 		{`{system("d")}`, "(system)", false},
 		{`{@x}`, "uses @", false},
 		{`{x = a | b}`, "a pipe", false},
-		{`{x = a || b}`, "", false},
-		{`{x = a || b | c}`, "a pipe", false},
+		{`{x = a || b}`, "a pipe", false},
 		{`{print > "f"}`, "print redirection", false},
 		{`{print >> "f"}`, "print redirection", false},
 		{`{print > "/dev/stderr"}`, "", false},
-		{`{print >> "/dev/stderr"}`, "", false},
-		{`{print > "/dev/stderr"; x}`, "", false},
-		{"{print > \"/dev/stderr\"\nx}", "", false},
-		{`{print > "/dev/stderr"}`, "", false},
-		{`{print > "/dev/stderr" "x"}`, "print redirection", false},
-		{`{print > "/dev/stderr" x}`, "print redirection", false},
+		{`{print >> "/dev/stderr"}`, "none of the known gate templates", false},
+		{`{print > "/dev/stderr"; exit 1}`, "", false},
+		{"{print > \"/dev/stderr\"\nexit}", "", false},
+		{`{print > "/dev/stderr" "x"}`, "none of the known gate templates", false},
+		{`{print > "/dev/stderr" x}`, "none of the known gate templates", false},
 		{`{print > x}`, "print redirection", false},
 		{`{print >`, "print redirection", false},
 		{`{print "/dev/stderr" > "f"}`, "print redirection", false},
-		{`{print > "/dev/stderr"; print > "f"}`, "print redirection", false},
-		{`{print > "/dev/stderr"} {print > "f"}`, "print redirection", false},
+		{`{print > "/dev/stderr"; print > "f"}`, "none of the known gate templates", false},
+		{`{print > "/dev/stderr"} {print > "f"}`, "none of the known gate templates", false},
 		{`{if (a > b) print}`, "", false},
-		{`BEGIN{x}`, "", true},
-		{`BEGIN{x} {y}`, "", false},
+		{`{if (a > b) {print; exit 1}}`, "", false},
+		{`{n++ / 1; x = 1 / 2}`, "none of the known gate templates", false},
+		{`{if (1) /"/; x = "\""}`, "none of the known gate templates", false},
+		{`{print "a\"b"}`, "none of the known gate templates", false},
+		{`{x}`, "none of the known gate templates", false},
+		{`BEGIN{x = 1}`, "", true},
+		{`BEGIN{exit 1}`, "", true},
+		{`BEGIN{x = 1} {print $3}`, "", false},
+		{`/^total:/ {print $3}`, "", false},
+		{`/a/b/ {print}`, "none of the known gate templates", false},
+		{"/total/ {\n if ($3+0 < 100) exit 1\n}", "", false},
+		{`END{print $NF}`, "", false},
+		{`{print $3+0}`, "", false},
 	} {
 		why, begin := awkProgramWhy(c.p)
 		if (c.why == "") != (why == "") || !strings.Contains(why, c.why) || (why == "" && begin != c.begin) {
@@ -379,7 +360,7 @@ func TestSegCannotRead593r4b(t *testing.T) {
 	}
 	vars := map[string]bool{"t": true}
 	for _, c := range []struct{ words, raw, want string }{
-		{"[", "[ \"$t\" = 'x ]", "test the check cannot read"},
+		{"[", "[ \"$t\" = 'x ]", "[ the check cannot read"},
 		{"test", "test $t = 'x", "test the check cannot read"},
 		{"grep", "grep -q 'x", "the check cannot read"},
 		{"awk", "awk '{x", "the check cannot read"},

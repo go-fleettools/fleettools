@@ -457,14 +457,27 @@ func withoutSingles(s string) string {
 			b.WriteString(s[i:min(i+2, len(s))])
 			i++
 		case '"':
+			// a $( ) inside double quotes is a command of its own: its single
+			// quotes are quotes there, so read it the same way
+			b.WriteByte('"')
 			j := i + 1
 			for j < len(s) && s[j] != '"' {
-				if s[j] == '\\' {
+				switch {
+				case s[j] == '\\':
+					b.WriteString(s[j:min(j+2, len(s))])
+					j += 2
+				case s[j] == '$' && j+1 < len(s) && s[j+1] == '(' && skipParen(s, j+1) > 0:
+					k := skipParen(s, j+1)
+					b.WriteString("$(" + withoutSingles(s[j+2:k-1]) + ")")
+					j = k
+				default:
+					b.WriteByte(s[j])
 					j++
 				}
-				j++
 			}
-			b.WriteString(s[i:min(j+1, len(s))])
+			if j < len(s) {
+				b.WriteByte('"')
+			}
 			i = j
 		case '\'':
 			j := closeSingle(s, i)
@@ -596,6 +609,17 @@ func foreignCheck(segs []rawSeg, vars map[string]bool) string {
 			continue
 		}
 		w := s.words[0]
+		// no command of a gate may read a file through a redirection (`read s <f`,
+		// `tr -d x <"f"`, `0<'f'`): the dependency would be dropped with the gate
+		lws, lwhy := lwords(s.raw)
+		if lwhy != "" {
+			return "the gate holds a " + w + " the check cannot read (" + lwhy + "): " + strings.TrimSpace(s.raw)
+		}
+		for _, lw := range lws {
+			if in, _ := wordRedirs(lw.src); in && !hereStrRE.MatchString(lw.src) {
+				return "the gate holds a " + w + " that reads a file through a < redirection (" + lw.src + "): an independent dependency that covblocks --max 0 would drop"
+			}
+		}
 		if w != "[[" && slices.Contains(s.words, "]]") {
 			return "the gate holds a [[ ]] test cut by && or ||, so a primary of it is not checked (" + strings.TrimSpace(s.raw) + ")"
 		}

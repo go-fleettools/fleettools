@@ -17,6 +17,7 @@ type lword struct {
 	dyn    bool   // holds an expansion, so its value is unknown
 	quoted bool   // some of it is quoted
 	single bool   // exactly one single-quoted span: the word is literal text
+	split  bool   // holds an expansion or a glob outside double quotes: field splitting and pathname expansion apply (POSIX XCU 2.6.5, 2.6.6)
 }
 
 func isSp(c byte) bool { return c == ' ' || c == '\t' || c == '\n' }
@@ -140,31 +141,31 @@ func lwords(raw string) ([]lword, string) {
 				if j < 0 {
 					return nil, "a backquote that does not close"
 				}
-				w.dyn = true
+				w.dyn, w.split = true, true
 				i += 2 + j
 			case c == '$' && i+1 < len(raw) && raw[i+1] == '(':
 				j := skipParen(raw, i+1)
 				if j < 0 {
 					return nil, "a $( ) that does not close"
 				}
-				w.dyn = true
+				w.dyn, w.split = true, true
 				i = j
 			case c == '$' && i+1 < len(raw) && raw[i+1] == '{':
 				j := strings.IndexByte(raw[i:], '}')
 				if j < 0 {
 					return nil, "a ${ } that does not close"
 				}
-				w.dyn = true
+				w.dyn, w.split = true, true
 				i += max(j, 0) + 1
 			case c == '<' && i+1 < len(raw) && raw[i+1] == '(':
 				j := skipParen(raw, i+1)
 				if j < 0 {
 					return nil, "a <( ) that does not close"
 				}
-				w.dyn = true
+				w.dyn, w.split = true, true
 				i = j
 			case c == '$' || c == '*' || c == '?' || c == '[':
-				w.dyn = true // a variable or a glob: the value is not the text
+				w.dyn, w.split = true, true // a variable or a glob: the value is not the text
 				val.WriteByte(c)
 				i++
 			default:
@@ -178,7 +179,7 @@ func lwords(raw string) ([]lword, string) {
 		w.src = raw[start:min(i, len(raw))]
 		w.val = val.String()
 		if w.src == "[" || w.src == "[[" {
-			w.dyn = false // the test command, not a glob
+			w.dyn, w.split = false, false // the test command, not a glob
 		}
 		w.single = !w.dyn && len(w.src) >= 2 && w.src[0] == '\'' && closeSingle(w.src, 0) == len(w.src)-1
 		out = append(out, w)
@@ -206,10 +207,8 @@ func cmdWords(s rawSeg) ([]lword, string) {
 var setPlusE = regexp.MustCompile(`^\+[a-zA-Z]*e[a-zA-Z]*$`)
 
 var (
-	inRedirRE   = regexp.MustCompile(`^\d*<`)
 	hereStrRE   = regexp.MustCompile(`^\d*<<<$`)
 	outOpOnlyRE = regexp.MustCompile(`^(?:\d*>>?|&>>?)$`)
-	outRedirRE  = regexp.MustCompile(`^(?:\d*>|&>)`)
 )
 
 // operands separates the words of a command from its redirections: a here-string
@@ -218,22 +217,65 @@ var (
 func operands(ws []lword) (args []lword, herestr bool, why string) {
 	for k := 0; k < len(ws); k++ {
 		a := ws[k]
+		in, out := wordRedirs(a.src)
 		switch {
-		case a.quoted && !strings.HasPrefix(a.src, "'") && !strings.HasPrefix(a.src, "\""):
-			args = append(args, a)
 		case hereStrRE.MatchString(a.src):
 			herestr = true
 			k++
-		case inRedirRE.MatchString(a.src):
+		case in:
 			return nil, false, "it reads a file through a < redirection (" + a.src + ")"
 		case outOpOnlyRE.MatchString(a.src):
 			k++
-		case outRedirRE.MatchString(a.src):
+		case out:
+		case a.split:
+			return nil, false, "an unquoted expansion or glob (" + a.src + ") is split into words and expanded to file names, so how many words it is is unknown"
 		default:
 			args = append(args, a)
 		}
 	}
 	return args, herestr, ""
+}
+
+// wordRedirs says whether the text of a word holds an unquoted < (input, here
+// document, here-string, process substitution) or > (output): quotes, $( ) and
+// backquotes are skipped, so '<' and "$(a < b)" are not redirections of this
+// word but "2"<f and 0<'f' are.
+func wordRedirs(src string) (in, out bool) {
+	for i := 0; i < len(src); i++ {
+		switch c := src[i]; {
+		case c == '\\':
+			i++
+		case c == '\'':
+			j := closeSingle(src, i)
+			if j < 0 {
+				return in, out
+			}
+			i = max(i, j)
+		case c == '"':
+			j, _ := scanDouble(src, i+1)
+			if j < 0 {
+				return in, out
+			}
+			i = max(i, j)
+		case c == '`':
+			j := strings.IndexByte(src[i+1:], '`')
+			if j < 0 {
+				return in, out
+			}
+			i += 1 + j
+		case c == '$' && i+1 < len(src) && src[i+1] == '(':
+			j := skipParen(src, i+1)
+			if j < 0 {
+				return in, out
+			}
+			i = max(i, j-1)
+		case c == '<':
+			in = true
+		case c == '>':
+			out = true
+		}
+	}
+	return in, out
 }
 
 // optionOf classifies an argument: an option (written as one), or an operand. A
@@ -480,109 +522,30 @@ func srcOf(ws []lword) string {
 	return strings.Join(parts, " ")
 }
 
-// awkStrip replaces the string and regular-expression literals of an awk
-// program by one byte each and drops the comments, so that what is left is code.
-// A string naming /dev/stderr, /dev/stdout or /dev/null reads as awkDev.
+// An awk program is accepted only if it is one of a few fixed templates, token by
+// token after the white space is collapsed: no lexer reads it, so there is no
+// regular expression or string for the check to mistake for the other. A program
+// outside the templates is refused, whatever it does (POSIX awk is too large a
+// language to read in a gate check; every round of a general lexer leaked).
 const (
-	awkStr = '\x01'
-	awkRe  = '\x02'
-	awkDev = '\x03'
+	awkAtom   = `(?:\$(?:[0-9]+|NF)|[a-z][a-z0-9]*|[0-9]+(?:\.[0-9]+)?)(?:\+0)?`
+	awkStrLit = `"[A-Za-z0-9 %:._-]*"`
+	awkValue  = `(?:` + awkAtom + `|` + awkStrLit + `)`
+	awkArgs   = awkValue + `(?: ` + awkValue + `)*`
+	awkSimple = `(?:print(?: ` + awkArgs + `)?(?: > "/dev/(?:stderr|stdout|null)")?|exit(?: [0-9]+)?|[a-z][a-z0-9]* ?= ?` + awkValue + `)`
+	awkSeq    = awkSimple + `(?: ?; ?` + awkSimple + `)*(?: ?;)?`
+	awkCmp    = `\( ?` + awkAtom + ` ?(?:<|<=|>|>=|==|!=) ?` + awkAtom + ` ?\)`
+	awkStmt   = `(?:if ?` + awkCmp + ` ?(?:` + awkSimple + `|\{ ?` + awkSeq + ` ?\})|` + awkSimple + `)`
+	awkAction = awkStmt + `(?: ?;? ?` + awkStmt + `)*(?: ?;)?`
+	awkPat    = `(?:BEGIN|END|/[A-Za-z0-9:^$._ -]+/)`
+	awkBlock  = `(?:` + awkPat + ` ?)?\{ ?` + awkAction + ` ?\}`
 )
 
-func awkRegexAllowed(t string) bool {
-	t = strings.TrimRight(t, " \t")
-	if t == "" {
-		return true
-	}
-	c := t[len(t)-1]
-	switch {
-	case c == ')' || c == ']' || c == awkStr || c == awkRe || c == awkDev || c >= '0' && c <= '9':
-		return false
-	case isWordByte(c):
-		j := len(t)
-		for j > 0 && isWordByte(t[j-1]) {
-			j--
-		}
-		switch t[j:] {
-		case "print", "printf", "return", "else", "do":
-			return true
-		}
-		return false
-	}
-	return true
-}
-
-func awkStrip(p string) (string, string) {
-	var b strings.Builder
-	for i := 0; i < len(p); {
-		c := p[i]
-		switch {
-		case c == '"':
-			j := i + 1
-			for j < len(p) && p[j] != '"' {
-				if p[j] == '\\' {
-					j++
-				}
-				if j < len(p) && p[j] == '\n' {
-					return "", "a string that runs over a line"
-				}
-				j++
-			}
-			if j >= len(p) {
-				return "", "a string that does not close"
-			}
-			switch p[i+1 : j] {
-			case "/dev/stderr", "/dev/stdout", "/dev/null":
-				b.WriteByte(awkDev)
-			default:
-				b.WriteByte(awkStr)
-			}
-			i = j + 1
-		case c == '/' && awkRegexAllowed(b.String()):
-			j := i + 1
-			for j < len(p) && p[j] != '/' {
-				switch {
-				case p[j] == '\n':
-					return "", "a regular expression that runs over a line"
-				case p[j] == '\\':
-					j++
-				case p[j] == '[':
-					j++
-					if j < len(p) && p[j] == '^' {
-						j++
-					}
-					if j < len(p) && p[j] == ']' {
-						j++
-					}
-					for j < len(p) && p[j] != ']' && p[j] != '\n' {
-						if p[j] == '\\' {
-							j++
-						}
-						j++
-					}
-				}
-				j++
-			}
-			if j >= len(p) {
-				return "", "a regular expression that does not close"
-			}
-			b.WriteByte(awkRe)
-			i = j + 1
-		case c == '#':
-			for i < len(p) && p[i] != '\n' {
-				i++
-			}
-		default:
-			b.WriteByte(c)
-			i++
-		}
-	}
-	return b.String(), ""
-}
-
 var (
-	awkWordRE  = regexp.MustCompile(`\b(?:getline|system|ENVIRON|ARGV|ARGC)\b`)
-	awkPrintRE = regexp.MustCompile(`\b(?:print|printf)\b`)
+	awkProgRE  = regexp.MustCompile(`^` + awkBlock + `(?: ?` + awkBlock + `)*$`)
+	awkWordRE  = regexp.MustCompile(`getline|system|ENVIRON|ARGV|ARGC`)
+	awkPrintRE = regexp.MustCompile(`\bprintf?\b[^;}]*>`)
+	awkSpaceRE = regexp.MustCompile(`\s+`)
 )
 
 // awkProgramWhy reads an awk program as code and refuses what a filter that only
@@ -591,11 +554,7 @@ var (
 // load something (@). begin reports a program of BEGIN blocks only, which reads
 // no input.
 func awkProgramWhy(p string) (why string, begin bool) {
-	t, w := awkStrip(p)
-	if w != "" {
-		return "an awk program the check cannot read (" + w + ")", false
-	}
-	if m := awkWordRE.FindString(t); m != "" {
+	if m := awkWordRE.FindString(p); m != "" {
 		switch m {
 		case "ENVIRON":
 			return "an awk program reads the environment (ENVIRON): a switch from outside that covblocks --max 0 would drop", false
@@ -604,80 +563,42 @@ func awkProgramWhy(p string) (why string, begin bool) {
 		}
 		return "an awk program writes a file or runs a command (" + m + ")", false
 	}
-	if strings.Contains(t, "@") {
+	if strings.Contains(p, "@") {
 		return "an awk program uses @, which loads or calls something the check cannot see", false
 	}
-	for i := 0; i < len(t); i++ {
-		if t[i] != '|' {
-			continue
-		}
-		if i+1 < len(t) && t[i+1] == '|' {
-			i++
-			continue
-		}
+	if strings.Contains(p, "|") {
 		return "an awk program writes a file or runs a command (a pipe)", false
 	}
-	if loc := awkPrintRE.FindStringIndex(t); loc != nil {
-		rest := t[loc[1]:]
-		for i := 0; i < len(rest); i++ {
-			if rest[i] != '>' {
-				continue
-			}
-			j := i + 1
-			if j < len(rest) && rest[j] == '>' {
-				j++
-			}
-			tail := strings.TrimLeft(rest[j:], " \t")
-			if tail == "" || tail[0] != awkDev {
-				return "an awk program writes a file or runs a command (a print redirection)", false
-			}
-			after := strings.TrimLeft(tail[1:], " \t")
-			if after != "" && after[0] != ';' && after[0] != '}' && after[0] != '\n' {
-				return "an awk program writes a file or runs a command (a print redirection)", false
-			}
-			i = j
+	t := strings.TrimSpace(awkSpaceRE.ReplaceAllString(p, " "))
+	if !awkProgRE.MatchString(t) {
+		if awkPrintRE.MatchString(t) && !strings.Contains(t, `> "/dev/`) {
+			return "an awk program writes a file or runs a command (a print redirection)", false
 		}
+		return "an awk program that is none of the known gate templates (a pattern and a block of print, exit, assignments and if (a op b)): refused, whatever it does", false
 	}
 	return "", onlyBegin(t)
 }
 
-// onlyBegin reports whether code is a sequence of BEGIN blocks and nothing else.
+// onlyBegin reports whether t, a program the templates matched, is made of BEGIN
+// blocks only (it reads no input). The templates hold no brace in a string or a
+// regular expression, so counting braces is exact.
 func onlyBegin(t string) bool {
-	n := 0
-	for i := 0; ; {
-		for i < len(t) && (isSp(t[i]) || t[i] == ';') {
-			i++
-		}
-		if i >= len(t) {
-			return n > 0
-		}
-		if !strings.HasPrefix(t[i:], "BEGIN") {
-			return false
-		}
-		i += len("BEGIN")
-		for i < len(t) && isSp(t[i]) {
-			i++
-		}
-		if i >= len(t) || t[i] != '{' {
-			return false
-		}
-		depth := 0
-		for ; i < len(t); i++ {
-			if t[i] == '{' {
-				depth++
-			} else if t[i] == '}' {
-				depth--
-				if depth == 0 {
-					i++
-					break
-				}
+	depth, start := 0, 0
+	for i := 0; i < len(t); i++ {
+		switch t[i] {
+		case '{':
+			if depth == 0 && strings.TrimSpace(t[start:i]) != "BEGIN" {
+				return false
+			}
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				start = i + 1
 			}
 		}
-		if depth != 0 {
-			return false
-		}
-		n++
 	}
+	return depth == 0 && start > 0
 }
 
 // sedDelimited returns the index after the delimiter that closes the text
