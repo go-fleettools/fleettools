@@ -93,6 +93,14 @@ func TestGateRefusalWording593r8(t *testing.T) {
 	}
 }
 
+// The same wording survives planGate: an awk refusal is not wrapped.
+func TestGateRefusalWordingWhole593r8(t *testing.T) {
+	_, out, _ := fixCov593(t, covWorkflow(covStep("          go tool cover -func=cover.out | awk '{ if ($3+0 > 100) exit 1 }'\n")))
+	if !strings.Contains(out, "not one of the gate shapes") || strings.Contains(out, "unrelated work") {
+		t.Errorf("the awk refusal was wrapped or lost:\n%s", out)
+	}
+}
+
 // Every accepted shape is run by /usr/bin/awk on a real total line: it exits
 // non-zero at 85 % with a threshold of 90, and 0 at 95 %.
 func TestGateAcceptedProgramsRun593r8(t *testing.T) {
