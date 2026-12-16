@@ -100,3 +100,25 @@ func TestAwkProgramWhy593r6(t *testing.T) {
 		}
 	}
 }
+
+// A command that follows a quoted assignment is not read by the check: the gate
+// is refused, by the test branch and by the filter branch of foreignCheck alike.
+func TestFixCoverGateReview593r6QuotedCommandWord(t *testing.T) {
+	step := func(s string) string { return "          " + s + "\n" }
+	cases := []struct{ name, body, reason string }{
+		{"quoted assignment before [", step("t=" + pctExpr + "; A=\"$x\" [ \"$t\" = \"100.0%\" ] || exit 1"), "the gate holds a [ test the check cannot read (the command word cannot be read)"},
+		{"quoted assignment before grep", step("[ " + pctExpr + " = \"100.0%\" ] || exit 1; true | A=\"x y\" grep -q FAIL && exit 1"), "the gate holds a grep the check cannot read (the command word cannot be read)"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			wf := covWorkflow(covStep(c.body))
+			_, out, got := fixCov593(t, wf)
+			if !strings.Contains(out, "not rewritten: ") || !strings.Contains(out, c.reason) {
+				t.Errorf("output lacks a refusal naming %q:\n%s", c.reason, out)
+			}
+			if got != wf {
+				t.Errorf("a refused gate changed the file:\n%s", got)
+			}
+		})
+	}
+}
