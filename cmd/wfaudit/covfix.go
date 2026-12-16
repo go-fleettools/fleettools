@@ -931,6 +931,10 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 			return gatePlan{}, "line " + strconv.Itoa(l+1) + " of the step reads a variable the gate sets, so the total is used elsewhere"
 		}
 	}
+	// an awk exit counts only where its status is the step's, and only on the total
+	if why := gateWholeStep(rawSegments(strings.Join(code, "\n"))); why != "" {
+		return gatePlan{}, why
+	}
 	return gatePlan{first: first, lines: lines, profile: profile}, ""
 }
 

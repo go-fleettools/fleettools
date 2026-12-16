@@ -45,7 +45,7 @@ func TestFixCoverGateReview593cRefusals(t *testing.T) {
 func TestFixCoverGateReview593cStillRewrites(t *testing.T) {
 	step := func(s string) string { return "          " + s + "\n" }
 	cases := []struct{ name, body string }{
-		{"L awk $NF", step("go tool cover -func=cover.out | grep total | awk '{if ($NF+0 < 100) exit 1}'")},
+		{"L awk $NF", step("go tool cover -func=cover.out | grep total: | awk '{if ($NF+0 < 100) exit 1}'")},
 		{"M exit !(...) form", step("go tool cover -func=cover.out | awk '/^total:/{exit !($3+0 >= 100)}'")},
 	}
 	for _, c := range cases {

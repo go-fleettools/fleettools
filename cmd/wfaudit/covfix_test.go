@@ -74,8 +74,7 @@ func TestFixCoverGateGolden(t *testing.T) {
 		},
 		{
 			"grep total then awk",
-			covStep("          pct=$(go tool cover -func=cover.out | grep '^total:' | awk '{print $3}' | sed 's/%//')\n" +
-				"          echo \"$pct\" | awk '{ if ($1+0 < 100) exit 1 }'\n"),
+			covStep("          go tool cover -func=cover.out | grep '^total:' | awk '{ if ($3+0 < 100) exit 1 }'\n"),
 			covStep("          " + covCmd + "\n"),
 		},
 		{
