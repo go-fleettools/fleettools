@@ -209,12 +209,21 @@ var setPlusE = regexp.MustCompile(`^\+[a-zA-Z]*e[a-zA-Z]*$`)
 var (
 	hereStrRE   = regexp.MustCompile(`^\d*<<<$`)
 	outOpOnlyRE = regexp.MustCompile(`^(?:\d*>>?|&>>?)$`)
+	outStartRE  = regexp.MustCompile(`^(?:\d*>|&>)`)
 )
 
 // operands separates the words of a command from its redirections: a here-string
 // is input (its word is skipped), a > redirection writes (the redirect module of
 // planGate judges where), and any other < reads a file, which is refused.
 func operands(ws []lword) (args []lword, herestr bool, why string) {
+	return operandsIn(ws, false)
+}
+
+// operandsIn is operands for the words of a command; dbl is true inside [[ ]],
+// where the shell does no field splitting and no pathname expansion, except on
+// the pattern at the right of ==, = or != (the word after such an operator keeps
+// its split flag).
+func operandsIn(ws []lword, dbl bool) (args []lword, herestr bool, why string) {
 	for k := 0; k < len(ws); k++ {
 		a := ws[k]
 		in, out := wordRedirs(a.src)
@@ -226,7 +235,11 @@ func operands(ws []lword) (args []lword, herestr bool, why string) {
 			return nil, false, "it reads a file through a < redirection (" + a.src + ")"
 		case outOpOnlyRE.MatchString(a.src):
 			k++
+		case out && outStartRE.MatchString(a.src):
 		case out:
+			return nil, false, "a word has a > glued to a file name (" + a.src + "), so the name before it is an operand the check cannot count"
+		case a.split && dbl && !(k > 0 && (ws[k-1].src == "==" || ws[k-1].src == "=" || ws[k-1].src == "!=")):
+			args = append(args, a)
 		case a.split:
 			return nil, false, "an unquoted expansion or glob (" + a.src + ") is split into words and expanded to file names, so how many words it is is unknown"
 		default:
@@ -497,7 +510,7 @@ var testOps = map[string]bool{"-eq": true, "-ne": true, "-lt": true, "-le": true
 // of two values.
 func cmpShape(cw []lword) string {
 	name := cw[0].val
-	args, _, why := operands(cw[1:])
+	args, _, why := operandsIn(cw[1:], name == "[[")
 	if why != "" {
 		return why
 	}
@@ -534,7 +547,13 @@ const (
 	awkArgs   = awkValue + `(?: ` + awkValue + `)*`
 	awkSimple = `(?:print(?: ` + awkArgs + `)?(?: > "/dev/(?:stderr|stdout|null)")?|exit(?: [0-9]+)?|[a-z][a-z0-9]* ?= ?` + awkValue + `)`
 	awkSeq    = awkSimple + `(?: ?; ?` + awkSimple + `)*(?: ?;)?`
-	awkCmp    = `\( ?` + awkAtom + ` ?(?:<|<=|>|>=|==|!=) ?` + awkAtom + ` ?\)`
+	// awkNum: a comparison is numeric only if each side is a number or has +0; a
+	// bare $3 holding 85.0% is a string, compared as text with 100 (POSIX awk,
+	// Expressions in awk: a field is a numeric string only if it looks like a number).
+	// A -v variable (p) is a numeric string when its text is a number, as the fleet's
+	// gates make it (the % is cut first); a field is judged by its +0.
+	awkNum    = `(?:\$(?:[0-9]+|NF)\+0|[a-z][a-z0-9]*(?:\+0)?|[0-9]+(?:\.[0-9]+)?)`
+	awkCmp    = `\( ?` + awkNum + ` ?(?:<|<=|>|>=|==|!=) ?` + awkNum + ` ?\)`
 	awkStmt   = `(?:if ?` + awkCmp + ` ?(?:` + awkSimple + `|\{ ?` + awkSeq + ` ?\})|` + awkSimple + `)`
 	awkAction = awkStmt + `(?: ?;? ?` + awkStmt + `)*(?: ?;)?`
 	awkPat    = `(?:BEGIN|END|/[A-Za-z0-9:^$._ -]+/)`
@@ -546,6 +565,9 @@ var (
 	awkWordRE  = regexp.MustCompile(`getline|system|ENVIRON|ARGV|ARGC`)
 	awkPrintRE = regexp.MustCompile(`\bprintf?\b[^;}]*>`)
 	awkSpaceRE = regexp.MustCompile(`\s+`)
+	// awkExitOddRE: exit glued to an identifier (exit1 is a variable, not an exit),
+	// or exit and its number on two lines (awk ends the statement at the newline).
+	awkExitOddRE = regexp.MustCompile(`\bexit[A-Za-z0-9_]|\bexit[ \t]*\n\s*[0-9]`)
 )
 
 // awkProgramWhy reads an awk program as code and refuses what a filter that only
@@ -568,6 +590,9 @@ func awkProgramWhy(p string) (why string, begin bool) {
 	}
 	if strings.Contains(p, "|") {
 		return "an awk program writes a file or runs a command (a pipe)", false
+	}
+	if awkExitOddRE.MatchString(p) {
+		return "an awk program has an identifier that starts with exit, or an exit cut from its number by a newline: it reads as an exit to the check and is not one to awk", false
 	}
 	t := strings.TrimSpace(awkSpaceRE.ReplaceAllString(p, " "))
 	if !awkProgRE.MatchString(t) {
