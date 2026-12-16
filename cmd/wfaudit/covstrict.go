@@ -33,13 +33,13 @@ func skipParen(s string, i int) int {
 			if j < 0 {
 				return -1
 			}
-			i = j
+			i = max(i, j) // never back: a lost guard must not loop
 		case '"':
 			j, _ := scanDouble(s, i+1)
 			if j < 0 {
 				return -1
 			}
-			i = j
+			i = max(i, j)
 		case '(':
 			depth++
 		case ')':
@@ -82,7 +82,7 @@ func scanDouble(s string, i int) (int, bool) {
 			if j < 0 {
 				return -1, dyn
 			}
-			i += j
+			i += max(j, 0)
 		case c == '$':
 			dyn = true
 		}
@@ -155,7 +155,7 @@ func lwords(raw string) ([]lword, string) {
 					return nil, "a ${ } that does not close"
 				}
 				w.dyn = true
-				i += j + 1
+				i += max(j, 0) + 1
 			case c == '<' && i+1 < len(raw) && raw[i+1] == '(':
 				j := skipParen(raw, i+1)
 				if j < 0 {
