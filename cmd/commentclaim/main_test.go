@@ -190,7 +190,7 @@ func FuzzExtract(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, k uint8, data []byte) {
 		// every kind kindOf can return, so that each lexer is reached
-		kinds := []string{"c", "hash", "html", "", "hashany", "yaml", "hcl", "py", "make", "md", "rust"}
+		kinds := []string{"c", "hash", "html", "", "hashany", "yaml", "hcl", "py", "make", "md", "rust", "cc", "js", "java", "swift", "kotlin"}
 		kind := kinds[int(k)%len(kinds)]
 		lines := strings.Count(string(data), "\n") + 1
 		for _, b := range blocksOf(kind, data) {

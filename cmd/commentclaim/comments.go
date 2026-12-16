@@ -848,12 +848,13 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 //   - Ruby (TOML): any quote on a line that holds a /, a % or a ?, which may open a
 //     regexp /a'b/, a %q(it's) or %w[don't] literal or a ?' character literal
 //     (Ruby syntax, literals), none of which is a string the lexer follows;
-//   - YAML: a quote that starts a line may continue a multi-line plain scalar
-//     (YAML 1.2.2 7.3.3, s-ns-plain-next-line), where a quote is a plain character.
+//   - YAML: a quote that starts a line, or that follows only indicators and node
+//     properties on a line that may continue a multi-line plain scalar (YAML 1.2.2
+//     7.3.3, s-ns-plain-next-line), where a quote is a plain character;
 func uncertainSpan(o hashOpts, l string, i, end int, yCont bool) bool {
 	switch {
 	case o.yaml:
-		return yCont && yamlIndicatorsOnly(l[:i])
+		return strings.TrimLeft(l[:i], " \t") == "" || (yCont && yamlIndicatorsOnly(l[:i]))
 	case o.slashes && o.anyHash && !o.triple:
 		// HCL: a template ${ } or %{ } nests quotes (HCL spec, "Templates").
 		return strings.Contains(l, "${") || strings.Contains(l, "%{")
@@ -861,13 +862,14 @@ func uncertainSpan(o hashOpts, l string, i, end int, yCont bool) bool {
 		// Ruby and TOML: a literal the lexer does not follow may be on the line. A
 		// regexp /a'b/, %q(it's), %w[don't], ?' ; a #{ } interpolation, which nests
 		// quotes; a $' or $" global; a TOML '''..''' or """.."""  string.
-		return strings.ContainsAny(l, "/%?$") || strings.Contains(l, "#{") ||
+		return strings.ContainsAny(l, "/%?$`") || strings.Contains(l, "#{") ||
 			strings.Contains(l, `"""`) || strings.Contains(l, "'''")
 	case o.shellOps:
 		if l[i] == '\'' {
 			return i > 0 && l[i-1] == '$'
 		}
-		return strings.ContainsAny(l[i:end], "$`")
+		s := l[i:end]
+		return strings.Contains(s, "$(") || strings.Contains(s, "${") || strings.Contains(s, "`")
 	}
 	return false
 }
@@ -899,10 +901,13 @@ func yamlMayContinue(prev, l string) bool {
 	if body := strings.TrimLeft(t, " \t"); body == "" || strings.HasPrefix(body, "#") {
 		return false
 	}
-	for _, e := range []string{":", "|", ">", "-", "\"", "'", "]", "}", "?", "[", "{"} {
-		if strings.HasSuffix(t, e) {
-			return false
-		}
+	// A key, or a last word that is itself an indicator or a block scalar header,
+	// opens no plain scalar; a word that merely ends in one (a?, a-, a>, a}, a])
+	// is plain text.
+	last := t[strings.LastIndexAny(t, " \t")+1:]
+	if strings.HasSuffix(t, ":") || strings.ContainsAny(last[:1], "|>") ||
+		last == "-" || last == "?" || last == "[" || last == "{" {
+		return false
 	}
 	pi, _ := indentOf(prev)
 	li, _ := indentOf(l)

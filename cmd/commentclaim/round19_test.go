@@ -76,13 +76,14 @@ func TestR19Helpers(t *testing.T) {
 		want    bool
 	}{
 		{"k: a", "  - x", true}, {"k: a", "- x", false}, {"k:", "  - x", false},
-		{"k: 'a'", "  - x", false}, {"k: a # c", "  - x", true}, {"", "  - x", false},
+		{"k: 'a'", "  - x", true}, {"k: a # c", "  - x", true}, {"", "  - x", false},
 		{"# c", "  - x", false}, {"k: [", "  - x", false}, {"k: a |", "  - x", false},
-		{"- a", "  - x", true}, {"k: a,", "  - x", true}, {"k: a?", "  - x", false},
-		{"k: a-", "  - x", false}, {"k: >", "  - x", false}, {"k: a>", "  - x", false},
-		{"k: a}", "  - x", false}, {"k: a]", "  - x", false}, {"k: {", "  - x", false},
-		{"k: \"a\"", "  - x", false}, {" # c", "  - x", false}, {"  ", "  - x", false},
-		{"k: a #", "  - x", true},
+		{"- a", "  - x", true}, {"k: a,", "  - x", true}, {"k: a?", "  - x", true},
+		{"k: a-", "  - x", true}, {"k: >", "  - x", false}, {"k: a>", "  - x", true},
+		{"k: a}", "  - x", true}, {"k: a]", "  - x", true}, {"k: {", "  - x", false},
+		{"k: \"a\"", "  - x", true}, {" # c", "  - x", false}, {"  ", "  - x", false},
+		{"k: a #", "  - x", true}, {"k: |-", "  - x", false}, {"-", "  - x", false},
+		{"k: ?", "  - x", false}, {"k: -", "  - x", false}, {"k: [", "  - x", false},
 	} {
 		if got := yamlMayContinue(c.prev, c.l); got != c.want {
 			t.Errorf("yamlMayContinue(%q, %q) = %v, want %v", c.prev, c.l, got, c.want)
