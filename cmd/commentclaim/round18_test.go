@@ -73,3 +73,23 @@ func TestR18OneSegmentPerLine(t *testing.T) {
 		}
 	}
 }
+
+// TestR18HashAddedOnce counts the segments the lexer itself adds, before any
+// reader merges them: a # that the code branch and the uncertain-span fallback
+// both reach is added once (exact counts, not bounds).
+func TestR18HashAddedOnce(t *testing.T) {
+	for _, c := range []struct {
+		name, src string
+		want      int
+	}{
+		{"code hash after an uncertain span", "echo \"$(printf a)\" # note\n", 1},
+		{"two lines, one hash each", "echo \"$(a)\" # n\necho \"$(b)\" # m\n", 2},
+		{"no hash", "echo \"$(a)\"\n", 0},
+	} {
+		sl := &segList{}
+		lexHashLike(linesOf([]byte(c.src)), hashOpts{shellOps: true}, sl)
+		if sl.n != c.want {
+			t.Errorf("%s: %d segments, want %d", c.name, sl.n, c.want)
+		}
+	}
+}
