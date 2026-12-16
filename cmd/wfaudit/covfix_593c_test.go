@@ -87,7 +87,18 @@ func TestPlanGateCostIsLinearOnContinuedLines(t *testing.T) {
 		}
 		return m
 	}
-	small, large := best(8000), best(32000)
+	small := best(8000)
+	// a quadratic planGate would otherwise run into go test's 10-minute
+	// timeout: the large runs get a cap relative to the small one (three
+	// linear runs cost about 12x small; a quadratic one costs about 48x)
+	done := make(chan time.Duration, 1)
+	go func() { done <- best(32000) }()
+	var large time.Duration
+	select {
+	case large = <-done:
+	case <-time.After(30*small + time.Second):
+		t.Fatalf("32000 continued lines took more than 30x the %v of 8000: planGate is not linear", small)
+	}
 	if large > 9*small {
 		t.Errorf("8000 continued lines took %v and 32000 took %v: more than 9x for 4x the lines, it must be linear", small, large)
 	}
@@ -98,7 +109,7 @@ func TestScannerEdges(t *testing.T) {
 	if !awkExits("awk 'BEGIN{exit 1}'") || awkExits("awk 'BEGIN{print 1}'") {
 		t.Errorf("awkExits does not tell an exit from a print")
 	}
-	if f, sw := stepFails(rawSegments("[ a = b ] || awk 'BEGIN{exit 1}'")); !f || sw != "" {
+	if f, sw := stepFails(rawSegments("[ a = b ] || awk 'BEGIN{exit 1}'"), true); !f || sw != "" {
 		t.Errorf("an awk exit after || was judged fails=%v swallowed=%q", f, sw)
 	}
 	if got := withoutSingles("a 'b $x"); got != "a " {

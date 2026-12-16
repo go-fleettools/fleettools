@@ -76,7 +76,7 @@ var (
 // command that lets a failure through: what only warns, and what a || list
 // swallows, would become blocking under covblocks --max 0. A command is judged
 // by what it is, not by the words it prints: `echo "CI will exit 1"` is an echo.
-func stepFails(segs []rawSeg) (fails bool, swallowed string) {
+func stepFails(segs []rawSeg, errexit bool) (fails bool, swallowed string) {
 	for _, s := range segs {
 		if len(s.words) == 0 {
 			continue
@@ -85,7 +85,7 @@ func stepFails(segs []rawSeg) (fails bool, swallowed string) {
 		switch {
 		case w == "exit" && len(s.words) > 1 && failArgRE.MatchString(s.words[1]):
 			fails = true
-		case (w == "test" || w == "[" || w == "[[") && !s.cond && s.after != "&&" && s.after != "||":
+		case errexit && (w == "test" || w == "[" || w == "[[") && !s.cond && s.after != "&&" && s.after != "||":
 			// a test that ends its list fails the step by its status; one that
 			// has an && or || after it does not (the shell's errexit ignores the
 			// failure of a command in an AND-OR list other than its last)
@@ -537,8 +537,11 @@ var (
 	sedWriteRE = regexp.MustCompile(`(?:^|[\s;{}'"0-9$/])[weWE]\s+[\w./]|/[gpe0-9]*[weWE](?:\s|$|;|}|'|")|(?:^|[;{'"])\s*e\s*(?:$|[;}'"])`)
 	sedFlagRE  = regexp.MustCompile(`^-[A-Za-z]*i|^--in-place`)
 	// an awk program that sends output to a command (print ... | cmd, | var)
-	awkPipeRE   = regexp.MustCompile(`\b(?:print|printf)\b[^;}\n|]*\|(?:[^|]|$)`)
-	awkSystemRE = regexp.MustCompile(`\bsystem\s*\(|\|\s*getline`)
+	awkPipeRE = regexp.MustCompile(`\b(?:print|printf)\b[^;}\n|]*\|(?:[^|]|$)`)
+	// getline in any form (`getline < file`, `cmd | getline`, a bare getline)
+	// reads a file, a command or the input
+	awkSystemRE = regexp.MustCompile(`\bsystem\s*\(|\bgetline\b`)
+	awkEnvRE    = regexp.MustCompile(`\bENVIRON\b`)
 	awkWriteRE  = regexp.MustCompile(`\b(?:print|printf)\b[^;}\n]*?>>?\s*"?([^\s;}"]*)`)
 )
 
@@ -572,6 +575,9 @@ func sideEffect(segs []rawSeg) string {
 				return "an awk program is not a single-quoted word, so what it does is unknown"
 			}
 			for _, p := range progs {
+				if awkEnvRE.MatchString(p) {
+					return "an awk program reads the environment (ENVIRON): a switch from outside that covblocks --max 0 would drop"
+				}
 				if awkPipeRE.MatchString(p) || awkSystemRE.MatchString(p) {
 					return "an awk program writes a file or runs a command"
 				}
@@ -596,8 +602,11 @@ var filters = map[string]bool{
 // beginOnly reports whether s is an awk whose programs are all BEGIN blocks: it
 // reads no input (sideEffect has already refused getline), so it is arithmetic.
 func beginOnly(s rawSeg) bool {
-	// awkPrograms finds a program only after an awk word, so any other command
-	// has none and is not a BEGIN-only awk
+	// s.raw holds the commands nested in it, so `grep f $(awk 'BEGIN{}')` has an
+	// awk program: the command itself must be the awk
+	if s.words[0] != "awk" && s.words[0] != "gawk" {
+		return false
+	}
 	progs := awkPrograms(s.raw)
 	for _, p := range progs {
 		if !strings.HasPrefix(strings.TrimSpace(p), "BEGIN") || strings.Contains(p, "END") {
@@ -605,6 +614,84 @@ func beginOnly(s rawSeg) bool {
 		}
 	}
 	return len(progs) > 0
+}
+
+// testNumOps are the operators of a test that compare two values; any other
+// word of a test that starts with a dash is a primary (-f, -z, -n, -e ...) or a
+// connective (-a, -o), which tests something besides the total.
+var testNumOps = map[string]bool{"-eq": true, "-ne": true, "-lt": true, "-le": true, "-gt": true, "-ge": true}
+
+var testPrimaryRE = regexp.MustCompile(`^-[A-Za-z]+$`)
+
+// testPrimaries refuses a test that holds more than a comparison: a file test,
+// a string test, or a -a / -o that joins the comparison to one. Reading the
+// total in one primary does not make the others the gate's.
+func testPrimaries(s rawSeg) string {
+	if s.words[0] == "[[" && s.words[len(s.words)-1] != "]]" {
+		return "the gate holds a [[ ]] test cut by && or ||, so a primary of it is not checked (" + strings.TrimSpace(s.raw) + ")"
+	}
+	for _, a := range s.words[1:] {
+		if testPrimaryRE.MatchString(a) && !testNumOps[a] {
+			return "the gate holds a test with a " + a + " primary besides the comparison (" + strings.TrimSpace(s.raw) + "): an independent check or a bypass that covblocks --max 0 would drop"
+		}
+	}
+	return ""
+}
+
+// filterOpts describes the options of a filter: those that take the next word
+// as their value (args), those among them that supply the program or the
+// pattern (prog), and whether the first operand is the program or pattern.
+var filterOpts = map[string]struct {
+	args, prog map[string]bool
+	firstProg  bool
+}{
+	"grep":  {map[string]bool{"-e": true, "-f": true, "-m": true, "-A": true, "-B": true, "-C": true, "-d": true, "-D": true}, map[string]bool{"-e": true, "-f": true}, true},
+	"egrep": {map[string]bool{"-e": true, "-f": true, "-m": true, "-A": true, "-B": true, "-C": true, "-d": true, "-D": true}, map[string]bool{"-e": true, "-f": true}, true},
+	"sed":   {map[string]bool{"-e": true, "-f": true, "-l": true}, map[string]bool{"-e": true, "-f": true}, true},
+	"awk":   {map[string]bool{"-v": true, "-F": true, "-f": true}, map[string]bool{"-f": true}, true},
+	"gawk":  {map[string]bool{"-v": true, "-F": true, "-f": true}, map[string]bool{"-f": true}, true},
+	"cut":   {map[string]bool{"-d": true, "-f": true, "-c": true, "-b": true}, nil, false},
+	"head":  {map[string]bool{"-n": true, "-c": true}, nil, false},
+	"tail":  {map[string]bool{"-n": true, "-c": true}, nil, false},
+	"bc":    {nil, nil, false},
+}
+
+// fileOperands counts what a filter is given to read besides its input: the
+// operands that are neither its program or pattern nor an option's value, and a
+// grep -r. A `<` redirection counts through the word it names.
+func fileOperands(w string, words []string) int {
+	o := filterOpts[w]
+	n, skip, ddash, prog := 0, false, false, o.firstProg
+	for _, a := range words[1:] {
+		switch {
+		case skip:
+			skip = false
+		case ddash || !strings.HasPrefix(a, "-") || a == "-":
+			switch {
+			case strings.HasPrefix(a, "<"):
+			case (w == "awk" || w == "gawk") && assignWord.MatchString(a):
+			case prog:
+				prog = false
+			default:
+				n++
+			}
+		case a == "--":
+			ddash = true
+		case o.args[a]:
+			skip = true
+			if o.prog[a] {
+				prog = false
+			}
+		default:
+			if len(a) > 2 && o.prog[a[:2]] {
+				prog = false // -ePATTERN
+			}
+			if (w == "grep" || w == "egrep") && !strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], "rR") {
+				n++ // a recursive grep reads a tree
+			}
+		}
+	}
+	return n
 }
 
 // foreignCheck refuses what covblocks --max 0 would drop with the gate: a test
@@ -616,14 +703,26 @@ func foreignCheck(segs []rawSeg, vars map[string]bool) string {
 		if len(s.words) == 0 {
 			continue
 		}
-		switch w := s.words[0]; {
+		w := s.words[0]
+		if w != "[[" && slices.Contains(s.words, "]]") {
+			return "the gate holds a [[ ]] test cut by && or ||, so a primary of it is not checked (" + strings.TrimSpace(s.raw) + ")"
+		}
+		switch {
 		case w == "[" || w == "[[" || w == "test":
+			if why := testPrimaries(s); why != "" {
+				return why
+			}
 			if !refsVar(s.raw, vars) && !strings.Contains(s.raw, "go tool cover") {
 				return "the gate holds a test that does not read the total (" + strings.TrimSpace(s.raw) + "): an independent check or a bypass that covblocks --max 0 would drop"
 			}
 		case filters[w]:
 			if beginOnly(s) {
 				continue // reads no input at all
+			}
+			// a file operand wins over the pipe: `echo | grep -q FAIL test.log`
+			// checks test.log
+			if fileOperands(w, s.words) > 0 {
+				return "the gate holds a " + w + " that reads a file, not the total (" + strings.TrimSpace(s.raw) + "): an independent check that covblocks --max 0 would drop"
 			}
 			if !s.piped && !strings.Contains(s.raw, "<<<") && !strings.Contains(s.raw, "go tool cover") {
 				return "the gate holds a " + w + " that reads a file, not the total (" + strings.TrimSpace(s.raw) + "): an independent check that covblocks --max 0 would drop"
@@ -865,7 +964,25 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 	// (an awk program is code in quotes: its exit counts)
 	// each command is judged as a command (rawSegments), not by the words in the
 	// text: an `exit 1` in an echo is not an exit
-	fails, swallowed := stepFails(rawSegs)
+	// stepFails assumes the step runs with errexit and in the foreground: a step
+	// that turns errexit off, or a gate command sent to the background, does not
+	// stop on the gate's failure now, and covblocks --max 0 would
+	// (a gate that exits explicitly still stops it: only a bare test relies on errexit)
+	errexit := true
+	for _, s := range rawSegments(strings.Join(code, "\n")) {
+		if len(s.words) > 1 && s.words[0] == "set" && (slices.Contains(s.words[1:], "+e") || slices.Contains(s.words[1:], "errexit") && slices.Contains(s.words[1:], "+o")) {
+			errexit = false
+		}
+	}
+	for _, s := range rawSegs {
+		if s.after == "&" {
+			return gatePlan{}, "the gate runs a command in the background, so its failure does not stop the step and covblocks --max 0 would make it blocking"
+		}
+	}
+	fails, swallowed := stepFails(rawSegs, errexit)
+	if !fails && !errexit {
+		return gatePlan{}, "the step runs set +e, so a failure of the gate does not stop it and covblocks --max 0 would make it blocking"
+	}
 	if !fails {
 		return gatePlan{}, "nothing in it exits non-zero, so it only warns and covblocks --max 0 would make it blocking"
 	}
