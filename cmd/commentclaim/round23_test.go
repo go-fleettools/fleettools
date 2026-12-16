@@ -49,9 +49,17 @@ func TestR23FlowScan(t *testing.T) {
 		{"document end resets", []string{"k: [\"a", "..."}, 0, 0},
 	} {
 		s := newYamlCont()
-		for _, l := range c.lines {
-			s.flowScan(l)
-		}
+		func() {
+			// A panic is a failed assertion here, not a luckily red suite.
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("%s: flowScan panicked: %v", c.name, r)
+				}
+			}()
+			for _, l := range c.lines {
+				s.flowScan(l)
+			}
+		}()
 		if s.flow != c.flow || s.q != c.q {
 			t.Errorf("%s: flow=%d q=%q, want flow=%d q=%q", c.name, s.flow, s.q, c.flow, c.q)
 		}
