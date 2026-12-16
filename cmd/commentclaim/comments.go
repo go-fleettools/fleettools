@@ -905,7 +905,7 @@ func yamlMayContinue(prev, l string) bool {
 	// opens no plain scalar; a word that merely ends in one (a?, a-, a>, a}, a])
 	// is plain text.
 	last := t[strings.LastIndexAny(t, " \t")+1:]
-	if strings.HasSuffix(t, ":") || strings.ContainsAny(last[:1], "|>") ||
+	if strings.HasSuffix(t, ":") || strings.HasPrefix(last, "|") || strings.HasPrefix(last, ">") ||
 		last == "-" || last == "?" || last == "[" || last == "{" {
 		return false
 	}
