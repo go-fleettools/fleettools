@@ -63,7 +63,7 @@ func TestR19FailClosed(t *testing.T) {
 // TestR19Helpers pins the small decisions of the fail-closed rules one by one.
 func TestR19Helpers(t *testing.T) {
 	for s, want := range map[string]bool{
-		"": true, "  ": true, "- ": true, "-": true, "? ": true, ": ": true, ", ": true,
+		"": true, "  ": true, "-\t": true, "&a": true, "!t": true, "-\ta": false, "?a": false, ":x": false, "- &a": true, "- ": true, "-": true, "? ": true, ": ": true, ", ": true,
 		"[": true, "{ [ ": true, "&a ": true, "!t ": true, "- &a !t [ ": true,
 		"k: ": false, "-a ": false, "a ": false, "k:": false, "- k: ": false, "&a x ": false,
 	} {
@@ -81,7 +81,8 @@ func TestR19Helpers(t *testing.T) {
 		{"- a", "  - x", true}, {"k: a,", "  - x", true}, {"k: a?", "  - x", false},
 		{"k: a-", "  - x", false}, {"k: >", "  - x", false}, {"k: a>", "  - x", false},
 		{"k: a}", "  - x", false}, {"k: a]", "  - x", false}, {"k: {", "  - x", false},
-		{"k: \"a\"", "  - x", false},
+		{"k: \"a\"", "  - x", false}, {" # c", "  - x", false}, {"  ", "  - x", false},
+		{"k: a #", "  - x", true},
 	} {
 		if got := yamlMayContinue(c.prev, c.l); got != c.want {
 			t.Errorf("yamlMayContinue(%q, %q) = %v, want %v", c.prev, c.l, got, c.want)

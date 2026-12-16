@@ -891,20 +891,18 @@ func commentStart(o hashOpts, s string) int {
 // plain text, not in an indicator, a quote or a bracket, and l is indented deeper.
 // A sibling list item, or the first item under "key:", is not a continuation.
 func yamlMayContinue(prev, l string) bool {
-	if prev == "" {
-		return false
-	}
 	t := prev
 	if h := strings.Index(t, " #"); h >= 0 {
 		t = t[:h]
 	}
 	t = strings.TrimRight(t, " \t")
-	if t == "" || strings.HasPrefix(strings.TrimLeft(t, " \t"), "#") {
+	if body := strings.TrimLeft(t, " \t"); body == "" || strings.HasPrefix(body, "#") {
 		return false
 	}
-	switch t[len(t)-1] {
-	case ':', '|', '>', '-', '"', '\'', ']', '}', '?', '[', '{':
-		return false
+	for _, e := range []string{":", "|", ">", "-", "\"", "'", "]", "}", "?", "[", "{"} {
+		if strings.HasSuffix(t, e) {
+			return false
+		}
 	}
 	pi, _ := indentOf(prev)
 	li, _ := indentOf(l)
@@ -918,23 +916,20 @@ func yamlMayContinue(prev, l string) bool {
 func yamlIndicatorsOnly(s string) bool {
 	for {
 		s = strings.TrimLeft(s, " \t")
-		if s == "" {
+		switch {
+		case s == "":
 			return true
-		}
-		switch s[0] {
-		case '[', '{', ',':
+		case strings.HasPrefix(s, "["), strings.HasPrefix(s, "{"), strings.HasPrefix(s, ","):
 			s = s[1:]
-		case '-', '?', ':':
-			if len(s) > 1 && s[1] != ' ' && s[1] != '\t' {
+		case strings.HasPrefix(s, "-"), strings.HasPrefix(s, "?"), strings.HasPrefix(s, ":"):
+			rest := s[1:]
+			if rest != "" && strings.TrimLeft(rest, " \t") == rest {
 				return false
 			}
-			s = s[1:]
-		case '&', '!':
-			j := strings.IndexAny(s, " \t")
-			if j < 0 {
-				return true
-			}
-			s = s[j:]
+			s = rest
+		case strings.HasPrefix(s, "&"), strings.HasPrefix(s, "!"):
+			// a node property runs to the next blank
+			s = strings.TrimLeftFunc(s, func(r rune) bool { return r != ' ' && r != '\t' })
 		default:
 			return false
 		}
