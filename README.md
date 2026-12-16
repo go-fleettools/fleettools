@@ -145,8 +145,14 @@ that cost a wrong answer to learn.
 
 ### Every one of them says when it is not the code in this repository
 
-`fleet.WarnIfStale` runs first in every `main` and writes at most one line to
-stderr. It costs **at most one REST `compare` request per revision per hour**
+`fleet.WarnIfStale` runs first in every `main` except `replystamp`'s, and writes
+at most one line to stderr. **`replystamp` is the one exception** (#555): it runs
+before every tool call, and `internal/fleet` imports `net/http` for this check,
+which links `crypto/tls`, x509 and about 80 package inits into it (-26.6 % start-up
+without them, measured). So a stale `replystamp` run from a terminal says nothing;
+`TestEveryCommandAsksWhetherItIsStale` names the exemption, and the `initcost`
+gate (one baseline per GOOS, `cmd/replystamp/initcost.<goos>.json`) refuses
+`net/http`, `crypto/tls` and `internal/fleet` in that binary. For the others it costs **at most one REST `compare` request per revision per hour**
 (answers, failures included, are cached under `os.UserCacheDir()/fleettools/stalecheck`;
 a corrupt or future-dated cache means "ask"; a remembered failure still says
 "could not tell … (last answer N old)", never silence), sent with the token from

@@ -175,11 +175,11 @@ func main() {
 	cli.RunStopHook(RootCmd())
 }
 
-// dispatch handles hook mode and reports whether it did. warn is the staleness
-// warning, which is a `gh api` call (553 ms measured): ⛔ HOOK MODE NEVER CALLS
-// IT. A PreToolUse hook runs before every tool call, and a network round trip
-// there is paid hundreds of times a session. It is a parameter so a test can
-// assert it.
+// dispatch handles hook mode and reports whether it did. warn is a hook for a
+// staleness warning on the non-hook path; main passes a no-op since #555
+// (fleet.WarnIfStale would link net/http into this binary). ⛔ HOOK MODE NEVER
+// CALLS IT: a PreToolUse hook runs before every tool call. It is a parameter so
+// a test can assert that.
 func dispatch(args []string, stdout, stderr io.Writer, warn func(io.Writer)) bool {
 	// --clock is decided from the raw argv too, and never reaches cobra: its
 	// answer is context, not a decision, so even a malformed flag must still
