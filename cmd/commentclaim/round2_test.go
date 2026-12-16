@@ -5,7 +5,6 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-	"time"
 )
 
 // A stray quote on one line must not hide the claim on the lines after it,
@@ -90,19 +89,29 @@ func TestR2HCLComments(t *testing.T) {
 
 // lexHash is linear on a line made of unterminated quotes whose every closer
 // is escaped: 64K of them took 2.34 s when each quote rescanned the line.
+// The bound is on the bytes the quote scanners read (quoteScans), not on the wall
+// clock: a count is exact at any load, and a quadratic lexer reads n*n/2 bytes.
 func TestR2HashLexerIsLinearOnEscapedQuotes(t *testing.T) {
-	const bound = 500 * time.Millisecond
-	for name, line := range map[string]string{
-		"double":  "\"" + strings.Repeat("\\\"", 1<<16),
-		"single":  "'" + strings.Repeat("\\'", 1<<16),
-		"mixed":   "\"'" + strings.Repeat("\\\"\\'", 1<<15),
-		"nesting": strings.Repeat("\"'", 1<<16),
-	} {
+	shapes := map[string]func(n int) string{
+		"double":  func(n int) string { return "\"" + strings.Repeat("\\\"", n) },
+		"single":  func(n int) string { return "'" + strings.Repeat("\\'", n) },
+		"mixed":   func(n int) string { return "\"'" + strings.Repeat("\\\"\\'", n/2) },
+		"nesting": func(n int) string { return strings.Repeat("\"'", n) },
+	}
+	scans := func(kind, line string) int {
+		quoteScans = 0
+		blocksOf(kind, []byte(line+"\n"))
+		return quoteScans
+	}
+	for name, shape := range shapes {
 		for _, kind := range []string{"hash", "hcl"} {
-			start := time.Now()
-			blocksOf(kind, []byte(line+"\n"))
-			if d := time.Since(start); d > bound {
-				t.Errorf("%s %s: %d bytes took %v, over %v", kind, name, len(line), d, bound)
+			small, big := shape(1<<14), shape(1<<15)
+			a, b := scans(kind, small), scans(kind, big)
+			if a > 4*len(small) || b > 4*len(big) {
+				t.Errorf("%s %s: read %d of %d bytes and %d of %d: more than 4 per byte", kind, name, a, len(small), b, len(big))
+			}
+			if b > 2*a+64 {
+				t.Errorf("%s %s: doubling the line took the scans from %d to %d", kind, name, a, b)
 			}
 		}
 	}

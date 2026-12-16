@@ -77,13 +77,13 @@ func TestR19Helpers(t *testing.T) {
 	}{
 		{"k: a", "  - x", true}, {"k: a", "- x", false}, {"k:", "  - x", false},
 		{"k: 'a'", "  - x", true}, {"k: a # c", "  - x", true}, {"", "  - x", false},
-		{"# c", "  - x", false}, {"k: [", "  - x", false}, {"k: a |", "  - x", true},
+		{"# c", "  - x", false}, {"k: [", "  - x", true}, {"k: a |", "  - x", true},
 		{"- a", "  - x", true}, {"k: a,", "  - x", true}, {"k: a?", "  - x", true},
 		{"k: a-", "  - x", true}, {"k: >", "  - x", false}, {"k: a>", "  - x", true},
-		{"k: a}", "  - x", true}, {"k: a]", "  - x", true}, {"k: {", "  - x", false},
+		{"k: a}", "  - x", true}, {"k: a]", "  - x", true}, {"k: {", "  - x", true},
 		{"k: \"a\"", "  - x", true}, {" # c", "  - x", false}, {"  ", "  - x", false},
 		{"k: a #", "  - x", true}, {"k: |-", "  - x", false}, {"-", "  - x", false},
-		{"k: ?", "  - x", false}, {"k: -", "  - x", false}, {"k: [", "  - x", false},
+		{"k: ?", "  - x", false}, {"k: -", "  - x", false}, {"k: [", "  - x", true},
 	} {
 		st := newYamlCont()
 		yamlStep(st, c.prev)

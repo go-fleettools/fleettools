@@ -3,7 +3,6 @@ package main
 import (
 	"strings"
 	"testing"
-	"time"
 )
 
 // Round 13: the probes of the round-12 review (a quote that opens inside a
@@ -58,11 +57,20 @@ func TestR13ReviewProbes(t *testing.T) {
 }
 
 func TestR13ParenDepth(t *testing.T) {
-	src := strings.Repeat("if (", 1<<20) + "\n" + "a = b / 2; // this guard always refuses, no escape 'x'\n"
-	start := time.Now()
-	verdict(t, "a.ts", src)
-	if d := time.Since(start); d > 10*time.Second {
-		t.Errorf("deep parens took %v", d)
+	// The bound is on the lexer's work (clexSteps, parenScans), not on the wall clock.
+	work := func(n int) (steps, paren, size int) {
+		src := strings.Repeat("if (", n) + "\n" + "a = b / 2; // this guard always refuses, no escape 'x'\n"
+		clexSteps, parenScans = 0, 0
+		verdict(t, "a.ts", src)
+		return clexSteps, parenScans, len(src)
+	}
+	s1, p1, n1 := work(1 << 14)
+	s2, p2, n2 := work(1 << 15)
+	if s1 > 2*n1 || s2 > 2*n2 || p1 > 4*n1 || p2 > 4*n2 {
+		t.Errorf("deep parens: %d steps and %d scans over %d bytes, %d and %d over %d", s1, p1, n1, s2, p2, n2)
+	}
+	if s2 > 2*s1+64 || p2 > 2*p1+64 {
+		t.Errorf("deep parens: doubling the input took the work from %d/%d to %d/%d", s1, p1, s2, p2)
 	}
 }
 

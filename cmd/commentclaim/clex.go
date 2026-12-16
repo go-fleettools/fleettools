@@ -255,6 +255,7 @@ func parenKind(l string, i int, prevDot bool) byte {
 			j--
 		}
 		w := wordBefore(l, j)
+		parenScans += i - j + len(w) + 1
 		switch {
 		case w != "" && afterMemberDot(l, j-len(w), prevDot):
 			// o.if(a) is a call of the property if, not a header (ECMAScript,
@@ -451,6 +452,7 @@ func lexCLang(lines lineSeq, lg cLang, sl *segList) ([]segment, lineSet, string)
 		ctlClose := -1 // the index of the last ) that closed an if, while, for or with header
 		i := 0
 		for i < len(l) {
+			clexSteps++
 			switch {
 			case depth > 0:
 				j := i

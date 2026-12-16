@@ -116,6 +116,8 @@ jobs:
         run: go test -run '^$' -fuzz FuzzExtract -fuzztime 30s ./cmd/commentclaim
       - name: fuzz the diff parser of commentclaim
         run: go test -run '^$' -fuzz FuzzParseDiff -fuzztime 30s ./cmd/commentclaim
+      - name: fuzz the YAML continuation rule against yaml.v3
+        run: go test -run '^$' -fuzz FuzzYAMLOracle -fuzztime 30s ./cmd/commentclaim
 
       # The planted xz bomb (1.5 GiB declared over a few bytes) runs as a
       # compiled binary under a virtual memory limit and GOMEMLIMIT, so a

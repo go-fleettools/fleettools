@@ -346,9 +346,11 @@ func skipQuotedRaw(l string, i int, raw bool) (int, bool) {
 		if l[j] == '\\' && q != '`' && !raw {
 			j++
 		} else if l[j] == q {
+			quoteScans += j + 1 - i
 			return j + 1, true
 		}
 	}
+	quoteScans += len(l) - i
 	return len(l), false
 }
 
@@ -402,6 +404,11 @@ func pyPrefix(l string, i int) (prefixed, fstring bool) {
 // leadScans counts the scans of a line for the end of its leading blanks and
 // string prefix letters, which a test reads to hold the work to one per line.
 var leadScans int
+
+// quoteScans counts the bytes skipQuotedRaw and closeIn read, clexSteps the turns
+// of the C lexer's loop over a line and parenScans the bytes parenKind reads: the
+// tests hold each to a multiple of the input, which is exact under any load.
+var quoteScans, clexSteps, parenScans int
 
 // leadEnd is the index where the blanks at the start of l, followed by string
 // prefix letters (r, u, b, f), end. A triple quote at or before it opens a
@@ -902,6 +909,15 @@ func yamlStep(s *yamlCont, l string) bool {
 		}
 		s.blk = yNone
 	}
+	// Inside a flow collection ([ ] or { }) indentation means nothing (YAML 1.2.2
+	// 7.3.3): every line goes on the scalar before it, and no line opens a node. A
+	// plain scalar that held the bracket as text goes on after the collection, so
+	// base is kept.
+	inFlow := s.flow > 0 || s.q != 0
+	s.flowScan(l)
+	if inFlow {
+		return true
+	}
 	cont := s.base != yNone && ind > s.base
 	t := l
 	if h := strings.Index(t, " #"); h >= 0 {
@@ -957,9 +973,72 @@ type yamlCont struct {
 	base int
 	blk  int // a block scalar is open: its content is deeper than this
 	open []int
+	flow int  // unquoted [ and { minus ] and } so far: above 0 is flow context
+	q    byte // a quote opened inside flow context and not closed yet
 }
 
 func newYamlCont() *yamlCont { return &yamlCont{base: yNone, blk: yNone} }
+
+// flowScan counts the brackets of l that are not in a quoted span and not in a
+// comment. An unclosed quote is carried to the next line only inside flow context,
+// where a quoted scalar may span lines; outside it the quote is plain text. A
+// closer never takes the depth below 0, and "---" or "..." in column 0 resets it.
+func (s *yamlCont) flowScan(l string) {
+	if strings.HasPrefix(l, "---") || strings.HasPrefix(l, "...") {
+		s.flow, s.q = 0, 0
+	}
+	i := 0
+	if s.q != 0 {
+		j := closeFlowQuote(l, 0, s.q)
+		if j < 0 {
+			return
+		}
+		s.q, i = 0, j
+	}
+	for ; i < len(l); i++ {
+		switch c := l[i]; c {
+		case '[', '{':
+			s.flow++
+		case ']', '}':
+			if s.flow > 0 {
+				s.flow--
+			}
+		case '#':
+			if i == 0 || l[i-1] == ' ' || l[i-1] == '\t' {
+				return
+			}
+		case '\'', '"':
+			if i > 0 && !strings.ContainsRune(" \t,[{:", rune(l[i-1])) {
+				continue // an apostrophe inside a word
+			}
+			j := closeFlowQuote(l, i+1, c)
+			if j < 0 {
+				if s.flow > 0 {
+					s.q = c
+				}
+				return
+			}
+			i = j - 1
+		}
+	}
+}
+
+// closeFlowQuote returns the index after the quote q that closes a span whose text
+// starts at from, or -1 when the line ends first. ” is an escape in a single
+// quoted span, a backslash in a double quoted one.
+func closeFlowQuote(l string, from int, q byte) int {
+	for i := from; i < len(l); i++ {
+		switch {
+		case q == '"' && l[i] == '\\':
+			i++
+		case l[i] == q && q == '\'' && i+1 < len(l) && l[i+1] == '\'':
+			i++
+		case l[i] == q:
+			return i + 1
+		}
+	}
+	return -1
+}
 
 // yamlDashWidth is the width of the leading "- " entries of body.
 func yamlDashWidth(body string) int {
@@ -1057,8 +1136,10 @@ func rbMarker(l, m string) bool {
 func closeIn(s string, q byte) int {
 	if q == '\'' {
 		if e := strings.IndexByte(s, '\''); e >= 0 {
+			quoteScans += e + 1
 			return e + 1
 		}
+		quoteScans += len(s)
 		return -1
 	}
 	for j := 0; j < len(s); j++ {
@@ -1066,9 +1147,11 @@ func closeIn(s string, q byte) int {
 		case '\\':
 			j++
 		case q:
+			quoteScans += j + 1
 			return j + 1
 		}
 	}
+	quoteScans += len(s)
 	return -1
 }
 
