@@ -63,7 +63,7 @@ func TestR19FailClosed(t *testing.T) {
 // TestR19Helpers pins the small decisions of the fail-closed rules one by one.
 func TestR19Helpers(t *testing.T) {
 	for s, want := range map[string]bool{
-		"": true, "  ": true, "-\t": true, "&a": true, "!t": true, "-\ta": false, "?a": false, ":x": false, "- &a": true, "- ": true, "-": true, "? ": true, ": ": true, ", ": true,
+		"": true, "  ": true, "-\t": true, "&a": true, "!t": true, "-\ta": false, "-[": false, "-&a": false, "?[": false, ":,": false, "-!t": false, "?a": false, ":x": false, "- &a": true, "- ": true, "-": true, "? ": true, ": ": true, ", ": true,
 		"[": true, "{ [ ": true, "&a ": true, "!t ": true, "- &a !t [ ": true,
 		"k: ": false, "-a ": false, "a ": false, "k:": false, "- k: ": false, "&a x ": false,
 	} {
