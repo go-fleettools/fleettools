@@ -54,3 +54,17 @@ func TestSedProgramEndsAndUnclosed593r8(t *testing.T) {
 		guardCase(t, "sed "+c.p, func() any { return sedProgramWhy(c.p) }, c.want)
 	}
 }
+
+// A command word that is quoted cannot be read as the command it names: the
+// checks refuse it by the reason of cmdWords, and never index an empty slice.
+func TestQuotedCommandWordRefused593r8(t *testing.T) {
+	guardCase(t, "quoted awk", func() any {
+		return sideEffect(rawSegments(`echo 1 | Y='a' awk '{ if ($1+0 < 100) exit 1 }'`))
+	}, "a awk the check cannot read: the command word cannot be read")
+	guardCase(t, "quoted [", func() any {
+		return foreignCheck(rawSegments(`Y="a b" [ 1 -eq 1 ]`), map[string]bool{})
+	}, "the gate holds a [ test the check cannot read (the command word cannot be read)")
+	guardCase(t, "quoted grep", func() any {
+		return foreignCheck(rawSegments(`echo 1 | Y="a b" grep -q 1`), map[string]bool{})
+	}, "the gate holds a grep the check cannot read (the command word cannot be read): Y=\"a b\" grep -q 1")
+}
