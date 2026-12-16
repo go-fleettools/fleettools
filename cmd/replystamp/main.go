@@ -75,10 +75,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
-	"github.com/go-fleettools/fleettools/internal/fleet"
 	cli "github.com/go-fleettools/fleettools/internal/hcli"
 	tsx "github.com/go-fleettools/fleettools/internal/transcript"
 	"github.com/go-hamadryad/hamadryad/cobra"
@@ -166,17 +166,20 @@ JSON on stdout. A runtime fatal error (out of memory, a concurrent map
 write) and SIGQUIT cannot be recovered and still exit 2.`
 
 func main() {
-	if dispatch(os.Args[1:], os.Stdout, os.Stderr, func(w io.Writer) { fleet.WarnIfStale(w) }) {
+	// ⛔ No fleet.WarnIfStale here (fleettools#555): internal/fleet imports
+	// net/http for it, which links crypto/tls, x509 and ~80 package inits into a
+	// binary run before every tool call. Hook mode never asked anyway.
+	if dispatch(os.Args[1:], os.Stdout, os.Stderr, func(io.Writer) {}) {
 		return
 	}
 	cli.RunStopHook(RootCmd())
 }
 
-// dispatch handles hook mode and reports whether it did. warn is the staleness
-// warning, which is a `gh api` call (553 ms measured): ⛔ HOOK MODE NEVER CALLS
-// IT. A PreToolUse hook runs before every tool call, and a network round trip
-// there is paid hundreds of times a session. It is a parameter so a test can
-// assert it.
+// dispatch handles hook mode and reports whether it did. warn is a hook for a
+// staleness warning on the non-hook path; main passes a no-op since #555
+// (fleet.WarnIfStale would link net/http into this binary). ⛔ HOOK MODE NEVER
+// CALLS IT: a PreToolUse hook runs before every tool call. It is a parameter so
+// a test can assert that.
 func dispatch(args []string, stdout, stderr io.Writer, warn func(io.Writer)) bool {
 	// --clock is decided from the raw argv too, and never reaches cobra: its
 	// answer is context, not a decision, so even a malformed flag must still
@@ -290,7 +293,7 @@ func runClock(in io.Reader, stdout, stderr io.Writer) {
 	var p struct {
 		Event string `json:"hook_event_name"`
 	}
-	if json.Unmarshal(raw, &p) == nil && eventRe.MatchString(p.Event) {
+	if json.Unmarshal(raw, &p) == nil && validEvent(p.Event) {
 		event = p.Event
 	}
 	out := map[string]map[string]string{"hookSpecificOutput": {
@@ -301,7 +304,21 @@ func runClock(in io.Reader, stdout, stderr io.Writer) {
 	fmt.Fprintln(stdout, string(b))
 }
 
-var eventRe = regexp.MustCompile(`^[A-Za-z]{1,40}$`)
+// validEvent is `^[A-Za-z]{1,40}$` written by hand, so the --clock path
+// compiles nothing (fleettools#555). event_test.go holds the differential test
+// against that regexp and a fuzz target.
+func validEvent(s string) bool {
+	if len(s) < 1 || len(s) > 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+	return true
+}
 
 // now is the seam the tests move, because every verdict about staleness is a
 // comparison against it.
@@ -603,12 +620,19 @@ func (v verdict) subject() string {
 // — could never match and a reply stamped with an IANA zone name was refused.
 // Found in review, 2026-11-12, and confirmed by measurement. A cap is a claim
 // about what a zone may be called, and I had no business making a tight one.
-var stampRe = regexp.MustCompile(`^\*\*\[(\d{4})-(\d{2})-(\d{2}) (\d{1,2}):(\d{2})(?::(\d{2}))? ([A-Za-z][A-Za-z0-9/_+-]{1,39})\]\*\*`)
+//
+// ⛔ LAZY, not package-level: a `var x = regexp.MustCompile` compiles at EVERY
+// start, hook or not (fleettools#555); sync.OnceValue compiles on first use.
+var stampRe = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^\*\*\[(\d{4})-(\d{2})-(\d{2}) (\d{1,2}):(\d{2})(?::(\d{2}))? ([A-Za-z][A-Za-z0-9/_+-]{1,39})\]\*\*`)
+})
 
 // twelveHourRe is checked FIRST, because a 12-hour stamp fails stampRe and
 // would otherwise be reported as "no stamp at all" -- a true statement that
 // names the wrong defect and sends the next reply looking in the wrong place.
-var twelveHourRe = regexp.MustCompile(`(?i)^\*\*\[[^\]]*\b\d{1,2}:\d{2}(:\d{2})?\s*(am|pm)\b`)
+var twelveHourRe = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?i)^\*\*\[[^\]]*\b\d{1,2}:\d{2}(:\d{2})?\s*(am|pm)\b`)
+})
 
 func judge(text string, clock time.Time, tolerance time.Duration) verdict {
 	// Leading whitespace only: a stamp under a blank line is still the opening
@@ -635,10 +659,10 @@ func judge(text string, clock time.Time, tolerance time.Duration) verdict {
 	t := normalise(raw)
 	got := opening(raw)
 
-	if twelveHourRe.MatchString(t) {
+	if twelveHourRe().MatchString(t) {
 		return verdict{kind: twelveHour, got: got}
 	}
-	m := stampRe.FindStringSubmatch(t)
+	m := stampRe().FindStringSubmatch(t)
 	if m == nil {
 		return verdict{kind: missing, got: got}
 	}
@@ -761,7 +785,7 @@ const wanted = "**[2026-11-01 21:05 CET]**"
 // zone name would not match the stamp pattern, the stamp is not offered.
 func currentStamp() string {
 	s := now().Format("**[2006-01-02 15:04 MST]**")
-	if !stampRe.MatchString(s) {
+	if !stampRe().MatchString(s) {
 		return ""
 	}
 	return s
