@@ -165,12 +165,19 @@ func judge(reply string) (string, bool) {
 	if waived(text) {
 		return "", false
 	}
-	for _, p := range closingParagraphs(text, judgedParagraphs) {
-		_, ok := offer(p)
-		if !ok {
-			continue
+	p, ok := offering(closingParagraphs(text, judgedParagraphs))
+	if !ok {
+		return "", false
+	}
+	return p, true
+}
+
+// offering is the first of paragraphs that offers to open an issue.
+func offering(paragraphs []string) (string, bool) {
+	for _, p := range paragraphs {
+		if _, ok := offer(p); ok {
+			return p, true
 		}
-		return p, true
 	}
 	return "", false
 }
