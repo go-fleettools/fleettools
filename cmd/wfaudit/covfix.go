@@ -676,6 +676,9 @@ type gatePlan struct {
 // steps before it in its job. A non-empty reason refuses.
 func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 	code := codeLines(script)
+	if _, deep := rawSegmentsBounded(strings.Join(code, "\n")); deep {
+		return gatePlan{}, "the step nests commands more than " + strconv.Itoa(maxNest) + " levels deep, past what the rewrite reads"
+	}
 	units := logicalUnits(code)
 	unitOf := make([]int, len(code))
 	for ui, u := range units {
@@ -1106,6 +1109,9 @@ func findCoverEdits(out io.Writer, f string, src []byte) ([]coverEdit, error) {
 			continue
 		}
 		jobWhy := jobRefusal(doc.Content[0], job)
+		if jobWhy == "" && hasWorkingDirectory(doc.Content[0], job) {
+			jobWhy = "its job sets a working-directory, so the profile may be read from another directory than the gate's: where it is missing the old gate exits 0 (go tool cover fails, awk reads nothing) and covblocks --max 0 would turn the step red"
+		}
 		var ts *treeScan
 		for si, st := range steps.Content {
 			_, run := get(st, "run")

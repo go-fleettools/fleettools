@@ -20,15 +20,32 @@ type rawSeg struct {
 // rawSegments splits s into its simple commands, the commands nested in $( ),
 // backticks and ( ) included, in one pass.
 func rawSegments(s string) []rawSeg {
+	segs, _ := rawSegmentsBounded(s)
+	return segs
+}
+
+// maxNest bounds how deep $( ), backticks and ( ) may nest. Every level keeps
+// its own copy of the text it holds, so the cost of a nest of depth d over n
+// bytes is d*n: a hand-written script nests a few levels, and 64 costs 64 times
+// the text, where unbounded it was quadratic (10 KB of "$(" allocated 27 MB,
+// 40 KB 419 MB).
+const maxNest = 64
+
+// rawSegmentsBounded is rawSegments with the nesting bound: deep reports that s
+// nests past maxNest, and then the segments are incomplete and must not be
+// judged: the caller refuses.
+func rawSegmentsBounded(s string) (segs []rawSeg, deep bool) {
 	p := &segParser{s: s}
 	p.parse(0, "", false)
-	return p.out
+	return p.out, p.deep
 }
 
 type segParser struct {
-	s   string
-	i   int
-	out []rawSeg
+	s     string
+	i     int
+	out   []rawSeg
+	depth int
+	deep  bool // the nesting passed maxNest: the parse stopped
 }
 
 // closeSingle is the index of the quote that closes the single quote opened at
@@ -56,6 +73,13 @@ func closeSingle(s string, i int) int {
 // text it read, closer excluded. before is what joins its first command to the
 // one before; group marks that command as opening a group.
 func (p *segParser) parse(closer byte, before string, group bool) string {
+	if p.depth >= maxNest {
+		p.deep = true
+		p.i = len(p.s)
+		return ""
+	}
+	p.depth++
+	defer func() { p.depth-- }()
 	start := p.i
 	var raw, wb strings.Builder
 	emit := func(after string) {
@@ -165,9 +189,12 @@ func (p *segParser) nested(raw *strings.Builder) bool {
 		}
 		inner := p.s[p.i+1 : end]
 		raw.WriteString(p.s[p.i:min(end+1, len(p.s))])
-		sub := &segParser{s: inner}
+		sub := &segParser{s: inner, depth: p.depth}
 		sub.parse(0, "", false)
 		p.out = append(p.out, sub.out...)
+		if sub.deep {
+			p.deep = true
+		}
 		p.i = min(end+1, len(p.s))
 	case strings.HasPrefix(rest, "${{"), strings.HasPrefix(rest, "${"):
 		term := "}"

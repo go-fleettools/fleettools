@@ -35,6 +35,28 @@ func jobRefusal(root, job *yaml.Node) string {
 	return ""
 }
 
+// hasWorkingDirectory reports whether the workflow's or the job's defaults.run,
+// or one of the job's steps, sets a working-directory.
+func hasWorkingDirectory(root, job *yaml.Node) bool {
+	for _, n := range []*yaml.Node{job, root} {
+		_, d := get(n, "defaults")
+		_, r := get(d, "run")
+		if k, _ := get(r, "working-directory"); k != nil {
+			return true
+		}
+	}
+	_, steps := get(job, "steps")
+	if steps == nil {
+		return false
+	}
+	for _, st := range steps.Content {
+		if k, _ := get(st, "working-directory"); k != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func mentionsWorkflowCall(on *yaml.Node) bool {
 	switch on.Kind {
 	case yaml.ScalarNode:
