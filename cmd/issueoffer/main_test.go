@@ -188,8 +188,8 @@ func TestHookCannotKeepState(t *testing.T) {
 	if strings.TrimSpace(out) != "{}" || !strings.Contains(errOut, "cannot keep state") {
 		t.Errorf("no dir: %q %q", out, errOut)
 	}
-	if _, _, code := run(t, "", "why"); code != 2 {
-		t.Errorf("why without dir: %d", code)
+	if _, e, code := run(t, "", "why"); code != 2 || !strings.Contains(e, "no home") {
+		t.Errorf("why without dir: %d %q", code, e)
 	}
 	// a state directory that cannot be written
 	file := writeFile(t, "afile", "x")
@@ -328,7 +328,8 @@ func TestReplyOfFileErrors(t *testing.T) {
 	f := writeFile(t, "f", "")
 	old := fstat
 	defer func() { fstat = old }()
-	fstat = func(*os.File) (os.FileInfo, error) { return nil, errors.New("stat") }
+	// a usable FileInfo beside the error: ignoring the error would read the file
+	fstat = func(*os.File) (os.FileInfo, error) { st, _ := os.Stat(f); return st, errors.New("stat") }
 	if _, err := replyOfFile(f); err == nil || err.Error() != "stat" {
 		t.Errorf("stat: %v", err)
 	}
@@ -363,8 +364,8 @@ func TestAppendLineRotatesAndFails(t *testing.T) {
 	if _, err := os.Stat(p + ".1"); err != nil {
 		t.Error("no rotation")
 	}
-	if err := appendLine(dir, []byte("c")); err == nil {
-		t.Error("a directory was appended to")
+	if err := appendLine(dir, []byte("c")); err == nil || !strings.Contains(err.Error(), "directory") {
+		t.Errorf("a directory was appended to: %v", err)
 	}
 }
 
@@ -433,5 +434,62 @@ func TestReplyWithoutUserMessage(t *testing.T) {
 	tr := writeFile(t, "t.jsonl", assistant(t, "a1", offerText))
 	if out, _, _ := run(t, payload("s", tr), "--hook"); !strings.Contains(out, `"block"`) {
 		t.Errorf("partial turn: %q", out)
+	}
+}
+
+// Each early allow says WHY on stderr; the reason is what tells the guards
+// apart, since every one of them ends in the same "{}".
+func TestHookAllowReasons(t *testing.T) {
+	isolate(t)
+	tr := writeFile(t, "t.jsonl", user(t, "u1", "go")+assistant(t, "a1", offerText))
+	cases := []struct{ name, in, want string }{
+		{"not json", "garbage", "not JSON"},
+		{"no transcript", `{"session_id":"s"}`, "names no transcript"},
+		{"missing transcript", payload("s", filepath.Join(t.TempDir(), "absent.jsonl")), "no such file"},
+	}
+	for _, c := range cases {
+		out, e, code := run(t, c.in, "--hook")
+		if code != 0 || strings.TrimSpace(out) != "{}" || !strings.Contains(e, c.want) {
+			t.Errorf("%s: %d %q %q", c.name, code, out, e)
+		}
+	}
+	// the same payload does block, so the cases above stop for their reason
+	if out, _, _ := run(t, payload("s", tr), "--hook"); !strings.Contains(out, `"block"`) {
+		t.Errorf("control: %q", out)
+	}
+}
+
+func TestTranscriptMissingFileMessage(t *testing.T) {
+	_, e, code := run(t, "", "--transcript", filepath.Join(t.TempDir(), "absent.jsonl"))
+	if code == 0 || !strings.Contains(e, "no such file") {
+		t.Errorf("%d %q", code, e)
+	}
+}
+
+func TestHelpRequestedIgnoresStdin(t *testing.T) {
+	isolate(t)
+	tr := writeFile(t, "t.jsonl", user(t, "u1", "go")+assistant(t, "a1", offerText))
+	root := RootCmd()
+	root.InitDefaultHelpFlag()
+	if err := root.Flags().Set("help", "true"); err != nil {
+		t.Fatal(err)
+	}
+	var out, e bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&e)
+	root.SetIn(strings.NewReader(payload("s", tr)))
+	if err := root.RunE(root, nil); err != nil || out.Len() != 0 || e.Len() != 0 {
+		t.Errorf("%v %q %q", err, out.String(), e.String())
+	}
+}
+
+func TestNoDenyLogWithoutStateDir(t *testing.T) {
+	t.Chdir(t.TempDir())
+	old := stateDir
+	defer func() { stateDir = old }()
+	stateDir = func() (string, error) { return "", errors.New("none") }
+	recordDeny("s", "/t", "u", "p")
+	if _, err := os.Stat("denials.jsonl"); err == nil {
+		t.Error("a log was written in the working directory")
 	}
 }

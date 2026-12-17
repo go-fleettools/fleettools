@@ -163,11 +163,8 @@ var (
 
 // replyOf reads a growing tail of r until the last turn's opening is inside it.
 func replyOf(r io.ReaderAt, size int64) (reply, error) {
-	for window := firstWindow; ; window *= 4 {
+	for window := firstWindow; window <= maxTailBytes; window *= 4 {
 		off := max(size-window, 0)
-		if size-off > maxTailBytes {
-			return reply{}, fmt.Errorf("the last turn does not open within %d bytes of the transcript", maxTailBytes)
-		}
 		buf := make([]byte, size-off)
 		if _, err := r.ReadAt(buf, off); err != nil && err != io.EOF {
 			return reply{}, err
@@ -188,6 +185,9 @@ func replyOf(r io.ReaderAt, size int64) (reply, error) {
 			return rep, nil
 		}
 	}
+	// The loop ends by its own bound, so a missing exit above is a wrong
+	// answer, not a hang.
+	return reply{}, fmt.Errorf("the last turn does not open within %d bytes of the transcript", maxTailBytes)
 }
 
 func replyOfFile(path string) (reply, error) {
@@ -336,23 +336,19 @@ type denyRecord struct {
 }
 
 // denyLogPath is "" when there is no state directory.
-func denyLogPath() string {
+func denyLogPath() (string, error) {
 	dir, err := stateDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(dir, "denials.jsonl")
+	return filepath.Join(dir, "denials.jsonl"), err
 }
 
 // recordDeny appends a record to the log; it never fails the caller.
 func recordDeny(session, transcript, uuid, paragraph string) {
-	path := denyLogPath()
-	if path == "" {
-		return
-	}
+	path, err := denyLogPath()
 	b, _ := json.Marshal(denyRecord{Time: now().Format(time.RFC3339), Session: session,
 		Transcript: transcript, UUID: uuid, Paragraph: clip(paragraph, 300)})
-	_ = appendLine(path, append(b, '\n'))
+	if err == nil {
+		_ = appendLine(path, append(b, '\n'))
+	}
 }
 
 // appendLine appends b to the file at path, rotating it at maxLogBytes.
@@ -380,9 +376,9 @@ func whyCmd() *cobra.Command {
 	}
 	c.Flags().IntVarP(&n, "n", "n", 5, "how many records")
 	c.RunE = func(cmd *cobra.Command, args []string) error {
-		path := denyLogPath()
-		if path == "" {
-			return cli.Unanswerable("no state directory to read the log from")
+		path, err := denyLogPath()
+		if err != nil {
+			return cli.Unanswerable("no state directory to read the log from: %v", err)
 		}
 		b, err := os.ReadFile(path)
 		if err != nil {
