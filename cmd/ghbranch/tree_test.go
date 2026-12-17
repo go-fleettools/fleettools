@@ -71,12 +71,13 @@ func TestTreeReadFailureRefused(t *testing.T) {
 	cases := []struct {
 		name      string
 		mine, tip reply
+		cause     string // the reason must name the read that failed, not "empty"
 	}{
-		{"branch commit read fails", reply{http.StatusInternalServerError, "boom"}, tipOK},
-		{"default read fails", good("T1"), reply{http.StatusNotFound, "nope"}},
-		{"branch commit not json", reply{200, "<html>"}, tipOK},
-		{"default not json", good("T1"), reply{200, "<html>"}},
-		{"both fail", reply{500, "x"}, reply{500, "y"}},
+		{"branch commit read fails", reply{http.StatusInternalServerError, "boom"}, tipOK, "500 Internal Server Error: boom"},
+		{"default read fails", good("T1"), reply{http.StatusNotFound, "nope"}, "404 Not Found: nope"},
+		{"branch commit not json", reply{200, "<html>"}, tipOK, "invalid character"},
+		{"default not json", good("T1"), reply{200, "<html>"}, "invalid character"},
+		{"both fail", reply{500, "x"}, reply{500, "y"}, "500 Internal Server Error: x"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -87,6 +88,9 @@ func TestTreeReadFailureRefused(t *testing.T) {
 			}
 			if strings.Contains(out, "landed: tree") {
 				t.Fatalf("a read failure is not identical:\n%s", out)
+			}
+			if !strings.Contains(out, c.cause) || strings.Contains(out, "came back empty") {
+				t.Fatalf("the reason must be the failed read %q:\n%s", c.cause, out)
 			}
 		})
 	}
