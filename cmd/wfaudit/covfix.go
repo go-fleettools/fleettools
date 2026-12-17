@@ -783,6 +783,14 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 	if deep {
 		return gatePlan{}, "the step nests commands more than " + strconv.Itoa(maxNest) + " levels deep, past what the rewrite reads"
 	}
+	// cd (or pushd) moves the step like a working-directory: the profile the
+	// gate reads may then be another file than the one go test wrote (named for
+	// its message; the allow-list at the end refuses every other spelling)
+	for _, s := range stepSegs {
+		if len(s.words) > 0 && (s.words[0] == "cd" || s.words[0] == "pushd") {
+			return gatePlan{}, "the step changes directory (" + s.words[0] + "), so the profile may be read from another directory than the gate's"
+		}
+	}
 	units := logicalUnits(code)
 	for _, u := range units {
 		if loopRE.MatchString(u.skel) {

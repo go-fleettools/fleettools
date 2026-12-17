@@ -147,7 +147,7 @@ func TestCdInStepRefused609(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			wf := covWorkflow(covStep(body))
 			_, out, got := fixCov593(t, wf)
-			if !strings.Contains(out, "allow-list") || got != wf {
+			if !strings.Contains(out, "changes directory") || got != wf {
 				t.Errorf("not refused, or changed:\n%s\n%s", out, got)
 			}
 		})
