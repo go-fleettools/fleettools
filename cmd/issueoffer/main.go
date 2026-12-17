@@ -184,12 +184,15 @@ func replyOf(r io.ReaderAt, size int64) (reply, error) {
 		if err != nil {
 			return reply{}, err
 		}
-		if !opened && off > 0 {
-			continue // the opening is further back: widen the window
+		if opened || off == 0 {
+			return rep, nil
 		}
-		return rep, nil
 	}
 }
+
+// readerAt is a seam: tests wrap the file in a reader that fails after a few
+// reads, so a loop that no longer ends is an assertion, not a hang.
+var readerAt = func(f *os.File) io.ReaderAt { return f }
 
 func replyOfFile(path string) (reply, error) {
 	// A FIFO or a device would block os.Open for ever, and a hook that does not
@@ -206,7 +209,7 @@ func replyOfFile(path string) (reply, error) {
 	if err != nil {
 		return reply{}, err
 	}
-	return replyOf(f, st.Size())
+	return replyOf(readerAt(f), st.Size())
 }
 
 // fstat is the seam a test uses to make a stat fail.
