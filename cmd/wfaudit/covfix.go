@@ -59,6 +59,7 @@ var (
 	// is not one: it writes file, and redirectRE must see it.
 	fdDupRE    = regexp.MustCompile(`\d*>&\d+`)
 	assignRE   = regexp.MustCompile(`(?:^|[;&|\s({])([A-Za-z_]\w*)=`)
+	sepRE      = regexp.MustCompile(`([;&|\s{()}])`)
 	ifRE       = regexp.MustCompile(`(?:^|[;&|\s{(])if\s`)
 	fiRE       = regexp.MustCompile(`(?:^|[;&|\s{(])fi(?:$|[;&|\s})])`)
 	segSplitRE = regexp.MustCompile(`[;|&\n]+`)
@@ -72,6 +73,133 @@ var (
 	failArgRE = regexp.MustCompile(`^(?:[1-9]|!|\(|\$|Q)`)
 )
 
+var (
+	// loopRE: a loop or a case, read on the skeleton (quoted text is gone)
+	loopRE = regexp.MustCompile(`(?:^|[;&|\s{(])(?:for|while|until|case|select)\s`)
+	// funcDefRE: a function definition, name() or function name
+	funcDefRE = regexp.MustCompile(`(?:^|[;&|\s{(])(?:function\s+[A-Za-z_]|[A-Za-z_][\w.:+-]*\s*\(\s*\))`)
+	// exprRE: a GitHub expression, replaced by the runner before the shell reads it
+	exprRE = regexp.MustCompile(`\$\{\{.*?\}\}`)
+	// braceOKRE: the only ${ } forms the segment reader can see through: a plain
+	// name or a positional number. Any other ${ } hides text it does not parse.
+	braceOKRE = regexp.MustCompile("^\\$\\{(?:#?[A-Za-z_][A-Za-z0-9_]*|[0-9]+)(?:[#%:/^,@+=?-][^}$`(){'\"\\\\]*)?\\}")
+	// pathCmdRE: a script of the repository run by a relative path
+	pathCmdRE = regexp.MustCompile(`^\./[A-Za-z0-9_./-]+$`)
+)
+
+// allowedCmds is the allow-list of command words a step may hold: what the rewrite
+// can reason about. Every other command word, a name nobody thought of included,
+// is refused by default.
+var allowedCmds = map[string]bool{
+	"go": true, "echo": true, "printf": true, "test": true, "[": true, "[[": true,
+	"true": true, "false": true, ":": true, "exit": true, "set": true,
+	"tail": true, "head": true, "grep": true, "awk": true, "cut": true, "tr": true,
+	"sort": true, "wc": true, "cat": true, "covblocks": true,
+	// the text tools and shell words the analyses above read and judge by name
+	"sed": true, "gawk": true, "bc": true, "expr": true, "read": true, "tee": true,
+}
+
+// assignNameOK: the names a step may set are lowercase identifiers and a short
+// list of capitalised ones that carry a coverage figure. Every other name (PATH,
+// GO*, BASH_ENV, ENV, IFS, CDPATH ...) is one the shell or a tool reads.
+func assignNameOK(n string) bool {
+	switch n {
+	case "TOTAL", "COVERAGE", "COV", "PCT", "THRESHOLD", "MIN", "TARGET":
+		return true
+	}
+	if n == "" || n[0] < 'a' || n[0] > 'z' {
+		return false
+	}
+	for i := 0; i < len(n); i++ {
+		c := n[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// readTargets: the words that name the variables a read or a printf -v sets
+// (options and their quoted arguments read as Q are kept as names to judge: a
+// false refusal is accepted).
+func readTargets(words []string) []string {
+	var out []string
+	switch words[0] {
+	case "read":
+		for _, w := range words[1:] {
+			if !strings.HasPrefix(w, "-") {
+				out = append(out, w)
+			}
+		}
+	case "printf":
+		for i := 1; i+1 < len(words); i++ {
+			if words[i] == "-v" {
+				out = append(out, words[i+1])
+			}
+		}
+	}
+	return out
+}
+
+// stepHazard refuses a step by what it holds anywhere, not only in the gate: the
+// check is an allow-list of what the rewrite can reason about, a false refusal is
+// accepted and a false acceptance is the defect. A function definition can shadow
+// a command of the gate (awk() { ./check.sh || exit 1; command awk "$@"; }); cd,
+// pushd, popd, CDPATH, source and . move the step to another directory; eval,
+// builtin, command and exec call another command by a spelling the reader does not
+// see; and a command inside ${ } is invisible to it (POSIX XCU 2.6.2).
+func stepHazard(code []string) string {
+	text := strings.Join(code, "\n")
+	if funcDefRE.MatchString(text) {
+		return "the step defines a function, which can shadow a command of the gate"
+	}
+	text = exprRE.ReplaceAllString(text, "X")
+	for i := strings.Index(text, "${"); i >= 0; {
+		if !braceOKRE.MatchString(text[i:]) {
+			return "the step holds a ${ } form the rewrite does not read, where a command can hide"
+		}
+		next := strings.Index(text[i+2:], "${")
+		if next < 0 {
+			break
+		}
+		i += 2 + next
+	}
+	// the constructs that read more text as code or run a command in a way the
+	// segment reader does not see: here-documents, here-strings, process
+	// substitution
+	for _, c := range []string{"<<", "<(", ">("} {
+		if strings.Contains(text, c) {
+			return "the step holds " + c + ", which is not on the allow-list of constructs the rewrite reads"
+		}
+	}
+	segs, deep, unbalanced := rawSegmentsChecked(text)
+	if deep || unbalanced {
+		return "the step is too deep or does not balance, past what the rewrite reads"
+	}
+	for _, s := range segs {
+		// an assignment, alone or as the prefix of a command, is judged by the name it
+		// sets: a name the shell or a tool reads (the command search path, GO*, ENV,
+		// IFS ...) can send a gate command to another program
+		for _, n := range s.sets {
+			if !assignNameOK(n) {
+				return "the step sets " + n + ", a name the shell or a tool reads, which is not on the allow-list of names the rewrite reads"
+			}
+		}
+		if len(s.words) == 0 {
+			continue // a group, or only assignments (judged above)
+		}
+		for _, n := range readTargets(s.words) {
+			if !assignNameOK(n) {
+				return "the step sets " + n + " with read or printf -v, a name not on the allow-list of names the rewrite reads"
+			}
+		}
+		if w := s.words[0]; !allowedCmds[w] && !pathCmdRE.MatchString(w) {
+			return "the step runs " + strconv.Quote(w) + ", which is not on the allow-list of commands the rewrite reads (a command that changes directory, re-reads text as code, or shadows a command of the gate is refused by default), so what the gate reads or runs may differ from what the rewrite assumes"
+		}
+	}
+	return ""
+}
+
 // stepFails reports whether a gate stops the step when it fails, and the first
 // command that lets a failure through: what only warns, and what a || list
 // swallows, would become blocking under covblocks --max 0. A command is judged
@@ -82,10 +210,14 @@ func stepFails(segs []rawSeg, errexit bool) (fails bool, swallowed string) {
 			continue
 		}
 		w := s.words[0]
+		// the status of the step is the status of the LAST command of a pipeline,
+		// and what runs inside $( ) or backticks answers to the substitution: an
+		// exit or a test there (or before a |) does not stop the step
+		stops := !s.subst && s.after != "|"
 		switch {
-		case w == "exit" && len(s.words) > 1 && failArgRE.MatchString(s.words[1]):
+		case stops && w == "exit" && len(s.words) > 1 && failArgRE.MatchString(s.words[1]):
 			fails = true
-		case errexit && (w == "test" || w == "[" || w == "[[") && !s.cond && s.after != "&&" && s.after != "||":
+		case stops && errexit && (w == "test" || w == "[" || w == "[[") && !s.cond && s.after != "&&" && s.after != "||":
 			// a test that ends its list fails the step by its status; one that
 			// has an && or || after it does not (the shell's errexit ignores the
 			// failure of a command in an AND-OR list other than its last)
@@ -403,6 +535,9 @@ func (c *contScan) wantsMore(last string) bool {
 }
 
 func ifDepth(skel string) int {
+	// a separator shared by two words (`fi\nfi`, `fi;fi`) is consumed by the
+	// first match and would hide the second: double each one so both are read
+	skel = sepRE.ReplaceAllString(skel, "$1$1")
 	return len(ifRE.FindAllString(skel, -1)) - len(fiRE.FindAllString(skel, -1))
 }
 
@@ -422,6 +557,29 @@ func assignedVars(skel string) []string {
 		}
 	}
 	return vars
+}
+
+// writesVar names a variable of vars that the unit sets: name=..., read, or a
+// builtin that names it (declare, typeset, local, export, readonly, unset,
+// mapfile, readarray, let, getopts, printf -v), or "".
+func writesVar(skel string, vars map[string]bool) string {
+	for _, v := range assignedVars(skel) {
+		if vars[v] {
+			return v
+		}
+	}
+	for _, w := range segments(skel) {
+		switch w[0] {
+		case "declare", "typeset", "local", "export", "readonly", "unset", "mapfile", "readarray", "let", "getopts", "printf":
+			for _, a := range w[1:] {
+				name, _, _ := strings.Cut(a, "=")
+				if vars[name] {
+					return name
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // refsVar reports whether text reads one of vars: $name or ${name...}.
@@ -676,7 +834,24 @@ type gatePlan struct {
 // steps before it in its job. A non-empty reason refuses.
 func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 	code := codeLines(script)
+	stepSegs, deep := rawSegmentsBounded(strings.Join(code, "\n"))
+	if deep {
+		return gatePlan{}, "the step nests commands more than " + strconv.Itoa(maxNest) + " levels deep, past what the rewrite reads"
+	}
+	// cd (or pushd) moves the step like a working-directory: the profile the
+	// gate reads may then be another file than the one go test wrote (named for
+	// its message; the allow-list at the end refuses every other spelling)
+	for _, s := range stepSegs {
+		if len(s.words) > 0 && (s.words[0] == "cd" || s.words[0] == "pushd") {
+			return gatePlan{}, "the step changes directory (" + s.words[0] + "), so the profile may be read from another directory than the gate's"
+		}
+	}
 	units := logicalUnits(code)
+	for _, u := range units {
+		if loopRE.MatchString(u.skel) {
+			return gatePlan{}, "the step holds a loop or a case (for, while, until, case, select): a gate inside one cannot be cut out by lines"
+		}
+	}
 	unitOf := make([]int, len(code))
 	for ui, u := range units {
 		for l := u.start; l <= u.end; l++ {
@@ -731,21 +906,24 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 		}
 	}
 	// an if whose condition is in the gate takes its body, up to its fi
-	for ui := 0; ui < len(units); ui++ {
-		if !gate[ui] {
-			continue
-		}
-		depth := ifDepth(units[ui].skel)
-		for j := ui + 1; depth > 0 && j < len(units); j++ {
-			gate[j] = true
-			for _, v := range assignedVars(units[j].skel) {
+	// one pass: depth is the number of ifs still open that a gate unit began, so
+	// each unit is read once (an if nested in the body ends inside its parent's
+	// fi and adds nothing, where re-scanning from every gate unit was quadratic)
+	depth := 0
+	for ui := range units {
+		d := ifDepth(units[ui].skel)
+		if depth > 0 {
+			gate[ui] = true
+			for _, v := range assignedVars(units[ui].skel) {
 				vars[v] = true
 			}
-			depth += ifDepth(units[j].skel)
+			depth += d
+		} else if gate[ui] && d > 0 {
+			depth = d
 		}
-		if depth > 0 {
-			return gatePlan{}, "an if of the gate has no fi"
-		}
+	}
+	if depth > 0 {
+		return gatePlan{}, "an if of the gate has no fi"
 	}
 	var uis []int
 	for ui := range gate {
@@ -872,7 +1050,18 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 	if heredocRE.MatchString(gt) {
 		return gatePlan{}, "the gate holds a heredoc"
 	}
-	rawSegs := rawSegments(gt)
+	// the gate lines alone can nest deeper than the whole step: the bound holds
+	// for them as well, and a parse cut short must not be judged
+	rawSegs, gateDeep, unbalanced := rawSegmentsChecked(gt)
+	if gateDeep {
+		return gatePlan{}, "the gate lines nest more than " + strconv.Itoa(maxNest) + " levels deep, past what the rewrite reads"
+	}
+	// a group opened by the gate and closed outside it (or the reverse) would
+	// leave a lone ) or } behind once the gate lines are replaced (XCU 2.9.4:
+	// a ( ) or { } group is one compound command)
+	if unbalanced {
+		return gatePlan{}, "the gate opens or closes a ( ) or { } group that the rest of the step closes or opens, and replacing its lines would leave a stray bracket"
+	}
 	if why := sideEffect(rawSegs); why != "" {
 		if strings.HasPrefix(why, "an awk ") {
 			return gatePlan{}, why // names the program and the accepted shapes alone
@@ -904,7 +1093,7 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 	// stop on the gate's failure now, and covblocks --max 0 would
 	// (a gate that exits explicitly still stops it: only a bare test relies on errexit)
 	errexit := true
-	for _, s := range rawSegments(strings.Join(code, "\n")) {
+	for _, s := range stepSegs {
 		if len(s.words) > 1 && s.words[0] == "set" && (slices.ContainsFunc(s.words[1:], setPlusE.MatchString) || slices.Contains(s.words[1:], "errexit") && slices.Contains(s.words[1:], "+o")) {
 			errexit = false
 		}
@@ -931,8 +1120,45 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 			return gatePlan{}, "line " + strconv.Itoa(l+1) + " of the step reads a variable the gate sets, so the total is used elsewhere"
 		}
 	}
+	// a write to a variable the gate sets, from outside it (`|| t=100.0%`, read t,
+	// declare t=...), overrides the total the gate judges: covblocks --max 0 has no
+	// such switch, and the old gate would pass where the new one fails
+	for _, u := range units {
+		if gate[unitOf[u.start]] {
+			continue
+		}
+		if v := writesVar(u.skel, vars); v != "" {
+			return gatePlan{}, "line " + strconv.Itoa(u.start+1) + " of the step assigns $" + v + ", a variable the gate sets, so the total can be overridden from outside"
+		}
+	}
+	// the result must still be one well-formed script: the gate's lines may not
+	// open or close an if, and what stays may not be left unbalanced (the
+	// rewrite cuts by lines and nothing parses the result with bash -n)
+	if ifDepth(gs) != 0 {
+		return gatePlan{}, "the gate opens or closes an if that the rest of the step closes or opens, and replacing its lines would leave the step unparseable"
+	}
+	var rest strings.Builder
+	depthIf := 0
+	for _, u := range units {
+		if gate[unitOf[u.start]] {
+			continue
+		}
+		if depthIf += ifDepth(u.skel); depthIf < 0 {
+			return gatePlan{}, "an fi of the step closes an if that the gate's lines open, and replacing them would leave the step unparseable"
+		}
+		rest.WriteString(u.text + "\n")
+	}
+	if _, restDeep, restUnbalanced := rawSegmentsChecked(rest.String()); depthIf != 0 || restDeep || restUnbalanced {
+		return gatePlan{}, "what stays of the step after the gate's lines are cut out is not balanced (if/fi, ( ) or { }), so the rewrite would leave it unparseable"
+	}
 	// an awk exit counts only where its status is the step's, and only on the total
-	if why := gateWholeStep(rawSegments(strings.Join(code, "\n"))); why != "" {
+	if why := gateWholeStep(stepSegs); why != "" {
+		return gatePlan{}, why
+	}
+	// last, and by default: every command word and construct of the WHOLE step
+	// must be on the allow-list, so a command nobody thought of is refused here
+	// even when no analysis above named it
+	if why := stepHazard(code); why != "" {
 		return gatePlan{}, why
 	}
 	return gatePlan{first: first, lines: lines, profile: profile}, ""
@@ -1106,6 +1332,9 @@ func findCoverEdits(out io.Writer, f string, src []byte) ([]coverEdit, error) {
 			continue
 		}
 		jobWhy := jobRefusal(doc.Content[0], job)
+		if jobWhy == "" && hasWorkingDirectory(doc.Content[0], job) {
+			jobWhy = "its job sets a working-directory, so the profile may be read from another directory than the gate's: where it is missing the old gate exits 0 (go tool cover fails, awk reads nothing) and covblocks --max 0 would turn the step red"
+		}
 		var ts *treeScan
 		for si, st := range steps.Content {
 			_, run := get(st, "run")
