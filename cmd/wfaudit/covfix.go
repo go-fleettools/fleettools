@@ -676,8 +676,16 @@ type gatePlan struct {
 // steps before it in its job. A non-empty reason refuses.
 func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 	code := codeLines(script)
-	if _, deep := rawSegmentsBounded(strings.Join(code, "\n")); deep {
+	stepSegs, deep := rawSegmentsBounded(strings.Join(code, "\n"))
+	if deep {
 		return gatePlan{}, "the step nests commands more than " + strconv.Itoa(maxNest) + " levels deep, past what the rewrite reads"
+	}
+	// cd (or pushd) moves the step like a working-directory: the profile the
+	// gate reads may then be another file than the one go test wrote
+	for _, s := range stepSegs {
+		if len(s.words) > 0 && (s.words[0] == "cd" || s.words[0] == "pushd") {
+			return gatePlan{}, "the step changes directory (" + s.words[0] + "), so the profile may be read from another directory than the gate's"
+		}
 	}
 	units := logicalUnits(code)
 	unitOf := make([]int, len(code))
@@ -734,21 +742,24 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 		}
 	}
 	// an if whose condition is in the gate takes its body, up to its fi
-	for ui := 0; ui < len(units); ui++ {
-		if !gate[ui] {
-			continue
-		}
-		depth := ifDepth(units[ui].skel)
-		for j := ui + 1; depth > 0 && j < len(units); j++ {
-			gate[j] = true
-			for _, v := range assignedVars(units[j].skel) {
+	// one pass: depth is the number of ifs still open that a gate unit began, so
+	// each unit is read once (an if nested in the body ends inside its parent's
+	// fi and adds nothing, where re-scanning from every gate unit was quadratic)
+	depth := 0
+	for ui := range units {
+		d := ifDepth(units[ui].skel)
+		if depth > 0 {
+			gate[ui] = true
+			for _, v := range assignedVars(units[ui].skel) {
 				vars[v] = true
 			}
-			depth += ifDepth(units[j].skel)
+			depth += d
+		} else if gate[ui] && d > 0 {
+			depth = d
 		}
-		if depth > 0 {
-			return gatePlan{}, "an if of the gate has no fi"
-		}
+	}
+	if depth > 0 {
+		return gatePlan{}, "an if of the gate has no fi"
 	}
 	var uis []int
 	for ui := range gate {
@@ -875,7 +886,18 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 	if heredocRE.MatchString(gt) {
 		return gatePlan{}, "the gate holds a heredoc"
 	}
-	rawSegs := rawSegments(gt)
+	// the gate lines alone can nest deeper than the whole step: the bound holds
+	// for them as well, and a parse cut short must not be judged
+	rawSegs, gateDeep, unbalanced := rawSegmentsChecked(gt)
+	if gateDeep {
+		return gatePlan{}, "the gate lines nest more than " + strconv.Itoa(maxNest) + " levels deep, past what the rewrite reads"
+	}
+	// a group opened by the gate and closed outside it (or the reverse) would
+	// leave a lone ) or } behind once the gate lines are replaced (XCU 2.9.4:
+	// a ( ) or { } group is one compound command)
+	if unbalanced {
+		return gatePlan{}, "the gate opens or closes a ( ) or { } group that the rest of the step closes or opens, and replacing its lines would leave a stray bracket"
+	}
 	if why := sideEffect(rawSegs); why != "" {
 		if strings.HasPrefix(why, "an awk ") {
 			return gatePlan{}, why // names the program and the accepted shapes alone
@@ -907,7 +929,7 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 	// stop on the gate's failure now, and covblocks --max 0 would
 	// (a gate that exits explicitly still stops it: only a bare test relies on errexit)
 	errexit := true
-	for _, s := range rawSegments(strings.Join(code, "\n")) {
+	for _, s := range stepSegs {
 		if len(s.words) > 1 && s.words[0] == "set" && (slices.ContainsFunc(s.words[1:], setPlusE.MatchString) || slices.Contains(s.words[1:], "errexit") && slices.Contains(s.words[1:], "+o")) {
 			errexit = false
 		}
@@ -935,7 +957,7 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 		}
 	}
 	// an awk exit counts only where its status is the step's, and only on the total
-	if why := gateWholeStep(rawSegments(strings.Join(code, "\n"))); why != "" {
+	if why := gateWholeStep(stepSegs); why != "" {
 		return gatePlan{}, why
 	}
 	return gatePlan{first: first, lines: lines, profile: profile}, ""

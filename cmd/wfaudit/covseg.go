@@ -35,17 +35,28 @@ const maxNest = 64
 // nests past maxNest, and then the segments are incomplete and must not be
 // judged: the caller refuses.
 func rawSegmentsBounded(s string) (segs []rawSeg, deep bool) {
+	segs, deep, _ = rawSegmentsChecked(s)
+	return segs, deep
+}
+
+// rawSegmentsChecked is rawSegmentsBounded that also reports unbalanced: s
+// closes a ( ) or { } group it did not open, or leaves one open (XCU 2.9.4: a
+// group is one compound command, so text that splits one cannot be cut out
+// line by line). It is only meaningful when deep is false.
+func rawSegmentsChecked(s string) (segs []rawSeg, deep, unbalanced bool) {
 	p := &segParser{s: s}
 	p.parse(0, "", false)
-	return p.out, p.deep
+	return p.out, p.deep, p.unbalanced || p.brace != 0
 }
 
 type segParser struct {
-	s     string
-	i     int
-	out   []rawSeg
-	depth int
-	deep  bool // the nesting passed maxNest: the parse stopped
+	s          string
+	i          int
+	out        []rawSeg
+	depth      int
+	deep       bool // the nesting passed maxNest: the parse stopped
+	brace      int  // { opened and not yet closed
+	unbalanced bool // a ) or } without its opener, or a ( or $( never closed
 }
 
 // closeSingle is the index of the quote that closes the single quote opened at
@@ -93,6 +104,12 @@ func (p *segParser) parse(closer byte, before string, group bool) string {
 					cond = true
 				case "{":
 					grp = true
+					p.brace++
+				case "}":
+					if p.brace--; p.brace < 0 {
+						p.brace = 0
+						p.unbalanced = true
+					}
 				}
 				w = w[1:]
 			}
@@ -142,6 +159,7 @@ func (p *segParser) parse(closer byte, before string, group bool) string {
 				return p.s[start : p.i-1]
 			}
 			emit(";")
+			p.unbalanced = true // a ) that closes nothing
 		case c == ';' || c == '\n':
 			p.i++
 			emit(";")
@@ -169,6 +187,9 @@ func (p *segParser) parse(closer byte, before string, group bool) string {
 		}
 	}
 	emit("")
+	if closer == ')' {
+		p.unbalanced = true // the text ended before the )
+	}
 	return p.s[start:]
 }
 
@@ -194,6 +215,9 @@ func (p *segParser) nested(raw *strings.Builder) bool {
 		p.out = append(p.out, sub.out...)
 		if sub.deep {
 			p.deep = true
+		}
+		if sub.unbalanced || sub.brace != 0 {
+			p.unbalanced = true
 		}
 		p.i = min(end+1, len(p.s))
 	case strings.HasPrefix(rest, "${{"), strings.HasPrefix(rest, "${"):
