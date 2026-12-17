@@ -32,6 +32,9 @@
 // `wfaudit --fix DIR` rewrites ONE repository: it creates a tools/<name> side
 // module per distinct pinned version (the workflow's own pins, each kept),
 // commits nothing unless --commit is given, and rewrites each step. See fix.go.
+// It also rewrites a cover-total-rounded gate into `covblocks --max 0 PROFILE`
+// (a tools/covblocks side module) and prints a refusal naming the reason for
+// each gate it cannot rewrite safely. See covfix.go.
 //
 // Template injection -- an untrusted ${{ github.event... }} expanded inside
 // run: -- is NOT checked here: actionlint already reports it, and two tools
