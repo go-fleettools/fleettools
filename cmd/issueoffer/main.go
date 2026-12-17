@@ -46,7 +46,14 @@ its own:
 
   issue, not PR: <reason>
 
-(a non-empty reason; there is no boolean and no environment variable).
+(a non-empty reason, not the literal <reason>; there is no boolean and no
+environment variable; a waiver inside a code block, a code span or a block
+quote is a quotation and does not count).
+
+An offer is a frame addressed to the user (shall I, I'll, want me to, let me,
+je peux, que j'ouvre, veux-tu que je) followed by a verb of opening (open, file,
+create, raise, submit, log; ouvrir, créer, déposer, soumettre; gerunds too) and
+an indefinite issue: "the CI log shows an issue" is not an offer.
 
   issueoffer --transcript <file>   judge the last reply of a transcript
   issueoffer --hook                answer a Stop payload read on stdin
@@ -57,7 +64,7 @@ Wire it in the Stop hooks of ~/.claude/settings.json:
   command: ~/.local/bin/issueoffer --hook
 
 Text inside quotation marks, « », inline code spans, fenced blocks and block
-quotes is not read. Only the last paragraph is judged; negations are not
+quotes is not read. Only the last two paragraphs are judged; negations are not
 parsed. It allows whenever it cannot read, refuses at most --max-blocks times a
 turn, and is always status 0 under --hook (a Stop hook that exits 2 BLOCKS the
 reply). With no flag, a payload on stdin is judged as --hook would; from a
@@ -269,7 +276,7 @@ func statePath(session string) (string, bool) {
 		return "", false
 	}
 	dir, err := stateDir()
-	if err != nil {
+	if err != nil || !filepath.IsAbs(dir) {
 		return "", false
 	}
 	return filepath.Join(dir, "sessions", session+".json"), true
@@ -342,7 +349,7 @@ type denyRecord struct {
 // denyLogPath is "" when there is no state directory.
 func denyLogPath() string {
 	dir, err := stateDir()
-	if err != nil {
+	if err != nil || !filepath.IsAbs(dir) {
 		return ""
 	}
 	return filepath.Join(dir, "denials.jsonl")

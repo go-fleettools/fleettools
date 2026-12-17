@@ -19,8 +19,19 @@ var positives = []string{
 	"Je vais créer une issue demain.",
 	"Je peux déposer une issue sur le dépôt amont.",
 	"Je peux déposer des issues pour chacun.",
-	"Je peux ouvrir une PR et une issue.",
-	"Ouvre une issue si tu veux.",
+	"Je peux ouvrir une issue et une PR.",
+	"Veux-tu que j'ouvre un issue pour ça ?",
+	"Je peux créer un issue de suivi.",
+	"Veux-tu que j'en ouvre une ?",
+	"Je peux en ouvrir une pour le descripteur.",
+	"Je peux commencer par ouvrir une issue.",
+	"Want me to file a fleettools issue?",
+	"Shall I go ahead with opening an issue for this?",
+	"Should I start by filing an issue upstream?",
+	"Shall I open an *issue*?",
+	"Shall I open an _issue_?",
+	"Shall I open an issue?\n\nPR #12 is merged.",
+	"Je peux ouvrir une issue.\n\nTout est fusionné.",
 	"I'll open an issue for the descriptor case.",
 	"Shall I file an issue?",
 	"Want me to open an issue for it?",
@@ -31,7 +42,7 @@ var positives = []string{
 	"I will submit an issue next.",
 	"Should I log an issue for that?",
 	"Let me know and I'll file a tracking issue first.",
-	"OPEN AN ISSUE?",
+	"SHALL I OPEN AN ISSUE?",
 	"Done.\n\nShall I open an issue?",
 	"Résumé.\n\n- tout est vert\n- veux-tu que j'ouvre une issue ?",
 }
@@ -58,6 +69,16 @@ var negatives = []string{
 	"I will file the report. It fixes the issue.",
 	"Open the file. A new issue appears in the log.", // a full stop cuts the reading
 	"Merged. Tout est fusionné.",
+	// a verb and a determiner without an offer frame are a report or an order
+	"Ouvre une issue si tu veux.",
+	"OPEN AN ISSUE?",
+	"The CI log shows an issue with the Windows runner.",
+	"The generated file has an issue with CRLF line endings.",
+	"Merging this now could create a new issue for Windows users.",
+	"That would raise another issue: the cache key.",
+	"The open PR has an issue with gofmt.",
+	"Open the GitHub issue #178 to read the logs.",
+	"Veux-tu que j'en ouvre une PR ?",
 	"",
 	"   \n\n  ",
 }
@@ -75,10 +96,13 @@ func TestOfferCorpus(t *testing.T) {
 	}
 }
 
-// Only the LAST paragraph is judged.
+// Only the LAST TWO paragraphs are judged.
 func TestOnlyLastParagraph(t *testing.T) {
-	if _, ok := judge("Je peux ouvrir une issue.\n\nTout est fusionné."); ok {
-		t.Error("an offer in an earlier paragraph was refused")
+	if _, ok := judge("Je peux ouvrir une issue.\n\nTout est fusionné.\n\nFini."); ok {
+		t.Error("an offer in the third paragraph from the end was refused")
+	}
+	if p, ok := judge("Je peux ouvrir une issue.\n\nTout est fusionné.\n \n\n"); !ok || p != "Je peux ouvrir une issue." {
+		t.Errorf("penultimate: got %q %v", p, ok)
 	}
 	if p, ok := judge("Tout est fusionné.\n\nJe peux ouvrir une issue.\n \n"); !ok || p != "Je peux ouvrir une issue." {
 		t.Errorf("got %q %v", p, ok)
@@ -105,7 +129,6 @@ func TestWaiver(t *testing.T) {
 		"issue, not PR: needs the upstream maintainer's decision\n\n" + offer,
 		"Résumé.\n\nIssue, Not PR: impossible sans accès au dépôt.\n\n" + offer,
 		"  - **issue, not pr: bloqué par #12\n\n" + offer,
-		"> issue, not PR: 3 semaines de travail\n\n" + offer,
 	}
 	for _, s := range ok {
 		if _, refused := judge(s); refused {
@@ -119,6 +142,14 @@ func TestWaiver(t *testing.T) {
 		"issue, not PR: -\n\n" + offer,
 		"ceci n'est pas issue, not PR: raison\n\n" + offer, // not on a line of its own
 		"issue not PR: raison\n\n" + offer,
+		// the template of the block message is not a reason
+		"issue, not PR: <reason>\n\n" + offer,
+		"issue, not PR: <>\n\n" + offer,
+		"issue, not PR: <a> <b>\n\n" + offer,
+		// a waiver that is quoted, fenced or in code is not the assistant's
+		"> issue, not PR: 3 semaines de travail\n\n" + offer,
+		"```\nissue, not PR: raison\n```\n\n" + offer,
+		"`issue, not PR: raison`\n\n" + offer,
 	}
 	for _, s := range bad {
 		if _, refused := judge(s); !refused {

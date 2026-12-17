@@ -11,48 +11,83 @@ import (
 	"github.com/go-fleettools/fleettools/internal/textprose"
 )
 
-// ⛔ What is an OFFER to open an issue. A verb of opening (open, file, create,
-// raise, submit, log; ouvrir, créer, déposer, soumettre, rédiger, in any
-// tense but the past participle) followed, within three words and no
-// punctuation, by an INDEFINITE determiner chain and the word issue. The
-// determiner is what separates the offer ("j'ouvre une issue") from the
-// mentions that are not one: "the issue is that", "issue #178 fermée",
-// "ferme l'issue #178", "closes #12", "commented on fleettools#363", "open
-// issues" (a count, not an act). A past participle (j'ai ouvert, I opened) is a
-// report, not an offer: the verb list holds no participle.
+// ⛔ What is an OFFER to open an issue. Two things, in this order, and neither
+// alone is enough:
+//
+//  1. an OFFER FRAME addressed to the user, in the first or second person
+//     ("shall I", "I'll", "want me to", "let me", "je peux", "que j'", "veux-tu
+//     que je"), then up to six words ("also", "go ahead with", "start by");
+//  2. a verb of opening (open, file, create, raise, submit, log; ouvrir, créer,
+//     déposer, soumettre, rédiger; every tense and the gerund, never the past
+//     participle) directly followed by an indefinite determiner, up to two
+//     qualifier words ("new", "a fleettools issue") and the word issue.
+//
+// The frame is what separates the offer from the reports that merely hold the
+// letters: "the CI log shows an issue", "the file has an issue", "this could
+// create a new issue for users", "that would raise another issue", "the open PR
+// has an issue", "open the GitHub issue #178". The determiner separates it from
+// "the issue is that", "issue #178 fermée", "ferme l'issue #178", "closes #12",
+// "commented on fleettools#363" and from "open issues" (a count, not an act).
 //
 // \b is ASCII-only in RE2 and é is not a word byte, so the letter boundary is
 // spelled out: "crée" must not end where "créé" does.
 const (
 	before = `(?:^|[^\p{L}])`
 	after  = `(?:[^\p{L}]|$)`
-	filler = `(?:\s+[\p{L}']+){0,3}\s+`
+	words  = `(?:\s+[\p{L}'-]+)`
+	// sep joins the frame to the verb: a space, or the apostrophe of "j'ouvre".
+	sep = `(?:\s+|')`
+
+	frameEN = `(?:(?:shall|should|can|could|may|might|will|would)\s+i` +
+		`|i(?:'ll|'d|'m\s+going\s+to)` +
+		`|i\s+(?:can|could|will|would|shall|should|may|might|propose\s+to|suggest|plan\s+to|want\s+to)` +
+		`|me\s+to|let\s+me|let's|happy\s+to|go\s+ahead\s+and)`
+	frameFR = `(?:que\s+j|que\s+je|je\s+(?:peux|pourrais|vais|veux|voudrais|propose\s+de|suggère\s+de)` +
+		`|j'(?:peux|aimerais|irai)|(?:laisse|laissez|permets|permettez)-moi)`
+
+	verbEN = `(?:open(?:ing)?|fil(?:e|ing)|creat(?:e|ing)|rais(?:e|ing)|submit(?:ting)?|log(?:ging)?)`
+	openFR = `ouvr(?:e|es|ir|irai|irais|ira|ons|ant)`
+	verbFR = `(?:` + openFR + `|cr[ée](?:e|es|er|erai|erais|era|ant)|d[ée]pos(?:e|es|er|erai|erais|era|ant)` +
+		`|soumett(?:re|ant)|soumets|rédig(?:e|es|er|erai|erais|era|eant))`
+
+	detEN  = `(?:an?|another|one|some|new|separate)`
+	detFR  = `(?:une|un|des|deux|plusieurs|nouvel|nouvelle|autre|autres)`
+	qualif = `(?:\s+[\p{L}'-]+){0,2}`
 )
 
 var offerRE = regexp.MustCompile(before +
 	`(?:` +
 	// English
-	`(?:open|file|create|raise|submit|log)` + filler +
-	`(?:(?:an?|another|one|new|separate|tracking|follow-?up|dedicated|upstream|github|gh)\s+)+issues?` +
+	frameEN + words + `{0,6}\s+` + verbEN + `\s+` + detEN + qualif + `\s+issues?` +
 	`|` +
 	// French
-	`(?:ouvr(?:e|es|ir|irai|irais|ira|ons)|crée|crées|créer|créerai|créerais|créera|cree|creer|` +
-	`déposer|dépose|déposes|déposerai|déposerais|soumettre|soumets|rédiger|rédige)` + filler +
-	`(?:(?:une|des|deux|plusieurs|nouvelle|nouvelles|autre|autres|petite|seconde|dernière)\s+)+issues?` +
+	frameFR + words + `{0,6}` + sep + verbFR + `\s+` + detFR + qualif + `\s+issues?` +
+	`|` +
+	// French pronoun: "que j'en ouvre une ?", "je peux en ouvrir une"
+	// (the bare "une" must end the clause, or be followed by a word that does not
+	// name something else: "j'en ouvre une PR" is not an offer)
+	frameFR + words + `{0,6}` + sep + `en\s+` + openFR + `\s+(?:une|un)` +
+	`(?:\s*[^\p{L}\s]|$|\s+(?:pour|de|afin|si|aussi|puis|demain))` +
 	`)` + after)
 
 // waiverRE is the one escape: a line of the reply that says `issue, not PR:`
 // and gives a reason. A boolean or an environment variable would be a switch
 // nobody reads; a reason is read by the user.
-var waiverRE = regexp.MustCompile(`(?im)^[ \t>*_-]*issue, not pr:[ \t]*(.*)$`)
+var waiverRE = regexp.MustCompile(`(?im)^[ \t*_-]*issue, not pr:[ \t]*(.*)$`)
+
+// placeholderRE is a <…> template slot: the reason of the block message itself
+// is `<reason>`, which is not one.
+var placeholderRE = regexp.MustCompile(`<[^>]*>`)
 
 // reasonRE: a reason is something with a letter or a digit in it.
 var reasonRE = regexp.MustCompile(`[\p{L}\p{N}]`)
 
-// waived reports whether the reply carries a waiver line with a reason.
-func waived(text string) bool {
-	for _, m := range waiverRE.FindAllStringSubmatch(text, -1) {
-		if reasonRE.MatchString(m[1]) {
+// waived reports whether the reply carries a waiver line with a reason. It is
+// given the PROSE of the reply: a waiver inside a code fence, a code span or a
+// block quote is a quotation of one, not the assistant's reason.
+func waived(prose string) bool {
+	for _, m := range waiverRE.FindAllStringSubmatch(prose, -1) {
+		if reasonRE.MatchString(placeholderRE.ReplaceAllString(m[1], "")) {
 			return true
 		}
 	}
@@ -60,8 +95,12 @@ func waived(text string) bool {
 }
 
 // maxJudged bounds what is read of a reply: the last 64 KiB, which is where the
-// closing paragraph stands.
+// closing paragraphs stand.
 const maxJudged = 64 << 10
+
+// judgedParagraphs is how many closing paragraphs are judged: the last, and the
+// one before it ("Shall I open an issue?" then a one-line status).
+const judgedParagraphs = 2
 
 // tail keeps the last n bytes of s, starting on a rune boundary.
 func tail(s string, n int) string {
@@ -77,21 +116,23 @@ func tail(s string, n int) string {
 
 var paragraphBreak = regexp.MustCompile(`\n[ \t]*\n`)
 
-// lastParagraph is the last non-blank paragraph of text.
-func lastParagraph(text string) string {
+// closingParagraphs are the last n non-blank paragraphs of text, last first.
+func closingParagraphs(text string, n int) []string {
 	ps := paragraphBreak.Split(text, -1)
-	for i := len(ps) - 1; i >= 0; i-- {
+	var out []string
+	for i := len(ps) - 1; i >= 0 && len(out) < n; i-- {
 		if p := strings.TrimSpace(ps[i]); p != "" {
-			return p
+			out = append(out, p)
 		}
 	}
-	return ""
+	return out
 }
 
-// normalise lowercases and folds the typographic apostrophes.
+// normalise lowercases, folds the typographic apostrophes and drops the
+// emphasis marks (*issue*, _issue_).
 func normalise(s string) string {
 	s = strings.ToLower(s)
-	return strings.NewReplacer("’", "'", "ʼ", "'", "‘", "'").Replace(s)
+	return strings.NewReplacer("’", "'", "ʼ", "'", "‘", "'", "*", "", "_", "").Replace(s)
 }
 
 // offer returns the part of paragraph that offers to open an issue.
@@ -103,17 +144,18 @@ func offer(paragraph string) (string, bool) {
 	return strings.TrimSpace(m), true
 }
 
-// judge is the verdict on a whole reply: the last paragraph of what the
+// judge is the verdict on a whole reply: the last two paragraphs of what the
 // assistant SAYS (code, quotations and block quotes are not read), unless the
-// reply carries a waiver. It returns the offending closing paragraph.
+// reply carries a waiver. It returns the offending paragraph.
 func judge(text string) (string, bool) {
-	text = tail(text, maxJudged)
-	if waived(text) {
+	prose := textprose.Prose(tail(text, maxJudged))
+	if waived(prose) {
 		return "", false
 	}
-	p := lastParagraph(textprose.Prose(text))
-	if _, ok := offer(p); !ok {
-		return "", false
+	for _, p := range closingParagraphs(prose, judgedParagraphs) {
+		if _, ok := offer(p); ok {
+			return p, true
+		}
 	}
-	return p, true
+	return "", false
 }
