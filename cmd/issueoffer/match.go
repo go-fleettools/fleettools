@@ -166,9 +166,11 @@ func judge(reply string) (string, bool) {
 		return "", false
 	}
 	for _, p := range closingParagraphs(text, judgedParagraphs) {
-		if _, ok := offer(p); ok {
-			return p, true
+		_, ok := offer(p)
+		if !ok {
+			continue
 		}
+		return p, true
 	}
 	return "", false
 }
