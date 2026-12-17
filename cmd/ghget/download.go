@@ -78,7 +78,8 @@ func download(cmd *cobra.Command, u string, tok string, o opts, rd redactor) err
 	if o.maxBytes <= 0 || o.maxHops < 0 {
 		return cli.Unanswerable("--max-bytes must be positive and --max-hops not negative")
 	}
-	if _, err := os.Lstat(o.output); err == nil && !o.force {
+	toStdout := o.output == stdoutName
+	if _, err := os.Lstat(o.output); !toStdout && err == nil && !o.force {
 		return existsExit(o.output)
 	}
 	c := newClient(downloadTimeout)
@@ -115,6 +116,14 @@ func download(cmd *cobra.Command, u string, tok string, o opts, rd redactor) err
 			b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			return statusExit(errw, rd, cur, code, resp.Header, b)
 		}
+		if toStdout {
+			n, err := copyCapped(cmd.OutOrStdout(), resp.Body, o.maxBytes)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(errw, "ghget: wrote %d bytes to stdout\n", n)
+			return nil
+		}
 		n, err := writeAtomic(o, resp.Body)
 		if err != nil {
 			return err
@@ -123,6 +132,25 @@ func download(cmd *cobra.Command, u string, tok string, o opts, rd redactor) err
 		return nil
 	}
 	return &cli.Exit{Code: exitHops, Err: fmt.Errorf("more than %d redirect hops: refusing to continue", o.maxHops)}
+}
+
+// stdoutName is the --output value that means standard output (POSIX), not a
+// file of that name.
+const stdoutName = "-"
+
+// copyCapped streams the body to w, at most max bytes. Unlike a file, stdout
+// cannot be taken back: bytes already written stay written, so a body over the
+// cap exits 8 after exactly max bytes, never more.
+func copyCapped(w io.Writer, body io.Reader, max int64) (int64, error) {
+	n, err := io.Copy(w, io.LimitReader(body, max))
+	if err != nil {
+		return n, cli.Unanswerable("writing stdout: %v", err)
+	}
+	var probe [1]byte
+	if k, _ := io.ReadFull(body, probe[:]); k > 0 {
+		return n, &cli.Exit{Code: exitCap, Err: fmt.Errorf("body is over --max-bytes %d: output stopped after %d bytes", max, max)}
+	}
+	return n, nil
 }
 
 // writeAtomic copies the body to a temp file beside the output, then moves it
