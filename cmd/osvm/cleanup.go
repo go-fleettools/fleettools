@@ -42,7 +42,7 @@ func (o idName) validate() error {
 func volumeDeleteCmd(cloud *string) *cobra.Command {
 	var o idName
 	c := &cobra.Command{
-		Use:   "volume-delete",
+		Use:   "delete",
 		Short: "delete one unattached Cinder volume by id and name (dry run unless --confirm)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {

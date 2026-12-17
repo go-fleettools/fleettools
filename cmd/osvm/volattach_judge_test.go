@@ -50,7 +50,7 @@ func TestVolumeAttachJudgesAnExistingVolume(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			v := newVAFake(t)
 			existing(v, c.size, c.status, c.att)
-			args := append([]string{cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200"}, c.args...)
+			args := append([]string{cloudArg, "volume", "create", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200"}, c.args...)
 			out, err := run(args...)
 			if c.wantOK != (err == nil) {
 				t.Fatalf("err=%v out=%s", err, out)

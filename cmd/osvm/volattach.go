@@ -55,12 +55,22 @@ func (o volAttachOpts) validate() error {
 	return nil
 }
 
-func volumeAttachCmd(cloud *string) *cobra.Command {
+// volumeCreateCmd is `osvm volume create`, two modes told apart by --image:
+// with --image it creates a volume from that image and waits until it is
+// available; without it, it creates an empty volume and attaches it to the
+// server named by --id AND --server.
+func volumeCreateCmd(cloud *string) *cobra.Command {
 	var o volAttachOpts
+	var image string
 	c := &cobra.Command{
-		Use:   "volume-attach",
-		Short: "create an empty Cinder volume and attach it to one ACTIVE server (id AND name); dry run unless --confirm; waits for in-use and prints the device",
-		Long: "Creates an empty volume (--size-gb, at most " + fmt.Sprint(maxAttachGB) + "; --type optional) named --name and attaches it to the\n" +
+		Use:   "create",
+		Short: "create a Cinder volume: from an image (--image), or empty and attached to one ACTIVE server (--id AND --server, dry run unless --confirm)",
+		Long: "Two modes.\n\n" +
+			"FROM AN IMAGE: --image IMAGE_ID --name NAME --size-gb N [--timeout D, default 30m]: creates a volume from the image\n" +
+			"and waits until it is available (prints the elapsed time); the volume is kept on timeout. Not combined with\n" +
+			"--id, --server, --type or --confirm.\n\n" +
+			concurrencyNote("volume") + "\n\n" +
+			"EMPTY AND ATTACHED (no --image; was volume create, --timeout default 10m): " + "Creates an empty volume (--size-gb, at most " + fmt.Sprint(maxAttachGB) + "; --type optional) named --name and attaches it to the\n" +
 			"server named by --id AND --server. Without --confirm it prints exactly what would be created and attached\n" +
 			"and sends nothing (it still reads the server, the volume names and the quota).\n\n" +
 			"Refused: a server that is not ACTIVE, an id/name mismatch, a size above the free volume quota (gigabytes\n" +
@@ -78,6 +88,22 @@ func volumeAttachCmd(cloud *string) *cobra.Command {
 			if *cloud == "" {
 				return errors.New("--cloud is required")
 			}
+			timeoutSet := cmd.Flags().Changed("timeout")
+			if image != "" {
+				if o.ID != "" || o.Server != "" || o.Type != "" || o.Confirm {
+					return errors.New("--image cannot be combined with --id, --server, --type or --confirm")
+				}
+				if o.Name == "" || o.SizeGB <= 0 {
+					return errors.New("--image, --name and a positive --size-gb are required")
+				}
+				if !timeoutSet {
+					o.Timeout = 30 * time.Minute
+				}
+				if o.Timeout <= 0 {
+					return errors.New("--timeout must be positive")
+				}
+				return volumeFromImageCLI(cmd.Context(), *cloud, image, o.Name, o.SizeGB, o.Timeout, cmd.OutOrStdout(), cmd.ErrOrStderr())
+			}
 			if err := o.validate(); err != nil {
 				return err
 			}
@@ -89,6 +115,7 @@ func volumeAttachCmd(cloud *string) *cobra.Command {
 		},
 	}
 	f := c.Flags()
+	f.StringVar(&image, "image", "", "image id (imageRef): create the volume from this image instead of attaching an empty one")
 	f.StringVar(&o.ID, "id", "", "server id (exact, required)")
 	f.StringVar(&o.Server, "server", "", "server name (exact, required, must match the id's server)")
 	f.StringVar(&o.Name, "name", "", "volume name (required; distinct per server)")
@@ -202,7 +229,7 @@ func volumeAttach(ctx context.Context, cloud string, o volAttachOpts, w, ew io.W
 		if err == nil {
 			err = fmt.Errorf("the listing of volumes named %q does not show the volume just created", o.Name)
 		}
-		fmt.Fprintf(ew, "volume-attach: created volume %s; duplicate check failed: %s\n", nv.ID, cleanText(err.Error()))
+		fmt.Fprintf(ew, "volume create: created volume %s; duplicate check failed: %s\n", nv.ID, cleanText(err.Error()))
 		return fmt.Errorf("created volume %s: %w", nv.ID, err)
 	}
 	if err := waitFor(ctx, o, "volume "+nv.ID, "available", volStatus(c, nv.ID, false)); err != nil {
@@ -235,7 +262,7 @@ func waitFor(ctx context.Context, o volAttachOpts, what, want string, get func(c
 }
 
 func keptVolume(ew io.Writer, id string, err error) error {
-	fmt.Fprintf(ew, "volume-attach incomplete: volume %s is kept; nothing was deleted\n", id)
+	fmt.Fprintf(ew, "volume create incomplete: volume %s is kept; nothing was deleted\n", id)
 	return err
 }
 
@@ -289,7 +316,7 @@ func existingVolume(ctx context.Context, c *clients, srv *servers.Server, v *vol
 			return fmt.Errorf("volume %s is not provably empty (bootable %s, snapshot %s, source volume %s, %d image properties): refusing to attach it as a new disk", v.ID, q(v.Bootable), q(v.SnapshotID), q(v.SourceVolID), len(v.VolumeImageMetadata))
 		}
 		if !madeForServer(v, srv.ID) {
-			return fmt.Errorf("volume %s was not created by volume-attach for server %s (its metadata has no %s=%s): refusing to reuse a volume that may hold data; delete it or choose another --name", v.ID, srv.ID, attachMarkerKey, srv.ID)
+			return fmt.Errorf("volume %s was not created by volume create for server %s (its metadata has no %s=%s): refusing to reuse a volume that may hold data; delete it or choose another --name", v.ID, srv.ID, attachMarkerKey, srv.ID)
 		}
 		fmt.Fprintf(w, "plan: attach the existing volume %s to server %s id=%s status=%s\n", v.ID, q(srv.Name), srv.ID, srv.Status)
 		if !o.Confirm {
@@ -304,7 +331,7 @@ func existingVolume(ctx context.Context, c *clients, srv *servers.Server, v *vol
 	return fmt.Errorf("volume %s is %q and not attached to server %s: refusing", v.ID, v.Status, srv.Name)
 }
 
-// attachMarkerKey is the Cinder volume metadata key volume-attach writes at
+// attachMarkerKey is the Cinder volume metadata key volume create writes at
 // create time; its value is the id of the server the volume was made for.
 // Cinder cannot tell a volume never used from one used and detached, so only a
 // volume carrying this mark for this very server is resumed.

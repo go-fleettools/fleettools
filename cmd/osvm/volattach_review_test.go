@@ -19,7 +19,7 @@ func TestReviewVolumeAttachExistingUnattachedVolumeIsNotSuccess(t *testing.T) {
 	v := newVAFake(t)
 	v.vols["vol9"] = map[string]any{"id": "vol9", "name": "data-4", "size": 5, "status": "available", "attachments": []any{}}
 	v.order = append(v.order, "vol9")
-	out, err := run(cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=5", "--confirm")
+	out, err := run(cloudArg, "volume", "create", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=5", "--confirm")
 	if err == nil && !v.isAttached() {
 		t.Fatalf("exit 0 while volume data-4 is attached to nothing:\n%s", out)
 	}
@@ -32,7 +32,7 @@ func TestReviewVolumeAttachExistingVolumeOnAnotherServerIsNotSuccess(t *testing.
 	v.vols["vol9"] = map[string]any{"id": "vol9", "name": "data-4", "size": 5, "status": "in-use",
 		"attachments": []any{map[string]any{"server_id": "s2", "device": "/dev/vdb"}}}
 	v.order = append(v.order, "vol9")
-	out, err := run(cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=5", "--confirm")
+	out, err := run(cloudArg, "volume", "create", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=5", "--confirm")
 	if err == nil {
 		t.Fatalf("exit 0 while data-4 is attached to s2, not s1:\n%s", out)
 	}
@@ -58,7 +58,7 @@ func TestReviewVolumeAttachRolledBackAttachFailsFast(t *testing.T) {
 		}
 		next.ServeHTTP(w, r)
 	})
-	_, err := run(cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=5", "--confirm")
+	_, err := run(cloudArg, "volume", "create", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=5", "--confirm")
 	if err == nil {
 		t.Fatal("a rolled-back attach reported success")
 	}
@@ -81,7 +81,7 @@ func TestReviewVolumeAttachTimeoutBoundsAStalledLook(t *testing.T) {
 	})
 	done := make(chan error, 1)
 	go func() {
-		_, err := run(cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=5", "--confirm", "--timeout=1s")
+		_, err := run(cloudArg, "volume", "create", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=5", "--confirm", "--timeout=1s")
 		done <- err
 	}()
 	defer close(release)
