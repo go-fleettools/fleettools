@@ -11,7 +11,10 @@
 //   - protected,
 //   - the head of an open pull request, or
 //   - unlanded: its head is not contained in a merged or closed pull request
-//     from that branch, and is not already reachable from the default branch.
+//     from that branch, is not already reachable from the default branch, and
+//     its tree differs from the default branch head's tree (the same content
+//     under another SHA counts as landed: "landed: tree identical to <default>
+//     <7-char prefix>"; a failed or empty tree read keeps the branch refused).
 //     --force-unlanded waives only this last check.
 //
 // After each delete the branch is read back and must answer 404.
@@ -58,7 +61,11 @@ const longHelp = `Delete remote branches, after checking each one.
 
 A branch is refused when it is the default branch, is protected, is the head of
 an open pull request, or is unlanded: its head is neither contained in a merged
-or closed pull request from that branch nor reachable from the default branch.
+or closed pull request from that branch nor reachable from the default branch,
+and whose tree differs from the default branch head's tree. A head with the same
+tree under another SHA (a squash, a re-applied bump) is landed and reported as
+"landed: tree identical to <default> <7-char prefix>"; if either tree cannot be
+read, or comes back empty, the branch stays refused.
 --force-unlanded waives only the last check; the other three have no waiver.
 Every branch is checked before any is deleted, so one refusal deletes nothing.
 Each delete is read back and the branch must then answer 404.
@@ -161,7 +168,8 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 	// Check every branch first: one refusal deletes nothing.
 	var refused []string
 	for _, b := range branches {
-		why, err := check(c, repoURL, tok, owner, info.DefaultBranch, b, o.forceLand)
+		var note string
+		why, err := check(c, repoURL, tok, owner, info.DefaultBranch, b, o.forceLand, &note)
 		if err != nil {
 			return err
 		}
@@ -171,6 +179,9 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 			continue
 		}
 		fmt.Fprintf(out, "ok      %s\n", b)
+		if note != "" {
+			fmt.Fprintf(out, "        %s\n", note)
+		}
 	}
 	if len(refused) > 0 {
 		return fmt.Errorf("%d of %d branches refused, none deleted: %s", len(refused), len(branches), strings.Join(refused, "; "))
@@ -213,7 +224,7 @@ type pull struct {
 }
 
 // check returns the reason a branch must not be deleted, or "".
-func check(c *http.Client, repoURL, tok, owner, def, b string, force bool) (string, error) {
+func check(c *http.Client, repoURL, tok, owner, def, b string, force bool, note *string) (string, error) {
 	if b == def {
 		return "the default branch", nil
 	}
@@ -265,7 +276,46 @@ func check(c *http.Client, repoURL, tok, owner, def, b string, force bool) (stri
 	if in {
 		return "", nil
 	}
-	return "unlanded: its head is in no merged or closed pull request and not in " + def + " (--force-unlanded waives this)", nil
+	same, prefix, terr := sameTree(c, repoURL, tok, bi.Commit.SHA, def)
+	if terr == nil && same {
+		*note = "landed: tree identical to " + def + " " + prefix
+		return "", nil
+	}
+	why := "unlanded: its head is in no merged or closed pull request and not in " + def + " (--force-unlanded waives this)"
+	if terr != nil {
+		why += "; tree comparison failed: " + terr.Error()
+	}
+	return why, nil
+}
+
+// sameTree reports whether commit sha has the same tree as the head of def (the
+// same content under another SHA: a squash, a re-applied bump). It fails closed:
+// a read that fails or answers an empty tree is an error, never "identical".
+// prefix is the first 7 characters of def's head commit.
+func sameTree(c *http.Client, repoURL, tok, sha, def string) (bool, string, error) {
+	var mine struct {
+		Tree struct {
+			SHA string `json:"sha"`
+		} `json:"tree"`
+	}
+	if err := getJSON(c, repoURL+"/git/commits/"+url.PathEscape(sha), tok, &mine); err != nil {
+		return false, "", err
+	}
+	var tip struct {
+		SHA    string `json:"sha"`
+		Commit struct {
+			Tree struct {
+				SHA string `json:"sha"`
+			} `json:"tree"`
+		} `json:"commit"`
+	}
+	if err := getJSON(c, repoURL+"/commits/"+escapeRef(def), tok, &tip); err != nil {
+		return false, "", err
+	}
+	if mine.Tree.SHA == "" || tip.Commit.Tree.SHA == "" || len(tip.SHA) < 7 {
+		return false, "", errors.New("a tree or commit sha came back empty")
+	}
+	return mine.Tree.SHA == tip.Commit.Tree.SHA, tip.SHA[:7], nil
 }
 
 // contained reports whether commit sha is reachable from tip (sha equals tip
