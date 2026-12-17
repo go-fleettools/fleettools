@@ -19,6 +19,8 @@ func TestPlanGateRefusalReasons609c(t *testing.T) {
 			"opens or closes an if"},
 		"stray fi":        {rvHead + "fi\n" + rvSet + check, "an fi of the step closes an if"},
 		"unbalanced rest": {rvHead + "( echo a\n" + rvSet + check, "not balanced"},
+		"gate opens a group": {rvHead + rvSet + "( " + check + "echo x )\n",
+			"opens or closes a ( ) or { } group"},
 	} {
 		_, why := planGate(c.script, coverTotalLines(c.script), "")
 		if !strings.Contains(why, c.want) {
