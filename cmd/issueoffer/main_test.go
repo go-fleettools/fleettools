@@ -188,7 +188,7 @@ func TestHookCannotKeepState(t *testing.T) {
 	if strings.TrimSpace(out) != "{}" || !strings.Contains(errOut, "cannot keep state") {
 		t.Errorf("no dir: %q %q", out, errOut)
 	}
-	if _, e, code := run(t, "", "why"); code != 2 || !strings.Contains(e, "no home") {
+	if _, e, code := run(t, "", "why"); code != 2 || !strings.Contains(e, "no state directory") {
 		t.Errorf("why without dir: %d %q", code, e)
 	}
 	// a state directory that cannot be written
@@ -488,8 +488,17 @@ func TestNoDenyLogWithoutStateDir(t *testing.T) {
 	old := stateDir
 	defer func() { stateDir = old }()
 	stateDir = func() (string, error) { return "", errors.New("none") }
+	oldLog := appendLog
+	defer func() { appendLog = oldLog }()
+	calls := 0
+	appendLog = func(string, []byte) error { calls++; return nil }
 	recordDeny("s", "/t", "u", "p")
-	if _, err := os.Stat("denials.jsonl"); err == nil {
-		t.Error("a log was written in the working directory")
+	if _, err := os.Stat("denials.jsonl"); err == nil || calls != 0 {
+		t.Errorf("a log was written without a state directory (%d calls)", calls)
+	}
+	stateDir = func() (string, error) { return t.TempDir(), nil }
+	recordDeny("s", "/t", "u", "p")
+	if calls != 1 {
+		t.Errorf("a record was not written: %d calls", calls)
 	}
 }
