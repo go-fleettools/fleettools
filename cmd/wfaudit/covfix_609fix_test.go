@@ -46,8 +46,12 @@ func TestNestedIfsAreLinear609(t *testing.T) {
 	if a2 > 3*a1 {
 		t.Errorf("k=1000 allocated %d KB, k=2000 %d KB: not linear", a1>>10, a2>>10)
 	}
-	// No absolute bound: the byte count moves with the build (-race, -cover,
-	// the toolchain); only its growth with k is a property of the algorithm.
+	// The growth with k is the property of the algorithm; the absolute figure moves
+	// with the build (-race, -cover, the toolchain), so the ceiling is loose: it
+	// only catches a blow-up the ratio cannot see (every k alike).
+	if a2 > 1<<30 {
+		t.Errorf("k=2000 allocated %d MB, past the 1 GB ceiling", a2>>20)
+	}
 	// the region of an if is still the gate's, and an unclosed one still refuses
 	s := f609Head + f609Set + "\nif [ \"$t\" != \"100.0%\" ]; then\nif true; then\nexit 1\nfi\nfi\n"
 	plan, why := planGate(s, coverTotalLines(s), "")

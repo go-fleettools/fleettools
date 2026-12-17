@@ -82,7 +82,7 @@ var (
 	exprRE = regexp.MustCompile(`\$\{\{.*?\}\}`)
 	// braceOKRE: the only ${ } forms the segment reader can see through: a plain
 	// name or a positional number. Any other ${ } hides text it does not parse.
-	braceOKRE = regexp.MustCompile("^\\$\\{(?:#?[A-Za-z_][A-Za-z0-9_]*|[0-9]+)(?:[#%:/^,@+=?-][^}$`(){]*)?\\}")
+	braceOKRE = regexp.MustCompile("^\\$\\{(?:#?[A-Za-z_][A-Za-z0-9_]*|[0-9]+)(?:[#%:/^,@+=?-][^}$`(){'\"\\\\]*)?\\}")
 	// pathCmdRE: a script of the repository run by a relative path
 	pathCmdRE = regexp.MustCompile(`^\./[A-Za-z0-9_./-]+$`)
 )
@@ -97,6 +97,48 @@ var allowedCmds = map[string]bool{
 	"sort": true, "wc": true, "cat": true, "covblocks": true,
 	// the text tools and shell words the analyses above read and judge by name
 	"sed": true, "gawk": true, "bc": true, "expr": true, "read": true, "tee": true,
+}
+
+// assignNameOK: the names a step may set are lowercase identifiers and a short
+// list of capitalised ones that carry a coverage figure. Every other name (PATH,
+// GO*, BASH_ENV, ENV, IFS, CDPATH ...) is one the shell or a tool reads.
+func assignNameOK(n string) bool {
+	switch n {
+	case "TOTAL", "COVERAGE", "COV", "PCT", "THRESHOLD", "MIN", "TARGET":
+		return true
+	}
+	if n == "" || n[0] < 'a' || n[0] > 'z' {
+		return false
+	}
+	for i := 0; i < len(n); i++ {
+		c := n[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// readTargets: the words that name the variables a read or a printf -v sets
+// (options and their quoted arguments read as Q are kept as names to judge: a
+// false refusal is accepted).
+func readTargets(words []string) []string {
+	var out []string
+	switch words[0] {
+	case "read":
+		for _, w := range words[1:] {
+			if !strings.HasPrefix(w, "-") {
+				out = append(out, w)
+			}
+		}
+	case "printf":
+		for i := 1; i+1 < len(words); i++ {
+			if words[i] == "-v" {
+				out = append(out, words[i+1])
+			}
+		}
+	}
+	return out
 }
 
 // stepHazard refuses a step by what it holds anywhere, not only in the gate: the
@@ -135,8 +177,21 @@ func stepHazard(code []string) string {
 		return "the step is too deep or does not balance, past what the rewrite reads"
 	}
 	for _, s := range segs {
+		// an assignment, alone or as the prefix of a command, is judged by the name it
+		// sets: a name the shell or a tool reads (the command search path, GO*, ENV,
+		// IFS ...) can send a gate command to another program
+		for _, n := range s.sets {
+			if !assignNameOK(n) {
+				return "the step sets " + n + ", a name the shell or a tool reads, which is not on the allow-list of names the rewrite reads"
+			}
+		}
 		if len(s.words) == 0 {
-			continue // a group, or only assignments
+			continue // a group, or only assignments (judged above)
+		}
+		for _, n := range readTargets(s.words) {
+			if !assignNameOK(n) {
+				return "the step sets " + n + " with read or printf -v, a name not on the allow-list of names the rewrite reads"
+			}
 		}
 		if w := s.words[0]; !allowedCmds[w] && !pathCmdRE.MatchString(w) {
 			return "the step runs " + strconv.Quote(w) + ", which is not on the allow-list of commands the rewrite reads (a command that changes directory, re-reads text as code, or shadows a command of the gate is refused by default), so what the gate reads or runs may differ from what the rewrite assumes"

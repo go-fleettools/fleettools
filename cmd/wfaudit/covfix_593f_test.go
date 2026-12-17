@@ -17,6 +17,14 @@ import (
 func TestNestBomb593f(t *testing.T) {
 	old := debug.SetMemoryLimit(256 << 20)
 	defer debug.SetMemoryLimit(old)
+	// precondition, in milliseconds: one level past the bound is reported deep. A
+	// parser without its bound would recurse on the 200000-level input below until
+	// the stack or the clock gave out, so the check has to come first.
+	for _, unit := range []string{"$(", "("} {
+		if _, deep := rawSegmentsBounded(strings.Repeat(unit, maxNest+1)); !deep {
+			t.Fatalf("a nest of %d x %q levels is not reported deep: the depth bound is gone", maxNest+1, unit)
+		}
+	}
 	for _, c := range []struct{ name, unit string }{
 		{"dollar paren", "$("},
 		{"quoted dollar paren", "\"$("},

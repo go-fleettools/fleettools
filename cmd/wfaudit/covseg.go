@@ -16,6 +16,7 @@ type rawSeg struct {
 	cond   bool     // the condition of an if, elif, while or until, or negated with !
 	group  bool     // it opens a { } or ( ) group, which the caller reads as a whole
 	subst  bool     // it runs inside a $( ) or backticks: its exit status is the substitution's, not the step's
+	sets   []string // the names its leading assignments set (NAME=value before the command word)
 }
 
 // rawSegments splits s into its simple commands, the commands nested in $( ),
@@ -100,7 +101,11 @@ func (p *segParser) parse(closer byte, before string, group bool) string {
 		if text != "" {
 			w := strings.Fields(wb.String())
 			cond, grp := false, group
+			var sets []string
 			for len(w) > 0 && (shellKeywords[w[0]] || assignWord.MatchString(w[0])) {
+				if k := strings.IndexByte(w[0], '='); k > 0 && !shellKeywords[w[0]] {
+					sets = append(sets, w[0][:k])
+				}
 				switch w[0] {
 				case "if", "elif", "while", "until", "!":
 					cond = true
@@ -115,7 +120,7 @@ func (p *segParser) parse(closer byte, before string, group bool) string {
 				}
 				w = w[1:]
 			}
-			p.out = append(p.out, rawSeg{words: w, raw: text, piped: before == "|", before: before, after: after, cond: cond, group: grp, subst: p.sub > 0})
+			p.out = append(p.out, rawSeg{words: w, raw: text, piped: before == "|", before: before, after: after, cond: cond, group: grp, subst: p.sub > 0, sets: sets})
 			group = false
 		}
 		raw.Reset()
