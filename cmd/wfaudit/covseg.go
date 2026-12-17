@@ -15,6 +15,7 @@ type rawSeg struct {
 	after  string   // what joins it to the next: "", ";", "&&", "||", "|" or "&"
 	cond   bool     // the condition of an if, elif, while or until, or negated with !
 	group  bool     // it opens a { } or ( ) group, which the caller reads as a whole
+	subst  bool     // it runs inside a $( ) or backticks: its exit status is the substitution's, not the step's
 }
 
 // rawSegments splits s into its simple commands, the commands nested in $( ),
@@ -55,6 +56,7 @@ type segParser struct {
 	out        []rawSeg
 	depth      int
 	deep       bool // the nesting passed maxNest: the parse stopped
+	sub        int  // $( ) and backtick levels the cursor is inside
 	brace      int  // { opened and not yet closed
 	unbalanced bool // a ) or } without its opener, or a ( or $( never closed
 }
@@ -113,7 +115,7 @@ func (p *segParser) parse(closer byte, before string, group bool) string {
 				}
 				w = w[1:]
 			}
-			p.out = append(p.out, rawSeg{words: w, raw: text, piped: before == "|", before: before, after: after, cond: cond, group: grp})
+			p.out = append(p.out, rawSeg{words: w, raw: text, piped: before == "|", before: before, after: after, cond: cond, group: grp, subst: p.sub > 0})
 			group = false
 		}
 		raw.Reset()
@@ -201,7 +203,9 @@ func (p *segParser) nested(raw *strings.Builder) bool {
 	case strings.HasPrefix(rest, "$("):
 		p.i += 2
 		raw.WriteString("$(")
+		p.sub++
 		raw.WriteString(p.parse(')', "", false))
+		p.sub--
 		raw.WriteByte(')')
 	case strings.HasPrefix(rest, "`"):
 		end := len(p.s)
@@ -210,7 +214,7 @@ func (p *segParser) nested(raw *strings.Builder) bool {
 		}
 		inner := p.s[p.i+1 : end]
 		raw.WriteString(p.s[p.i:min(end+1, len(p.s))])
-		sub := &segParser{s: inner, depth: p.depth}
+		sub := &segParser{s: inner, depth: p.depth, sub: p.sub + 1}
 		sub.parse(0, "", false)
 		p.out = append(p.out, sub.out...)
 		if sub.deep {
