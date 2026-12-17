@@ -118,14 +118,27 @@ var paragraphBreak = regexp.MustCompile(`\n[ \t]*\n`)
 
 // closingParagraphs are the last n non-blank paragraphs of text, last first.
 func closingParagraphs(text string, n int) []string {
-	ps := paragraphBreak.Split(text, -1)
 	var out []string
-	for i := len(ps) - 1; i >= 0 && len(out) < n; i-- {
-		if p := strings.TrimSpace(ps[i]); p != "" {
-			out = append(out, p)
+	for len(out) < n {
+		p, rest := lastParagraph(text)
+		if p == "" {
+			break
 		}
+		out = append(out, p)
+		text = rest
 	}
 	return out
+}
+
+// lastParagraph is the last non-blank paragraph of text and what precedes it.
+func lastParagraph(text string) (string, string) {
+	ps := paragraphBreak.Split(text, -1)
+	for i := len(ps) - 1; i >= 0; i-- {
+		if p := strings.TrimSpace(ps[i]); p != "" {
+			return p, strings.Join(ps[:i], "\n\n")
+		}
+	}
+	return "", ""
 }
 
 // normalise lowercases, folds the typographic apostrophes and drops the
@@ -147,12 +160,12 @@ func offer(paragraph string) (string, bool) {
 // judge is the verdict on a whole reply: the last two paragraphs of what the
 // assistant SAYS (code, quotations and block quotes are not read), unless the
 // reply carries a waiver. It returns the offending paragraph.
-func judge(text string) (string, bool) {
-	prose := textprose.Prose(tail(text, maxJudged))
-	if waived(prose) {
+func judge(reply string) (string, bool) {
+	text := textprose.Prose(tail(reply, maxJudged))
+	if waived(text) {
 		return "", false
 	}
-	for _, p := range closingParagraphs(prose, judgedParagraphs) {
+	for _, p := range closingParagraphs(text, judgedParagraphs) {
 		if _, ok := offer(p); ok {
 			return p, true
 		}
