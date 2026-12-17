@@ -42,6 +42,20 @@ func TestAssignmentNamesAreJudged609d(t *testing.T) {
 	}
 }
 
+// Each clause of assignNameOK on its own: a leading digit or underscore, an
+// upper-case or odd letter later in the name, and the empty name.
+func TestAssignNameOK609d(t *testing.T) {
+	for n, want := range map[string]bool{
+		"t": true, "total": true, "a1_b": true, "TOTAL": true, "COV": true,
+		"": false, "PATH": false, "Path": false, "_x": false, "1a": false,
+		"aB": false, "a-b": false, "a.b": false, "a b": false, "GOFLAGS": false,
+	} {
+		if got := assignNameOK(n); got != want {
+			t.Errorf("assignNameOK(%q) = %v, want %v", n, got, want)
+		}
+	}
+}
+
 // A quote or a backslash in a ${ } operand can end the form where the segment
 // reader does not, and hide a command after it.
 func TestBraceOperandQuotesRefused609d(t *testing.T) {
