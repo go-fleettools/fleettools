@@ -371,8 +371,18 @@ func TestAppendLineRotatesAndFails(t *testing.T) {
 
 func TestWhy(t *testing.T) {
 	dir := isolate(t)
-	if _, _, code := run(t, "", "why"); code != 2 {
-		t.Errorf("no log: %d", code)
+	if _, e, code := run(t, "", "why"); code != 2 || !strings.Contains(e, "no refusal logged yet") {
+		t.Errorf("no log: %d %q", code, e)
+	}
+	// a log that exists but cannot be read (a directory) is another message
+	if err := os.Mkdir(filepath.Join(dir, "denials.jsonl"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, e, code := run(t, "", "why"); code != 2 || !strings.Contains(e, "directory") || strings.Contains(e, "logged yet") {
+		t.Errorf("unreadable log: %d %q", code, e)
+	}
+	if err := os.Remove(filepath.Join(dir, "denials.jsonl")); err != nil {
+		t.Fatal(err)
 	}
 	old := now
 	defer func() { now = old }()

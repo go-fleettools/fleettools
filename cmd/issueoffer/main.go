@@ -391,6 +391,9 @@ func whyCmd() *cobra.Command {
 		if path == "" {
 			return cli.Unanswerable("no state directory to read the log from")
 		}
+		if _, err := os.Stat(path); err != nil {
+			return cli.Unanswerable("no refusal logged yet: %v", err)
+		}
 		b, err := os.ReadFile(path)
 		if err != nil {
 			return cli.Unanswerable("%v", err)
