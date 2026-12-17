@@ -1,0 +1,2 @@
+go test fuzz v1
+string("ouvrir une\xff issue \xe2\x80")
