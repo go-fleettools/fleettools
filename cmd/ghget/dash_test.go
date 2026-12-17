@@ -52,13 +52,25 @@ func TestDownloadDashCapAndRefusals(t *testing.T) {
 	api, _, _ := twoHosts(t, func(w http.ResponseWriter, q *http.Request) { fmt.Fprint(w, strings.Repeat("a", 300)) })
 	t.Chdir(t.TempDir())
 	f := tokFile(t, 0o600)
-	code, o, _ := do(t, "--base", api, "--token-file", f, "--output", "-", "--max-bytes", "100", "x")
-	if code != exitCap || len(o) != 100 {
-		t.Fatalf("code %d, %d bytes on stdout", code, len(o))
+	// A declared Content-Length over the cap: refused before any byte.
+	code, o, e := do(t, "--base", api, "--token-file", f, "--output", "-", "--max-bytes", "100", "x")
+	if code != exitCap || o != "" || !strings.Contains(e, "nothing written to stdout") {
+		t.Fatalf("code %d, %d bytes on stdout: %s", code, len(o), e)
+	}
+	// An undeclared length (chunked): stops after exactly the cap.
+	chunked, _, _ := twoHosts(t, func(w http.ResponseWriter, q *http.Request) {
+		w.Write([]byte(strings.Repeat("a", 150)))
+		w.(http.Flusher).Flush()
+		w.Write([]byte(strings.Repeat("a", 150)))
+	})
+	code, o, e = do(t, "--base", chunked, "--token-file", f, "--output", "-", "--max-bytes", "100", "x")
+	if code != exitCap || len(o) != 100 || !strings.Contains(e, "output stopped after 100 bytes") {
+		t.Fatalf("code %d, %d bytes on stdout: %s", code, len(o), e)
 	}
 	for _, extra := range []string{"--paginate", "--field=a"} {
-		if code, o, _ := do(t, "--base", api, "--token-file", f, "--output", "-", extra, "x"); code != 2 || o != "" {
-			t.Fatalf("%s: code %d stdout %q", extra, code, o)
+		code, o, e := do(t, "--base", api, "--token-file", f, "--output", "-", extra, "x")
+		if code != 2 || o != "" || !strings.Contains(e, "--output cannot be combined with --paginate or --field") {
+			t.Fatalf("%s: code %d stdout %q: %s", extra, code, o, e)
 		}
 	}
 }
@@ -79,3 +91,19 @@ func TestCopyCapped(t *testing.T) {
 		t.Fatal("a failing stdout was not reported")
 	}
 }
+
+func TestCopyCappedTellsReadFromWriteError(t *testing.T) {
+	_, err := copyCapped(failWriter{}, strings.NewReader("x"), 10)
+	if err == nil || !strings.Contains(err.Error(), "writing stdout") {
+		t.Fatalf("write error reported as %v", err)
+	}
+	var sb strings.Builder
+	_, err = copyCapped(&sb, errReader{}, 10)
+	if err == nil || !strings.Contains(err.Error(), "reading the body") {
+		t.Fatalf("read error reported as %v", err)
+	}
+}
+
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) { return 0, errors.New("reset") }

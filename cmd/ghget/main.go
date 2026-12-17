@@ -163,7 +163,7 @@ func RootCmd() *cobra.Command {
 	f.StringVar(&o.tokFile, "token-file", "", "file holding the token (default ~/.github-token)")
 	f.BoolVar(&o.paginate, "paginate", false, "follow Link rel=next and concatenate arrays")
 	f.StringVar(&o.field, "field", "", "print only this dotted member of the answer")
-	f.StringVar(&o.output, "output", "", "download mode: follow redirects (token dropped on them) and write the body to this file")
+	f.StringVar(&o.output, "output", "", "download mode: follow redirects (token dropped on them) and write the body to this file (\"-\" is stdout)")
 	f.BoolVar(&o.force, "force", false, "with --output: overwrite an existing file")
 	f.Int64Var(&o.maxBytes, "max-bytes", defaultMaxBytes, "with --output: refuse a body larger than this")
 	f.IntVar(&o.maxHops, "max-hops", defaultMaxHops, "with --output: refuse more redirect hops than this")
