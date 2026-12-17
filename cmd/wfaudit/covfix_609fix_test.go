@@ -147,17 +147,15 @@ func TestCdInStepRefused609(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			wf := covWorkflow(covStep(body))
 			_, out, got := fixCov593(t, wf)
-			if !strings.Contains(out, "changes directory") || got != wf {
+			if !strings.Contains(out, "allow-list") || got != wf {
 				t.Errorf("not refused, or changed:\n%s\n%s", out, got)
 			}
 		})
 	}
-	// the refusal is an allow-list over the whole step: a word "cd" that is only an
-	// argument is refused too (a false refusal is accepted, a false acceptance is
-	// the defect), and the workflow stays untouched
+	// a word "cd" that is only an argument of a listed command is not a command
 	wf := covWorkflow(covStep("          go test -coverprofile=cover.out ./...\n          echo cd sub\n" + gate))
-	if _, out, got := fixCov593(t, wf); !strings.Contains(out, "changes directory") || got != wf {
-		t.Errorf("echo cd was not refused, or changed:\n%s", out)
+	if _, out, got := fixCov593(t, wf); strings.Contains(out, "allow-list") || got == wf {
+		t.Errorf("echo cd was refused, or left unchanged:\n%s", out)
 	}
 }
 

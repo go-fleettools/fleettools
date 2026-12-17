@@ -70,6 +70,57 @@ func TestHiddenCommandsRefused609b(t *testing.T) {
 	}
 }
 
+// a function definition is refused for itself, with no hazard word in its body
+func TestFunctionDefinitionRefusedAlone609b(t *testing.T) {
+	for name, body := range map[string]string{
+		"name()":        "awk() { ./scripts/check.sh || exit 1; }\n",
+		"name ( )":      "awk ( ) { ./scripts/check.sh || exit 1; }\n",
+		"function name": "function awk { ./scripts/check.sh || exit 1; }\n",
+	} {
+		if why := stepHazard(codeLines(rvHead + body + rvSet)); !strings.Contains(why, "defines a function") {
+			t.Errorf("%s: %q", name, why)
+		}
+	}
+	for _, ok := range []string{"x=$(echo a)", "echo functional"} {
+		if why := stepHazard([]string{ok}); why != "" {
+			t.Errorf("%q refused: %s", ok, why)
+		}
+	}
+}
+
+// The refusal is by default: a construct nobody named is refused because it is not
+// on the allow-list, and a name on the list, quoted or escaped, is read as what it is.
+func TestUnlistedConstructRefusedByDefault609b(t *testing.T) {
+	for name, pre := range map[string]string{
+		"trap":          "trap 'cd sub' DEBUG\n",
+		"exec fd":       "exec 3<&0\n",
+		"alias":         "alias go=./scripts/check.sh\n",
+		"here-doc":      "cat <<EOF\nx\nEOF\n",
+		"coproc":        "coproc ./scripts/check.sh\n",
+		"proc subst":    "cat <(./scripts/check.sh)\n",
+		"enable":        "enable -n test\n",
+		"hash":          "hash -p ./x go\n",
+		"time":          "time go version\n",
+		"unlisted cmd":  "zzunlisted --flag\n",
+		"var as cmd":    "$X sub\n",
+		"quoted listed": "\"go\" version\n",
+		"${ } form":     "echo ${X:-$(true)}\n",
+		"${ } any":      "echo ${X/a/$(true)}\n",
+	} {
+		s := rvHead + pre + rvSet + "[ \"$t\" = \"100.0%\" ] || exit 1\n"
+		if why := stepHazard(codeLines(s)); why == "" {
+			t.Errorf("%s: accepted", name)
+		} else if !strings.Contains(why, "allow-list") && !strings.Contains(why, "${ }") {
+			t.Errorf("%s: refused for another reason: %s", name, why)
+		}
+	}
+	// what is on the list is accepted, with a GitHub expression and a plain ${name}
+	ok := rvHead + "echo ${{ matrix.go }} ${HOME} ${1} ${X:-y} ${total##* }\n./scripts/check.sh\n" + rvSet + "[ \"$t\" = \"100.0%\" ] || exit 1\n"
+	if why := stepHazard(codeLines(ok)); why != "" {
+		t.Errorf("an allowed step was refused: %s", why)
+	}
+}
+
 // rvBalancedOK names the shapes whose rewrite is correct when it balances: the
 // e2e test compares their exit status with the original's.
 var rvBalancedOK = map[string]bool{

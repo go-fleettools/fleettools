@@ -78,12 +78,26 @@ var (
 	loopRE = regexp.MustCompile(`(?:^|[;&|\s{(])(?:for|while|until|case|select)\s`)
 	// funcDefRE: a function definition, name() or function name
 	funcDefRE = regexp.MustCompile(`(?:^|[;&|\s{(])(?:function\s+[A-Za-z_]|[A-Za-z_][\w.:+-]*\s*\(\s*\))`)
-	// braceCmdRE: a command substitution inside a ${ }, which the segment reader skips
-	braceCmdRE = regexp.MustCompile("\\$\\{[^}]*(?:\\$\\(|`)")
-	// hazardWordRE: a word that moves the shell, re-reads text as code or can
-	// stand for another command, whatever the spelling once \ and quotes go
-	hazardWordRE = regexp.MustCompile("(?:^|[\\s;&|(){}`])(?:cd|pushd|popd|eval|source|builtin|command|exec|alias|CDPATH)(?:$|[\\s;&|(){}=`])|(?:^|[\\s;&|(){}])\\.(?:\\s|$)")
+	// exprRE: a GitHub expression, replaced by the runner before the shell reads it
+	exprRE = regexp.MustCompile(`\$\{\{.*?\}\}`)
+	// braceOKRE: the only ${ } forms the segment reader can see through: a plain
+	// name or a positional number. Any other ${ } hides text it does not parse.
+	braceOKRE = regexp.MustCompile("^\\$\\{(?:#?[A-Za-z_][A-Za-z0-9_]*|[0-9]+)(?:[#%:/^,@+=?-][^}$`(){]*)?\\}")
+	// pathCmdRE: a script of the repository run by a relative path
+	pathCmdRE = regexp.MustCompile(`^\./[A-Za-z0-9_./-]+$`)
 )
+
+// allowedCmds is the allow-list of command words a step may hold: what the rewrite
+// can reason about. Every other command word, a name nobody thought of included,
+// is refused by default.
+var allowedCmds = map[string]bool{
+	"go": true, "echo": true, "printf": true, "test": true, "[": true, "[[": true,
+	"true": true, "false": true, ":": true, "exit": true, "set": true,
+	"tail": true, "head": true, "grep": true, "awk": true, "cut": true, "tr": true,
+	"sort": true, "wc": true, "cat": true, "covblocks": true,
+	// the text tools and shell words the analyses above read and judge by name
+	"sed": true, "gawk": true, "bc": true, "expr": true, "read": true, "tee": true,
+}
 
 // stepHazard refuses a step by what it holds anywhere, not only in the gate: the
 // check is an allow-list of what the rewrite can reason about, a false refusal is
@@ -97,12 +111,36 @@ func stepHazard(code []string) string {
 	if funcDefRE.MatchString(text) {
 		return "the step defines a function, which can shadow a command of the gate"
 	}
-	if braceCmdRE.MatchString(text) {
-		return "the step runs a command inside ${ }, which the rewrite does not read"
+	text = exprRE.ReplaceAllString(text, "X")
+	for i := strings.Index(text, "${"); i >= 0; {
+		if !braceOKRE.MatchString(text[i:]) {
+			return "the step holds a ${ } form the rewrite does not read, where a command can hide"
+		}
+		next := strings.Index(text[i+2:], "${")
+		if next < 0 {
+			break
+		}
+		i += 2 + next
 	}
-	plain := strings.NewReplacer(`\`, "", `"`, "", `'`, "").Replace(text)
-	if m := hazardWordRE.FindString(plain); m != "" {
-		return "the step holds " + strings.TrimFunc(m, func(r rune) bool { return !(r == '.' || r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z') }) + " (changes directory, re-reads text as code or names another command), so what the gate reads or runs may differ from what the rewrite assumes"
+	// the constructs that read more text as code or run a command in a way the
+	// segment reader does not see: here-documents, here-strings, process
+	// substitution
+	for _, c := range []string{"<<", "<(", ">("} {
+		if strings.Contains(text, c) {
+			return "the step holds " + c + ", which is not on the allow-list of constructs the rewrite reads"
+		}
+	}
+	segs, deep, unbalanced := rawSegmentsChecked(text)
+	if deep || unbalanced {
+		return "the step is too deep or does not balance, past what the rewrite reads"
+	}
+	for _, s := range segs {
+		if len(s.words) == 0 {
+			continue // a group, or only assignments
+		}
+		if w := s.words[0]; !allowedCmds[w] && !pathCmdRE.MatchString(w) {
+			return "the step runs " + strconv.Quote(w) + ", which is not on the allow-list of commands the rewrite reads (a command that changes directory, re-reads text as code, or shadows a command of the gate is refused by default), so what the gate reads or runs may differ from what the rewrite assumes"
+		}
 	}
 	return ""
 }
@@ -745,9 +783,6 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 	if deep {
 		return gatePlan{}, "the step nests commands more than " + strconv.Itoa(maxNest) + " levels deep, past what the rewrite reads"
 	}
-	if why := stepHazard(code); why != "" {
-		return gatePlan{}, why
-	}
 	units := logicalUnits(code)
 	for _, u := range units {
 		if loopRE.MatchString(u.skel) {
@@ -1055,6 +1090,12 @@ func planGate(script string, flagged []int, earlier string) (gatePlan, string) {
 	}
 	// an awk exit counts only where its status is the step's, and only on the total
 	if why := gateWholeStep(stepSegs); why != "" {
+		return gatePlan{}, why
+	}
+	// last, and by default: every command word and construct of the WHOLE step
+	// must be on the allow-list, so a command nobody thought of is refused here
+	// even when no analysis above named it
+	if why := stepHazard(code); why != "" {
 		return gatePlan{}, why
 	}
 	return gatePlan{first: first, lines: lines, profile: profile}, ""
