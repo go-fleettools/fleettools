@@ -179,6 +179,7 @@ func TestHookStdinError(t *testing.T) {
 }
 
 func TestHookCannotKeepState(t *testing.T) {
+	t.Chdir(t.TempDir()) // a mutant resolving the state dir against cwd writes here
 	tr := writeFile(t, "t.jsonl", user(t, "u1", "go")+assistant(t, "a1", offerText))
 	old := stateDir
 	defer func() { stateDir = old }()
@@ -370,6 +371,7 @@ func TestAppendLineRotatesAndFails(t *testing.T) {
 }
 
 func TestWhy(t *testing.T) {
+	t.Chdir(t.TempDir())
 	dir := isolate(t)
 	if _, e, code := run(t, "", "why"); code != 2 || !strings.Contains(e, "no refusal logged yet") {
 		t.Errorf("no log: %d %q", code, e)

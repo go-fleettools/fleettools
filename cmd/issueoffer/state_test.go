@@ -12,6 +12,7 @@ import (
 // A relative state directory would write into whatever directory the hook runs
 // in (a repository, in the test that left two files committed): it is refused.
 func TestRelativeStateDirIsRefused(t *testing.T) {
+	t.Chdir(t.TempDir())
 	old := stateDir
 	defer func() { stateDir = old }()
 	for _, rel := range []string{"", ".", "state", filepath.Join("a", "b")} {
