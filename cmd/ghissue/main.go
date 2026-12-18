@@ -127,11 +127,23 @@ It prints the author and first line, refuses without the retyped reference, and
 after the 204 reads the id again and requires a 404.
 
 ⛔ THE PULL-REQUEST GATE. Posting text (a comment, or --new) is REFUSED unless
---instead-of-pr "<why this is not a pull request>" is given: findings go into a
-PR (a regression test plus the fix, or a draft PR carrying a prototype), and
-issues resolve nothing. The reason is printed on stderr with the posted URL and
-is NOT added to the GitHub text. --close, --reopen without text, --edit and
---delete are not covered.
+--instead-of-pr "<kind>: <detail>" is given: findings go into a PR (a
+regression test plus the fix, or a draft PR carrying a prototype), and issues
+resolve nothing. The kind is one of a CLOSED set, no default:
+
+  review: <o/r#N>      a review verdict on a PR that is OPEN
+  blocked: <o/r#N>     blocked on an issue or PR that is OPEN
+  decision             a question for the user
+  answer               a reply to a question asked on that issue
+  upstream             a report to a repository the fleet does not own
+  close-note: <o/r#N>  a note on a PR that is MERGED
+
+A reference is read from GitHub with the token file; one that cannot be read
+(401, 403, 404, 5xx, timeout) or is in the wrong state is REFUSED. Progress,
+status, summary and recap are not kinds: a status recap belongs in the PR body
+or the reply; open the next PR instead. The reason is printed on stderr with
+the posted URL and is NOT added to the GitHub text. --close, --reopen without
+text, --edit and --delete are not covered.
 
 ⛔ THE GATE. Every body and title this command sends is scanned first, and one
 that names a person's own file system — a home directory, the account name
@@ -240,6 +252,9 @@ func RootCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
+				if err := confirmInstead(r, base, tokFile); err != nil {
+					return err
+				}
 				o.insteadOfPR = r
 			}
 			if doNew {
@@ -302,7 +317,7 @@ func RootCmd() *cobra.Command {
 	f.StringVar(&parityWv, "parity-waiver", "",
 		"why this text may defer a performance change because it breaks bit identity (STAMPED into the text)")
 	f.StringVar(&insteadPR, "instead-of-pr", "",
-		"required to post text (a comment, or --new): why this is not a pull request (findings go into a PR: a regression test plus the fix, or a draft PR with a prototype); printed on stderr, NOT added to the GitHub text")
+		"required to post text (a comment, or --new): \"<kind>: <detail>\", kind one of review: <o/r#N> (open PR), blocked: <o/r#N> (open), decision, answer, upstream, close-note: <o/r#N> (merged PR); refs are read from GitHub; printed on stderr, NOT added to the GitHub text")
 	f.Int64Var(&commentI, "comment", 0,
 		"with --edit: the id of an existing comment whose body --body-file REPLACES (no issue number; an edit does not retract)")
 	return cmd
@@ -328,7 +343,7 @@ type opts struct {
 	commentID int64
 	// insteadOfPR is the reason posted text is not a pull request; see
 	// insteadgate.go. Printed on stderr, never published.
-	insteadOfPR string
+	insteadOfPR insteadReason
 }
 
 // count says how many of the acts were asked for.
