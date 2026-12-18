@@ -69,12 +69,28 @@ func rowOf(v volumes.Volume) (volumeRow, error) {
 	}, nil
 }
 
-// line prints a row; free text (name, metadata) is quoted so it cannot forge a field.
+// token prints an API-derived id or status as is when it is made of
+// [A-Za-z0-9_.-] only, quoted (control characters escaped) otherwise, so a
+// hostile value cannot forge a field, a line or a terminal sequence.
+func token(s string) string {
+	if s == "" {
+		return `""`
+	}
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.' || c == '-') {
+			return fmt.Sprintf("%q", s)
+		}
+	}
+	return s
+}
+
+// line prints a row; every API-derived text (id, status, name, metadata) is
+// quoted when needed so it cannot forge a field.
 func (r volumeRow) line(w io.Writer) {
 	att, _ := json.Marshal(r.Attachments)
 	md, _ := json.Marshal(r.Metadata)
 	fmt.Fprintf(w, "volume=%s status=%s size=%dGiB bootable=%q created_at=%s unattached=%t attachments=%s name=%q metadata=%s\n",
-		r.ID, r.Status, r.SizeGiB, r.Bootable, r.CreatedAt, r.Unattached, att, r.Name, md)
+		token(r.ID), token(r.Status), r.SizeGiB, r.Bootable, r.CreatedAt, r.Unattached, att, r.Name, md)
 }
 
 func volumeListCmd(cloud *string) *cobra.Command {
@@ -82,11 +98,11 @@ func volumeListCmd(cloud *string) *cobra.Command {
 	c := &cobra.Command{
 		Use:   "list",
 		Short: "list every Cinder volume of the project: id, name, status, size, bootable, created_at, attached server ids, metadata (read-only)",
-		Long: "Reads GET /volumes/detail of the project (every page, to the end) and changes nothing.\n" +
+		Long: "Reads GET /volumes/detail of the project (every page, to the end, at most 50 pages) and changes nothing.\n" +
 			"One line per volume; unattached=true marks a volume with no attachment and status available (not reserved, attaching, detaching...), so an orphan stands out\n" +
 			"(--unattached keeps only those). Free text (name, metadata) is quoted so it cannot forge a field.\n" +
 			"An empty project prints \"0 volumes\". A listing that cannot be completed (sign-in, HTTP error, a\n" +
-			"page that does not decode, a page that repeats a volume) prints NOTHING as an answer and ends with\n" +
+			"page that does not decode, a page that repeats a volume, a listing of more than 50 pages) prints NOTHING as an answer and ends with\n" +
 			"an UNREAD error and exit status 4: it is not the same as 0 volumes. --json prints one object,\n" +
 			"{\"count\":N,\"volumes\":[...]}.",
 		Args: cobra.NoArgs,

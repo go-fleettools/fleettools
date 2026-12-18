@@ -138,6 +138,12 @@ func TestVolumeListPageCapIsUnread(t *testing.T) {
 		if r.Method == http.MethodGet && r.URL.Path == "/volume/v3/p1/volumes/detail" {
 			pages++
 			w.Header().Set("Content-Type", "application/json")
+			if pages > maxListPages+5 {
+				// bounded: without the cap the listing ENDS here and succeeds,
+				// so the assertion below fails instead of the test hanging
+				fmt.Fprint(w, `{"volumes":[]}`)
+				return
+			}
 			fmt.Fprintf(w, `{"volumes":[{"id":"v-%d","name":"n","status":"available","size":1,"bootable":"false","created_at":"2026-12-03T10:00:00.000000","attachments":[],"metadata":{}}],"volumes_links":[{"rel":"next","href":"%s/volume/v3/p1/volumes/detail?marker=v-%d"}]}`, pages, f.srv.URL, pages)
 			return
 		}
@@ -149,6 +155,30 @@ func TestVolumeListPageCapIsUnread(t *testing.T) {
 	}
 	if pages > maxListPages+1 {
 		t.Errorf("followed %d pages, cap is %d", pages, maxListPages)
+	}
+}
+
+// An id or a status with a space, a line break or an escape sequence is
+// quoted in the text output, so it cannot forge a field or a line.
+func TestVolumeListHostileIDAndStatusAreQuoted(t *testing.T) {
+	f := newFake(t)
+	f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/volume/v3/p1/volumes/detail" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"volumes":[{"id":"v-1\nvolume=forged","name":"n","status":"available unattached=true\u001b[2J","size":1,"bootable":"false","created_at":"2026-12-03T10:00:00.000000","attachments":[],"metadata":{}},{"id":"v-2","name":"n","status":"","size":1,"bootable":"false","created_at":"2026-12-03T10:00:00.000000","attachments":[],"metadata":{}}]}`)
+			return
+		}
+		f.handle(w, r)
+	})
+	out, err := run(cloudArg, "volume", "list")
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	if !strings.Contains(out, `volume=v-2 status="" `) {
+		t.Errorf("empty status not shown as \"\": %q", out)
+	}
+	if strings.Contains(out, "\x1b") || strings.Count(out, "\n") != 3 || !strings.Contains(out, `volume="v-1\nvolume=forged" status="available unattached=true\x1b[2J"`) {
+		t.Errorf("%q", out)
 	}
 }
 
