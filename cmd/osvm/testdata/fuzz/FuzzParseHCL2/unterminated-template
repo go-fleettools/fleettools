@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("cloud \"a\" {\n  auth {\n    password = \"x${\"\n  }\n}\n")

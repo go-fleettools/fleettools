@@ -135,6 +135,7 @@ func newFake(t *testing.T) *fakeCloud {
 		t.Fatal(err)
 	}
 	t.Setenv("OS_CLIENT_CONFIG_FILE", p)
+	isolateHCL2(t, nil)
 	curT = t
 	return f
 }

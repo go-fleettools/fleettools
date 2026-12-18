@@ -39,6 +39,10 @@
 // runs without --confirm and print the project's cores and ram in use before
 // and after.
 //
+// The cloud may also come from clouds.hcl2 / secrets.hcl2 (HCL2, same keys as
+// clouds.yaml / secure.yaml, same search path); see hcl2.go. A name defined in
+// both formats is refused, and secrets.hcl2 must be mode 0600 and yours.
+//
 // References (read 2026-11-22):
 //
 //	https://pkg.go.dev/github.com/gophercloud/utils/v2/openstack/clientconfig  clouds.yaml loading
@@ -131,7 +135,7 @@ func RootCmd() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
-	root.PersistentFlags().StringVar(&cloud, "cloud", "", "clouds.yaml entry (required)")
+	root.PersistentFlags().StringVar(&cloud, "cloud", "", "clouds.yaml / clouds.hcl2 entry (required)")
 
 	root.AddCommand(&cobra.Command{
 		Use:   "inventory",
@@ -147,10 +151,10 @@ func RootCmd() *cobra.Command {
 
 	root.AddCommand(&cobra.Command{
 		Use:   "clouds",
-		Short: "list the clouds.yaml entry names (names only, no values)",
+		Short: "list the clouds.yaml and clouds.hcl2 entry names (names only, no values)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			m, err := clientconfig.LoadCloudsYAML()
+			m, err := hcl2Opts{}.LoadCloudsYAML()
 			if err != nil {
 				return err
 			}
@@ -1028,7 +1032,7 @@ func connect(ctx context.Context, cloud string) (*clients, error) {
 func connectWith(ctx context.Context, cloud string, hc *http.Client) (*clients, error) {
 	// A Windows build outlives the keystone token (about an hour), so the
 	// client must re-authenticate on a 401 instead of failing the whole build.
-	ao, err := clientconfig.AuthOptions(&clientconfig.ClientOpts{Cloud: cloud})
+	ao, err := clientconfig.AuthOptions(&clientconfig.ClientOpts{Cloud: cloud, YAMLOpts: hcl2Opts{}})
 	if err != nil {
 		return nil, fmt.Errorf("authenticate %q: %w", cloud, err)
 	}
