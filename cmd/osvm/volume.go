@@ -22,8 +22,8 @@ const (
 	exitUnread   = 4
 )
 
-// volumeGroupCmd is `osvm volume <verb>`; the flat volume-* commands stay as
-// deprecated aliases of the verbs that replace them.
+// volumeGroupCmd is `osvm volume <verb>`; the flat volume-* commands it
+// replaces were removed outright (no aliases).
 func volumeGroupCmd(cloud *string) *cobra.Command {
 	return resourceGroup("volume", "Cinder volumes: list, show, create, delete, snapshot",
 		volumeListCmd(cloud), volumeShowCmd(cloud), volumeCreateCmd(cloud),
@@ -43,6 +43,12 @@ type volumeRow struct {
 	Metadata    map[string]string `json:"metadata"`
 }
 
+// rowOf builds a row. A volume is reported unattached (an orphan candidate)
+// only when it has no attachment AND its status is "available": the Cinder v3
+// api-ref (Block Storage v3, "List accounts with details", volume status
+// table) says "reserved" = reserved for attaching or shelved, and lists
+// attaching, detaching, in-use, maintenance and error_* too; none of those is
+// an orphan, though Cinder's view lists only ATTACHED attachments.
 func rowOf(v volumes.Volume) (volumeRow, error) {
 	if v.ID == "" {
 		return volumeRow{}, errors.New("a volume without an id")
@@ -59,7 +65,7 @@ func rowOf(v volumes.Volume) (volumeRow, error) {
 	return volumeRow{
 		ID: v.ID, Name: v.Name, Status: v.Status, SizeGiB: v.Size, Bootable: v.Bootable,
 		CreatedAt: v.CreatedAt.UTC().Format(time.RFC3339), Attachments: ids,
-		Unattached: len(ids) == 0, Metadata: md,
+		Unattached: len(ids) == 0 && v.Status == "available", Metadata: md,
 	}, nil
 }
 
@@ -77,7 +83,7 @@ func volumeListCmd(cloud *string) *cobra.Command {
 		Use:   "list",
 		Short: "list every Cinder volume of the project: id, name, status, size, bootable, created_at, attached server ids, metadata (read-only)",
 		Long: "Reads GET /volumes/detail of the project (every page, to the end) and changes nothing.\n" +
-			"One line per volume; unattached=true marks a volume with no attachment, so an orphan stands out\n" +
+			"One line per volume; unattached=true marks a volume with no attachment and status available (not reserved, attaching, detaching...), so an orphan stands out\n" +
 			"(--unattached keeps only those). Free text (name, metadata) is quoted so it cannot forge a field.\n" +
 			"An empty project prints \"0 volumes\". A listing that cannot be completed (sign-in, HTTP error, a\n" +
 			"page that does not decode, a page that repeats a volume) prints NOTHING as an answer and ends with\n" +
@@ -91,7 +97,7 @@ func volumeListCmd(cloud *string) *cobra.Command {
 			return listVolumes(cmd.Context(), *cloud, unattached, asJSON, cmd.OutOrStdout())
 		},
 	}
-	c.Flags().BoolVar(&unattached, "unattached", false, "keep only the volumes with no attachment")
+	c.Flags().BoolVar(&unattached, "unattached", false, "keep only the volumes with no attachment and status available")
 	c.Flags().BoolVar(&asJSON, "json", false, "print one JSON object instead of lines")
 	return c
 }
@@ -154,28 +160,22 @@ var extractVolumes = volumes.ExtractVolumes
 // readVolumes walks every page; a page that fails or does not decode, or a
 // volume seen twice (a next link that loops), ends in an error and no rows.
 func readVolumes(ctx context.Context, p pagination.Pager) ([]volumeRow, error) {
-	rows := []volumeRow{}
-	seen := map[string]bool{}
-	err := p.EachPage(ctx, func(_ context.Context, page pagination.Page) (bool, error) {
-		vs, err := extractVolumes(page)
-		if err != nil {
-			return false, err
-		}
-		for _, v := range vs {
-			r, err := rowOf(v)
-			if err != nil {
-				return false, err
-			}
-			if seen[r.ID] {
-				return false, fmt.Errorf("volume %q listed twice: the pages loop", r.ID)
-			}
-			seen[r.ID] = true
-			rows = append(rows, r)
-		}
-		return true, nil
-	})
+	vs, err := collectCapped(ctx, p, extractVolumes)
 	if err != nil {
 		return nil, err
+	}
+	rows := []volumeRow{}
+	seen := map[string]bool{}
+	for _, v := range vs {
+		r, err := rowOf(v)
+		if err != nil {
+			return nil, err
+		}
+		if seen[r.ID] {
+			return nil, fmt.Errorf("volume %q listed twice: the pages loop", r.ID)
+		}
+		seen[r.ID] = true
+		rows = append(rows, r)
 	}
 	return rows, nil
 }

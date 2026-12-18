@@ -70,7 +70,7 @@ func volumeCreateCmd(cloud *string) *cobra.Command {
 			"and waits until it is available (prints the elapsed time); the volume is kept on timeout. Not combined with\n" +
 			"--id, --server, --type or --confirm.\n\n" +
 			concurrencyNote("volume") + "\n\n" +
-			"EMPTY AND ATTACHED (no --image; was volume create, --timeout default 10m): " + "Creates an empty volume (--size-gb, at most " + fmt.Sprint(maxAttachGB) + "; --type optional) named --name and attaches it to the\n" +
+			"EMPTY AND ATTACHED (no --image; was volume-attach, --timeout default 10m): " + "Creates an empty volume (--size-gb, at most " + fmt.Sprint(maxAttachGB) + "; --type optional) named --name and attaches it to the\n" +
 			"server named by --id AND --server. Without --confirm it prints exactly what would be created and attached\n" +
 			"and sends nothing (it still reads the server, the volume names and the quota).\n\n" +
 			"Refused: a server that is not ACTIVE, an id/name mismatch, a size above the free volume quota (gigabytes\n" +
@@ -122,7 +122,7 @@ func volumeCreateCmd(cloud *string) *cobra.Command {
 	f.IntVar(&o.SizeGB, "size-gb", 0, "volume size in GiB (1 to "+fmt.Sprint(maxAttachGB)+")")
 	f.StringVar(&o.Type, "type", "", "Cinder volume type (optional; the project default when empty)")
 	f.BoolVar(&o.Confirm, "confirm", false, "act; without it the plan is printed and nothing is sent")
-	f.DurationVar(&o.Timeout, "timeout", 10*time.Minute, "bound of each wait (available, then in-use); the volume is kept on timeout")
+	f.DurationVar(&o.Timeout, "timeout", 10*time.Minute, "bound of each wait; default 10m for the attach mode (available, then in-use), 30m with --image (available); the volume is kept on timeout")
 	return c
 }
 

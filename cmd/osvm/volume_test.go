@@ -71,7 +71,7 @@ func TestVolumeListEveryPage(t *testing.T) {
 		`volume=v-orphan status=available size=80GiB bootable="true" created_at=2026-12-01T10:00:00Z unattached=true attachments=[] name="win \"boot\"\nforged=1" metadata={"garm-boot-volume":"untagged:abc"}` + "\n",
 		`volume=v-att status=in-use size=10GiB bootable="false" created_at=2026-12-02T10:00:00Z unattached=false attachments=["s1","s2"] name="data" metadata={}` + "\n",
 		`volume=v-last status=error size=1GiB`,
-		"3 volumes (2 unattached)\n",
+		"3 volumes (1 unattached)\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in\n%s", want, out)
@@ -93,8 +93,62 @@ func TestVolumeListUnattachedFilter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, out)
 	}
-	if strings.Contains(out, "v-att ") || !strings.Contains(out, "v-orphan") || !strings.Contains(out, "v-last") || !strings.Contains(out, "2 volumes (2 unattached)") {
+	if strings.Contains(out, "v-att ") || strings.Contains(out, "v-last") || !strings.Contains(out, "v-orphan") || !strings.Contains(out, "1 volumes (1 unattached)") {
 		t.Errorf("filter:\n%s", out)
+	}
+}
+
+// A volume with no attachment is an orphan only when its status is available:
+// reserved (attach in progress or shelved), attaching, detaching, error and
+// maintenance are not (Cinder v3 api-ref, volume status table).
+func TestVolumeListUnattachedNeedsStatusAvailable(t *testing.T) {
+	page := `{"volumes":[`
+	for i, st := range []string{"available", "reserved", "attaching", "detaching", "maintenance", "error"} {
+		if i > 0 {
+			page += ","
+		}
+		page += fmt.Sprintf(`{"id":"v-%s","name":"n","status":%q,"size":1,"bootable":"false","created_at":"2026-12-03T10:00:00.000000","attachments":[],"metadata":{}}`, st, st)
+	}
+	page += `]}`
+	volsFake(t, page, "", 200)
+	out, err := run(cloudArg, "volume", "list", "--unattached")
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	if !strings.Contains(out, "v-available") || !strings.Contains(out, "1 volumes (1 unattached)") {
+		t.Errorf("only the available volume is an orphan:\n%s", out)
+	}
+	for _, st := range []string{"reserved", "attaching", "detaching", "maintenance", "error"} {
+		if strings.Contains(out, "v-"+st+" ") {
+			t.Errorf("%s volume reported as an orphan:\n%s", st, out)
+		}
+	}
+	out, err = run(cloudArg, "volume", "list")
+	if err != nil || !strings.Contains(out, "volume=v-reserved status=reserved size=1GiB bootable=\"false\" created_at=2026-12-03T10:00:00Z unattached=false") || !strings.Contains(out, "6 volumes (1 unattached)") {
+		t.Errorf("%v\n%s", err, out)
+	}
+}
+
+// A service that serves a next link for ever, with a fresh id on each page,
+// ends in UNREAD and no rows, not in an endless run.
+func TestVolumeListPageCapIsUnread(t *testing.T) {
+	f := newFake(t)
+	pages := 0
+	f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/volume/v3/p1/volumes/detail" {
+			pages++
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"volumes":[{"id":"v-%d","name":"n","status":"available","size":1,"bootable":"false","created_at":"2026-12-03T10:00:00.000000","attachments":[],"metadata":{}}],"volumes_links":[{"rel":"next","href":"%s/volume/v3/p1/volumes/detail?marker=v-%d"}]}`, pages, f.srv.URL, pages)
+			return
+		}
+		f.handle(w, r)
+	})
+	out, err := run(cloudArg, "volume", "list")
+	if err == nil || exitCodeOf(err) != exitUnread || !strings.Contains(err.Error(), "UNREAD:") || !strings.Contains(err.Error(), "more than") || strings.Contains(out, "volume=") {
+		t.Fatalf("%v %q", err, out)
+	}
+	if pages > maxListPages+1 {
+		t.Errorf("followed %d pages, cap is %d", pages, maxListPages)
 	}
 }
 
@@ -111,7 +165,7 @@ func TestVolumeListJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &got); err != nil {
 		t.Fatal(err, out)
 	}
-	if got.Count != 3 || len(got.Volumes) != 3 || got.Volumes[0].Metadata["garm-boot-volume"] != "untagged:abc" || got.Volumes[1].Attachments[0] != "s1" || !got.Volumes[0].Unattached {
+	if got.Count != 3 || len(got.Volumes) != 3 || got.Volumes[0].Metadata["garm-boot-volume"] != "untagged:abc" || got.Volumes[1].Attachments[0] != "s1" || !got.Volumes[0].Unattached || got.Volumes[2].Unattached {
 		t.Errorf("%+v", got)
 	}
 }
