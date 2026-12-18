@@ -65,3 +65,16 @@ func TestR23FlowScan(t *testing.T) {
 		}
 	}
 }
+
+// TestR23DocMarkerKeepsTheQuoteOpen: the "---" of a document start is not the
+// text of a plain scalar, so a quote after it still opens a quoted scalar.
+func TestR23DocMarkerKeepsTheQuoteOpen(t *testing.T) {
+	for _, m := range []string{"---", "..."} {
+		if g := verdict(t, "a.yml", m+" 'x # "+r19claim+"'\n"); g != "clean" {
+			t.Errorf("%s then a quoted scalar holding the claim: got %s, want clean", m, g)
+		}
+	}
+	if g := verdict(t, "a.yml", "a: --- 'x # "+r19claim+"'\n"); g != "refuse" {
+		t.Errorf("a marker that is not at the line start: got %s, want refuse", g)
+	}
+}
