@@ -12,8 +12,8 @@ import (
 	"time"
 )
 
-var fromImage = []string{cloudArg, "volume-from-image", "--image=i1", "--name=golden", "--size-gb=60"}
-var snapshotArgs = []string{cloudArg, "volume-snapshot", "--volume=v1", "--name=snap"}
+var fromImage = []string{cloudArg, "volume", "create", "--image=i1", "--name=golden", "--size-gb=60"}
+var snapshotArgs = []string{cloudArg, "volume", "snapshot", "--volume=v1", "--name=snap"}
 
 func vol(id, name, status string) string {
 	meta := `"volume_image_metadata":{"image_id":"i1"}`
@@ -137,8 +137,8 @@ func TestVolumeVerbsStopWhenTheLookupByNameFails(t *testing.T) {
 }
 
 func TestVolumeVerbsDocumentTheConcurrencyLimit(t *testing.T) {
-	for _, verb := range []string{"volume-from-image", "volume-snapshot"} {
-		out, err := run(cloudArg, verb, "--help")
+	for _, verb := range []string{"create", "snapshot"} {
+		out, err := run(cloudArg, "volume", verb, "--help")
 		if err != nil || !strings.Contains(out, "Cinder cannot prevent it") || !strings.Contains(out, "refuses the duplicates") {
 			t.Errorf("%s: %v\n%s", verb, err, out)
 		}
@@ -412,7 +412,7 @@ func TestVolumeFromImageReportsAnUnreadableImage(t *testing.T) {
 	fakeClock(t)
 	v := newVolFake(t)
 	args := append([]string{}, fromImage...)
-	args[2] = "--image=gone"
+	args[3] = "--image=gone"
 	_, err := run(args...)
 	if err == nil || !strings.Contains(err.Error(), "image gone") || len(v.posts) != 0 {
 		t.Fatalf("err = %v posts %v", err, v.posts)
@@ -444,13 +444,13 @@ func TestIncompleteLineGoesToStderrNotStdout(t *testing.T) {
 	v.statuses, v.snaps = []string{"downloading"}, []string{"creating"}
 	var out, errw bytes.Buffer
 	err := volumeFromImageCLI(context.Background(), "test", "i1", "g", 60, 5*time.Second, &out, &errw)
-	if err == nil || out.Len() != 0 || !strings.Contains(errw.String(), "volume-from-image incomplete: volume nv is kept") {
+	if err == nil || out.Len() != 0 || !strings.Contains(errw.String(), "volume create incomplete: volume nv is kept") {
 		t.Fatalf("volume: %v out %q err %q", err, out.String(), errw.String())
 	}
 	out.Reset()
 	errw.Reset()
 	err = volumeSnapshot(context.Background(), "test", "v1", "s", 5*time.Second, &out, &errw)
-	if err == nil || out.Len() != 0 || !strings.Contains(errw.String(), "volume-snapshot incomplete: snapshot sn1 is kept") {
+	if err == nil || out.Len() != 0 || !strings.Contains(errw.String(), "volume snapshot incomplete: snapshot sn1 is kept") {
 		t.Fatalf("snapshot: %v out %q err %q", err, out.String(), errw.String())
 	}
 }

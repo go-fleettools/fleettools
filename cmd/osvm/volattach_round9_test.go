@@ -12,7 +12,7 @@ import (
 	"github.com/gophercloud/gophercloud/v2/openstack/blockstorage/v3/quotasets"
 )
 
-var typedArgs = []string{cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200", "--type=ceph", "--confirm"}
+var typedArgs = []string{cloudArg, "volume", "create", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200", "--type=ceph", "--confirm"}
 
 // An existing available volume of the name and size but of ANOTHER type is
 // refused: --type is compared on the idempotent path.

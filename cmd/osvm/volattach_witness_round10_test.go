@@ -71,12 +71,12 @@ func TestVolumeAttachRefusesAKeptDataVolumeWithoutTheMark(t *testing.T) {
 				if meta != nil {
 					v.vols["vol1"]["metadata"] = meta
 				}
-				args := []string{cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200"}
+				args := []string{cloudArg, "volume", "create", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200"}
 				if confirm {
 					args = append(args, "--confirm")
 				}
 				out, err := run(args...)
-				if err == nil || !strings.Contains(err.Error(), "was not created by volume-attach for server s1") {
+				if err == nil || !strings.Contains(err.Error(), "was not created by volume create for server s1") {
 					t.Fatalf("err=%v out=%s", err, out)
 				}
 				if strings.Contains(out, "plan: attach the existing") {

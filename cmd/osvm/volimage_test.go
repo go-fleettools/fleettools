@@ -116,7 +116,7 @@ func TestVolumeFromImageSuccess(t *testing.T) {
 	fakeClock(t)
 	v := newVolFake(t)
 	v.statuses = []string{"creating", "downloading", "available"}
-	out, err := run(cloudArg, "volume-from-image", "--image=i1", "--name=golden", "--size-gb=60")
+	out, err := run(cloudArg, "volume", "create", "--image=i1", "--name=golden", "--size-gb=60")
 	if err != nil || !strings.Contains(out, "volume available: id=nv size=60GB elapsed=") {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -129,7 +129,7 @@ func TestVolumeFromImageErrorStatus(t *testing.T) {
 	fakeClock(t)
 	v := newVolFake(t)
 	v.statuses = []string{"creating", "error"}
-	_, err := run(cloudArg, "volume-from-image", "--image=i1", "--name=g", "--size-gb=60")
+	_, err := run(cloudArg, "volume", "create", "--image=i1", "--name=g", "--size-gb=60")
 	if err == nil || !strings.Contains(err.Error(), "ended in status error") {
 		t.Fatalf("err = %v", err)
 	}
@@ -139,7 +139,7 @@ func TestVolumeFromImageTimeoutKeepsVolume(t *testing.T) {
 	fakeClock(t)
 	v := newVolFake(t)
 	v.statuses = []string{"downloading"}
-	out, err := run(cloudArg, "volume-from-image", "--image=i1", "--name=g", "--size-gb=60", "--timeout=10s")
+	out, err := run(cloudArg, "volume", "create", "--image=i1", "--name=g", "--size-gb=60", "--timeout=10s")
 	if err == nil || !strings.Contains(err.Error(), "still downloading after 10s") || !strings.Contains(out, "volume nv is kept") {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -151,18 +151,18 @@ func TestVolumeFromImageTimeoutKeepsVolume(t *testing.T) {
 func TestVolumeFromImageArgs(t *testing.T) {
 	newVolFake(t)
 	for _, a := range [][]string{{"--name=g", "--size-gb=1"}, {"--image=i", "--size-gb=1"}, {"--image=i", "--name=g"}} {
-		if _, err := run(append([]string{cloudArg, "volume-from-image"}, a...)...); err == nil || !strings.Contains(err.Error(), "required") {
+		if _, err := run(append([]string{cloudArg, "volume", "create"}, a...)...); err == nil || !strings.Contains(err.Error(), "required") {
 			t.Errorf("%v: %v", a, err)
 		}
 	}
-	if _, err := run("volume-from-image", "--image=i", "--name=g", "--size-gb=1"); err == nil || !strings.Contains(err.Error(), "--cloud is required") {
+	if _, err := run("volume", "create", "--image=i", "--name=g", "--size-gb=1"); err == nil || !strings.Contains(err.Error(), "--cloud is required") {
 		t.Errorf("no cloud: %v", err)
 	}
 }
 
 func TestVolumeSnapshotNeedsACloud(t *testing.T) {
 	newVolFake(t)
-	if _, err := run("volume-snapshot", "--volume=v1", "--name=s"); err == nil || !strings.Contains(err.Error(), "--cloud is required") {
+	if _, err := run("volume", "snapshot", "--volume=v1", "--name=s"); err == nil || !strings.Contains(err.Error(), "--cloud is required") {
 		t.Errorf("no cloud: %v", err)
 	}
 }
@@ -172,7 +172,7 @@ func TestWaitStatusReportsAnInterruptedSleep(t *testing.T) {
 	volSleep = func(context.Context, time.Duration) error { return errors.New("interrupted") }
 	v := newVolFake(t)
 	v.statuses = []string{"creating"}
-	_, err := run(cloudArg, "volume-from-image", "--image=i", "--name=g", "--size-gb=1")
+	_, err := run(cloudArg, "volume", "create", "--image=i", "--name=g", "--size-gb=1")
 	if err == nil || !strings.Contains(err.Error(), "still creating: interrupted") {
 		t.Fatalf("err = %v", err)
 	}
@@ -182,7 +182,7 @@ func TestVolumeVerbsBoundTheAnswer(t *testing.T) {
 	fakeClock(t)
 	v := newVolFake(t)
 	v.oversize = true
-	_, err := run(cloudArg, "volume-from-image", "--image=i1", "--name=g", "--size-gb=60")
+	_, err := run(cloudArg, "volume", "create", "--image=i1", "--name=g", "--size-gb=60")
 	if err == nil || !strings.Contains(err.Error(), errBodyTooLarge.Error()) {
 		t.Fatalf("err = %v", err)
 	}
@@ -223,8 +223,8 @@ func TestLimitedBodyFailsAtOnceAndStaysFailed(t *testing.T) {
 
 func TestVolumeVerbsRefuseWithoutAuthOrBlockStorage(t *testing.T) {
 	for _, verb := range [][]string{
-		{"volume-from-image", "--image=i", "--name=g", "--size-gb=1"},
-		{"volume-snapshot", "--volume=v1", "--name=s"},
+		{"volume", "create", "--image=i", "--name=g", "--size-gb=1"},
+		{"volume", "snapshot", "--volume=v1", "--name=s"},
 	} {
 		f := newVolFake(t)
 		f.denyAuth = true
@@ -246,12 +246,12 @@ func TestVolumeVerbsReportApiFailures(t *testing.T) {
 		args []string
 		want string
 	}{
-		"create volume":   {"POST /volume/v3/p1/volumes", []string{"volume-from-image", "--image=i", "--name=g", "--size-gb=1"}, "create volume from image i"},
-		"read volume":     {"GET /volume/v3/p1/volumes/nv", []string{"volume-from-image", "--image=i", "--name=g", "--size-gb=1"}, "volume nv"},
-		"get volume":      {"GET /volume/v3/p1/volumes/v1", []string{"volume-snapshot", "--volume=v1", "--name=s"}, "volume v1"},
-		"create snapshot": {"POST /volume/v3/p1/snapshots", []string{"volume-snapshot", "--volume=v1", "--name=s"}, "snapshot volume v1"},
-		"read snapshot":   {"GET /volume/v3/p1/snapshots/sn1", []string{"volume-snapshot", "--volume=v1", "--name=s"}, "snapshot sn1"},
-		"list snapshots":  {"GET /volume/v3/p1/snapshots", []string{"volume-delete", "--id=v1", "--name=vm-data", "--confirm"}, "list snapshots of volume v1"},
+		"create volume":   {"POST /volume/v3/p1/volumes", []string{"volume", "create", "--image=i", "--name=g", "--size-gb=1"}, "create volume from image i"},
+		"read volume":     {"GET /volume/v3/p1/volumes/nv", []string{"volume", "create", "--image=i", "--name=g", "--size-gb=1"}, "volume nv"},
+		"get volume":      {"GET /volume/v3/p1/volumes/v1", []string{"volume", "snapshot", "--volume=v1", "--name=s"}, "volume v1"},
+		"create snapshot": {"POST /volume/v3/p1/snapshots", []string{"volume", "snapshot", "--volume=v1", "--name=s"}, "snapshot volume v1"},
+		"read snapshot":   {"GET /volume/v3/p1/snapshots/sn1", []string{"volume", "snapshot", "--volume=v1", "--name=s"}, "snapshot sn1"},
+		"list snapshots":  {"GET /volume/v3/p1/snapshots", []string{"volume", "delete", "--id=v1", "--name=vm-data", "--confirm"}, "list snapshots of volume v1"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -286,7 +286,7 @@ func TestVolumeSnapshotSuccess(t *testing.T) {
 	fakeClock(t)
 	v := newVolFake(t)
 	v.snaps = []string{"creating", "available"}
-	out, err := run(cloudArg, "volume-snapshot", "--volume=v1", "--name=golden-snap")
+	out, err := run(cloudArg, "volume", "snapshot", "--volume=v1", "--name=golden-snap")
 	if err != nil || !strings.Contains(out, "snapshot available: id=sn1 size=200GB elapsed=") {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -300,11 +300,11 @@ func TestVolumeSnapshotErrorAndTimeout(t *testing.T) {
 	fakeClock(t)
 	v := newVolFake(t)
 	v.snaps = []string{"creating", "error"}
-	if _, err := run(cloudArg, "volume-snapshot", "--volume=v1", "--name=s"); err == nil || !strings.Contains(err.Error(), "ended in status error") {
+	if _, err := run(cloudArg, "volume", "snapshot", "--volume=v1", "--name=s"); err == nil || !strings.Contains(err.Error(), "ended in status error") {
 		t.Fatalf("error status: %v", err)
 	}
 	v.snaps = []string{"creating"}
-	out, err := run(cloudArg, "volume-snapshot", "--volume=v1", "--name=s", "--timeout=10s")
+	out, err := run(cloudArg, "volume", "snapshot", "--volume=v1", "--name=s", "--timeout=10s")
 	if err == nil || !strings.Contains(err.Error(), "still creating after 10s") || !strings.Contains(out, "snapshot sn1 is kept") {
 		t.Fatalf("timeout: %v\n%s", err, out)
 	}
@@ -316,14 +316,14 @@ func TestVolumeSnapshotErrorAndTimeout(t *testing.T) {
 func TestVolumeSnapshotRefusesNotAvailable(t *testing.T) {
 	v := newVolFake(t)
 	v.attachedVolume = true // v1 is in-use
-	_, err := run(cloudArg, "volume-snapshot", "--volume=v1", "--name=s")
+	_, err := run(cloudArg, "volume", "snapshot", "--volume=v1", "--name=s")
 	if err == nil || !strings.Contains(err.Error(), "v1 is in-use: only an available volume is snapshotted") {
 		t.Fatalf("err = %v", err)
 	}
 	if len(v.posts) != 0 {
 		t.Fatalf("a refusal posted %v", v.posts)
 	}
-	if _, err := run(cloudArg, "volume-snapshot", "--volume=v1"); err == nil || !strings.Contains(err.Error(), "required") {
+	if _, err := run(cloudArg, "volume", "snapshot", "--volume=v1"); err == nil || !strings.Contains(err.Error(), "required") {
 		t.Fatalf("args: %v", err)
 	}
 }
@@ -333,7 +333,7 @@ func TestVolumeDeleteRefusesVolumeWithSnapshots(t *testing.T) {
 	f := newFake(t)
 	f.track = true
 	f.snapsBody = `{"snapshots":[{"id":"sn1","volume_id":"v1"},{"id":"sn2","volume_id":"v1"},{"id":"other","volume_id":"v9"}]}`
-	_, err := run(cloudArg, "volume-delete", "--id=v1", "--name=vm-data", "--confirm")
+	_, err := run(cloudArg, "volume", "delete", "--id=v1", "--name=vm-data", "--confirm")
 	if err == nil || !strings.Contains(err.Error(), "has 2 snapshot(s) (sn1, sn2)") {
 		t.Fatalf("err = %v", err)
 	}

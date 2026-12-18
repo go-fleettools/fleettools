@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-// vaFake is a stateful Cinder/Nova for volume-attach over newFake: two ACTIVE
+// vaFake is a stateful Cinder/Nova for volume create over newFake: two ACTIVE
 // servers (s1 "vm-4", s2 "vm-7", s3 "vm-off" SHUTOFF), a volume quota and the
 // volumes created so far. Every non-GET request is recorded.
 type vaFake struct {
@@ -138,7 +138,7 @@ func (v *vaFake) mutations() []string {
 
 func TestVolumeAttachDryRunPrintsThePlanAndSendsNothing(t *testing.T) {
 	v := newVAFake(t)
-	out, err := run(cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200", "--type=ceph")
+	out, err := run(cloudArg, "volume", "create", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200", "--type=ceph")
 	if err != nil {
 		t.Fatal(err, out)
 	}
@@ -153,7 +153,7 @@ func TestVolumeAttachDryRunPrintsThePlanAndSendsNothing(t *testing.T) {
 
 func TestVolumeAttachCreatesAttachesAndPrintsTheDevice(t *testing.T) {
 	v := newVAFake(t)
-	out, err := run(cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200", "--type=ceph", "--confirm")
+	out, err := run(cloudArg, "volume", "create", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200", "--type=ceph", "--confirm")
 	if err != nil {
 		t.Fatal(err, out)
 	}
@@ -173,7 +173,7 @@ func TestVolumeAttachCreatesAttachesAndPrintsTheDevice(t *testing.T) {
 func TestVolumeAttachOncePerServerWithDistinctNames(t *testing.T) {
 	v := newVAFake(t)
 	for _, c := range [][3]string{{"s1", "vm-4", "data-4"}, {"s2", "vm-7", "data-7"}} {
-		out, err := run(cloudArg, "volume-attach", "--id="+c[0], "--server="+c[1], "--name="+c[2], "--size-gb=100", "--confirm")
+		out, err := run(cloudArg, "volume", "create", "--id="+c[0], "--server="+c[1], "--name="+c[2], "--size-gb=100", "--confirm")
 		if err != nil || !strings.Contains(out, "server="+c[1]+" id="+c[0]+" device=/dev/vdb") {
 			t.Fatalf("%v\n%s", err, out)
 		}
@@ -185,7 +185,7 @@ func TestVolumeAttachOncePerServerWithDistinctNames(t *testing.T) {
 
 func TestVolumeAttachIsIdempotentByName(t *testing.T) {
 	v := newVAFake(t)
-	args := []string{cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=100", "--confirm"}
+	args := []string{cloudArg, "volume", "create", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=100", "--confirm"}
 	if _, err := run(args...); err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +222,7 @@ func TestVolumeAttachRefusals(t *testing.T) {
 			if c.pre != nil {
 				c.pre(v)
 			}
-			args := append([]string{cloudArg, "volume-attach", "--name=data", "--confirm"}, c.args...)
+			args := append([]string{cloudArg, "volume", "create", "--name=data", "--confirm"}, c.args...)
 			_, err := run(args...)
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("err = %v, want %q", err, c.want)
@@ -236,10 +236,10 @@ func TestVolumeAttachRefusals(t *testing.T) {
 
 func TestVolumeAttachNeedsANameAndACloud(t *testing.T) {
 	newVAFake(t)
-	if _, err := run(cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--size-gb=1"); err == nil || !strings.Contains(err.Error(), "--name is required") {
+	if _, err := run(cloudArg, "volume", "create", "--id=s1", "--server=vm-4", "--size-gb=1"); err == nil || !strings.Contains(err.Error(), "--name is required") {
 		t.Fatalf("name: %v", err)
 	}
-	if _, err := run("volume-attach", "--id=s1", "--server=vm-4", "--name=x", "--size-gb=1"); err == nil || !strings.Contains(err.Error(), "--cloud is required") {
+	if _, err := run("volume", "create", "--id=s1", "--server=vm-4", "--name=x", "--size-gb=1"); err == nil || !strings.Contains(err.Error(), "--cloud is required") {
 		t.Fatalf("cloud: %v", err)
 	}
 }
@@ -250,7 +250,7 @@ func TestVolumeAttachRefusesSeveralVolumesOfTheName(t *testing.T) {
 		v.vols[id] = map[string]any{"id": id, "name": "data-4", "size": 1, "status": "available"}
 		v.order = append(v.order, id)
 	}
-	_, err := run(cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=1", "--confirm")
+	_, err := run(cloudArg, "volume", "create", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=1", "--confirm")
 	if err == nil || !strings.Contains(err.Error(), "2 volumes are named") || len(v.mutations()) != 0 {
 		t.Fatalf("%v %v", err, v.mutations())
 	}
@@ -259,7 +259,7 @@ func TestVolumeAttachRefusesSeveralVolumesOfTheName(t *testing.T) {
 func TestVolumeAttachKeepsTheVolumeWhenTheAttachFails(t *testing.T) {
 	v := newVAFake(t)
 	v.f.srv.Config.Handler = failing(v.f.srv.Config.Handler, "POST /compute/v2.1/servers/s1/os-volume_attachments")
-	out, err := run(cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=5", "--confirm")
+	out, err := run(cloudArg, "volume", "create", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=5", "--confirm")
 	if err == nil || !strings.Contains(err.Error(), "attach volume vol1 to server vm-4") {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -307,7 +307,7 @@ func TestVolumeAttachRefusesBadFlagsBeforeAnyCall(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			v := newVAFake(t)
-			_, err := run(append([]string{cloudArg, "volume-attach", "--confirm"}, c.args...)...)
+			_, err := run(append([]string{cloudArg, "volume", "create", "--confirm"}, c.args...)...)
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("err = %v, want %q", err, c.want)
 			}
@@ -320,7 +320,7 @@ func TestVolumeAttachRefusesBadFlagsBeforeAnyCall(t *testing.T) {
 
 func TestVolumeAttachFailures(t *testing.T) {
 	const bv = "/volume/v3/p1/"
-	args := []string{cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=5", "--confirm"}
+	args := []string{cloudArg, "volume", "create", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=5", "--confirm"}
 	cases := []struct {
 		name  string
 		setup func(v *vaFake)
