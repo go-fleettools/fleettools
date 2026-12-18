@@ -1,0 +1,2 @@
+go test fuzz v1
+string("The fix is in.\n\nissue, not PR: needs upstream change\n\nI will open an issue.")

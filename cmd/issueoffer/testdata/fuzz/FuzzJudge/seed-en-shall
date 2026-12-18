@@ -1,0 +1,2 @@
+go test fuzz v1
+string("Shall I file an issue for it?")
