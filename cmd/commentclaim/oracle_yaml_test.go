@@ -96,11 +96,34 @@ var flowLines = []string{
 	" &y 'x # C'", "  !t 'x # C'", "  : 'x # C'", "k: a", "  b",
 }
 
+// quoteKeyLines is the alphabet of the round-24 enumeration: plain keys and
+// entries that hold a quote or a comma before a flow opener, a document-marker
+// lookalike, and the lines that carry the claim.
+var quoteKeyLines = []string{
+	"a 'b: [", "a 'b: {", "- a 'b: [", "a \"b: [", "a,'b: [", "a 'b", "k: [", "k:",
+	"---x", "...x", "   c: d,", "     e", "  &y 'x # C'", "]", "}", "  ]",
+	"k: [a 'b, [", "  c 'd", "k: 'q", "  r'",
+}
+
 // TestYAMLOracleFlowNoFailOpen enumerates every 5-line document over flowLines.
 func TestYAMLOracleFlowNoFailOpen(t *testing.T) {
 	if testing.Short() {
 		t.Skip("5-line enumeration: several million documents")
 	}
+	enumerateFlow(t, flowLines)
+}
+
+// TestYAMLOracleQuoteKeysNoFailOpen enumerates every 5-line document over
+// quoteKeyLines (a quote inside a plain key, round 24).
+func TestYAMLOracleQuoteKeysNoFailOpen(t *testing.T) {
+	if testing.Short() {
+		t.Skip("5-line enumeration: about a million documents")
+	}
+	enumerateFlow(t, quoteKeyLines)
+}
+
+func enumerateFlow(t *testing.T, flowLines []string) {
+	t.Helper()
 	total, comment, open := 0, 0, 0
 	var gen func(prefix []string)
 	gen = func(prefix []string) {

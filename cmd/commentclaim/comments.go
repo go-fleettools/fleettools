@@ -980,11 +980,16 @@ type yamlCont struct {
 func newYamlCont() *yamlCont { return &yamlCont{base: yNone, blk: yNone} }
 
 // flowScan counts the brackets of l that are not in a quoted span and not in a
-// comment. An unclosed quote is carried to the next line only inside flow context,
-// where a quoted scalar may span lines; outside it the quote is plain text. A
-// closer never takes the depth below 0, and "---" or "..." in column 0 resets it.
+// comment. In block context (depth 0) a quote opens a span only where a scalar
+// starts (blockScalarStart: YAML 1.2.2 7.3.1 and 7.3.2, a quote inside a plain
+// scalar is text, so a bracket after it still counts); inside flow context the
+// quote opens a span after a blank, a comma, a bracket or a colon. An unclosed
+// quote is carried to the next line only inside flow context, where a quoted
+// scalar may span lines. A closer never takes the depth below 0. A document
+// marker (docMarker: "---" or "..." in column 0 followed by a blank or the end
+// of the line) resets the depth and the quote; "---x" is a plain scalar.
 func (s *yamlCont) flowScan(l string) {
-	if strings.HasPrefix(l, "---") || strings.HasPrefix(l, "...") {
+	if docMarker(l) {
 		s.flow, s.q = 0, 0
 	}
 	i := 0
@@ -1011,6 +1016,9 @@ func (s *yamlCont) flowScan(l string) {
 			if i > 0 && !strings.ContainsRune(" \t,[{:", rune(l[i-1])) {
 				continue // an apostrophe inside a word
 			}
+			if s.flow == 0 && !blockScalarStart(l[:i]) {
+				continue // block context: a quote inside a plain scalar is text
+			}
 			j := closeFlowQuote(l, i+1, c)
 			if j < 0 {
 				if s.flow > 0 {
@@ -1021,6 +1029,21 @@ func (s *yamlCont) flowScan(l string) {
 			i = j - 1
 		}
 	}
+}
+
+// blockScalarStart reports whether a node starts right after pre, in block
+// context: nothing before it, or the last word is a "- " or "? " indicator, a key
+// ending in ":", or a node property (an anchor or a tag).
+func blockScalarStart(pre string) bool {
+	if pre != "" && pre[len(pre)-1] != ' ' && pre[len(pre)-1] != '\t' {
+		return false
+	}
+	p := strings.TrimRight(pre, " \t")
+	if p == "" {
+		return true
+	}
+	w := p[strings.LastIndexAny(p, " \t")+1:]
+	return w == "-" || w == "?" || strings.HasSuffix(w, ":") || w[0] == '&' || w[0] == '!'
 }
 
 // closeFlowQuote returns the index after the quote q that closes a span whose text
