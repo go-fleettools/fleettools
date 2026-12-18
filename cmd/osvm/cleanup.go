@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gophercloud/gophercloud/v2"
 	"github.com/gophercloud/gophercloud/v2/openstack/blockstorage/v3/volumes"
 	"github.com/gophercloud/gophercloud/v2/openstack/image/v2/images"
 	"github.com/spf13/cobra"
@@ -63,7 +64,22 @@ func volumeDeleteCmd(cloud *string) *cobra.Command {
 	return c
 }
 
+// volumeReadError marks the error of a volume read: a 404 becomes an
+// exitNotFound error (exit 3); any other error comes back unchanged and the
+// caller's wrap leaves it at exit 1.
+func volumeReadError(id string, err error) error {
+	if gophercloud.ResponseCodeIs(err, 404) {
+		return &exitError{exitNotFound, fmt.Errorf("volume %s not found: %w", id, err)}
+	}
+	return err
+}
+
 func volumeDelete(ctx context.Context, cloud string, o idName, w io.Writer) error {
+	// --id is joined into the URL path as typed: refuse anything that is not
+	// a plain id before any request is sent.
+	if err := checkID("volume", o.ID); err != nil {
+		return err
+	}
 	c, err := connect(ctx, cloud)
 	if err != nil {
 		return err
@@ -73,8 +89,12 @@ func volumeDelete(ctx context.Context, cloud string, o idName, w io.Writer) erro
 	}
 	fmt.Fprintln(w, "project:", projectName(c.provider))
 	v, err := volumes.Get(ctx, c.volume, o.ID).Extract()
+	err = volumeReadError(o.ID, err)
 	if err != nil {
 		return fmt.Errorf("volume %s: %w", o.ID, err)
+	}
+	if v.ID != o.ID {
+		return fmt.Errorf("volume %s: the answer is for volume %q: nothing is deleted", o.ID, v.ID)
 	}
 	if v.Name != o.Name {
 		return fmt.Errorf("volume %s is named %q, not %q", o.ID, v.Name, o.Name)
