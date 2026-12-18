@@ -76,7 +76,7 @@ func (s *server) record(r *http.Request) {
 // (insteadgate_test.go).
 func exec(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	return execBare(t, append(args[:len(args):len(args)], "--instead-of-pr", "test fixture")...)
+	return execBare(t, append(args[:len(args):len(args)], "--instead-of-pr", "decision: test fixture")...)
 }
 
 func execBare(t *testing.T, args ...string) (string, error) {
