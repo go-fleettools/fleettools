@@ -5,6 +5,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -97,6 +98,31 @@ func TestPruneSessions(t *testing.T) {
 	}
 	// a missing directory is silent
 	pruneSessions(filepath.Join(dir, "absent"), at)
+}
+
+// A directory read that fails part-way hands back the entries read so far
+// with an error: nothing is pruned from them.
+func TestPruneSessionsFailedReadPrunesNothing(t *testing.T) {
+	dir := t.TempDir()
+	at := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	p := filepath.Join(dir, "old.json")
+	if err := os.WriteFile(p, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := at.Add(-30 * 24 * time.Hour)
+	if err := os.Chtimes(p, old, old); err != nil {
+		t.Fatal(err)
+	}
+	real := readDir
+	defer func() { readDir = real }()
+	readDir = func(d string) ([]os.DirEntry, error) {
+		e, _ := os.ReadDir(d)
+		return e, errors.New("read failed half way")
+	}
+	pruneSessions(dir, at)
+	if _, err := os.Stat(p); err != nil {
+		t.Errorf("pruned after a failed read: %v", err)
+	}
 }
 
 // At most sessionPruneMax entries are examined per run.

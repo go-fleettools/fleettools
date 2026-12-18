@@ -361,10 +361,16 @@ const (
 	sessionPruneMax = 50 // entries examined per run, so a Stop never walks a huge directory
 )
 
+// readDir is the seam a test uses to fail a read part-way.
+var readDir = os.ReadDir
+
 // pruneSessions removes the state files of sessions untouched for a week. It
 // examines at most sessionPruneMax entries and never fails the caller.
 func pruneSessions(dir string, at time.Time) {
-	entries, _ := os.ReadDir(dir) // on error: no entries, or the ones read so far
+	entries, err := readDir(dir)
+	if err != nil {
+		return // ReadDir may hand back the entries read so far: a failed read prunes nothing
+	}
 	for i, e := range entries {
 		if i >= sessionPruneMax {
 			return
