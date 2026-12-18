@@ -738,7 +738,10 @@ func lexHashLike(lines lineSeq, o hashOpts, sl *segList) ([]segment, lineSet, st
 			// it does not hide the comment after it.
 			// An unquoted backslash escapes the next byte in a shell (POSIX
 			// 2.2.1), so \' and \# start nothing.
-			if l[i] == '\\' && !o.triple && !o.slashes {
+			// YAML has no escape outside a quoted scalar: "\" may start a plain
+			// scalar (1.2.2 7.3.3), so it goes through the node state like any
+			// other character.
+			if l[i] == '\\' && !o.triple && !o.slashes && !o.yaml {
 				i += 2
 				continue
 			}
@@ -983,7 +986,8 @@ func newYamlCont() *yamlCont { return &yamlCont{base: yNone, blk: yNone} }
 // comment. In block context (depth 0) a quote opens a span only where a scalar
 // starts (blockScalarStart: YAML 1.2.2 7.3.1 and 7.3.2, a quote inside a plain
 // scalar is text, so a bracket after it still counts); inside flow context the
-// quote opens a span after a blank, a comma, a bracket or a colon. An unclosed
+// quote opens a span only where a node starts (flowScalarStart: a quote inside a
+// plain value such as "{a: b 'c" is text). An unclosed
 // quote is carried to the next line only inside flow context, where a quoted
 // scalar may span lines. A closer never takes the depth below 0. A document
 // marker (docMarker: "---" or "..." in column 0 followed by a blank or the end
@@ -1013,11 +1017,8 @@ func (s *yamlCont) flowScan(l string) {
 				return
 			}
 		case '\'', '"':
-			if i > 0 && !strings.ContainsRune(" \t,[{:", rune(l[i-1])) {
-				continue // an apostrophe inside a word
-			}
-			if s.flow == 0 && !blockScalarStart(l[:i]) {
-				continue // block context: a quote inside a plain scalar is text
+			if s.flow == 0 && !blockScalarStart(l[:i]) || s.flow > 0 && !flowScalarStart(l[:i]) {
+				continue // a quote inside a plain scalar is text
 			}
 			j := closeFlowQuote(l, i+1, c)
 			if j < 0 {
@@ -1044,6 +1045,25 @@ func blockScalarStart(pre string) bool {
 	}
 	w := p[strings.LastIndexAny(p, " \t")+1:]
 	return w == "-" || w == "?" || strings.HasSuffix(w, ":") || w[0] == '&' || w[0] == '!'
+}
+
+// flowScalarStart reports whether a node starts right after pre, in flow context
+// (YAML 1.2.2 7.4): nothing before it, a "[", "{", "," or ":" right before it, or
+// after blanks a "?" indicator, a key ending in ":", or a node property. A quote
+// after a plain word ("b 'c") is text.
+func flowScalarStart(pre string) bool {
+	if pre == "" || strings.IndexByte("[{,:", pre[len(pre)-1]) >= 0 {
+		return true
+	}
+	if pre[len(pre)-1] != ' ' && pre[len(pre)-1] != '\t' {
+		return false
+	}
+	p := strings.TrimRight(pre, " \t")
+	if p == "" || strings.IndexByte("[{,:", p[len(p)-1]) >= 0 {
+		return true
+	}
+	w := p[strings.LastIndexAny(p, " \t")+1:]
+	return w == "?" || w[0] == '&' || w[0] == '!'
 }
 
 // closeFlowQuote returns the index after the quote q that closes a span whose text

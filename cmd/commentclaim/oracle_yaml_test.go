@@ -100,9 +100,11 @@ var flowLines = []string{
 // entries that hold a quote or a comma before a flow opener, a document-marker
 // lookalike, and the lines that carry the claim.
 var quoteKeyLines = []string{
-	"a 'b: [", "a 'b: {", "- a 'b: [", "a \"b: [", "a,'b: [", "a 'b", "k: [", "k:",
+	"a 'b: [", "a 'b: {", "a,'b: [", "a 'b", "k: [",
 	"---x", "...x", "   c: d,", "     e", "  &y 'x # C'", "]", "}", "  ]",
-	"k: [a 'b, [", "  c 'd", "k: 'q", "  r'",
+	"k: [a 'b, [", "  c 'd",
+	"k: {a: b 'c, d: [", "  e'],", "  f: g", "  - 'x # C'", "  }", "k: {",
+	"k: \\ 'x # C'", "- \\ 'x # C'",
 }
 
 // TestYAMLOracleFlowNoFailOpen enumerates every 5-line document over flowLines.
