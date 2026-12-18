@@ -94,7 +94,8 @@ Download mode, for endpoints that answer 302 (job logs, artifact zips):
 
 --output alone follows redirects: at most --max-hops (default 5), only to https,
 and the Authorization header is NOT sent on any redirected request. The body is
-capped by --max-bytes (default 256 MiB), written to a temp file beside the
+capped by --max-bytes (default 256 MiB; 9223372036854775807 means no cap; 0 and
+negative values are refused with exit 2), written to a temp file beside the
 output and renamed; an existing file is refused unless --force. Any error
 removes the partial file. The default mode refuses every redirect.
 --output - writes the body to stdout (a file named "-" is never created; use
@@ -165,7 +166,7 @@ func RootCmd() *cobra.Command {
 	f.StringVar(&o.field, "field", "", "print only this dotted member of the answer")
 	f.StringVar(&o.output, "output", "", "download mode: follow redirects (token dropped on them) and write the body to this file (\"-\" is stdout)")
 	f.BoolVar(&o.force, "force", false, "with --output: overwrite an existing file")
-	f.Int64Var(&o.maxBytes, "max-bytes", defaultMaxBytes, "with --output: refuse a body larger than this")
+	f.Int64Var(&o.maxBytes, "max-bytes", defaultMaxBytes, "with --output: refuse a body larger than this (9223372036854775807 = no cap; 0 and negative values exit 2)")
 	f.IntVar(&o.maxHops, "max-hops", defaultMaxHops, "with --output: refuse more redirect hops than this")
 	return cmd
 }
