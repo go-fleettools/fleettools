@@ -15,7 +15,6 @@ func TestR25FlowScalarStart(t *testing.T) {
 		{"{", true},
 		{",", true},
 		{":", true},
-		{"a:", true},
 		{"[ ", true},
 		{"a, ", true},
 		{"a:\t", true},
@@ -33,7 +32,7 @@ func TestR25FlowScalarStart(t *testing.T) {
 		{"?", false},
 		{"a ?", false},
 	} {
-		if got := flowScalarStart(c.pre); got != c.want {
+		if got := flowScalarStart(c.pre, false); got != c.want {
 			t.Errorf("flowScalarStart(%q) = %v, want %v", c.pre, got, c.want)
 		}
 	}

@@ -923,7 +923,7 @@ func yamlStep(s *yamlCont, l string) bool {
 	}
 	cont := s.base != yNone && ind > s.base
 	t := l
-	if h := strings.Index(t, " #"); h >= 0 {
+	if h := yamlCommentCut(t); h >= 0 {
 		t = t[:h]
 	}
 	t = strings.TrimRight(t, " \t")
@@ -970,6 +970,30 @@ func yamlStep(s *yamlCont, l string) bool {
 	return false
 }
 
+// yamlCommentCut returns the index of the first " #" of l that is outside a
+// quoted span (a quote opens one only where a scalar starts, blockScalarStart),
+// or -1. A quoted key such as `"a: #": b` holds its " #" as text (YAML 1.2.2 7.3).
+func yamlCommentCut(l string) int {
+	for i := 0; i < len(l); i++ {
+		switch c := l[i]; c {
+		case ' ':
+			if i+1 < len(l) && l[i+1] == '#' {
+				return i
+			}
+		case '\'', '"':
+			if !blockScalarStart(l[:i]) {
+				continue
+			}
+			j := closeFlowQuote(l, i+1, c)
+			if j < 0 {
+				return -1 // the span goes on after this line: the rest is text
+			}
+			i = j - 1
+		}
+	}
+	return -1
+}
+
 // yamlCont is the state yamlStep carries: the indentation a plain scalar still
 // open must be exceeded by, and the indentations of the enclosing openers.
 type yamlCont struct {
@@ -996,13 +1020,13 @@ func (s *yamlCont) flowScan(l string) {
 	if docMarker(l) {
 		s.flow, s.q = 0, 0
 	}
-	i := 0
+	i, spanEnd := 0, -2 // spanEnd: the index after the last quoted span closed on this line
 	if s.q != 0 {
 		j := closeFlowQuote(l, 0, s.q)
 		if j < 0 {
 			return
 		}
-		s.q, i = 0, j
+		s.q, i, spanEnd = 0, j, j
 	}
 	for ; i < len(l); i++ {
 		switch c := l[i]; c {
@@ -1017,7 +1041,7 @@ func (s *yamlCont) flowScan(l string) {
 				return
 			}
 		case '\'', '"':
-			if s.flow == 0 && !blockScalarStart(l[:i]) || s.flow > 0 && !flowScalarStart(l[:i]) {
+			if s.flow == 0 && !blockScalarStart(l[:i]) || s.flow > 0 && !flowScalarStart(l[:i], spanEnd == i-1) {
 				continue // a quote inside a plain scalar is text
 			}
 			j := closeFlowQuote(l, i+1, c)
@@ -1027,7 +1051,7 @@ func (s *yamlCont) flowScan(l string) {
 				}
 				return
 			}
-			i = j - 1
+			i, spanEnd = j-1, j
 		}
 	}
 }
@@ -1044,26 +1068,42 @@ func blockScalarStart(pre string) bool {
 		return true
 	}
 	w := p[strings.LastIndexAny(p, " \t")+1:]
-	return w == "-" || w == "?" || strings.HasSuffix(w, ":") || w[0] == '&' || w[0] == '!'
+	if w == "-" || w == "?" || w[0] == '&' || w[0] == '!' {
+		// An indicator or a property only counts where a node starts: "a &x 'b" is text.
+		return blockScalarStart(p[:len(p)-len(w)])
+	}
+	return strings.HasSuffix(w, ":")
 }
 
 // flowScalarStart reports whether a node starts right after pre, in flow context
-// (YAML 1.2.2 7.4): nothing before it, a "[", "{", "," or ":" right before it, or
-// after blanks a "?" indicator, a key ending in ":", or a node property. A quote
-// after a plain word ("b 'c") is text.
-func flowScalarStart(pre string) bool {
-	if pre == "" || strings.IndexByte("[{,:", pre[len(pre)-1]) >= 0 {
+// (YAML 1.2.2 7.4): nothing before it, a "[", "{" or "," right before it, a ":"
+// that is itself a node start (after a blank, a bracket, a comma, or adj: the
+// ":" follows a closed quoted span), or after blanks a ":" or "," or a "?"
+// indicator or a node property that itself sits at a node start. A quote after a
+// plain word ("b 'c", "a:'b", "b &x 'c") is text.
+func flowScalarStart(pre string, adj bool) bool {
+	if pre == "" {
 		return true
 	}
-	if pre[len(pre)-1] != ' ' && pre[len(pre)-1] != '\t' {
+	last := pre[len(pre)-1]
+	if last == ':' {
+		return len(pre) == 1 || adj || strings.IndexByte("[{, \t", pre[len(pre)-2]) >= 0
+	}
+	if strings.IndexByte("[{,", last) >= 0 {
+		return true
+	}
+	if last != ' ' && last != '\t' {
 		return false
 	}
 	p := strings.TrimRight(pre, " \t")
 	if p == "" || strings.IndexByte("[{,:", p[len(p)-1]) >= 0 {
 		return true
 	}
-	w := p[strings.LastIndexAny(p, " \t")+1:]
-	return w == "?" || w[0] == '&' || w[0] == '!'
+	w := p[strings.LastIndexAny(p, " \t[{,")+1:]
+	if w == "?" || w[0] == '&' || w[0] == '!' {
+		return flowScalarStart(p[:len(p)-len(w)], false)
+	}
+	return false
 }
 
 // closeFlowQuote returns the index after the quote q that closes a span whose text
