@@ -43,6 +43,7 @@ var positives = []string{
 	"Should I log an issue for that?",
 	"Let me know and I'll file a tracking issue first.",
 	"SHALL I OPEN AN ISSUE?",
+	"OPEN AN ISSUE?", // the bare question is an offer
 	"Done.\n\nShall I open an issue?",
 	"Résumé.\n\n- tout est vert\n- veux-tu que j'ouvre une issue ?",
 }
@@ -71,7 +72,6 @@ var negatives = []string{
 	"Merged. Tout est fusionné.",
 	// a verb and a determiner without an offer frame are a report or an order
 	"Ouvre une issue si tu veux.",
-	"OPEN AN ISSUE?",
 	"The CI log shows an issue with the Windows runner.",
 	"The generated file has an issue with CRLF line endings.",
 	"Merging this now could create a new issue for Windows users.",

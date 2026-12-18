@@ -13,7 +13,7 @@
 // is the work itself: a regression test and the fix, or a draft PR carrying a
 // prototype.
 //
-// It judges only the LAST paragraph of the final reply of the turn, in French
+// It judges only the LAST TWO paragraphs of the final reply of the turn, in French
 // and English. A mention that is not an offer passes (issue #178 fermée, ferme
 // l'issue #178, commented on fleettools#363, closes #12, the issue is that…).
 // Negations are not parsed: "no need to open an issue" is refused too, and a
@@ -243,6 +243,9 @@ type stopPayload struct {
 	SessionID      string `json:"session_id"`
 	TranscriptPath string `json:"transcript_path"`
 	AgentID        string `json:"agent_id"`
+
+	StopHookActive       bool   `json:"stop_hook_active"`
+	LastAssistantMessage string `json:"last_assistant_message"`
 }
 
 type hookAnswer struct {
@@ -291,15 +294,33 @@ func runHook(cmd *cobra.Command, maxBlocks int) error {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return allow(cmd, "the hook payload is not JSON: %v", err)
 	}
-	if p.TranscriptPath == "" {
+	if p.TranscriptPath == "" && p.LastAssistantMessage == "" {
 		return allow(cmd, "the hook payload names no transcript")
 	}
 	if p.AgentID != "" {
 		return allow(cmd, "the payload is a subagent's")
 	}
-	r, err := replyOfFile(p.TranscriptPath)
-	if err != nil {
-		return allow(cmd, "%v", err)
+	// stop_hook_active is the protocol's own loop signal: the model is already
+	// continuing because a Stop hook blocked. The sibling hooks stand down on it
+	// (mergedcheck, statecheck, replystamp); the per-session count below bounds
+	// the loop on its own too.
+	if p.StopHookActive {
+		return allow(cmd, "stop_hook_active: standing down")
+	}
+	var r reply
+	if p.TranscriptPath != "" {
+		var err error
+		r, err = replyOfFile(p.TranscriptPath)
+		if err != nil && p.LastAssistantMessage == "" {
+			return allow(cmd, "%v", err)
+		}
+	}
+	// The hooks reference (Stop input) gives last_assistant_message and says the
+	// transcript "isn't guaranteed to include the final message at Stop time on
+	// all versions": judge the message when it is there, and the transcript's
+	// last reply only when it is not. The transcript still gives the turn anchor.
+	if p.LastAssistantMessage != "" {
+		r.text = p.LastAssistantMessage
 	}
 	para, ok := judge(r.text)
 	if !ok {
@@ -330,8 +351,32 @@ func runHook(cmd *cobra.Command, maxBlocks int) error {
 	if os.MkdirAll(filepath.Dir(path), 0o755) != nil || os.WriteFile(path, b, 0o600) != nil {
 		return allow(cmd, "cannot record the refusal, so cannot bound it")
 	}
+	pruneSessions(filepath.Dir(path), now())
 	recordDeny(p.SessionID, p.TranscriptPath, r.uuid, para)
 	return answer(cmd, hookAnswer{Decision: "block", Reason: reason(para)})
+}
+
+const (
+	sessionMaxAge   = 7 * 24 * time.Hour
+	sessionPruneMax = 50 // entries examined per run, so a Stop never walks a huge directory
+)
+
+// pruneSessions removes the state files of sessions untouched for a week. It
+// examines at most sessionPruneMax entries and never fails the caller.
+func pruneSessions(dir string, at time.Time) {
+	entries, _ := os.ReadDir(dir) // on error: no entries, or the ones read so far
+	for i, e := range entries {
+		if i >= sessionPruneMax {
+			return
+		}
+		info, err := e.Info()
+		if err != nil || !e.Type().IsRegular() || filepath.Ext(e.Name()) != ".json" {
+			continue
+		}
+		if at.Sub(info.ModTime()) > sessionMaxAge {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
 }
 
 // ------------------------------------------------------------ the deny log

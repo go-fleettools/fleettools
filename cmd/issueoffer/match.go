@@ -45,6 +45,11 @@ const (
 	frameFR = `(?:que\s+j|que\s+je|je\s+(?:peux|pourrais|vais|veux|voudrais|propose\s+de|suggère\s+de)` +
 		`|j'(?:peux|aimerais|irai)|(?:laisse|laissez|permets|permettez)-moi)`
 
+	// directFR is a subject that offers by itself: "j'", "je", "je vous", "dois-je",
+	// "puis-je", "je vous propose d'" (the verb follows at once).
+	directFR = `(?:j'|je\s+(?:vous\s+|te\s+)?|(?:dois|puis)-je\s+` +
+		`|je\s+(?:vous\s+|te\s+)?(?:propose|suggère)\s+d(?:e\s+|'))`
+
 	verbEN = `(?:open(?:ing)?|fil(?:e|ing)|creat(?:e|ing)|rais(?:e|ing)|submit(?:ting)?|log(?:ging)?)`
 	openFR = `ouvr(?:e|es|ir|irai|irais|ira|ons|ant)`
 	verbFR = `(?:` + openFR + `|cr[ée](?:e|es|er|erai|erais|era|ant)|d[ée]pos(?:e|es|er|erai|erais|era|ant)` +
@@ -55,7 +60,7 @@ const (
 	qualif = `(?:\s+[\p{L}'-]+){0,2}`
 )
 
-var offerRE = regexp.MustCompile(before +
+var offerRE = regexp.MustCompile(`(?:` + before +
 	`(?:` +
 	// English
 	frameEN + words + `{0,6}\s+` + verbEN + `\s+` + detEN + qualif + `\s+issues?` +
@@ -68,7 +73,15 @@ var offerRE = regexp.MustCompile(before +
 	// name something else: "j'en ouvre une PR" is not an offer)
 	frameFR + words + `{0,6}` + sep + `en\s+` + openFR + `\s+(?:une|un)` +
 	`(?:\s*[^\p{L}\s]|$|\s+(?:pour|de|afin|si|aussi|puis|demain))` +
-	`)` + after)
+	`|` +
+	// French, the verb straight after the subject: "J'ouvre une issue ?",
+	// "Je crée une issue", "Dois-je ouvrir une issue ?", "Je vous propose
+	// d'ouvrir une issue" ("j'ai ouvert" has no verbFR form)
+	directFR + verbFR + `\s+` + detFR + qualif + `\s+issues?` +
+	`)` + after + `)` +
+	`|` +
+	// English, the question that is only the verb: "Open an issue for this?"
+	`(?:^|[.!?]\s+)` + verbEN + `\s+` + detEN + qualif + `\s+issues?[^.!?]{0,80}\?`)
 
 // waiverRE is the one escape: a line of the reply that says `issue, not PR:`
 // and gives a reason. A boolean or an environment variable would be a switch
