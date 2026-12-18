@@ -160,17 +160,28 @@ var extractVolumes = volumes.ExtractVolumes
 // readVolumes walks every page; a page that fails or does not decode, or a
 // volume seen twice (a next link that loops), ends in an error and no rows.
 func readVolumes(ctx context.Context, p pagination.Pager) ([]volumeRow, error) {
-	vs, err := collectCapped(ctx, p, extractVolumes)
+	pageRows := func(page pagination.Page) ([]volumeRow, error) {
+		vs, err := extractVolumes(page)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]volumeRow, 0, len(vs))
+		for _, v := range vs {
+			r, err := rowOf(v)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, r)
+		}
+		return out, nil
+	}
+	all, err := collectCapped(ctx, p, pageRows)
 	if err != nil {
 		return nil, err
 	}
 	rows := []volumeRow{}
 	seen := map[string]bool{}
-	for _, v := range vs {
-		r, err := rowOf(v)
-		if err != nil {
-			return nil, err
-		}
+	for _, r := range all {
 		if seen[r.ID] {
 			return nil, fmt.Errorf("volume %q listed twice: the pages loop", r.ID)
 		}
