@@ -97,6 +97,10 @@ and the Authorization header is NOT sent on any redirected request. The body is
 capped by --max-bytes (default 256 MiB), written to a temp file beside the
 output and renamed; an existing file is refused unless --force. Any error
 removes the partial file. The default mode refuses every redirect.
+--output - writes the body to stdout (a file named "-" is never created; use
+--output ./- for one). Stdout cannot be taken back, so a body over --max-bytes
+exits 8 after exactly --max-bytes bytes; --force has no effect; --paginate and
+--field are still refused with it. The "wrote N bytes" line goes to stderr.
 More exit codes: 6 redirect refused / without Location / leaving https;
 7 too many hops; 8 size cap hit; 9 output exists; 10 unknown commit.
 
@@ -159,7 +163,7 @@ func RootCmd() *cobra.Command {
 	f.StringVar(&o.tokFile, "token-file", "", "file holding the token (default ~/.github-token)")
 	f.BoolVar(&o.paginate, "paginate", false, "follow Link rel=next and concatenate arrays")
 	f.StringVar(&o.field, "field", "", "print only this dotted member of the answer")
-	f.StringVar(&o.output, "output", "", "download mode: follow redirects (token dropped on them) and write the body to this file")
+	f.StringVar(&o.output, "output", "", "download mode: follow redirects (token dropped on them) and write the body to this file (\"-\" is stdout)")
 	f.BoolVar(&o.force, "force", false, "with --output: overwrite an existing file")
 	f.Int64Var(&o.maxBytes, "max-bytes", defaultMaxBytes, "with --output: refuse a body larger than this")
 	f.IntVar(&o.maxHops, "max-hops", defaultMaxHops, "with --output: refuse more redirect hops than this")
