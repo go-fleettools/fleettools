@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("cloud \"a\" {\n  nope = 1\n  regions {}\n}\ncloud \"a\" {}\n")

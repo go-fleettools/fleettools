@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("cloud \"a\" {\n  region_name = file(\"/etc/passwd\")\n  auth { password = env.HOME }\n}\n")
