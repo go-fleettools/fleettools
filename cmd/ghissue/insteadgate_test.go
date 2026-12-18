@@ -44,7 +44,8 @@ func TestInsteadOfPRRefusesAnEmptyOrBlankReason(t *testing.T) {
 			{"o/r", "7", "--base", s.URL, "--token-file", tokenFile(t, "k"), "--body-file", bodyFile(t, "hi"), "--instead-of-pr", reason},
 			{"o/r", "--new", "--title", "t", "--base", s.URL, "--token-file", tokenFile(t, "k"), "--body-file", bodyFile(t, "hi"), "--instead-of-pr", reason},
 		} {
-			if _, err := execBare(t, args...); err == nil || !strings.Contains(err.Error(), "--instead-of-pr") {
+			if _, err := execBare(t, args...); err == nil || !strings.Contains(err.Error(), "--instead-of-pr") ||
+				!strings.Contains(err.Error(), "say which kind it is") {
 				t.Errorf("reason %q: err = %v", reason, err)
 			}
 		}
@@ -195,8 +196,8 @@ func TestInsteadOfPRRefusesABadOrWrongStateRef(t *testing.T) {
 		{"blocked: o/r#99", "404"},
 		{"review: o/r#11", "not JSON"},
 		{"review: o/r#12", "could not be read"},
-		{"review", "owner/repo#N"},
-		{"review: o/r", "owner/repo#N"},
+		{"review", "is not owner/repo#N"},
+		{"review: o/r", "is not owner/repo#N"},
 		{"review: o/r#0", "positive"},
 		{"review: o/r#x", "positive"},
 		{"review: o/../r#1", "owner/repo"},
@@ -229,14 +230,20 @@ func TestInsteadOfPRRefRefusalNeverReachesThePost(t *testing.T) {
 }
 
 func TestInsteadOfPRRefKindNeedsAUsableBaseAndToken(t *testing.T) {
-	if _, err := execBare(t, "o/r", "7", "--base", "http://example.com", "--token-file", tokenFile(t, "k"),
-		"--body-file", bodyFile(t, "hi"), "--instead-of-pr", "review: o/r#1"); err == nil {
-		t.Error("a base the token may not be sent to was accepted")
+	// the refusal is the base's own, reached before any request is built.
+	_, err := execBare(t, "o/r", "7", "--base", "http://example.com", "--token-file", tokenFile(t, "k"),
+		"--body-file", bodyFile(t, "hi"), "--instead-of-pr", "review: o/r#1")
+	if err == nil || strings.Contains(err.Error(), "could not be read") {
+		t.Errorf("a base the token may not be sent to: err = %v", err)
 	}
-	s := refServer(t)
-	if _, err := execBare(t, "o/r", "7", "--base", s.URL, "--token-file", "/nonexistent/tok",
-		"--body-file", bodyFile(t, "hi"), "--instead-of-pr", "review: o/r#1"); err == nil {
-		t.Error("an unreadable token file was accepted")
+	// an unreadable token file is refused before a request reaches the server.
+	hits := 0
+	s := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits++ }))
+	t.Cleanup(s.Close)
+	_, err = execBare(t, "o/r", "7", "--base", s.URL, "--token-file", "/nonexistent/tok",
+		"--body-file", bodyFile(t, "hi"), "--instead-of-pr", "review: o/r#1")
+	if err == nil || hits != 0 || strings.Contains(err.Error(), "could not be read") {
+		t.Errorf("an unreadable token file: err = %v, %d request(s)", err, hits)
 	}
 	// a kind with no reference needs neither.
 	if err := confirmInstead(insteadReason{Kind: "decision"}, "http://example.com", "/nonexistent/tok"); err != nil {
