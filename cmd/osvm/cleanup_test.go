@@ -1,6 +1,8 @@
 package main
 
 import (
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 )
@@ -47,6 +49,62 @@ func TestVolumeDeleteRefusals(t *testing.T) {
 				t.Fatalf("a refusal deleted %v", d)
 			}
 		})
+	}
+}
+
+// --id is joined into the URL path: a value that is not a plain id is refused
+// before any request is sent.
+func TestVolumeDeleteRefusesAnIDThatIsNotAnID(t *testing.T) {
+	for _, id := range []string{"../v1", "v1/x", "v1#x", "v 1", "v1\n", ".", "%2e"} {
+		f := newFake(t)
+		_, err := run(cloudArg, "volume", "delete", "--id="+id, "--name=vm-data", "--confirm")
+		if err == nil || !strings.Contains(err.Error(), "is not an id") {
+			t.Errorf("id %q: err = %v", id, err)
+		}
+		if d := f.deletes(); len(d) != 0 {
+			t.Errorf("id %q deleted %v", id, d)
+		}
+	}
+}
+
+// A volume that does not exist is exit 3 (not found), as for `volume show`;
+// any other read failure stays exit 1.
+func TestVolumeDeleteMissingVolumeExitsNotFound(t *testing.T) {
+	f := newFake(t)
+	_, err := run(cloudArg, "volume", "delete", "--id=nope", "--name=x", "--confirm")
+	if err == nil || exitCodeOf(err) != exitNotFound || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("err = %v, exit %d", err, exitCodeOf(err))
+	}
+	if d := f.deletes(); len(d) != 0 {
+		t.Fatalf("deleted %v", d)
+	}
+	g := newFake(t)
+	g.fail["GET /volume/v3/p1/volumes/v1"] = 0
+	_, err = run(cloudArg, "volume", "delete", "--id=v1", "--name=vm-data", "--confirm")
+	if err == nil || exitCodeOf(err) != 1 {
+		t.Fatalf("a read failure: err = %v, exit %d", err, exitCodeOf(err))
+	}
+}
+
+// The volume returned must be the one asked for: an answer for another id
+// (a proxy, a broken endpoint) deletes nothing.
+func TestVolumeDeleteRefusesAnAnswerForAnotherVolume(t *testing.T) {
+	f := newFake(t)
+	f.track = true
+	f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/volume/v3/p1/volumes/v9" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"volume":{"id":"v1","name":"vm-data","status":"available","size":1,"attachments":[]}}`)
+			return
+		}
+		f.handle(w, r)
+	})
+	_, err := run(cloudArg, "volume", "delete", "--id=v9", "--name=vm-data", "--confirm")
+	if err == nil || !strings.Contains(err.Error(), "the answer is for volume") {
+		t.Fatalf("err = %v", err)
+	}
+	if d := f.deletes(); len(d) != 0 {
+		t.Fatalf("deleted %v", d)
 	}
 }
 
