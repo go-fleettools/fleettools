@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -178,6 +179,17 @@ func (s *stickyWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// overReadLimit is how many bytes to read so that a body one byte over max is
+// seen to be over. max+1 wraps negative at MaxInt64 (the reader then reads
+// nothing: an empty file and exit 0), so MaxInt64 stays as it is: no body can
+// be over it.
+func overReadLimit(max int64) int64 {
+	if max == math.MaxInt64 {
+		return max
+	}
+	return max + 1
+}
+
 // writeAtomic copies the body to a temp file beside the output, then moves it
 // into place; any error removes the temp file, so no partial file remains.
 func writeAtomic(o opts, body io.Reader) (n int64, err error) {
@@ -191,7 +203,7 @@ func writeAtomic(o opts, body io.Reader) (n int64, err error) {
 			os.Remove(tmp)
 		}
 	}()
-	n, err = io.Copy(f, io.LimitReader(body, o.maxBytes+1))
+	n, err = io.Copy(f, io.LimitReader(body, overReadLimit(o.maxBytes)))
 	if cerr := closeFile(f); err == nil {
 		err = cerr
 	}
