@@ -11,6 +11,7 @@ func TestScan(t *testing.T) {
 		"elfpatch#28": "so the walk was quadratic, about 1e9 visits for a hostile 1 MiB file (the reviewer's count; the wall time was NOT measured here: the machine's 1-minute load was above 8).\n",
 		"skipped":     "The benchmark was skipped because the Mac load is 35.\n",
 		"no timing":   "No timing under load above 8.\n",
+		"name only":   "Benchmark deferred, load 40, fractal not tried.\n",
 		"later":       "Benchmarks will be run later, once the machine is quiet; load is 40.\n",
 	}
 	for name, s := range refused {

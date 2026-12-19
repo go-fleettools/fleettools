@@ -88,8 +88,12 @@ var (
 	fixing = regexp.MustCompile(`(?i)\b(replac\w+|remov\w+|supersed\w+|instead\s+of)\b`)
 
 	// routeTried says the offload route was used or tried, with a result.
-	route  = regexp.MustCompile(`(?i)\b(offload(-ccdps\S*)?|fractal)\b`)
-	result = regexp.MustCompile(`(?i)\bexit(ed|s)?\s+(code\s+|status\s+)?\W?\s*(7\d|80)\b|` +
+	route = regexp.MustCompile(`(?i)\b(offload(-ccdps\S*)?|fractal)\b`)
+	// quiet: a load reading under the limit of 8 ("load 1.9", "load of 0.02").
+	quiet = regexp.MustCompile(`(?i)\bload\s*(of\s+|=\s*|was\s+|is\s+)?[0-7](\.\d+)?\b`)
+	// answered: what the route said when it could not serve the measurement.
+	answered = regexp.MustCompile(`(?i)\b(unreachable|unavailable|refus\w+|declined|busy|held|down|timed\s+out|exit\w*\s+\d+)\b`)
+	result   = regexp.MustCompile(`(?i)\bexit(ed|s)?\s+(code\s+|status\s+)?\W?\s*(7\d|80)\b|` +
 		`\b(ran|run|measured|benchmarked|timed|built|tested|fuzzed)\b[^.]{0,40}\b(on|via|with|through)\s+(the\s+)?(offload|fractal)|` +
 		`\boffload\s+(bench|test|status)\b[^.]{0,60}?\b(ran|gave|returned|printed|refused|reported|exit\w*|busy|unavailable|held|green|passed)\b|` +
 		`\bns/op\b`)
@@ -117,7 +121,14 @@ func Scan(text string) []Finding {
 		// A sentence that names the route is the author using it or reporting what
 		// it answered ("fractal was unreachable"); one that replaces or removes a
 		// deferral is the fix, not the excuse.
-		if route.MatchString(u.Text) || fixing.MatchString(u.Text) {
+		// Naming the route is not enough ("fractal not tried"): the sentence must
+		// carry an answer from it.
+		// A reading below the limit says the machine was quiet: a measurement made
+		// at that load is reported, not deferred.
+		if quiet.MatchString(u.Text) {
+			continue
+		}
+		if (route.MatchString(u.Text) && (result.MatchString(u.Text) || answered.MatchString(u.Text))) || fixing.MatchString(u.Text) {
 			continue
 		}
 		if near := rawNear(lines, u.Line); route.MatchString(near) && result.MatchString(near) {
