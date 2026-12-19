@@ -6,7 +6,19 @@ import (
 	"testing"
 )
 
+// init prints what a careless package-level setup prints: a word that looks
+// like a benchmark name, without a newline. In the test list it is glued to
+// the first test name, which then reads as a benchmark and is dropped.
+func init() {
+	if os.Getenv("FIXTURE_GLUE") != "" {
+		fmt.Print("BenchmarkSetup")
+	}
+}
+
 func TestOne(t *testing.T) {
+	if os.Getenv("FIXTURE_FAIL") == "TestOne" {
+		t.Fatal("asked to fail")
+	}
 	t.Run("sub", func(t *testing.T) {})
 }
 

@@ -76,9 +76,14 @@ test once per value. Anything else (-test.short, ...) is passed through.
 
 ⚠ Every line of the test list must be a Test, Fuzz, Example or Benchmark name;
 any other line (an init or TestMain that prints) exits 2, because a test the
-parser did not recognise would silently run in no shard. One case cannot be
-told apart: text printed WITHOUT a newline that ends in "Benchmark..." glues
-to the first name, reads as a Benchmark and drops that test.
+parser did not recognise would silently run in no shard. Text printed WITHOUT
+a newline that ends in "Benchmark..." glues to the first name and reads as a
+Benchmark, which cannot be told from the list alone, so one more process, the
+SWEEP, runs every test the listing does NOT name (-test.skip '^(every listed
+name)$', no -test.run; no Benchmark runs without -bench). A test that prints a
+result there ran in no shard: the run is RED and names it ("ran but is not in
+the test list"), whether it passed or not. The -test.skip pattern holds every
+name, so it is refused (exit 2) above 100000 bytes.
 
 ⚠ SHARDS RUN AT THE SAME TIME IN THE SAME DIRECTORY. TestMain and every init
 run in EACH process, so a fixture they create at a fixed path, a fixed port,
@@ -399,26 +404,40 @@ func run(ctx context.Context, out io.Writer, o opts, bin string, extra []string)
 		}
 	}
 
+	if len(pattern(names)) > maxArg {
+		return cli.Unanswerable("the list of all %d test names is %d bytes, too long for the one -test.skip argument of the sweep", len(names), len(pattern(names)))
+	}
+
 	var omu sync.Mutex
-	res := make([]shardResult, len(shards))
+	// One process per shard, then the sweep: it skips every listed name and so
+	// runs whatever the listing lost.
+	res := make([]shardResult, len(shards)+1)
 	var wg sync.WaitGroup
 	start := time.Now()
-	for i := range shards {
+	for i := range res {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
 			r := &res[i]
-			r.assigned, r.got = shards[i], newVerdicts()
+			sweep := i == len(shards)
 			prefix := fmt.Sprintf("[%d/%d] ", i+1, len(shards))
-			args := append([]string{"-test.run", pattern(shards[i]), "-test.v=test2json",
-				"-test.paniconexit0", "-test.timeout", o.timeout.String()}, extra...)
+			sel := []string{"-test.skip", pattern(names)}
+			if sweep {
+				prefix = "[sweep] "
+				r.got = newVerdicts()
+			} else {
+				r.assigned, r.got = shards[i], newVerdicts()
+				sel = []string{"-test.run", pattern(shards[i])}
+			}
+			args := append(append(sel, "-test.v=test2json",
+				"-test.paniconexit0", "-test.timeout", o.timeout.String()), extra...)
 			sctx, scancel := context.WithTimeout(ctx, o.timeout+grace)
 			defer scancel()
 			c := command(sctx, o, bin, args...)
 			w := &lineWriter{f: func(l string) {
 				r.got.note(l)
 				l = unmark.Replace(l)
-				if o.raw || !noisy(l) {
+				if o.raw || !(noisy(l) || sweep && quietSweep(l)) {
 					omu.Lock()
 					fmt.Fprintln(out, prefix+l)
 					omu.Unlock()
@@ -432,7 +451,11 @@ func run(ctx context.Context, out io.Writer, o opts, bin string, extra []string)
 			}
 			w.flush()
 			r.elapsed = time.Since(t0)
-			r.problems = prove(r.assigned, r.got)
+			if sweep {
+				r.problems = proveUnlisted(r.got)
+			} else {
+				r.problems = prove(r.assigned, r.got)
+			}
 		}(i)
 	}
 	wg.Wait()
@@ -441,23 +464,50 @@ func run(ctx context.Context, out io.Writer, o opts, bin string, extra []string)
 	var sum time.Duration
 	for i, r := range res {
 		sum += r.elapsed
+		who := fmt.Sprintf("shard %d/%d", i+1, len(shards))
+		count := fmt.Sprintf("%5d tests", len(r.assigned))
+		if i == len(shards) {
+			who = "sweep    "
+			count = fmt.Sprintf("%5d unlisted", len(r.got.n))
+		}
 		status := "ok"
 		if r.err != nil || len(r.problems) > 0 {
 			status = "FAIL"
 			failed++
 		}
-		fmt.Fprintf(out, "testshard: shard %d/%d  %-4s  %5d tests  %v\n", i+1, len(res), status, len(r.assigned), r.elapsed.Round(time.Millisecond))
+		fmt.Fprintf(out, "testshard: %s  %-4s  %s  %v\n", who, status, count, r.elapsed.Round(time.Millisecond))
 		if r.err != nil {
-			fmt.Fprintf(out, "testshard: shard %d/%d: %v\n", i+1, len(res), r.err)
+			fmt.Fprintf(out, "testshard: %s: %v\n", strings.TrimSpace(who), r.err)
 		}
 		for _, p := range r.problems {
-			fmt.Fprintf(out, "testshard: shard %d/%d: %s\n", i+1, len(res), p)
+			fmt.Fprintf(out, "testshard: %s: %s\n", strings.TrimSpace(who), p)
 		}
 	}
-	fmt.Fprintf(out, "testshard: %d tests in %d shards, wall %v, shards added up %v\n",
-		len(names), len(res), time.Since(start).Round(time.Millisecond), sum.Round(time.Millisecond))
+	fmt.Fprintf(out, "testshard: %d tests in %d shards, wall %v, processes added up %v\n",
+		len(names), len(shards), time.Since(start).Round(time.Millisecond), sum.Round(time.Millisecond))
 	if failed > 0 {
-		return cli.Found("%d of %d shards failed", failed, len(res))
+		return cli.Found("%d of %d processes failed (%d shards and the sweep)", failed, len(res), len(shards))
 	}
 	return nil
+}
+
+// quietSweep lines are what the sweep prints when it has nothing to report.
+func quietSweep(l string) bool {
+	return l == "PASS" || strings.HasPrefix(l, "testing: warning: no tests to run")
+}
+
+// proveUnlisted judges the sweep, which skips every listed name: a test that
+// printed a result there was not in the listing (an init or TestMain printed
+// text without a newline that swallowed its name), so it ran in no shard.
+// That is a red run, never a silent one.
+func proveUnlisted(got verdicts) []string {
+	var bad []string
+	for n := range got.n {
+		bad = append(bad, "ran but is not in the test list (the listing lost its name): "+n)
+	}
+	for n := range got.failed {
+		bad = append(bad, "reported --- FAIL: "+n)
+	}
+	sort.Strings(bad)
+	return bad
 }

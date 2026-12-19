@@ -96,6 +96,17 @@ func fakeBinary(mode string, args []string) int {
 			fmt.Print("printed without a newline") // glued to the first name
 		}
 		for _, n := range fakeNames {
+			if swallowed(mode, n) {
+				// An init printing this without a newline: the name glues
+				// to it, reads as a Benchmark and drops out of the list.
+				fmt.Print("BenchmarkSetup")
+			}
+			if mode == "swallowone" && n != "TestA" && n != "TestB" {
+				continue // a one-test listing, TestA swallowed
+			}
+			if mode == "swallowonly" && n != "TestA" {
+				continue // an empty listing, its only test swallowed
+			}
 			fmt.Println(n)
 		}
 		fmt.Println("BenchmarkX")
@@ -105,6 +116,11 @@ func fakeBinary(mode string, args []string) int {
 		return 0
 	}
 	re := regexp.MustCompile(flag("-test.run"))
+	skip := regexp.MustCompile(`\A\z.\A`) // matches nothing
+	if s := flag("-test.skip"); s != "" {
+		skip = regexp.MustCompile(s)
+	}
+	ran := 0
 	code := 0
 	if dir := os.Getenv("TESTSHARD_PIDDIR"); dir != "" && (mode == "hangrun" || mode == "orphan") {
 		gc := exec.Command(os.Args[0])
@@ -124,11 +140,16 @@ func fakeBinary(mode string, args []string) int {
 		}
 	}
 	for _, n := range append(fakeNames, "BenchmarkX") {
-		if !re.MatchString(n) || strings.HasPrefix(n, "Benchmark") {
+		if !re.MatchString(n) || skip.MatchString(n) || strings.HasPrefix(n, "Benchmark") {
 			continue
 		}
+		ran++
 		fmt.Printf("%s=== RUN   %s\n", pf, n)
 		switch {
+		case swallowed(mode, n):
+			fmt.Printf("%s--- FAIL: %s (0.00s)\n    boom\n", pf, n)
+			code = 1
+			continue
 		case mode == "drop" && n == "TestC":
 			continue
 		case mode == "fail" && n == "TestD":
@@ -152,7 +173,26 @@ func fakeBinary(mode string, args []string) int {
 	if mode == "timeout" {
 		fmt.Println("args:", strings.Join(args, " "))
 	}
+	if flag("-test.skip") != "" && code == 0 {
+		// What a real binary prints at the end of a run.
+		if ran == 0 {
+			fmt.Println("testing: warning: no tests to run")
+		}
+		fmt.Println("PASS")
+	}
 	return code
+}
+
+// swallowed reports whether, in this mode, an init printed "BenchmarkSetup"
+// with no newline just before the test n, so the listing lost it.
+func swallowed(mode, n string) bool {
+	switch mode {
+	case "swallow", "swallowone", "swallowonly":
+		return n == "TestA"
+	case "swallowmid":
+		return n == "TestD"
+	}
+	return false
 }
 
 func drive(t *testing.T, mode string, args ...string) (int, string) {
@@ -366,6 +406,16 @@ func TestRunRefusesAPatternTooLongForOneArgument(t *testing.T) {
 	}
 }
 
+// Every shard's pattern fits, but the sweep's -test.skip holds every name.
+func TestRunRefusesASweepPatternTooLongForOneArgument(t *testing.T) {
+	self, _ := os.Executable()
+	code, out := drive(t, "many", "--count", "4", self)
+	want := "the list of all 12000 test names is 252003 bytes, too long for the one -test.skip argument of the sweep"
+	if code != 2 || !strings.Contains(out, want) {
+		t.Errorf("exit %d, want 2 with %q:\n%s", code, want, out)
+	}
+}
+
 func TestRunItselfRefusesWhatTheCommandLineWouldHaveCaught(t *testing.T) {
 	self, _ := os.Executable()
 	var out bytes.Buffer
@@ -389,6 +439,90 @@ func TestRunPassesTimeoutAndExtraFlagsToEveryShard(t *testing.T) {
 			if !strings.Contains(line, w) {
 				t.Errorf("shard %d lacks %q in %q", i, w, line)
 			}
+		}
+	}
+	var line string
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, "[sweep] args:") {
+			line = l
+		}
+	}
+	for _, w := range []string{"-test.v=test2json", "-test.paniconexit0", "-test.timeout 7m0s", "-test.short", "-test.skip ^(TestA|TestB|TestC|TestD|TestE|ExampleF|FuzzG)$"} {
+		if !strings.Contains(line, w) {
+			t.Errorf("the sweep lacks %q in %q", w, line)
+		}
+	}
+	if strings.Contains(line, "-test.run") {
+		t.Errorf("the sweep must select by skipping, not by -test.run: %q", line)
+	}
+}
+
+// The listing lost TestA (an init printed "BenchmarkSetup" with no newline) and
+// TestA fails: only the sweep can run it, and the run must be red.
+func TestRunIsRedWhenTheListingSwallowedAFailingTest(t *testing.T) {
+	self, _ := os.Executable()
+	for mode, name := range map[string]string{"swallow": "TestA", "swallowmid": "TestD"} {
+		code, out := drive(t, mode, "--count", "2", self)
+		if code != 1 {
+			t.Errorf("%s: exit %d, want 1:\n%s", mode, code, out)
+		}
+		for _, w := range []string{
+			"sweep      FAIL",
+			"sweep: ran but is not in the test list (the listing lost its name): " + name,
+			"sweep: reported --- FAIL: " + name,
+			"6 tests in 2 shards",
+		} {
+			if !strings.Contains(out, w) {
+				t.Errorf("%s: output lacks %q:\n%s", mode, w, out)
+			}
+		}
+		var sink bytes.Buffer
+		err := run(context.Background(), &sink, opts{count: 2, timeout: time.Minute}, self, nil)
+		if err == nil || !strings.Contains(err.Error(), "1 of 3 processes failed (2 shards and the sweep)") {
+			t.Errorf("%s: run returned %v", mode, err)
+		}
+		if !strings.Contains(out, "[sweep] "+name) && !strings.Contains(out, "[sweep] --- FAIL: "+name) && !strings.Contains(out, "[sweep]     boom") {
+			t.Errorf("%s: the sweep's own output is not shown:\n%s", mode, out)
+		}
+	}
+}
+
+// A good run shows the sweep as one status line and none of its chatter.
+func TestTheSweepOfAGoodRunIsQuiet(t *testing.T) {
+	self, _ := os.Executable()
+	code, out := drive(t, "ok", "--count", "2", self)
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	if !strings.Contains(out, "sweep      ok  ") || !strings.Contains(out, "0 unlisted") {
+		t.Errorf("no sweep status line:\n%s", out)
+	}
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, "[sweep]") {
+			t.Errorf("the sweep printed on a clean run: %q", l)
+		}
+	}
+}
+
+// A listing so damaged that it has no test, one test, or fewer than --count
+// ends in a refusal and runs nothing: it never reads as green.
+func TestRunRefusesAnEmptyOrTinyListingWhoseNamesWereSwallowed(t *testing.T) {
+	self, _ := os.Executable()
+	dir := t.TempDir()
+	t.Setenv("TESTSHARD_PIDDIR", dir)
+	for _, c := range []struct {
+		mode  string
+		count string
+		want  string
+	}{
+		{"swallowonly", "2", "no tests"},
+		{"swallowone", "1", "at least 2"},
+		{"swallowone", "2", "empty"},
+		{"swallow", "9", "empty"},
+	} {
+		code, out := drive(t, c.mode, "--count", c.count, self)
+		if code != 2 || !strings.Contains(out, c.want) {
+			t.Errorf("%s --count %s: exit %d, want 2 with %q:\n%s", c.mode, c.count, code, c.want, out)
 		}
 	}
 }
@@ -473,8 +607,8 @@ func TestTimeoutBoundsTheListingAndEveryShard(t *testing.T) {
 	if code != 1 || !strings.Contains(out, "after its -test.timeout, killed") || time.Since(start) > 20*time.Second {
 		t.Errorf("shards that hang: exit %d after %v:\n%s", code, time.Since(start), out)
 	}
-	if len(pids(t, dir, "shard")) != 2 {
-		t.Errorf("expected 2 shard processes to have started, got %v", pids(t, dir, "shard"))
+	if len(pids(t, dir, "shard")) != 3 {
+		t.Errorf("expected 3 processes (2 shards and the sweep) to have started, got %v", pids(t, dir, "shard"))
 	}
 	waitGone(t, dir, "shard")
 	waitGone(t, dir, "gc") // the whole process group is killed, not just its leader
@@ -495,7 +629,7 @@ func TestCancellingTheRunStopsEveryShard(t *testing.T) {
 	go func() {
 		done <- run(ctx, &out, opts{count: 2, timeout: time.Hour}, self, nil)
 	}()
-	for end := time.Now().Add(20 * time.Second); len(pids(t, dir, "gc")) < 2 && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+	for end := time.Now().Add(20 * time.Second); len(pids(t, dir, "gc")) < 3 && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 	}
 	cancel()
 	select {
@@ -506,8 +640,8 @@ func TestCancellingTheRunStopsEveryShard(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("run did not return after its context was cancelled")
 	}
-	if len(pids(t, dir, "shard")) != 2 {
-		t.Errorf("expected 2 shard processes to have started, got %v", pids(t, dir, "shard"))
+	if len(pids(t, dir, "shard")) != 3 {
+		t.Errorf("expected 3 processes (2 shards and the sweep) to have started, got %v", pids(t, dir, "shard"))
 	}
 	waitGone(t, dir, "shard")
 	waitGone(t, dir, "gc")
@@ -581,6 +715,59 @@ func TestRealBinary(t *testing.T) {
 	code = cli.Drive(RootCmd(), []string{"--count", "2", "--dir", pkg, bin}, &out, &errOut)
 	if code != 1 || !strings.Contains(out.String(), "FAIL") {
 		t.Errorf("a failing test: exit %d, want 1:\n%s", code, out.String())
+	}
+
+	// An init prints "BenchmarkSetup" with no newline: the listing glues it to
+	// the first test, TestOne, which drops out of it, and TestOne fails. It
+	// must not be a green lane.
+	t.Setenv("FIXTURE_FAIL", "TestOne")
+	t.Setenv("FIXTURE_GLUE", "1")
+	out.Reset()
+	errOut.Reset()
+	code = cli.Drive(RootCmd(), []string{"--count", "2", "--dir", pkg, bin}, &out, &errOut)
+	if code != 1 || !strings.Contains(out.String(), "ran but is not in the test list (the listing lost its name): TestOne") {
+		t.Errorf("a swallowed failing test: exit %d, want 1 naming TestOne:\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "8 tests in 2 shards") {
+		t.Errorf("expected the 8 listed tests:\n%s", out.String())
+	}
+	// Passing, it is still reported: a test nobody listed is not proven.
+	t.Setenv("FIXTURE_FAIL", "")
+	out.Reset()
+	errOut.Reset()
+	code = cli.Drive(RootCmd(), []string{"--count", "2", "--dir", pkg, bin}, &out, &errOut)
+	if code != 1 || !strings.Contains(out.String(), "not in the test list (the listing lost its name): TestOne") {
+		t.Errorf("a swallowed passing test: exit %d, want 1 naming TestOne:\n%s", code, out.String())
+	}
+}
+
+func TestProveUnlisted(t *testing.T) {
+	got := newVerdicts()
+	if bad := proveUnlisted(got); len(bad) != 0 {
+		t.Fatalf("nothing ran, yet %v", bad)
+	}
+	got.note("\x16--- PASS: TestX (0.00s)")
+	got.note("\x16--- FAIL: TestY (0.00s)")
+	got.note("    \x16--- PASS: TestX/sub (0.00s)")
+	bad := strings.Join(proveUnlisted(got), "\n")
+	for _, w := range []string{"the listing lost its name): TestX", "the listing lost its name): TestY", "reported --- FAIL: TestY"} {
+		if !strings.Contains(bad, w) {
+			t.Errorf("missing %q in\n%s", w, bad)
+		}
+	}
+	if strings.Contains(bad, "sub") || strings.Contains(bad, "FAIL: TestX") {
+		t.Errorf("a subtest or a passing test was misreported:\n%s", bad)
+	}
+}
+
+func TestQuietSweep(t *testing.T) {
+	for l, want := range map[string]bool{
+		"PASS": true, "testing: warning: no tests to run": true,
+		"FAIL": false, "panic: boom": false, "--- FAIL: TestX (0.00s)": false, "PASS: x": false,
+	} {
+		if quietSweep(l) != want {
+			t.Errorf("quietSweep(%q) = %v", l, !want)
+		}
 	}
 }
 
