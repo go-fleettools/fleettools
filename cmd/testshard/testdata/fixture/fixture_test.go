@@ -28,6 +28,13 @@ func TestReadsData(t *testing.T) {
 	}
 }
 
+// TestÉté has a non-ASCII name: Go lists it, and \w in a regexp would not match it.
+func TestÉté(t *testing.T) {}
+
+// TestNoNewline prints without a final newline, so the "--- PASS" line that
+// follows it may start mid-line.
+func TestNoNewline(t *testing.T) { fmt.Print("partial output") }
+
 func Example() {
 	fmt.Println("hello")
 	// Output: hello

@@ -40,7 +40,12 @@ func fakeBinary(mode string, args []string) int {
 		if mode == "empty" {
 			return 0
 		}
-		fmt.Println("noise printed by a TestMain")
+		if mode == "noise" {
+			fmt.Println("noise printed by a TestMain")
+		}
+		if mode == "glued" {
+			fmt.Print("printed without a newline") // glued to the first name
+		}
 		for _, n := range fakeNames {
 			fmt.Println(n)
 		}
@@ -135,13 +140,18 @@ func TestPartitionRefusals(t *testing.T) {
 }
 
 func TestParseList(t *testing.T) {
-	got, err := parseList("noise\nTestA\n\nBenchmarkB\nExampleC_suffix\nFuzzD\nTest\nTestlower\nTestÉcole\n")
+	got, err := parseList("TestA\n\nBenchmarkB\nExampleC_suffix\nFuzzD\nTest\nTestÉcole\nTestÉté\nTest_x\nTest9\nBenchmarkÉ\n")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"TestA", "ExampleC_suffix", "FuzzD", "Test", "TestÉcole"}
+	want := []string{"TestA", "ExampleC_suffix", "FuzzD", "Test", "TestÉcole", "TestÉté", "Test_x", "Test9"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+	for _, bad := range []string{"noise\nTestA\n", "printed without a newlineTestA\nTestB\n", "Testlower\n", "Test A\n", "Test-x\n"} {
+		if _, err := parseList(bad); err == nil {
+			t.Errorf("%q: a line that is not a name was ignored", bad)
+		}
 	}
 	if _, err := parseList("TestA\nTestA\n"); err == nil {
 		t.Fatal("a repeated name was accepted")
@@ -158,12 +168,14 @@ func TestPatternSelectsExactlyItsNames(t *testing.T) {
 }
 
 func TestCheckPassthrough(t *testing.T) {
-	for _, a := range []string{"-test.run", "--test.run=X", "-test.skip=Y", "-test.list", "-test.bench=.", "-test.fuzz=F", "-test.count=2"} {
+	for _, a := range []string{"-test.run", "--test.run=X", "-test.skip=Y", "-test.list", "-test.bench=.", "-test.fuzz=F", "-test.count=2",
+		"-test.v", "-test.timeout=1m", "-test.coverprofile=c.out", "-test.cpuprofile", "-test.memprofile=m", "-test.blockprofile=b",
+		"-test.mutexprofile=m", "-test.trace=t", "-test.testlogfile=l"} {
 		if checkPassthrough([]string{a}) == nil {
 			t.Errorf("%s was accepted", a)
 		}
 	}
-	if err := checkPassthrough([]string{"-test.short", "-test.v", "-test.parallel=2", "positional"}); err != nil {
+	if err := checkPassthrough([]string{"-test.short", "-test.parallel=2", "positional"}); err != nil {
 		t.Errorf("harmless flags refused: %v", err)
 	}
 }
@@ -173,11 +185,14 @@ func TestProve(t *testing.T) {
 	for _, l := range []string{
 		"--- PASS: TestA (0.00s)", "    --- PASS: TestA/sub (0.00s)", "--- SKIP: TestB (0.00s)",
 		"--- FAIL: TestC/sub (0.00s)", "--- PASS: TestB (0.00s)", "--- PASS: TestX (0.01s)",
-		"not a result line",
+		"not a result line", "partial output--- PASS: TestÉté (0.00s)",
 	} {
 		got.note(l)
 	}
-	bad := strings.Join(prove([]string{"TestA", "TestB", "TestC"}, got), "\n")
+	bad := strings.Join(prove([]string{"TestA", "TestB", "TestC", "TestÉté"}, got), "\n")
+	if strings.Contains(bad, "TestÉté") {
+		t.Errorf("a result glued to unterminated output was missed:\n%s", bad)
+	}
 	for _, w := range []string{"assigned but no result: TestC", "ran 2 times: TestB", "not assigned to this shard: TestX"} {
 		if !strings.Contains(bad, w) {
 			t.Errorf("missing %q in\n%s", w, bad)
@@ -235,11 +250,14 @@ func TestRunCannotDecide(t *testing.T) {
 	}{
 		{"empty", []string{"--count", "2", self}, "no tests"},
 		{"dup", []string{"--count", "2", self}, "listed twice"},
+		{"noise", []string{"--count", "2", self}, "not a test name"},
+		{"glued", []string{"--count", "2", self}, "not a test name"},
 		{"ok", []string{"--count", "8", self}, "empty"},
 		{"ok", []string{"--count", "1", self}, "at least 2"},
 		{"ok", []string{self}, "at least 2"},
 		{"ok", []string{"--count", "2"}, "usage"},
-		{"ok", []string{"--count", "2", self, "-test.run", "X"}, "changes which tests run"},
+		{"ok", []string{"--count", "2", self, "-test.run", "X"}, "is refused"},
+		{"ok", []string{"--count", "2", self, "-test.coverprofile=c.out"}, "is refused"},
 		{"ok", []string{"--count", "2", filepath.Join(t.TempDir(), "absent")}, "listing the tests"},
 		{"ok", []string{"--count", "2", "--timeout", "0s", self}, "positive"},
 	} {
@@ -316,9 +334,10 @@ func TestRealBinary(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d:\n%s%s", code, out.String(), errOut.String())
 	}
-	// 7 = TestOne, TestTwo, TestThree, TestSkipped, TestReadsData, ExampleHello, FuzzSeed
-	if !strings.Contains(out.String(), "7 tests in 3 shards") {
-		t.Errorf("expected 7 tests (BenchmarkNothing excluded):\n%s", out.String())
+	// 9 = TestOne, TestTwo, TestThree, TestSkipped, TestReadsData, TestÉté,
+	// TestNoNewline, Example, FuzzSeed
+	if !strings.Contains(out.String(), "9 tests in 3 shards") {
+		t.Errorf("expected 9 tests (BenchmarkNothing excluded):\n%s", out.String())
 	}
 
 	t.Setenv("FIXTURE_FAIL", "TestThree")

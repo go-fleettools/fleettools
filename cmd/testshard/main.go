@@ -24,6 +24,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/go-fleettools/fleettools/internal/cli"
 	"github.com/go-fleettools/fleettools/internal/fleet"
@@ -55,13 +57,21 @@ lists no tests at all, because a lane that ran nothing must not look green.
 
 ⚠ Flags that change WHICH tests run are refused (-test.run, -test.skip,
 -test.list, -test.bench, -test.fuzz, -test.count): they would make the
-partition unprovable. Anything else (-test.short, -test.timeout is set by
---timeout) is passed through.
+partition unprovable. So are -test.v and -test.timeout (testshard sets them;
+use --timeout) and the flags that write one output file
+(-test.coverprofile, -test.cpuprofile, -test.memprofile, -test.blockprofile,
+-test.mutexprofile, -test.trace, -test.testlogfile): every process would write
+the same path. Anything else (-test.short, ...) is passed through.
 
-⚠ SHARDS RUN AT THE SAME TIME IN THE SAME DIRECTORY. A test that writes a fixed
-path (a file in the package directory, a name under /tmp) can collide with the
-same test of another shard only if it is the same test, which cannot happen,
-but two DIFFERENT tests that share a file can. t.TempDir() is safe.
+⚠ Every line of the test list must be a Test, Fuzz, Example or Benchmark name;
+any other line (an init or TestMain that prints) exits 2, because a test the
+parser did not recognise would silently run in no shard.
+
+⚠ SHARDS RUN AT THE SAME TIME IN THE SAME DIRECTORY. Two different tests that
+write the same fixed path can collide. t.TempDir() is safe.
+
+⚠ Limit: results are read from the -test.v text, so a test that itself prints a
+line shaped like "--- PASS: Name (" is counted as that test's result.
 
 Output: each line of every shard is printed with a "[k/N] " prefix as it
 arrives, minus the "=== RUN" and "--- PASS" chatter that -test.v adds (--raw
@@ -108,6 +118,12 @@ func RootCmd() *cobra.Command {
 var refused = map[string]bool{
 	"test.run": true, "test.skip": true, "test.list": true,
 	"test.bench": true, "test.fuzz": true, "test.count": true,
+	// testshard sets these itself; a second value would override its own.
+	"test.v": true, "test.timeout": true,
+	// Every process would write the same file.
+	"test.coverprofile": true, "test.cpuprofile": true, "test.memprofile": true,
+	"test.blockprofile": true, "test.mutexprofile": true, "test.trace": true,
+	"test.testlogfile": true,
 }
 
 // checkPassthrough refuses a flag that would make the partition unprovable.
@@ -121,25 +137,49 @@ func checkPassthrough(args []string) error {
 			name = name[:i]
 		}
 		if refused[name] {
-			return fmt.Errorf("%s changes which tests run, so the split could not be proven; testshard sets the selection itself", a)
+			return fmt.Errorf("%s is refused: it changes which tests run, is set by testshard itself (-test.v, --timeout), or would make every process write one file", a)
 		}
 	}
 	return nil
 }
 
-// nameRE is what go accepts as a test, fuzz or example function name.
-var nameRE = regexp.MustCompile(`^(Test|Fuzz|Example)(\P{Ll}\w*)?$`)
+// isName reports whether s is prefix alone or prefix followed by an identifier
+// whose first rune is not lower case: go's own rule (testing's isTest), with
+// Unicode letters and digits.
+func isName(s, prefix string) bool {
+	rest, ok := strings.CutPrefix(s, prefix)
+	if !ok {
+		return false
+	}
+	if rest == "" {
+		return true
+	}
+	if r, _ := utf8.DecodeRuneInString(rest); unicode.IsLower(r) {
+		return false
+	}
+	for _, r := range rest {
+		if r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
+}
 
 // parseList reads `-test.list .` output: one name per line. Benchmarks are
-// dropped, anything else that is not a name (a TestMain's own prints) is
-// ignored, and a repeated name is an error because it could not be proven.
+// dropped. Any other non-empty line that is not a Test, Fuzz or Example name
+// is an error, because a test the parser did not recognise would be assigned
+// to no shard and nothing would report it. A repeated name is an error too,
+// because it could not be proven.
 func parseList(out string) ([]string, error) {
 	seen := map[string]bool{}
 	var names []string
 	for _, l := range strings.Split(out, "\n") {
 		l = strings.TrimSpace(l)
-		if !nameRE.MatchString(l) {
+		if l == "" || isName(l, "Benchmark") {
 			continue
+		}
+		if !isName(l, "Test") && !isName(l, "Fuzz") && !isName(l, "Example") {
+			return nil, fmt.Errorf("the test list holds a line that is not a test name (output of an init or TestMain?): %q", l)
 		}
 		if seen[l] {
 			return nil, fmt.Errorf("%s is listed twice", l)
@@ -180,7 +220,9 @@ func pattern(names []string) string {
 // maxArg is below Linux's per-argument limit (128 KiB) with room to spare.
 const maxArg = 100000
 
-var resultRE = regexp.MustCompile(`^--- (PASS|FAIL|SKIP): (\S+) \(`)
+// resultRE is not anchored to the line start: a test that prints without a
+// final newline puts its own "--- PASS" mid-line.
+var resultRE = regexp.MustCompile(`--- (PASS|FAIL|SKIP): (\S+) \(`)
 
 // verdicts counts the top-level result lines of one shard's output.
 type verdicts map[string]int
