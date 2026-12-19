@@ -112,7 +112,14 @@ exit 2 it refuses to decide: a missing or invalid flag, an unreadable or NaN
 		if o.interval < time.Millisecond {
 			return cli.Unanswerable("--interval must be at least 1ms, got %s", o.interval)
 		}
-		return wait(c, o)
+		err := wait(c, o)
+		// A timeout is "found" (exit 1): the host stayed busy. Say once more where
+		// to measure instead.
+		var ex *cli.Exit
+		if errors.As(err, &ex) && ex.Code == 1 {
+			fmt.Fprintln(c.ErrOrStderr(), offloadHint)
+		}
+		return err
 	}
 	return c
 }
@@ -209,8 +216,8 @@ func wait(c *cobra.Command, o options) error {
 		// ⛔ THE CALLER'S BOUND IS JUDGED AFTER A PASS AND BEFORE A SLEEP, and
 		// the count is the one that cannot be moved by what the host reports.
 		if n >= limit || now().Add(o.interval).After(deadline) {
-			fmt.Fprintf(cli.Out(c), "waitload: TIMEOUT after %s, %d reading(s): last load1 %.2f%s, lowest load1 %.2f, wanted ≤ %g%s for %d in a row\n%s\n",
-				now().Sub(begin).Round(time.Second), n, lastLoad, busyLast(o, lastBusy), lowest, o.maxLoad, busyWant(o), o.settle, offloadHint)
+			fmt.Fprintf(cli.Out(c), "waitload: TIMEOUT after %s, %d reading(s): last load1 %.2f%s, lowest load1 %.2f, wanted ≤ %g%s for %d in a row\n",
+				now().Sub(begin).Round(time.Second), n, lastLoad, busyLast(o, lastBusy), lowest, o.maxLoad, busyWant(o), o.settle)
 			return cli.Found("the timeout passed with the host still busy")
 		}
 		sleep(o.interval)

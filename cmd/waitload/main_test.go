@@ -77,12 +77,15 @@ func TestBusyHostIsPointedAtOffload(t *testing.T) {
 		t.Errorf("a quiet host got the hint: %q", errs)
 	}
 	rig(t, 30, 12, 20)
-	if _, _, errs := drive("--max-load", "8", "--timeout", "30s"); strings.Count(errs, "offload bench") != 1 {
-		t.Errorf("a timeout wants the hint at the start: %q", errs)
+	if _, _, errs := drive("--max-load", "8", "--timeout", "30s"); strings.Count(errs, "offload bench") != 2 {
+		t.Errorf("a timeout wants the hint at the start and at the end: %q", errs)
 	}
-	rig(t, 30, 12, 20)
-	if _, out, _ := drive("--max-load", "8", "--timeout", "30s"); !strings.Contains(out, "offload bench") {
-		t.Errorf("a timeout wants the hint in its report: %q", out)
+	// An unreadable load is not a busy host: no hint at the end.
+	oldLoad := readLoad
+	readLoad = func() (float64, error) { return 0, errors.New("no load") }
+	defer func() { readLoad = oldLoad }()
+	if _, _, errs := drive("--max-load", "8", "--timeout", "30s"); strings.Contains(errs, "offload bench") {
+		t.Errorf("an unreadable load got the hint: %q", errs)
 	}
 }
 
