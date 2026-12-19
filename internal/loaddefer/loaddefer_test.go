@@ -52,9 +52,12 @@ func TestGate(t *testing.T) {
 		t.Fatalf("got %q %v", got, err)
 	}
 	// Unread text is allowed, not refused.
-	big := strings.Repeat("x", MaxText+1)
+	big := "Timing deferred, load 248.\n" + strings.Repeat("x", MaxText)
 	if _, err := Gate(big); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := Gate("Timing deferred, load 248.\n"); err == nil {
+		t.Fatal("the small control was not refused")
 	}
 	if err := GateTitle("perf: timing deferred, load 248"); err == nil {
 		t.Fatal("title not refused")

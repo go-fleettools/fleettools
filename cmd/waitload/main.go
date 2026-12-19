@@ -209,9 +209,8 @@ func wait(c *cobra.Command, o options) error {
 		// ⛔ THE CALLER'S BOUND IS JUDGED AFTER A PASS AND BEFORE A SLEEP, and
 		// the count is the one that cannot be moved by what the host reports.
 		if n >= limit || now().Add(o.interval).After(deadline) {
-			fmt.Fprintf(cli.Out(c), "waitload: TIMEOUT after %s, %d reading(s): last load1 %.2f%s, lowest load1 %.2f, wanted ≤ %g%s for %d in a row\n",
-				now().Sub(begin).Round(time.Second), n, lastLoad, busyLast(o, lastBusy), lowest, o.maxLoad, busyWant(o), o.settle)
-			fmt.Fprintln(c.ErrOrStderr(), offloadHint)
+			fmt.Fprintf(cli.Out(c), "waitload: TIMEOUT after %s, %d reading(s): last load1 %.2f%s, lowest load1 %.2f, wanted ≤ %g%s for %d in a row\n%s\n",
+				now().Sub(begin).Round(time.Second), n, lastLoad, busyLast(o, lastBusy), lowest, o.maxLoad, busyWant(o), o.settle, offloadHint)
 			return cli.Found("the timeout passed with the host still busy")
 		}
 		sleep(o.interval)
