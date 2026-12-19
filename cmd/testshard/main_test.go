@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -42,6 +43,12 @@ func fakeBinary(mode string, args []string) int {
 		}
 		if mode == "noise" {
 			fmt.Println("noise printed by a TestMain")
+		}
+		if mode == "many" {
+			for i := 0; i < 12000; i++ {
+				fmt.Printf("TestLongerName%06d\n", i)
+			}
+			return 0
 		}
 		if mode == "glued" {
 			fmt.Print("printed without a newline") // glued to the first name
@@ -265,6 +272,24 @@ func TestRunCannotDecide(t *testing.T) {
 		if code != 2 || !strings.Contains(out, c.want) {
 			t.Errorf("%s %v: exit %d, want 2 with %q:\n%s", c.mode, c.args, code, c.want, out)
 		}
+	}
+}
+
+func TestRunRefusesAPatternTooLongForOneArgument(t *testing.T) {
+	self, _ := os.Executable()
+	code, out := drive(t, "many", "--count", "2", self)
+	want := "shard 1/2: its -test.run pattern would be 126003 bytes, too long for one argument; raise --count"
+	if code != 2 || !strings.Contains(out, want) {
+		t.Errorf("exit %d, want 2 with %q:\n%s", code, want, out)
+	}
+}
+
+func TestRunItselfRefusesWhatTheCommandLineWouldHaveCaught(t *testing.T) {
+	self, _ := os.Executable()
+	var out bytes.Buffer
+	err := run(context.Background(), &out, opts{count: 2, timeout: time.Minute}, self, []string{"-test.run", "X"})
+	if err == nil || !strings.Contains(err.Error(), "-test.run") || !strings.Contains(err.Error(), "is refused") {
+		t.Errorf("run with a refused flag = %v, want a refusal naming -test.run", err)
 	}
 }
 

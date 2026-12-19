@@ -286,16 +286,14 @@ func (w *lineWriter) flush() {
 }
 
 // command builds the process for the binary with its arguments.
-func command(ctx context.Context, o opts, bin string, args ...string) (*exec.Cmd, error) {
+// argv always holds bin, so it is never empty.
+func command(ctx context.Context, o opts, bin string, args ...string) *exec.Cmd {
 	argv := append(strings.Fields(o.exec), bin)
 	argv = append(argv, args...)
-	if len(argv) == 0 {
-		return nil, errors.New("empty command")
-	}
 	c := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	c.Dir = o.dir
 	c.WaitDelay = 10 * time.Second
-	return c, nil
+	return c
 }
 
 // noisy lines are what -test.v adds to a run that went well.
@@ -327,10 +325,7 @@ func run(ctx context.Context, out io.Writer, o opts, bin string, extra []string)
 	if abs, err := filepath.Abs(bin); err == nil {
 		bin = abs // --dir changes the working directory, not what bin names
 	}
-	lc, err := command(ctx, o, bin, "-test.list", ".")
-	if err != nil {
-		return cli.Unanswerable("%v", err)
-	}
+	lc := command(ctx, o, bin, "-test.list", ".")
 	var lout, lerr bytes.Buffer
 	lc.Stdout, lc.Stderr = &lout, &lerr
 	if err := lc.Run(); err != nil {
@@ -363,11 +358,7 @@ func run(ctx context.Context, out io.Writer, o opts, bin string, extra []string)
 			prefix := fmt.Sprintf("[%d/%d] ", i+1, len(shards))
 			args := append([]string{"-test.run", pattern(shards[i]), "-test.v",
 				"-test.timeout", o.timeout.String()}, extra...)
-			c, err := command(ctx, o, bin, args...)
-			if err != nil {
-				r.err = err
-				return
-			}
+			c := command(ctx, o, bin, args...)
 			w := &lineWriter{f: func(l string) {
 				r.got.note(l)
 				if o.raw || !noisy(l) {
