@@ -136,6 +136,10 @@ func maxReadings(timeout, interval time.Duration) int {
 	return int(q) + 1
 }
 
+// offloadHint is the one line a waiting caller reads: this Mac's load is never
+// a reason to wait for or to defer a measurement.
+const offloadHint = "waitload: do not wait for this Mac: run `offload status`, then `offload bench` (bare-metal fractal) or use an offload-ccdps VM"
+
 func wait(c *cobra.Command, o options) error {
 	begin := now()
 	deadline := begin.Add(o.timeout)
@@ -152,6 +156,7 @@ func wait(c *cobra.Command, o options) error {
 	}
 
 	streak := 0
+	hinted := false
 	lowest := math.Inf(1)
 	var lastLoad, lastBusy float64
 	for n := 1; ; n++ {
@@ -190,6 +195,10 @@ func wait(c *cobra.Command, o options) error {
 			streak++
 		} else {
 			streak = 0
+			if !hinted {
+				hinted = true
+				fmt.Fprintln(c.ErrOrStderr(), offloadHint)
+			}
 		}
 		if streak >= o.settle {
 			fmt.Fprintf(cli.Out(c), "waitload: load1 %.1f ≤ %g%s for %d readings after %s\n",
@@ -202,6 +211,7 @@ func wait(c *cobra.Command, o options) error {
 		if n >= limit || now().Add(o.interval).After(deadline) {
 			fmt.Fprintf(cli.Out(c), "waitload: TIMEOUT after %s, %d reading(s): last load1 %.2f%s, lowest load1 %.2f, wanted ≤ %g%s for %d in a row\n",
 				now().Sub(begin).Round(time.Second), n, lastLoad, busyLast(o, lastBusy), lowest, o.maxLoad, busyWant(o), o.settle)
+			fmt.Fprintln(c.ErrOrStderr(), offloadHint)
 			return cli.Found("the timeout passed with the host still busy")
 		}
 		sleep(o.interval)
