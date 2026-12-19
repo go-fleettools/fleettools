@@ -24,6 +24,10 @@ func TestLoadReadsArraysAndSearchResults(t *testing.T) {
 	if _, err := Load(strings.NewReader(`not json`)); err == nil {
 		t.Error("garbage was read")
 	}
+	// A page cut short is the decoder's own error, not a later one.
+	if _, err := Load(strings.NewReader(`[{"html_url":"u1"`)); err == nil || !strings.Contains(err.Error(), "unexpected EOF") {
+		t.Errorf("a truncated page: %v", err)
+	}
 }
 
 func TestRunCountsAndDedups(t *testing.T) {
@@ -41,8 +45,9 @@ func TestRunCountsAndDedups(t *testing.T) {
 	if code := run(nil, &out, &errw); code != 64 {
 		t.Errorf("no args: code %d", code)
 	}
-	if code := run([]string{filepath.Join(t.TempDir(), "missing.json")}, &out, &errw); code != 1 {
-		t.Errorf("missing file: code %d", code)
+	errw.Reset()
+	if code := run([]string{filepath.Join(t.TempDir(), "missing.json")}, &out, &errw); code != 1 || !strings.Contains(errw.String(), "no such file") {
+		t.Errorf("missing file: code %d, %q", code, errw.String())
 	}
 	bad := filepath.Join(t.TempDir(), "bad.json")
 	if err := os.WriteFile(bad, []byte("not json"), 0o600); err != nil {
