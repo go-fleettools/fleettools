@@ -29,6 +29,28 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// First in the file on purpose: the suite runs with -failfast, and a guard
+// deleted from lineWriter.Write would otherwise crash a shard's copier in a
+// later test before this assertion is reached.
+func TestLineWriterKeepsAnUnterminatedLine(t *testing.T) {
+	var got []string
+	w := &lineWriter{f: func(l string) { got = append(got, l) }}
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("Write crashed on a partial line: %v", r)
+		}
+	}()
+	fmt.Fprint(w, "one\ntw")
+	if !reflect.DeepEqual(got, []string{"one"}) {
+		t.Fatalf("after a partial line got %q, want only the whole one", got)
+	}
+	fmt.Fprint(w, "o\nthree")
+	w.flush()
+	if !reflect.DeepEqual(got, []string{"one", "two", "three"}) {
+		t.Fatalf("got %q", got)
+	}
+}
+
 var fakeNames = []string{"TestA", "TestB", "TestC", "TestD", "TestE", "ExampleF", "FuzzG"}
 
 func fakeBinary(mode string, args []string) int {
@@ -507,25 +529,6 @@ func TestARunWaitsOnlyBrieflyForAChildHoldingItsOutput(t *testing.T) {
 	}
 	if d := time.Since(start); d > 3*time.Second {
 		t.Errorf("waited %v for a child holding the pipe", d)
-	}
-}
-
-func TestLineWriterKeepsAnUnterminatedLine(t *testing.T) {
-	var got []string
-	w := &lineWriter{f: func(l string) { got = append(got, l) }}
-	defer func() {
-		if r := recover(); r != nil {
-			t.Fatalf("Write panicked on a partial line: %v", r)
-		}
-	}()
-	fmt.Fprint(w, "one\ntw")
-	if !reflect.DeepEqual(got, []string{"one"}) {
-		t.Fatalf("after a partial line got %q, want only the whole one", got)
-	}
-	fmt.Fprint(w, "o\nthree")
-	w.flush()
-	if !reflect.DeepEqual(got, []string{"one", "two", "three"}) {
-		t.Fatalf("got %q", got)
 	}
 }
 
