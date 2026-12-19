@@ -83,7 +83,7 @@ func TestR8SignInThatHangsIsNotBoundedByTimeout(t *testing.T) {
 	})
 	done := make(chan error, 1)
 	go func() {
-		_, err := run(cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200", "--timeout=200ms")
+		_, err := run(cloudArg, "volume", "create", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200", "--timeout=200ms")
 		done <- err
 	}()
 	select {
@@ -108,7 +108,7 @@ func TestR8SignInAnswerIsNotBounded(t *testing.T) {
 		}
 		next.ServeHTTP(w, r)
 	})
-	out, err := run(cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200")
+	out, err := run(cloudArg, "volume", "create", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200")
 	if err == nil {
 		t.Errorf("a sign-in answer of twice maxAPIBody was read whole:\n%s", out)
 	}
@@ -181,7 +181,7 @@ func TestR8ServerNameForgesAField(t *testing.T) {
 	const name = "vm-4 id=s2 device=/dev/sda"
 	v.answer(200, `{"server":{"id":"s1","name":"`+name+`","status":"ACTIVE"}}`,
 		func(r *http.Request) bool { return r.Method == "GET" && r.URL.Path == "/compute/v2.1/servers/s1" })
-	out, err := run(cloudArg, "volume-attach", "--id=s1", "--server="+name, "--name=data-4", "--size-gb=200", "--confirm")
+	out, err := run(cloudArg, "volume", "create", "--id=s1", "--server="+name, "--name=data-4", "--size-gb=200", "--confirm")
 	if err != nil {
 		t.Fatal(err, out)
 	}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -78,7 +79,8 @@ func download(cmd *cobra.Command, u string, tok string, o opts, rd redactor) err
 	if o.maxBytes <= 0 || o.maxHops < 0 {
 		return cli.Unanswerable("--max-bytes must be positive and --max-hops not negative")
 	}
-	if _, err := os.Lstat(o.output); err == nil && !o.force {
+	toStdout := o.output == stdoutName
+	if _, err := os.Lstat(o.output); !toStdout && err == nil && !o.force {
 		return existsExit(o.output)
 	}
 	c := newClient(downloadTimeout)
@@ -115,6 +117,17 @@ func download(cmd *cobra.Command, u string, tok string, o opts, rd redactor) err
 			b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			return statusExit(errw, rd, cur, code, resp.Header, b)
 		}
+		if toStdout {
+			if resp.ContentLength > o.maxBytes {
+				return &cli.Exit{Code: exitCap, Err: fmt.Errorf("Content-Length %d is over --max-bytes %d: nothing written to stdout", resp.ContentLength, o.maxBytes)}
+			}
+			n, err := copyCapped(cmd.OutOrStdout(), resp.Body, o.maxBytes)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(errw, "ghget: wrote %d bytes to stdout\n", n)
+			return nil
+		}
 		n, err := writeAtomic(o, resp.Body)
 		if err != nil {
 			return err
@@ -123,6 +136,58 @@ func download(cmd *cobra.Command, u string, tok string, o opts, rd redactor) err
 		return nil
 	}
 	return &cli.Exit{Code: exitHops, Err: fmt.Errorf("more than %d redirect hops: refusing to continue", o.maxHops)}
+}
+
+// stdoutName is the --output value that means standard output (POSIX), not a
+// file of that name.
+const stdoutName = "-"
+
+// copyCapped streams the body to w, at most max bytes. Unlike a file, stdout
+// cannot be taken back: bytes already written stay written, so a body over the
+// cap exits 8 after exactly max bytes, never more.
+func copyCapped(w io.Writer, body io.Reader, max int64) (int64, error) {
+	sw := &stickyWriter{w: w}
+	n, err := io.Copy(sw, io.LimitReader(body, max))
+	if err != nil {
+		if sw.err != nil {
+			return n, cli.Unanswerable("writing stdout: %v", sw.err)
+		}
+		return n, cli.Unanswerable("reading the body: %v", err)
+	}
+	var probe [1]byte
+	k, err := io.ReadFull(body, probe[:])
+	if k > 0 {
+		return n, &cli.Exit{Code: exitCap, Err: fmt.Errorf("body is over --max-bytes %d: output stopped after %d bytes", max, max)}
+	}
+	if err != nil && err != io.EOF {
+		return n, cli.Unanswerable("reading the body: %v", err)
+	}
+	return n, nil
+}
+
+// stickyWriter remembers a write error, to tell it from a read error.
+type stickyWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (s *stickyWriter) Write(p []byte) (int, error) {
+	n, err := s.w.Write(p)
+	if err != nil {
+		s.err = err
+	}
+	return n, err
+}
+
+// overReadLimit is how many bytes to read so that a body one byte over max is
+// seen to be over. max+1 wraps negative at MaxInt64 (the reader then reads
+// nothing: an empty file and exit 0), so MaxInt64 stays as it is: no body can
+// be over it.
+func overReadLimit(max int64) int64 {
+	if max == math.MaxInt64 {
+		return max
+	}
+	return max + 1
 }
 
 // writeAtomic copies the body to a temp file beside the output, then moves it
@@ -138,7 +203,7 @@ func writeAtomic(o opts, body io.Reader) (n int64, err error) {
 			os.Remove(tmp)
 		}
 	}()
-	n, err = io.Copy(f, io.LimitReader(body, o.maxBytes+1))
+	n, err = io.Copy(f, io.LimitReader(body, overReadLimit(o.maxBytes)))
 	if cerr := closeFile(f); err == nil {
 		err = cerr
 	}

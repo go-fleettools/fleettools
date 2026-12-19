@@ -1,6 +1,8 @@
 package main
 
 import (
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 )
@@ -9,14 +11,14 @@ func TestVolumeDeleteDryRunThenConfirm(t *testing.T) {
 	fastDelete(t)
 	f := newFake(t)
 	f.track = true
-	out, err := run(cloudArg, "volume-delete", "--id=v1", "--name=vm-data")
+	out, err := run(cloudArg, "volume", "delete", "--id=v1", "--name=vm-data")
 	if err != nil || !strings.Contains(out, "plan: delete volume vm-data id=v1") || !strings.Contains(out, "dry run") {
 		t.Fatalf("dry run: %v\n%s", err, out)
 	}
 	if d := f.deletes(); len(d) != 0 {
 		t.Fatalf("a dry run deleted %v", d)
 	}
-	out, err = run(cloudArg, "volume-delete", "--id=v1", "--name=vm-data", "--confirm")
+	out, err = run(cloudArg, "volume", "delete", "--id=v1", "--name=vm-data", "--confirm")
 	if err != nil || !strings.Contains(out, "volume deleted: vm-data id=v1") {
 		t.Fatalf("confirm: %v\n%s", err, out)
 	}
@@ -30,11 +32,11 @@ func TestVolumeDeleteRefusals(t *testing.T) {
 		args []string
 		want string
 	}{
-		"no cloud":   {[]string{"volume-delete", "--id=v1", "--name=vm-data", "--confirm"}, "--cloud is required"},
-		"no name":    {[]string{cloudArg, "volume-delete", "--id=v1", "--confirm"}, "--id and --name are required"},
-		"wildcard":   {[]string{cloudArg, "volume-delete", "--id=v1", "--name=*", "--confirm"}, "no wildcard"},
-		"wrong name": {[]string{cloudArg, "volume-delete", "--id=v1", "--name=other", "--confirm"}, `is named "vm-data", not "other"`},
-		"unknown":    {[]string{cloudArg, "volume-delete", "--id=nope", "--name=x", "--confirm"}, "nope"},
+		"no cloud":   {[]string{"volume", "delete", "--id=v1", "--name=vm-data", "--confirm"}, "--cloud is required"},
+		"no name":    {[]string{cloudArg, "volume", "delete", "--id=v1", "--confirm"}, "--id and --name are required"},
+		"wildcard":   {[]string{cloudArg, "volume", "delete", "--id=v1", "--name=*", "--confirm"}, "no wildcard"},
+		"wrong name": {[]string{cloudArg, "volume", "delete", "--id=v1", "--name=other", "--confirm"}, `is named "vm-data", not "other"`},
+		"unknown":    {[]string{cloudArg, "volume", "delete", "--id=nope", "--name=x", "--confirm"}, "nope"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -50,12 +52,68 @@ func TestVolumeDeleteRefusals(t *testing.T) {
 	}
 }
 
+// --id is joined into the URL path: a value that is not a plain id is refused
+// before any request is sent.
+func TestVolumeDeleteRefusesAnIDThatIsNotAnID(t *testing.T) {
+	for _, id := range []string{"../v1", "v1/x", "v1#x", "v 1", "v1\n", ".", "%2e"} {
+		f := newFake(t)
+		_, err := run(cloudArg, "volume", "delete", "--id="+id, "--name=vm-data", "--confirm")
+		if err == nil || !strings.Contains(err.Error(), "is not an id") {
+			t.Errorf("id %q: err = %v", id, err)
+		}
+		if d := f.deletes(); len(d) != 0 {
+			t.Errorf("id %q deleted %v", id, d)
+		}
+	}
+}
+
+// A volume that does not exist is exit 3 (not found), as for `volume show`;
+// any other read failure stays exit 1.
+func TestVolumeDeleteMissingVolumeExitsNotFound(t *testing.T) {
+	f := newFake(t)
+	_, err := run(cloudArg, "volume", "delete", "--id=nope", "--name=x", "--confirm")
+	if err == nil || exitCodeOf(err) != exitNotFound || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("err = %v, exit %d", err, exitCodeOf(err))
+	}
+	if d := f.deletes(); len(d) != 0 {
+		t.Fatalf("deleted %v", d)
+	}
+	g := newFake(t)
+	g.fail["GET /volume/v3/p1/volumes/v1"] = 0
+	_, err = run(cloudArg, "volume", "delete", "--id=v1", "--name=vm-data", "--confirm")
+	if err == nil || exitCodeOf(err) != 1 {
+		t.Fatalf("a read failure: err = %v, exit %d", err, exitCodeOf(err))
+	}
+}
+
+// The volume returned must be the one asked for: an answer for another id
+// (a proxy, a broken endpoint) deletes nothing.
+func TestVolumeDeleteRefusesAnAnswerForAnotherVolume(t *testing.T) {
+	f := newFake(t)
+	f.track = true
+	f.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/volume/v3/p1/volumes/v9" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"volume":{"id":"v1","name":"vm-data","status":"available","size":1,"attachments":[]}}`)
+			return
+		}
+		f.handle(w, r)
+	})
+	_, err := run(cloudArg, "volume", "delete", "--id=v9", "--name=vm-data", "--confirm")
+	if err == nil || !strings.Contains(err.Error(), "the answer is for volume") {
+		t.Fatalf("err = %v", err)
+	}
+	if d := f.deletes(); len(d) != 0 {
+		t.Fatalf("deleted %v", d)
+	}
+}
+
 func TestVolumeDeleteUnnamed(t *testing.T) {
 	fastDelete(t)
 	f := newFake(t)
 	f.track = true
 	f.unnamedVolume = true
-	out, err := run(cloudArg, "volume-delete", "--id=v1", "--unnamed", "--confirm")
+	out, err := run(cloudArg, "volume", "delete", "--id=v1", "--unnamed", "--confirm")
 	if err != nil || !strings.Contains(out, "volume deleted:  id=v1") {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -63,13 +121,13 @@ func TestVolumeDeleteUnnamed(t *testing.T) {
 		t.Fatalf("deletes %v", d)
 	}
 	for _, args := range [][]string{{"--id=v1", "--name=x", "--unnamed"}, {"--unnamed"}, {"--id=v*", "--unnamed"}} {
-		if _, err := run(append([]string{cloudArg, "volume-delete"}, args...)...); err == nil || !strings.Contains(err.Error(), "--unnamed takes one exact --id and no --name") {
+		if _, err := run(append([]string{cloudArg, "volume", "delete"}, args...)...); err == nil || !strings.Contains(err.Error(), "--unnamed takes one exact --id and no --name") {
 			t.Errorf("%v: err = %v", args, err)
 		}
 	}
 	// a named volume is refused: --unnamed is not a way around the name
 	g := newFake(t)
-	if _, err := run(cloudArg, "volume-delete", "--id=v1", "--unnamed", "--confirm"); err == nil || !strings.Contains(err.Error(), `is named "vm-data", not ""`) {
+	if _, err := run(cloudArg, "volume", "delete", "--id=v1", "--unnamed", "--confirm"); err == nil || !strings.Contains(err.Error(), `is named "vm-data", not ""`) {
 		t.Fatalf("err = %v", err)
 	}
 	if d := g.deletes(); len(d) != 0 {
@@ -80,7 +138,7 @@ func TestVolumeDeleteUnnamed(t *testing.T) {
 func TestVolumeDeleteRefusesAnAttachedVolume(t *testing.T) {
 	f := newFake(t)
 	f.attachedVolume = true
-	_, err := run(cloudArg, "volume-delete", "--id=v1", "--name=vm-data", "--confirm")
+	_, err := run(cloudArg, "volume", "delete", "--id=v1", "--name=vm-data", "--confirm")
 	if err == nil || !strings.Contains(err.Error(), "only an unattached volume is deleted") {
 		t.Fatalf("err = %v", err)
 	}

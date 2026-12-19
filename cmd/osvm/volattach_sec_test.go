@@ -15,7 +15,7 @@ import (
 // fails on the reviewed head; the TestSecControlVolumeAttach* tests pass and
 // pin what was checked and found sound.
 
-var vaSecArgs = []string{cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200", "--confirm"}
+var vaSecArgs = []string{cloudArg, "volume", "create", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200", "--confirm"}
 
 // answer makes the fake answer body (status code) to every request pred
 // selects, ahead of the stateful handler.
@@ -245,7 +245,7 @@ func TestSecVolumeAttachListingIsBounded(t *testing.T) {
 		}
 		next.ServeHTTP(w, r)
 	})
-	_, err := run(cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200")
+	_, err := run(cloudArg, "volume", "create", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200")
 	if n := pages.Load(); n >= served {
 		t.Errorf("the listing followed every one of the %d pages it was served (err=%v): no bound on pages", n, err)
 	}
@@ -330,7 +330,7 @@ func TestSecVolumeAttachExistingVolumeOnAnotherServerIsNotSuccess(t *testing.T) 
 func TestSecControlVolumeAttachDryRunSendsOnlyReads(t *testing.T) {
 	v := newVAFake(t)
 	seen := v.paths()
-	if out, err := run(cloudArg, "volume-attach", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200"); err != nil {
+	if out, err := run(cloudArg, "volume", "create", "--id=s1", "--server=vm-4", "--name=data-4", "--size-gb=200"); err != nil {
 		t.Fatal(err, out)
 	}
 	for _, p := range seen() {

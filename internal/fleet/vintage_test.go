@@ -192,6 +192,13 @@ func TestEveryCommandAsksWhetherItIsStale(t *testing.T) {
 			continue // not a command
 		}
 		cmds = append(cmds, filepath.Base(d))
+		// fleettools#555: replystamp is a per-turn hook; WarnIfStale links
+		// net/http, crypto/tls and ~80 inits into it. It stays off
+		// internal/fleet (TestHookBinaryLinksNoNetHTTP and the initcost CI
+		// gate enforce that), so it is the one explicit exemption.
+		if filepath.Base(d) == "replystamp" {
+			continue
+		}
 		if !strings.Contains(body.String(), "fleet.WarnIfStale(") {
 			missing = append(missing, filepath.Base(d))
 		}

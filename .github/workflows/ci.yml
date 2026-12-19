@@ -27,6 +27,30 @@ jobs:
           bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
           ./actionlint -color
 
+  # fleettools#555: the start-up init cost of the per-turn hook, one baseline
+  # PER GOOS (initcost.<goos>.json) so neither OS carries slack from the other
+  # (darwin links internal/routebsd, linux links internal/poll).
+  initcost:
+    name: replystamp init cost (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go version
+      - name: initcost gate
+        run: |
+          go build -o "$RUNNER_TEMP/replystamp" ./cmd/replystamp
+          go run ./cmd/initcost check --baseline "cmd/replystamp/initcost.$(go env GOOS).json" \
+            --pkg ./cmd/replystamp --deny net/http,crypto/tls,github.com/go-fleettools/fleettools/internal/fleet \
+            "$RUNNER_TEMP/replystamp" -- --help
+
   test:
     name: build + vet + test
     runs-on: ubuntu-latest

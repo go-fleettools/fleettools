@@ -1571,7 +1571,7 @@ func TestRefusalsCarryTheCurrentTimeAsAStamp(t *testing.T) {
 		if !strings.Contains(r, "exactly "+want) {
 			t.Errorf("%s: the deny must offer the current stamp %s; got %q", name, want, r)
 		}
-		if !stampRe.MatchString(want) {
+		if !stampRe().MatchString(want) {
 			t.Fatalf("the offered stamp %s does not pass the stamp check", want)
 		}
 	}

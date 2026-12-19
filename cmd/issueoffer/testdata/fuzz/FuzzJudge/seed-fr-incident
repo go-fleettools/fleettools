@@ -1,0 +1,2 @@
+go test fuzz v1
+string("Veux-tu que je publie une version et que j'ouvre une issue pour le cas du descripteur ?")

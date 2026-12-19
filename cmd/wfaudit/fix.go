@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -473,10 +474,128 @@ func resolvedVersion(gomod []byte, pkg string) (string, error) {
 	return ver, nil
 }
 
-// fixRepo rewrites one repository. It returns the paths it wrote or changed,
-// relative to dir, and one "pinned pkg@query → version" line per tool that was
-// asked for at a floating version and so was frozen at what that resolved to.
+// buildModules creates (or completes) the side module of each of mods under
+// dir/tools and returns the paths it wrote, relative to dir, and one "pinned
+// pkg@query → version" line per tool asked for at a floating version.
+func buildModules(out io.Writer, dir, module string, goRun goRunner, mods []sideModule) (changed, pinned []string, err error) {
+	for _, m := range mods {
+		rel := path.Join("tools", m.name)
+		mdir := filepath.Join(dir, "tools", m.name)
+		// check BEFORE creating anything (tools/ itself was checked above)
+		if err := insideRepo(dir, mdir); err != nil {
+			return nil, nil, err
+		}
+		if err := os.MkdirAll(mdir, 0o755); err != nil {
+			return nil, nil, err
+		}
+		// a link, even to a place inside the repository, would run go on
+		// another module (the root, for `..`): the directory must be real.
+		for _, d := range []string{filepath.Join(dir, "tools"), mdir} {
+			if fi, err := os.Lstat(d); err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+				return nil, nil, fmt.Errorf("refusing %s: it is a link or not a directory", d)
+			}
+		}
+		if err := sideModuleFiles(mdir); err != nil {
+			return nil, nil, err
+		}
+		if _, err := os.Stat(filepath.Join(mdir, "go.mod")); err != nil {
+			if err := goRun(mdir, "mod", "init", module+"/"+rel); err != nil {
+				return nil, nil, err
+			}
+			// tool directives need Go 1.24; `go get` raises it further if the
+			// tool's own module asks for more.
+			if err := goRun(mdir, "mod", "edit", "-go=1.24"); err != nil {
+				return nil, nil, err
+			}
+		}
+		for _, p := range m.pkgs {
+			arg, err := goGetArg(p, m.ver)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := goRun(mdir, "get", "-tool", arg); err != nil {
+				return nil, nil, err
+			}
+			if err := sideModuleFiles(mdir); err != nil {
+				return nil, nil, err
+			}
+			if !floating(m.ver) {
+				continue
+			}
+			gm, err := os.ReadFile(filepath.Join(mdir, "go.mod"))
+			if err != nil {
+				return nil, nil, err
+			}
+			v, err := resolvedVersion(gm, p)
+			if err != nil {
+				return nil, nil, err
+			}
+			line := fmt.Sprintf("pinned %s@%s → %s", p, m.ver, v)
+			fmt.Fprintln(out, line)
+			pinned = append(pinned, line)
+		}
+		// no sideModuleFiles here: every `go get` above is followed by one, and
+		// nothing between the last of them and tidy touches the directory
+		if err := goRun(mdir, "mod", "tidy"); err != nil {
+			return nil, nil, err
+		}
+		changed = append(changed, path.Join(rel, "go.mod"), path.Join(rel, "go.sum"))
+		fmt.Fprintf(out, "side module %s pins %s at %s\n", rel, strings.Join(m.pkgs, ", "), m.ver)
+	}
+	return changed, pinned, nil
+}
+
+// fixResult is what one --fix run did: the paths it wrote or changed (relative
+// to dir), one "pinned pkg@query → version" line per tool frozen at a floating
+// version, whether the go run/install pins were rewritten, and how many
+// cover-total gates became `covblocks --max 0`.
+type fixResult struct {
+	changed, pinned []string
+	pinsDone        bool
+	gates           int
+}
+
+// fixRepo is fixRepoFull without the account of what kind of change it made.
 func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned []string, err error) {
+	r, err := fixRepoFull(out, dir, module, goRun)
+	return r.changed, r.pinned, err
+}
+
+// fixRepoFull rewrites one repository in two passes: the go run/install
+// pkg@version steps, then the rounded cover-total gates. The second reads the
+// files the first wrote.
+func fixRepoFull(out io.Writer, dir, module string, goRun goRunner) (fixResult, error) {
+	var r fixResult
+	changed, pinned, err := fixPins(out, dir, module, goRun)
+	if err != nil {
+		return fixResult{}, err
+	}
+	r.changed, r.pinned, r.pinsDone = changed, pinned, len(changed) > 0
+	gc, gp, n, err := fixCoverGates(out, dir, module, goRun)
+	if err != nil {
+		return fixResult{}, err
+	}
+	r.changed = appendNew(r.changed, gc...)
+	r.pinned = append(r.pinned, gp...)
+	r.gates = n
+	return r, nil
+}
+
+// appendNew appends the elements of add that dst does not hold yet.
+func appendNew(dst []string, add ...string) []string {
+	for _, a := range add {
+		if !slices.Contains(dst, a) {
+			dst = append(dst, a)
+		}
+	}
+	return dst
+}
+
+// fixPins rewrites the go run/install pkg@version steps. It returns the paths
+// it wrote or changed, relative to dir, and one "pinned pkg@query → version"
+// line per tool that was asked for at a floating version and so was frozen at
+// what that resolved to.
+func fixPins(out io.Writer, dir, module string, goRun goRunner) (changed, pinned []string, err error) {
 	wfs, _ := filepath.Glob(filepath.Join(dir, ".github", "workflows", "*.y*ml"))
 	sort.Strings(wfs)
 	if len(wfs) == 0 {
@@ -582,69 +701,9 @@ func fixRepo(out io.Writer, dir, module string, goRun goRunner) (changed, pinned
 	for _, p := range skipped {
 		fmt.Fprintf(out, "left alone: %s:%d mixes versions in one command (%s@%s)\n", filepath.Base(p.file), p.start+1, p.pkg, p.ver)
 	}
-	for _, m := range mods {
-		rel := path.Join("tools", m.name)
-		mdir := filepath.Join(dir, "tools", m.name)
-		// check BEFORE creating anything (tools/ itself was checked above)
-		if err := insideRepo(dir, mdir); err != nil {
-			return nil, nil, err
-		}
-		if err := os.MkdirAll(mdir, 0o755); err != nil {
-			return nil, nil, err
-		}
-		// a link, even to a place inside the repository, would run go on
-		// another module (the root, for `..`): the directory must be real.
-		for _, d := range []string{filepath.Join(dir, "tools"), mdir} {
-			if fi, err := os.Lstat(d); err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-				return nil, nil, fmt.Errorf("refusing %s: it is a link or not a directory", d)
-			}
-		}
-		if err := sideModuleFiles(mdir); err != nil {
-			return nil, nil, err
-		}
-		if _, err := os.Stat(filepath.Join(mdir, "go.mod")); err != nil {
-			if err := goRun(mdir, "mod", "init", module+"/"+rel); err != nil {
-				return nil, nil, err
-			}
-			// tool directives need Go 1.24; `go get` raises it further if the
-			// tool's own module asks for more.
-			if err := goRun(mdir, "mod", "edit", "-go=1.24"); err != nil {
-				return nil, nil, err
-			}
-		}
-		for _, p := range m.pkgs {
-			arg, err := goGetArg(p, m.ver)
-			if err != nil {
-				return nil, nil, err
-			}
-			if err := goRun(mdir, "get", "-tool", arg); err != nil {
-				return nil, nil, err
-			}
-			if err := sideModuleFiles(mdir); err != nil {
-				return nil, nil, err
-			}
-			if !floating(m.ver) {
-				continue
-			}
-			gm, err := os.ReadFile(filepath.Join(mdir, "go.mod"))
-			if err != nil {
-				return nil, nil, err
-			}
-			v, err := resolvedVersion(gm, p)
-			if err != nil {
-				return nil, nil, err
-			}
-			line := fmt.Sprintf("pinned %s@%s → %s", p, m.ver, v)
-			fmt.Fprintln(out, line)
-			pinned = append(pinned, line)
-		}
-		// no sideModuleFiles here: every `go get` above is followed by one, and
-		// nothing between the last of them and tidy touches the directory
-		if err := goRun(mdir, "mod", "tidy"); err != nil {
-			return nil, nil, err
-		}
-		changed = append(changed, path.Join(rel, "go.mod"), path.Join(rel, "go.sum"))
-		fmt.Fprintf(out, "side module %s pins %s at %s\n", rel, strings.Join(m.pkgs, ", "), m.ver)
+	changed, pinned, err = buildModules(out, dir, module, goRun, mods)
+	if err != nil {
+		return nil, nil, err
 	}
 	// `go get` ran for seconds: a workflow edited meanwhile must not be
 	// overwritten from the old read. Check every file before writing any.
@@ -818,15 +877,13 @@ func runFixWith(out, errw io.Writer, opt fixOpts, dirs []string, goRun goRunner)
 		}
 	}
 	dir := dirs[0]
-	changed, pinned, err := fixRepo(out, dir, sideModulePath(dir), goRun)
+	res, err := fixRepoFull(out, dir, sideModulePath(dir), goRun)
 	if err != nil {
 		return usageError(errw, err.Error())
 	}
+	changed, pinned := res.changed, res.pinned
 	if opt.commit && len(changed) > 0 {
-		msg := "ci: read pinned tools from a tools/ side module, not go run/install pkg@version\n\n" +
-			"`go run`/`go install pkg@version` also looks up the deprecation of the module's NEWEST\n" +
-			"release against sum.golang.org, so a fresh tag turns CI red for ~30 minutes.\n" +
-			"Written by wfaudit --fix (go-fleettools/fleettools).\n"
+		msg := commitMessage(res)
 		if len(pinned) > 0 {
 			msg += "\n" + strings.Join(pinned, "\n") + "\n"
 		}
@@ -839,6 +896,24 @@ func runFixWith(out, errw io.Writer, opt fixOpts, dirs []string, goRun goRunner)
 		fmt.Fprintln(out, "committed", len(changed), "file(s)")
 	}
 	return 0
+}
+
+// commitMessage is the message --commit gives: the pin text when only pins were
+// rewritten (unchanged), the cover-gate text when only gates were, both when
+// both.
+func commitMessage(res fixResult) string {
+	const pinsBody = "`go run`/`go install pkg@version` also looks up the deprecation of the module's NEWEST\n" +
+		"release against sum.golang.org, so a fresh tag turns CI red for ~30 minutes.\n"
+	const gatesBody = "A coverage gate on the rounded total of `go tool cover -func` prints 99.95% as 100.0%,\n" +
+		"so one uncovered statement passes; `covblocks --max 0` counts uncovered blocks.\n"
+	const tail = "Written by wfaudit --fix (go-fleettools/fleettools).\n"
+	switch {
+	case res.gates > 0 && res.pinsDone:
+		return "ci: read pinned tools from a tools/ side module; gate coverage with covblocks --max 0\n\n" + pinsBody + gatesBody + tail
+	case res.gates > 0:
+		return "ci: gate coverage with covblocks --max 0, not the rounded go tool cover -func total\n\n" + gatesBody + tail
+	}
+	return "ci: read pinned tools from a tools/ side module, not go run/install pkg@version\n\n" + pinsBody + tail
 }
 
 // plainFile refuses p when it is a symlink: go mod reads and writes go.mod and

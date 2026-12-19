@@ -18,10 +18,9 @@ var (
 	coverCmpRE = regexp.MustCompile(`(-lt|-le|-ge|-gt|-eq|-ne|[<>]=?|!=|==|=)\s*["']?100(\.0+)?%?["']?|\b100\.0%`)
 )
 
-// coverTotalLines returns the 0-based lines of the `go tool cover -func`
-// commands of a run: script whose rounded total is used as a gate. Comments
-// and heredoc bodies are ignored.
-func coverTotalLines(script string) []int {
+// codeLines is the script line by line with comments removed and heredoc
+// bodies blanked, one entry per line, so an index is a line of the script.
+func codeLines(script string) []string {
 	var code []string
 	heredoc := ""
 	for _, l := range strings.Split(script, "\n") {
@@ -38,14 +37,39 @@ func coverTotalLines(script string) []int {
 		}
 		code = append(code, l)
 	}
+	return code
+}
+
+// coverTotalLines returns the 0-based lines of the `go tool cover -func`
+// commands of a run: script whose rounded total is used as a gate. Comments
+// and heredoc bodies are ignored.
+func coverTotalLines(script string) []int {
+	code := codeLines(script)
 	gated := false
 	for _, l := range code {
 		if coverTotalRE.MatchString(l) || (coverCmpRE.MatchString(l) && !strings.Contains(l, "covblocks")) {
 			gated = true
 		}
 	}
+	// a script that already gates on covblocks keeps its table: a bare
+	// `go tool cover -func | tail -1` beside it is what --fix leaves, and
+	// flagging it again would make a second run report what the first fixed
+	var tableLine map[int]bool
+	if !gated && strings.Contains(strings.Join(code, "\n"), "covblocks") {
+		tableLine = map[int]bool{}
+		for _, u := range logicalUnits(code) {
+			if displayOnly(u) {
+				for l := u.start; l <= u.end; l++ {
+					tableLine[l] = true
+				}
+			}
+		}
+	}
 	var out []int
 	for i, l := range code {
+		if tableLine[i] {
+			continue
+		}
 		if coverFuncRE.MatchString(l) && (gated || coverPipeRE.MatchString(l[strings.Index(l, "cover"):])) {
 			if !gated && strings.Contains(l, "| tee") && !strings.Contains(l, "| tail") {
 				continue

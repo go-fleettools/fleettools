@@ -179,6 +179,10 @@ func transient(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errBodyTooLarge) {
 		return false
 	}
+	var pm *portMoved
+	if errors.As(err, &pm) {
+		return false
+	}
 	var rc interface{ GetStatusCode() int }
 	if errors.As(err, &rc) {
 		return rc.GetStatusCode() >= 500
@@ -222,36 +226,6 @@ func waitStatus(ctx context.Context, what string, timeout time.Duration, want st
 			return fmt.Errorf("%s still %s: %w", what, last, err)
 		}
 	}
-}
-
-func volumeFromImageCmd(cloud *string) *cobra.Command {
-	var image, name string
-	var size int
-	var timeout time.Duration
-	c := &cobra.Command{
-		Use:   "volume-from-image",
-		Short: "create a Cinder volume from an image and wait until it is available (prints the elapsed time)",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			if *cloud == "" {
-				return errors.New("--cloud is required")
-			}
-			if image == "" || name == "" || size <= 0 {
-				return errors.New("--image, --name and a positive --size-gb are required")
-			}
-			if timeout <= 0 {
-				return errors.New("--timeout must be positive")
-			}
-			return volumeFromImageCLI(cmd.Context(), *cloud, image, name, size, timeout, cmd.OutOrStdout(), cmd.ErrOrStderr())
-		},
-	}
-	f := c.Flags()
-	f.StringVar(&image, "image", "", "image id (imageRef)")
-	f.StringVar(&name, "name", "", "volume name")
-	f.IntVar(&size, "size-gb", 0, "volume size in GiB")
-	f.DurationVar(&timeout, "timeout", 30*time.Minute, "give up waiting after this long; the volume is then kept")
-	c.Long = concurrencyNote("volume")
-	return c
 }
 
 // findVolume returns the one volume named name, nil when there is none, and
@@ -363,7 +337,7 @@ func volumeFromImageCLI(ctx context.Context, cloud, image, name string, size int
 				return g.Status, nil
 			})
 			if err != nil {
-				fmt.Fprintf(ew, "volume-from-image incomplete: volume %s is kept; nothing was deleted\n", v.ID)
+				fmt.Fprintf(ew, "volume create incomplete: volume %s is kept; nothing was deleted\n", v.ID)
 				return err
 			}
 			v = g
@@ -389,7 +363,7 @@ func volumeFromImageCLI(ctx context.Context, cloud, image, name string, size int
 		// Cinder cannot make a create unique by name: a concurrent run may
 		// have created its own. Nothing is deleted; the pipeline just stops.
 		if _, err := findVolume(ctx, c, name); err != nil {
-			fmt.Fprintf(ew, "volume-from-image: created volume %s; duplicate check failed: %v\n", v.ID, err)
+			fmt.Fprintf(ew, "volume create: created volume %s; duplicate check failed: %v\n", v.ID, err)
 			return fmt.Errorf("created volume %s: %w", v.ID, err)
 		}
 	}
@@ -403,7 +377,7 @@ func volumeFromImageCLI(ctx context.Context, cloud, image, name string, size int
 		return g.Status, nil
 	})
 	if err != nil {
-		fmt.Fprintf(ew, "volume-from-image incomplete: volume %s is kept; nothing was deleted\n", v.ID)
+		fmt.Fprintf(ew, "volume create incomplete: volume %s is kept; nothing was deleted\n", v.ID)
 		return err
 	}
 	fmt.Fprintf(w, "volume available: id=%s size=%dGB elapsed=%s\n", v.ID, size, volNow().Sub(start).Round(time.Millisecond))
@@ -414,7 +388,7 @@ func volumeSnapshotCmd(cloud *string) *cobra.Command {
 	var volume, name string
 	var timeout time.Duration
 	c := &cobra.Command{
-		Use:   "volume-snapshot",
+		Use:   "snapshot",
 		Short: "snapshot one available Cinder volume and wait until the snapshot is available (prints the elapsed time)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -467,7 +441,7 @@ func volumeSnapshot(ctx context.Context, cloud, volume, name string, timeout tim
 		}
 		// see volumeFromImageCLI: a concurrent run may have created its own
 		if _, err := findSnapshot(ctx, c, v.ID, name); err != nil {
-			fmt.Fprintf(ew, "volume-snapshot: created snapshot %s; duplicate check failed: %v\n", s.ID, err)
+			fmt.Fprintf(ew, "volume snapshot: created snapshot %s; duplicate check failed: %v\n", s.ID, err)
 			return fmt.Errorf("created snapshot %s: %w", s.ID, err)
 		}
 	}
@@ -481,7 +455,7 @@ func volumeSnapshot(ctx context.Context, cloud, volume, name string, timeout tim
 		return g.Status, nil
 	})
 	if err != nil {
-		fmt.Fprintf(ew, "volume-snapshot incomplete: snapshot %s is kept; nothing was deleted\n", s.ID)
+		fmt.Fprintf(ew, "volume snapshot incomplete: snapshot %s is kept; nothing was deleted\n", s.ID)
 		return err
 	}
 	fmt.Fprintf(w, "snapshot available: id=%s size=%dGB elapsed=%s\n", s.ID, size, volNow().Sub(start).Round(time.Millisecond))
