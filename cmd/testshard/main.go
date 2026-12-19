@@ -18,11 +18,13 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -43,17 +45,25 @@ corpus) and Example functions are all included; Benchmark functions are not,
 because go test does not run them without -bench. They are dealt round-robin
 in the order the binary lists them, so tests that sit together in a file (and
 so tend to cost alike) land in different shards. Each process gets
--test.run '^(A|B|...)$', -test.v and -test.timeout (--timeout, default 30m,
-PER PROCESS); the arguments after the binary are passed on to every process.
+-test.run '^(A|B|...)$', -test.v=test2json, -test.paniconexit0 and
+-test.timeout (--timeout, default 30m, PER PROCESS); the arguments after the
+binary are passed on to every process. --timeout also bounds the whole
+process, listing run included: one that has not exited a minute after the
+binary's own timeout is killed with its process group (a hang in TestMain or
+in the emulator is not covered by -test.timeout). SIGINT and SIGTERM to
+testshard stop every process the same way.
 The working directory is --dir (default: the current one), the directory go
 test would have used, so testdata/ paths keep working.
 
 ⛔ THE PARTITION IS PROVEN, NOT ASSUMED. Every shard's -test.v output is read
-back and each top-level "--- PASS|FAIL|SKIP: Name" line is counted. The run
+back and each top-level "--- PASS|FAIL|SKIP: Name" line that the testing
+package itself framed (a 0x16 marker, which -test.v=test2json adds and which
+a test's own t.Log or a re-run child binary cannot forge) is counted. The run
 fails when a test was assigned and printed no result, ran twice, or ran in a
-shard it was not assigned to; when a shard exited non-zero; when a shard
-would be empty (--count larger than the number of tests); and when the binary
-lists no tests at all, because a lane that ran nothing must not look green.
+shard it was not assigned to; when ANY test reported FAIL, whatever the exit
+status of its process; when a shard exited non-zero; when a shard would be
+empty (--count larger than the number of tests); and when the binary lists no
+tests at all, because a lane that ran nothing must not look green.
 
 ⚠ Flags that change WHICH tests run are refused (-test.run, -test.skip,
 -test.list, -test.bench, -test.fuzz, -test.count): they would make the
@@ -61,17 +71,22 @@ partition unprovable. So are -test.v and -test.timeout (testshard sets them;
 use --timeout) and the flags that write one output file
 (-test.coverprofile, -test.cpuprofile, -test.memprofile, -test.blockprofile,
 -test.mutexprofile, -test.trace, -test.testlogfile): every process would write
-the same path. Anything else (-test.short, ...) is passed through.
+the same path. -test.cpu with several values is refused too: it runs every
+test once per value. Anything else (-test.short, ...) is passed through.
 
 ⚠ Every line of the test list must be a Test, Fuzz, Example or Benchmark name;
 any other line (an init or TestMain that prints) exits 2, because a test the
-parser did not recognise would silently run in no shard.
+parser did not recognise would silently run in no shard. One case cannot be
+told apart: text printed WITHOUT a newline that ends in "Benchmark..." glues
+to the first name, reads as a Benchmark and drops that test.
 
-⚠ SHARDS RUN AT THE SAME TIME IN THE SAME DIRECTORY. Two different tests that
-write the same fixed path can collide. t.TempDir() is safe.
+⚠ SHARDS RUN AT THE SAME TIME IN THE SAME DIRECTORY. TestMain and every init
+run in EACH process, so a fixture they create at a fixed path, a fixed port,
+or state one test leaves for the next one collides or breaks. Two different
+tests that write the same fixed path can collide. t.TempDir() is safe.
 
-⚠ Limit: results are read from the -test.v text, so a test that itself prints a
-line shaped like "--- PASS: Name (" is counted as that test's result.
+⚠ Limit: the testing package marks only its own framing lines; a test that
+writes the marker bytes to the raw stdout itself could forge a result.
 
 Output: each line of every shard is printed with a "[k/N] " prefix as it
 arrives, minus the "=== RUN" and "--- PASS" chatter that -test.v adds (--raw
@@ -109,7 +124,9 @@ func RootCmd() *cobra.Command {
 		if len(args) == 0 {
 			return cli.Unanswerable("usage: testshard --count N [flags] TESTBINARY [test flags...]")
 		}
-		return run(context.Background(), cli.Out(cmd), o, args[0], args[1:])
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return run(ctx, cli.Out(cmd), o, args[0], args[1:])
 	}
 	return c
 }
@@ -128,16 +145,21 @@ var refused = map[string]bool{
 
 // checkPassthrough refuses a flag that would make the partition unprovable.
 func checkPassthrough(args []string) error {
-	for _, a := range args {
+	for i, a := range args {
 		if !strings.HasPrefix(a, "-") {
 			continue
 		}
-		name := strings.TrimLeft(a, "-")
-		if i := strings.IndexByte(name, '='); i >= 0 {
-			name = name[:i]
-		}
+		name, value, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
 		if refused[name] {
 			return fmt.Errorf("%s is refused: it changes which tests run, is set by testshard itself (-test.v, --timeout), or would make every process write one file", a)
+		}
+		if name == "test.cpu" {
+			if !hasValue && i+1 < len(args) {
+				value = args[i+1]
+			}
+			if strings.Contains(value, ",") {
+				return fmt.Errorf("%s is refused: several -test.cpu values run every test once per value, which testshard cannot prove", a)
+			}
 		}
 	}
 	return nil
@@ -220,16 +242,43 @@ func pattern(names []string) string {
 // maxArg is below Linux's per-argument limit (128 KiB) with room to spare.
 const maxArg = 100000
 
-// resultRE is not anchored to the line start: a test that prints without a
-// final newline puts its own "--- PASS" mid-line.
-var resultRE = regexp.MustCompile(`--- (PASS|FAIL|SKIP): (\S+) \(`)
+// grace is how long a process may outlive its own -test.timeout before it is
+// killed: a hang in TestMain or in an emulator is not covered by that flag.
+// go test adds the same minute.
+var grace = time.Minute
 
-// verdicts counts the top-level result lines of one shard's output.
-type verdicts map[string]int
+// waitDelay is how long after a process exits its output pipe may stay open
+// (a child that inherited it) before the run stops waiting.
+var waitDelay = 10 * time.Second
+
+// marker is the byte -test.v=test2json puts before the testing package's own
+// framing lines, mid-line too, and escapes in everything a test prints.
+const marker = "\x16"
+
+// resultRE is anchored to the marker, not to the line start: a test that
+// prints without a final newline puts its own "--- PASS" mid-line, but text
+// that merely looks like a result (t.Log, a re-run child) has no marker.
+var resultRE = regexp.MustCompile(marker + `--- (PASS|FAIL|SKIP): (\S+) \(`)
+
+// unmark removes the test2json markers (framing 0x16, error begin 0x0f, error
+// end 0x0e) from a line meant for a human.
+var unmark = strings.NewReplacer("\x16", "", "\x0f", "", "\x0e", "")
+
+// verdicts counts the top-level result lines of one shard's output, and keeps
+// the names that reported FAIL.
+type verdicts struct {
+	n      map[string]int
+	failed map[string]bool
+}
+
+func newVerdicts() verdicts { return verdicts{n: map[string]int{}, failed: map[string]bool{}} }
 
 func (v verdicts) note(line string) {
 	if m := resultRE.FindStringSubmatch(line); m != nil && !strings.Contains(m[2], "/") {
-		v[m[2]]++
+		v.n[m[2]]++
+		if m[1] == "FAIL" {
+			v.failed[m[2]] = true
+		}
 	}
 }
 
@@ -239,17 +288,20 @@ func prove(assigned []string, got verdicts) []string {
 	want := map[string]bool{}
 	for _, n := range assigned {
 		want[n] = true
-		switch c := got[n]; {
+		switch c := got.n[n]; {
 		case c == 0:
 			bad = append(bad, "assigned but no result: "+n)
 		case c > 1:
 			bad = append(bad, fmt.Sprintf("ran %d times: %s", c, n))
 		}
 	}
-	for n := range got {
+	for n := range got.n {
 		if !want[n] {
 			bad = append(bad, "ran but not assigned to this shard: "+n)
 		}
+	}
+	for n := range got.failed {
+		bad = append(bad, "reported --- FAIL: "+n)
 	}
 	sort.Strings(bad)
 	return bad
@@ -292,7 +344,8 @@ func command(ctx context.Context, o opts, bin string, args ...string) *exec.Cmd 
 	argv = append(argv, args...)
 	c := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	c.Dir = o.dir
-	c.WaitDelay = 10 * time.Second
+	c.WaitDelay = waitDelay
+	ownGroup(c)
 	return c
 }
 
@@ -325,7 +378,9 @@ func run(ctx context.Context, out io.Writer, o opts, bin string, extra []string)
 	if abs, err := filepath.Abs(bin); err == nil {
 		bin = abs // --dir changes the working directory, not what bin names
 	}
-	lc := command(ctx, o, bin, "-test.list", ".")
+	lctx, lcancel := context.WithTimeout(ctx, o.timeout+grace)
+	defer lcancel()
+	lc := command(lctx, o, bin, "-test.list", ".")
 	var lout, lerr bytes.Buffer
 	lc.Stdout, lc.Stderr = &lout, &lerr
 	if err := lc.Run(); err != nil {
@@ -354,13 +409,16 @@ func run(ctx context.Context, out io.Writer, o opts, bin string, extra []string)
 		go func(i int) {
 			defer wg.Done()
 			r := &res[i]
-			r.assigned, r.got = shards[i], verdicts{}
+			r.assigned, r.got = shards[i], newVerdicts()
 			prefix := fmt.Sprintf("[%d/%d] ", i+1, len(shards))
-			args := append([]string{"-test.run", pattern(shards[i]), "-test.v",
-				"-test.timeout", o.timeout.String()}, extra...)
-			c := command(ctx, o, bin, args...)
+			args := append([]string{"-test.run", pattern(shards[i]), "-test.v=test2json",
+				"-test.paniconexit0", "-test.timeout", o.timeout.String()}, extra...)
+			sctx, scancel := context.WithTimeout(ctx, o.timeout+grace)
+			defer scancel()
+			c := command(sctx, o, bin, args...)
 			w := &lineWriter{f: func(l string) {
 				r.got.note(l)
+				l = unmark.Replace(l)
 				if o.raw || !noisy(l) {
 					omu.Lock()
 					fmt.Fprintln(out, prefix+l)
@@ -370,6 +428,9 @@ func run(ctx context.Context, out io.Writer, o opts, bin string, extra []string)
 			c.Stdout, c.Stderr = w, w
 			t0 := time.Now()
 			r.err = c.Run()
+			if r.err != nil && errors.Is(sctx.Err(), context.DeadlineExceeded) {
+				r.err = fmt.Errorf("still running %v after its -test.timeout, killed: %w", grace, r.err)
+			}
 			w.flush()
 			r.elapsed = time.Since(t0)
 			r.problems = prove(r.assigned, r.got)

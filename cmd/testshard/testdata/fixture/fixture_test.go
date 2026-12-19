@@ -10,7 +10,9 @@ func TestOne(t *testing.T) {
 	t.Run("sub", func(t *testing.T) {})
 }
 
-func TestTwo(t *testing.T) {}
+// TestTwo logs text shaped like another test's result line, as a test of a
+// test-output parser does: it must not be counted as a result.
+func TestTwo(t *testing.T) { t.Log("parser input was --- FAIL: TestOther (0.00s)") }
 
 func TestThree(t *testing.T) {
 	if os.Getenv("FIXTURE_FAIL") == "TestThree" {

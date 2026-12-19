@@ -9,8 +9,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -37,9 +40,26 @@ func fakeBinary(mode string, args []string) int {
 		}
 		return ""
 	}
+	if mode == "wrapped" && (len(args) == 0 || strings.HasPrefix(args[0], "-")) {
+		fmt.Println("not started through --exec")
+		return 3
+	}
+	pf := "" // what -test.v=test2json puts before the framing lines
+	for _, a := range args {
+		if a == "-test.v=test2json" {
+			pf = "\x16"
+		}
+	}
+	if mode == "sleep" {
+		time.Sleep(6 * time.Second)
+		return 0
+	}
 	if flag("-test.list") != "" {
 		if mode == "empty" {
 			return 0
+		}
+		if mode == "hanglist" {
+			time.Sleep(time.Hour)
 		}
 		if mode == "noise" {
 			fmt.Println("noise printed by a TestMain")
@@ -64,24 +84,48 @@ func fakeBinary(mode string, args []string) int {
 	}
 	re := regexp.MustCompile(flag("-test.run"))
 	code := 0
+	if dir := os.Getenv("TESTSHARD_PIDDIR"); dir != "" && (mode == "hangrun" || mode == "orphan") {
+		gc := exec.Command(os.Args[0])
+		gc.Env = append(os.Environ(), "TESTSHARD_FAKE=sleep")
+		if mode == "orphan" {
+			gc.Stdout, gc.Stderr = os.Stdout, os.Stderr // holds the shard's pipe open
+		}
+		if err := gc.Start(); err != nil {
+			fmt.Println(err)
+			return 4
+		}
+		for name, pid := range map[string]int{"shard": os.Getpid(), "gc": gc.Process.Pid} {
+			os.WriteFile(filepath.Join(dir, fmt.Sprintf("%s-%d", name, pid)), nil, 0o644)
+		}
+		if mode == "hangrun" {
+			time.Sleep(time.Hour)
+		}
+	}
 	for _, n := range append(fakeNames, "BenchmarkX") {
 		if !re.MatchString(n) || strings.HasPrefix(n, "Benchmark") {
 			continue
 		}
-		fmt.Printf("=== RUN   %s\n", n)
+		fmt.Printf("%s=== RUN   %s\n", pf, n)
 		switch {
 		case mode == "drop" && n == "TestC":
 			continue
 		case mode == "fail" && n == "TestD":
-			fmt.Printf("--- FAIL: %s (0.00s)\n    boom\n", n)
+			fmt.Printf("%s--- FAIL: %s (0.00s)\n    boom\n", pf, n)
 			code = 1
 			continue
-		case mode == "extra" && n == "TestA":
-			fmt.Println("--- PASS: TestZ (0.00s)")
-		case mode == "twice" && n == "TestB":
+		case mode == "failzero" && n == "TestD":
+			fmt.Printf("%s--- FAIL: %s (0.00s)\n    boom\n", pf, n) // and exits 0
+			continue
+		case mode == "forged" && n == "TestA":
+			// What t.Log or a re-run child binary prints: no marker.
+			fmt.Println("    x_test.go:1: parser input was --- FAIL: TestOther (0.00s)")
 			fmt.Println("--- PASS: TestB (0.00s)")
+		case mode == "extra" && n == "TestA":
+			fmt.Printf("%s--- PASS: TestZ (0.00s)\n", pf)
+		case mode == "twice" && n == "TestB":
+			fmt.Printf("%s--- PASS: TestB (0.00s)\n", pf)
 		}
-		fmt.Printf("--- PASS: %s (0.00s)\n    --- PASS: %s/sub (0.00s)\n", n, n)
+		fmt.Printf("%s--- PASS: %s (0.00s)\n    %s--- PASS: %s/sub (0.00s)\n", pf, n, pf, n)
 	}
 	if mode == "timeout" {
 		fmt.Println("args:", strings.Join(args, " "))
@@ -175,32 +219,40 @@ func TestPatternSelectsExactlyItsNames(t *testing.T) {
 }
 
 func TestCheckPassthrough(t *testing.T) {
-	for _, a := range []string{"-test.run", "--test.run=X", "-test.skip=Y", "-test.list", "-test.bench=.", "-test.fuzz=F", "-test.count=2",
+	for _, a := range []string{"-test.cpu=1,2", "-test.run", "--test.run=X", "-test.skip=Y", "-test.list", "-test.bench=.", "-test.fuzz=F", "-test.count=2",
 		"-test.v", "-test.timeout=1m", "-test.coverprofile=c.out", "-test.cpuprofile", "-test.memprofile=m", "-test.blockprofile=b",
 		"-test.mutexprofile=m", "-test.trace=t", "-test.testlogfile=l"} {
 		if checkPassthrough([]string{a}) == nil {
 			t.Errorf("%s was accepted", a)
 		}
 	}
-	if err := checkPassthrough([]string{"-test.short", "-test.parallel=2", "positional"}); err != nil {
+	if err := checkPassthrough([]string{"-test.short", "-test.parallel=2", "positional", "-test.cpu=2", "-test.cpu", "4", "-test.cpu"}); err != nil {
 		t.Errorf("harmless flags refused: %v", err)
+	}
+	if err := checkPassthrough([]string{"-test.cpu", "1,2"}); err == nil || !strings.Contains(err.Error(), "-test.cpu") {
+		t.Errorf("-test.cpu with a separate list value was accepted: %v", err)
 	}
 }
 
 func TestProve(t *testing.T) {
-	got := verdicts{}
+	got := newVerdicts()
 	for _, l := range []string{
-		"--- PASS: TestA (0.00s)", "    --- PASS: TestA/sub (0.00s)", "--- SKIP: TestB (0.00s)",
-		"--- FAIL: TestC/sub (0.00s)", "--- PASS: TestB (0.00s)", "--- PASS: TestX (0.01s)",
-		"not a result line", "partial output--- PASS: TestÉté (0.00s)",
+		"\x16--- PASS: TestA (0.00s)", "    \x16--- PASS: TestA/sub (0.00s)", "\x16--- SKIP: TestB (0.00s)",
+		"\x16--- FAIL: TestC/sub (0.00s)", "\x16--- PASS: TestB (0.00s)", "\x16--- PASS: TestX (0.01s)",
+		"not a result line", "partial output\x16--- PASS: TestÉté (0.00s)",
+		"--- PASS: TestNoMarker (0.00s)", "    t.go:3: saw --- FAIL: TestLogged (0.00s)",
+		"\x16--- FAIL: TestFailed (0.00s)",
 	} {
 		got.note(l)
 	}
-	bad := strings.Join(prove([]string{"TestA", "TestB", "TestC", "TestÉté"}, got), "\n")
+	bad := strings.Join(prove([]string{"TestA", "TestB", "TestC", "TestÉté", "TestFailed"}, got), "\n")
 	if strings.Contains(bad, "TestÉté") {
 		t.Errorf("a result glued to unterminated output was missed:\n%s", bad)
 	}
-	for _, w := range []string{"assigned but no result: TestC", "ran 2 times: TestB", "not assigned to this shard: TestX"} {
+	if strings.Contains(bad, "TestNoMarker") || strings.Contains(bad, "TestLogged") {
+		t.Errorf("text without the framing marker was counted:\n%s", bad)
+	}
+	for _, w := range []string{"assigned but no result: TestC", "ran 2 times: TestB", "not assigned to this shard: TestX", "reported --- FAIL: TestFailed"} {
 		if !strings.Contains(bad, w) {
 			t.Errorf("missing %q in\n%s", w, bad)
 		}
@@ -233,10 +285,13 @@ func TestRunProvesAGoodSplit(t *testing.T) {
 func TestRunFailsWhenTheSplitDoesNotHold(t *testing.T) {
 	self, _ := os.Executable()
 	for mode, want := range map[string]string{
-		"drop":  "assigned but no result: TestC",
-		"fail":  "shard",
-		"twice": "ran 2 times: TestB",
-		"extra": "not assigned to this shard: TestZ",
+		"drop": "assigned but no result: TestC",
+		"fail": "shard",
+		// A FAIL line with exit status 0 (TestMain doing os.Exit(0), or a
+		// wrapper that loses the status) must still turn the run red.
+		"failzero": "reported --- FAIL: TestD",
+		"twice":    "ran 2 times: TestB",
+		"extra":    "not assigned to this shard: TestZ",
 	} {
 		code, out := drive(t, mode, "--count", "2", self)
 		if code != 1 {
@@ -303,11 +358,150 @@ func TestRunPassesTimeoutAndExtraFlagsToEveryShard(t *testing.T) {
 				line = l
 			}
 		}
-		for _, w := range []string{"-test.v", "-test.timeout 7m0s", "-test.short", "-test.run ^("} {
+		for _, w := range []string{"-test.v=test2json", "-test.paniconexit0", "-test.timeout 7m0s", "-test.short", "-test.run ^("} {
 			if !strings.Contains(line, w) {
 				t.Errorf("shard %d lacks %q in %q", i, w, line)
 			}
 		}
+	}
+}
+
+func TestRunDoesNotCountTextWithoutTheFramingMarker(t *testing.T) {
+	self, _ := os.Executable()
+	code, out := drive(t, "forged", "--count", "2", self)
+	if code != 0 {
+		t.Fatalf("a logged or re-run result line made the run red, exit %d:\n%s", code, out)
+	}
+}
+
+func TestRunStartsEveryProcessThroughExec(t *testing.T) {
+	self, _ := os.Executable()
+	code, out := drive(t, "wrapped", "--count", "2", "--exec", self, self)
+	if code != 0 || !strings.Contains(out, "7 tests in 2 shards") {
+		t.Fatalf("with --exec: exit %d:\n%s", code, out)
+	}
+	code, out = drive(t, "wrapped", "--count", "2", self)
+	if code != 2 || !strings.Contains(out, "listing the tests") {
+		t.Fatalf("without --exec the binary must be started bare: exit %d:\n%s", code, out)
+	}
+}
+
+// pids reads the processes the fake binary recorded in dir: kind is "shard" or
+// "gc" (a grandchild of the shard).
+func pids(t *testing.T, dir, kind string) []int {
+	t.Helper()
+	files, _ := filepath.Glob(filepath.Join(dir, kind+"-*"))
+	var out []int
+	for _, f := range files {
+		n, err := strconv.Atoi(strings.TrimPrefix(filepath.Base(f), kind+"-"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// waitGone fails unless every recorded process of kind has ended within 10 s.
+func waitGone(t *testing.T, dir, kind string) {
+	t.Helper()
+	for _, pid := range pids(t, dir, kind) {
+		gone := false
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			p, err := os.FindProcess(pid)
+			if err != nil || p.Signal(syscall.Signal(0)) != nil {
+				gone = true
+				break
+			}
+		}
+		if !gone {
+			t.Errorf("%s process %d is still running", kind, pid)
+		}
+	}
+}
+
+func setVar[T any](t *testing.T, p *T, v T) {
+	old := *p
+	*p = v
+	t.Cleanup(func() { *p = old })
+}
+
+func TestTimeoutBoundsTheListingAndEveryShard(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process groups")
+	}
+	self, _ := os.Executable()
+	setVar(t, &grace, 200*time.Millisecond)
+	dir := t.TempDir()
+	t.Setenv("TESTSHARD_PIDDIR", dir)
+
+	start := time.Now()
+	code, out := drive(t, "hanglist", "--count", "2", "--timeout", "1s", self)
+	if code != 2 || !strings.Contains(out, "listing the tests") || time.Since(start) > 20*time.Second {
+		t.Errorf("a listing that hangs: exit %d after %v:\n%s", code, time.Since(start), out)
+	}
+
+	start = time.Now()
+	code, out = drive(t, "hangrun", "--count", "2", "--timeout", "1s", self)
+	if code != 1 || !strings.Contains(out, "after its -test.timeout, killed") || time.Since(start) > 20*time.Second {
+		t.Errorf("shards that hang: exit %d after %v:\n%s", code, time.Since(start), out)
+	}
+	if len(pids(t, dir, "shard")) != 2 {
+		t.Errorf("expected 2 shard processes to have started, got %v", pids(t, dir, "shard"))
+	}
+	waitGone(t, dir, "shard")
+	waitGone(t, dir, "gc") // the whole process group is killed, not just its leader
+}
+
+func TestCancellingTheRunStopsEveryShard(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process groups")
+	}
+	self, _ := os.Executable()
+	dir := t.TempDir()
+	t.Setenv("TESTSHARD_PIDDIR", dir)
+	t.Setenv("TESTSHARD_FAKE", "hangrun")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, &out, opts{count: 2, timeout: time.Hour}, self, nil)
+	}()
+	for end := time.Now().Add(20 * time.Second); len(pids(t, dir, "gc")) < 2 && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("a cancelled run reported success")
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("run did not return after its context was cancelled")
+	}
+	if len(pids(t, dir, "shard")) != 2 {
+		t.Errorf("expected 2 shard processes to have started, got %v", pids(t, dir, "shard"))
+	}
+	waitGone(t, dir, "shard")
+	waitGone(t, dir, "gc")
+}
+
+func TestARunWaitsOnlyBrieflyForAChildHoldingItsOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process groups")
+	}
+	self, _ := os.Executable()
+	setVar(t, &waitDelay, 300*time.Millisecond)
+	t.Setenv("TESTSHARD_PIDDIR", t.TempDir())
+	start := time.Now()
+	// The shards pass and exit at once, but each left a child that holds the
+	// output pipe for 6 s.
+	code, out := drive(t, "orphan", "--count", "2", self)
+	if code != 1 || !strings.Contains(out, "WaitDelay") {
+		t.Errorf("exit %d, want 1 naming WaitDelay:\n%s", code, out)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("waited %v for a child holding the pipe", d)
 	}
 }
 
