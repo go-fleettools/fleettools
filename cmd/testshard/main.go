@@ -173,9 +173,8 @@ func isName(s, prefix string) bool {
 	if !ok {
 		return false
 	}
-	if rest == "" {
-		return true
-	}
+	// An empty rest (the bare prefix) is a name: DecodeRuneInString gives
+	// RuneError, which is not lower case, and the loop below has nothing to refuse.
 	if r, _ := utf8.DecodeRuneInString(rest); unicode.IsLower(r) {
 		return false
 	}

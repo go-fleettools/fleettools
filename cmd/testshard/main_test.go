@@ -185,7 +185,9 @@ func TestPartitionRefusals(t *testing.T) {
 		{[]string{"TestA", "TestB"}, 3, "empty"},
 	} {
 		if _, err := partition(c.names, c.n); err == nil || !strings.Contains(err.Error(), c.want) {
-			t.Errorf("partition(%v, %d) = %v, want %q", c.names, c.n, err, c.want)
+			// Fatal: with the guard gone a count of 0 divides by zero, and a
+			// panic would hide the assertion that says what the guard is for.
+			t.Fatalf("partition(%v, %d) = %v, want %q", c.names, c.n, err, c.want)
 		}
 	}
 }
@@ -316,6 +318,9 @@ func TestRunCannotDecide(t *testing.T) {
 		{"glued", []string{"--count", "2", self}, "not a test name"},
 		{"ok", []string{"--count", "8", self}, "empty"},
 		{"ok", []string{"--count", "1", self}, "at least 2"},
+		// Refused before the binary is even listed: the absent one would
+		// otherwise be the error.
+		{"ok", []string{"--count", "1", filepath.Join(t.TempDir(), "absent")}, "give the number of processes"},
 		{"ok", []string{self}, "at least 2"},
 		{"ok", []string{"--count", "2"}, "usage"},
 		{"ok", []string{"--count", "2", self, "-test.run", "X"}, "is refused"},
@@ -508,7 +513,15 @@ func TestARunWaitsOnlyBrieflyForAChildHoldingItsOutput(t *testing.T) {
 func TestLineWriterKeepsAnUnterminatedLine(t *testing.T) {
 	var got []string
 	w := &lineWriter{f: func(l string) { got = append(got, l) }}
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("Write panicked on a partial line: %v", r)
+		}
+	}()
 	fmt.Fprint(w, "one\ntw")
+	if !reflect.DeepEqual(got, []string{"one"}) {
+		t.Fatalf("after a partial line got %q, want only the whole one", got)
+	}
 	fmt.Fprint(w, "o\nthree")
 	w.flush()
 	if !reflect.DeepEqual(got, []string{"one", "two", "three"}) {
