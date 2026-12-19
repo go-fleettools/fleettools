@@ -23,6 +23,13 @@ import (
 // TestMain lets this test binary stand in for a package's compiled test binary:
 // with TESTSHARD_FAKE set it answers -test.list and -test.run the way one does.
 func TestMain(m *testing.M) {
+	if os.Getenv("TESTSHARD_AS_CLI") != "" {
+		// This test binary stands in for the testshard program itself, so a
+		// test can send it a real signal. The shards it starts are this binary
+		// too, as fakes: they must not become the program in turn.
+		os.Unsetenv("TESTSHARD_AS_CLI")
+		os.Exit(cli.Drive(RootCmd(), os.Args[1:], os.Stdout, os.Stderr))
+	}
 	if mode := os.Getenv("TESTSHARD_FAKE"); mode != "" {
 		os.Exit(fakeBinary(mode, os.Args[1:]))
 	}
@@ -146,6 +153,12 @@ func fakeBinary(mode string, args []string) int {
 		ran++
 		fmt.Printf("%s=== RUN   %s\n", pf, n)
 		switch {
+		case mode == "swallowexit" && n == "TestA":
+			return 0 // began, printed no result, ended the process green
+		case mode == "forgedfail" && n == "TestD":
+			// A raw-marker PASS with no newline, then the real FAIL, exit 0.
+			fmt.Printf("%s--- PASS: %s (0.00s) %s--- FAIL: %s (0.00s)\n", pf, n, pf, n)
+			continue
 		case swallowed(mode, n):
 			fmt.Printf("%s--- FAIL: %s (0.00s)\n    boom\n", pf, n)
 			code = 1
@@ -187,7 +200,7 @@ func fakeBinary(mode string, args []string) int {
 // with no newline just before the test n, so the listing lost it.
 func swallowed(mode, n string) bool {
 	switch mode {
-	case "swallow", "swallowone", "swallowonly":
+	case "swallow", "swallowone", "swallowonly", "swallowexit":
 		return n == "TestA"
 	case "swallowmid":
 		return n == "TestD"
@@ -288,6 +301,18 @@ func TestCheckPassthrough(t *testing.T) {
 		"-test.mutexprofile=m", "-test.trace=t", "-test.testlogfile=l"} {
 		if checkPassthrough([]string{a}) == nil {
 			t.Errorf("%s was accepted", a)
+		}
+	}
+	// The flags testshard sets itself are refused in every spelling: one or two
+	// dashes, bare, with =value, or with the value as the next argument.
+	for _, name := range []string{"test.run", "test.skip", "test.v", "test.timeout", "test.list", "test.paniconexit0"} {
+		for _, args := range [][]string{
+			{"-" + name}, {"--" + name}, {"-" + name + "=false"}, {"--" + name + "=false"},
+			{"-" + name, "false"}, {"--" + name, "x"}, {"-test.short", "-" + name + "=1"},
+		} {
+			if checkPassthrough(args) == nil {
+				t.Errorf("%q was accepted", args)
+			}
 		}
 	}
 	if err := checkPassthrough([]string{"-test.short", "-test.parallel=2", "positional", "-test.cpu=2", "-test.cpu", "4", "-test.cpu"}); err != nil {
@@ -741,11 +766,93 @@ func TestRealBinary(t *testing.T) {
 	}
 }
 
+// Every framed result on a line is read: a forged PASS before the real FAIL
+// must not hide it.
+func TestNoteReadsEveryResultOnALine(t *testing.T) {
+	got := newVerdicts()
+	got.note("\x16--- PASS: TestD (0.00s) \x16--- FAIL: TestD (0.00s)")
+	if !got.failed["TestD"] || got.n["TestD"] != 2 {
+		t.Fatalf("a FAIL after a PASS on one line was lost: n=%v failed=%v", got.n, got.failed)
+	}
+	got = newVerdicts()
+	got.note("\x16--- FAIL: TestD (0.00s) \x16--- PASS: TestD (0.00s)")
+	if !got.failed["TestD"] {
+		t.Fatalf("a FAIL before a PASS on one line was lost: %v", got.failed)
+	}
+}
+
+func TestRunIsRedWhenARealFailFollowsAForgedPassOnOneLine(t *testing.T) {
+	self, _ := os.Executable()
+	code, out := drive(t, "forgedfail", "--count", "2", self)
+	if code != 1 || !strings.Contains(out, "reported --- FAIL: TestD") {
+		t.Fatalf("exit %d, want 1 naming TestD:\n%s", code, out)
+	}
+}
+
+// A lost test that began and ended the process green printed no result: the
+// sweep still sees that it ran.
+func TestRunIsRedWhenALostTestEndedTheSweepWithoutAResult(t *testing.T) {
+	self, _ := os.Executable()
+	code, out := drive(t, "swallowexit", "--count", "2", self)
+	if code != 1 || !strings.Contains(out, "ran but is not in the test list (the listing lost its name): TestA") {
+		t.Fatalf("exit %d, want 1 naming TestA:\n%s", code, out)
+	}
+}
+
+// The signals reach the real program, not a context: this test binary stands
+// in for testshard (TESTSHARD_AS_CLI), the shards hang with a grandchild each,
+// and a real signal must end testshard AND every process it started.
+func TestASignalToTheProgramStopsEveryShard(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process groups and signals")
+	}
+	self, _ := os.Executable()
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT} {
+		t.Run(sig.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			c := exec.Command(self, "--count", "2", "--timeout", "1h", self)
+			c.Env = append(os.Environ(), "TESTSHARD_AS_CLI=1", "TESTSHARD_FAKE=hangrun", "TESTSHARD_PIDDIR="+dir)
+			if err := c.Start(); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- c.Wait() }()
+			defer func() {
+				c.Process.Kill() // a no-op once it has gone
+			}()
+			for end := time.Now().Add(20 * time.Second); len(pids(t, dir, "gc")) < 3 && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			}
+			if len(pids(t, dir, "gc")) < 3 {
+				t.Fatalf("the shards did not start: %v", pids(t, dir, "gc"))
+			}
+			if err := c.Process.Signal(sig); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Error("testshard exited 0 after a signal")
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatalf("testshard did not stop after %v", sig)
+			}
+			waitGone(t, dir, "shard")
+			waitGone(t, dir, "gc")
+		})
+	}
+}
+
 func TestProveUnlisted(t *testing.T) {
 	got := newVerdicts()
 	if bad := proveUnlisted(got); len(bad) != 0 {
 		t.Fatalf("nothing ran, yet %v", bad)
 	}
+	got.note("\x16=== RUN   TestStarted")
+	got.note("\x16=== RUN   TestStarted/sub")
+	if bad := strings.Join(proveUnlisted(got), "\n"); !strings.Contains(bad, "the listing lost its name): TestStarted") || strings.Contains(bad, "sub") {
+		t.Fatalf("a test that began without a result: %q", bad)
+	}
+	got = newVerdicts()
 	got.note("\x16--- PASS: TestX (0.00s)")
 	got.note("\x16--- FAIL: TestY (0.00s)")
 	got.note("    \x16--- PASS: TestX/sub (0.00s)")

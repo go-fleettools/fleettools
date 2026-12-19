@@ -24,7 +24,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -51,14 +50,17 @@ binary are passed on to every process. --timeout also bounds the whole
 process, listing run included: one that has not exited a minute after the
 binary's own timeout is killed with its process group (a hang in TestMain or
 in the emulator is not covered by -test.timeout). SIGINT and SIGTERM to
-testshard stop every process the same way.
+testshard stop every process the same way, and so do SIGHUP and SIGQUIT on
+unix, where each process has its own process group and the kill reaches the
+whole group (elsewhere only the process itself is killed).
 The working directory is --dir (default: the current one), the directory go
 test would have used, so testdata/ paths keep working.
 
 ⛔ THE PARTITION IS PROVEN, NOT ASSUMED. Every shard's -test.v output is read
 back and each top-level "--- PASS|FAIL|SKIP: Name" line that the testing
 package itself framed (a 0x16 marker, which -test.v=test2json adds and which
-a test's own t.Log or a re-run child binary cannot forge) is counted. The run
+a test's own t.Log or a child binary run with plain -test.v cannot forge) is
+counted, every result on a line. The run
 fails when a test was assigned and printed no result, ran twice, or ran in a
 shard it was not assigned to; when ANY test reported FAIL, whatever the exit
 status of its process; when a shard exited non-zero; when a shard would be
@@ -67,7 +69,8 @@ tests at all, because a lane that ran nothing must not look green.
 
 ⚠ Flags that change WHICH tests run are refused (-test.run, -test.skip,
 -test.list, -test.bench, -test.fuzz, -test.count): they would make the
-partition unprovable. So are -test.v and -test.timeout (testshard sets them;
+partition unprovable. So are -test.v, -test.paniconexit0 and -test.timeout
+(testshard sets them;
 use --timeout) and the flags that write one output file
 (-test.coverprofile, -test.cpuprofile, -test.memprofile, -test.blockprofile,
 -test.mutexprofile, -test.trace, -test.testlogfile): every process would write
@@ -91,7 +94,11 @@ or state one test leaves for the next one collides or breaks. Two different
 tests that write the same fixed path can collide. t.TempDir() is safe.
 
 ⚠ Limit: the testing package marks only its own framing lines; a test that
-writes the marker bytes to the raw stdout itself could forge a result.
+writes the marker bytes to the raw stdout itself could forge a result, and a
+child test binary that a test runs with -test.v=test2json on the inherited
+stdout frames its results exactly as the testing package does, which cannot
+be told apart: its test names read as results of this run (a name twice is
+a red run, never a green one).
 
 Output: each line of every shard is printed with a "[k/N] " prefix as it
 arrives, minus the "=== RUN" and "--- PASS" chatter that -test.v adds (--raw
@@ -129,7 +136,7 @@ func RootCmd() *cobra.Command {
 		if len(args) == 0 {
 			return cli.Unanswerable("usage: testshard --count N [flags] TESTBINARY [test flags...]")
 		}
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		ctx, stop := signal.NotifyContext(context.Background(), stopSignals()...)
 		defer stop()
 		return run(ctx, cli.Out(cmd), o, args[0], args[1:])
 	}
@@ -141,7 +148,7 @@ var refused = map[string]bool{
 	"test.run": true, "test.skip": true, "test.list": true,
 	"test.bench": true, "test.fuzz": true, "test.count": true,
 	// testshard sets these itself; a second value would override its own.
-	"test.v": true, "test.timeout": true,
+	"test.v": true, "test.timeout": true, "test.paniconexit0": true,
 	// Every process would write the same file.
 	"test.coverprofile": true, "test.cpuprofile": true, "test.memprofile": true,
 	"test.blockprofile": true, "test.mutexprofile": true, "test.trace": true,
@@ -156,7 +163,7 @@ func checkPassthrough(args []string) error {
 		}
 		name, value, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
 		if refused[name] {
-			return fmt.Errorf("%s is refused: it changes which tests run, is set by testshard itself (-test.v, --timeout), or would make every process write one file", a)
+			return fmt.Errorf("%s is refused: it changes which tests run, is set by testshard itself (-test.v, -test.paniconexit0, --timeout), or would make every process write one file", a)
 		}
 		if name == "test.cpu" {
 			if !hasValue && i+1 < len(args) {
@@ -271,17 +278,34 @@ var unmark = strings.NewReplacer("\x16", "", "\x0f", "", "\x0e", "")
 // verdicts counts the top-level result lines of one shard's output, and keeps
 // the names that reported FAIL.
 type verdicts struct {
-	n      map[string]int
-	failed map[string]bool
+	n       map[string]int
+	failed  map[string]bool
+	started map[string]bool
 }
 
-func newVerdicts() verdicts { return verdicts{n: map[string]int{}, failed: map[string]bool{}} }
+func newVerdicts() verdicts {
+	return verdicts{n: map[string]int{}, failed: map[string]bool{}, started: map[string]bool{}}
+}
 
+// startRE is the framed "=== RUN" line of a test that began.
+var startRE = regexp.MustCompile(marker + `=== RUN +(\S+)`)
+
+// note reads EVERY framed result and start on the line, not the first: two
+// can share a line (output without a final newline), and a FAIL anywhere on
+// it must win over a PASS before it.
 func (v verdicts) note(line string) {
-	if m := resultRE.FindStringSubmatch(line); m != nil && !strings.Contains(m[2], "/") {
+	for _, m := range resultRE.FindAllStringSubmatch(line, -1) {
+		if strings.Contains(m[2], "/") {
+			continue
+		}
 		v.n[m[2]]++
 		if m[1] == "FAIL" {
 			v.failed[m[2]] = true
+		}
+	}
+	for _, m := range startRE.FindAllStringSubmatch(line, -1) {
+		if !strings.Contains(m[1], "/") {
+			v.started[m[1]] = true
 		}
 	}
 }
@@ -502,7 +526,16 @@ func quietSweep(l string) bool {
 // That is a red run, never a silent one.
 func proveUnlisted(got verdicts) []string {
 	var bad []string
+	lost := map[string]bool{}
 	for n := range got.n {
+		lost[n] = true
+	}
+	// A test that began and printed no result (it ended the process with
+	// os.Exit(0)) ran just the same.
+	for n := range got.started {
+		lost[n] = true
+	}
+	for n := range lost {
 		bad = append(bad, "ran but is not in the test list (the listing lost its name): "+n)
 	}
 	for n := range got.failed {
