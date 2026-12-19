@@ -136,6 +136,12 @@ jobs:
         run: go test -run '^$' -fuzz FuzzResolve -fuzztime 30s ./cmd/editurl
       - name: fuzz the hugo configuration reader
         run: go test -run '^$' -fuzz FuzzReadConfigDoesNotPanic -fuzztime 30s ./cmd/editurl
+      - name: fuzz the comment lexers
+        run: go test -run '^$' -fuzz FuzzExtract -fuzztime 30s ./cmd/commentclaim
+      - name: fuzz the diff parser of commentclaim
+        run: go test -run '^$' -fuzz FuzzParseDiff -fuzztime 30s ./cmd/commentclaim
+      - name: fuzz the YAML continuation rule against yaml.v3
+        run: go test -run '^$' -fuzz FuzzYAMLOracle -fuzztime 30s ./cmd/commentclaim
 
       # The planted xz bomb (1.5 GiB declared over a few bytes) runs as a
       # compiled binary under a virtual memory limit and GOMEMLIMIT, so a
@@ -145,6 +151,16 @@ jobs:
           go test -c -o unarc.test ./cmd/unarc
           ulimit -v 4194304
           GOMEMLIMIT=256MiB ./unarc.test -test.run 'DeclaredDictionary' -test.v
+
+      # The commentclaim segment bombs (16 MiB of empty block comments, and of
+      # one-character comments on one line, per line, // lines and YAML # lines:
+      # TestR11SegmentBomb and TestR11SegmentBombShapes) run under a hard
+      # address-space cap: R11_AS_MB sets RLIMIT_AS before any test runs, and the
+      # control test fails if the cap does not hold.
+      - name: commentclaim segment bomb under an address-space limit
+        run: |
+          go test -c -o commentclaim.test ./cmd/commentclaim
+          R11_AS_MB=2048 ./commentclaim.test -test.run 'TestR11SegmentBomb|TestR11AddressSpaceLimitHolds' -test.v
 
       # ⛔ THE WINDOWS HALF OF A PLATFORM SPLIT WAS COMPILED BY NOTHING.
       # cmd/brief has signal_unix.go and signal_windows.go because WaitStatus
@@ -205,6 +221,10 @@ jobs:
         run: |
           go test --count=1 --coverprofile=cover-initcost.out ./cmd/initcost
           go run ./cmd/covblocks --max 0 cover-initcost.out
+      - name: coverage of commentclaim (100%)
+        run: |
+          go test --count=1 --coverprofile=cover-commentclaim.out ./cmd/commentclaim
+          go run ./cmd/covblocks --max 0 cover-commentclaim.out
 
       # ⛔ THE govulncheck GATE LIVES IN vuln.yml NOW, AND IT MOVED RATHER THAN
       # BEING COPIED. It was here, under the same job name -- "govulncheck,

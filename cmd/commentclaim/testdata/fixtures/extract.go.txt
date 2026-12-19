@@ -1,0 +1,27 @@
+// extSafeParents refuses a target whose path crosses an existing SYMLINK.
+//
+// extSafeTarget keeps an entry's NAME inside dest, lexically. That is not the
+// same as keeping the WRITE inside dest: an earlier entry can make a
+// directory component a symlink, and every later entry under it resolves
+// through that link. The name passes, the write escapes.
+//
+//	a   -> /somewhere/else     (symlink entry)
+//	a/b                        (regular entry)
+//
+// `dest/a/b` is lexically inside dest, MkdirAll FOLLOWS `a`, and the body
+// lands in /somewhere/else/b. Measured before this existed: the probe found
+// the payload outside dest, with Extract returning nil.
+//
+// This is the sibling of the leaf case fixed one release earlier, which
+// unlinked a symlink standing where a regular file goes. That fix covered the
+// LAST component only. A defect in an extractor rarely has just one.
+//
+// Refused rather than unlinked. A leaf can be replaced, because the archive
+// says what belongs there; a directory component that is ALREADY a symlink
+// says the archive contradicts itself, and rebuilding the path silently would
+// discard whatever the link pointed at.
+//
+// target is always filepath.Join(dest, …) — extSafeTarget built it and
+// checked the containment — so the prefix below is exact and there is no
+// error to handle here.
+func extSafeParents(dest, target string) error {

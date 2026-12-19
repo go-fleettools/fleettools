@@ -1,0 +1,2 @@
+go test fuzz v1
+string("k: {\n   c: d,\n     e\n  &y 'x # <claim>'\n}\n")
