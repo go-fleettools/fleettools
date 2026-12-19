@@ -12,6 +12,11 @@ func TestScan(t *testing.T) {
 		"skipped":     "The benchmark was skipped because the Mac load is 35.\n",
 		"no timing":   "No timing under load above 8.\n",
 		"name only":   "Benchmark deferred, load 40, fractal not tried.\n",
+		"mac busy":    "Benchmark deferred: the Mac was busy (load 40), fractal not tried.\n",
+		"will run":    "Timing not measured, load 40; will run on offload once the load is down.\n",
+		"until":       "Benchmark deferred until load 2.\n",
+		"wait":        "Not measured: load was 35, I will wait for load 3.\n",
+		"did not ask": "Benchmark deferred, load 40, fractal refused nothing because I did not ask.\n",
 		"later":       "Benchmarks will be run later, once the machine is quiet; load is 40.\n",
 	}
 	for name, s := range refused {
@@ -33,7 +38,11 @@ func TestScan(t *testing.T) {
 		"rule stated":   "This fleet's rule is never measure at a 1-minute load above ~8.\n",
 		"replaces":      "Replaces timings deferred with the quiet-machine measurements, 1-min load below 3.\n",
 		"not yet in":    "This replaces \"on main, not yet in a release\" and adds the AAC speed, with its load conditions (under load 3).\n",
-		"route in line": "Client Dial (not timed), 300 dials, fractal, load 1.9, v0.22.2 vs this branch:\n",
+		"route in line": "Client Dial (not timed locally), 300 dials, measured on fractal, load 1.9, v0.22.2 vs this branch:\n",
+		"av1#23":        "The fps figures are PENDING: they need the quiet benchmark host (fractal), which was unreachable (ssh timed out), and the Mac was under load, so nothing was measured here.\n",
+		"row header":    "Dial (not timed), 300 dials x 7 interleaved rounds, fractal, , , load 1.9, v0.22.2 vs this branch:\n",
+		"unreachable":   "Timing not measured here (load 35); fractal was unreachable.\n",
+		"at load":       "Timing not deferred but taken at load 1.9 on fractal.\n",
 		"ratios":        "Rejected alternatives (M4 Max, load above 8: ratios, not certified times)\n",
 		// Known limit: the three cues must share a sentence.
 		"split sentences": "Timing was deferred. The host load was 248.\n",

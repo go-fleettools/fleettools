@@ -89,11 +89,27 @@ var (
 
 	// routeTried says the offload route was used or tried, with a result.
 	route = regexp.MustCompile(`(?i)\b(offload(-ccdps\S*)?|fractal)\b`)
-	// quiet: a load reading under the limit of 8 ("load 1.9", "load of 0.02").
-	quiet = regexp.MustCompile(`(?i)\bload\s*(of\s+|=\s*|was\s+|is\s+)?[0-7](\.\d+)?\b`)
-	// answered: what the route said when it could not serve the measurement.
-	answered = regexp.MustCompile(`(?i)\b(unreachable|unavailable|refus\w+|declined|busy|held|down|timed\s+out|exit\w*\s+\d+)\b`)
-	result   = regexp.MustCompile(`(?i)\bexit(ed|s)?\s+(code\s+|status\s+)?\W?\s*(7\d|80)\b|` +
+	// quiet: a measurement made AT a load under the limit of 8 ("at load 1.9").
+	// "until load 2" or "wait for load 3" are targets, not readings, and no
+	// "at" precedes them.
+	// A route named just before the reading ("fractal, load 1.9") is a row header
+	// of a measurement made there.
+	quiet = regexp.MustCompile(`(?i)\bat\s+(a\s+)?(1-?min(ute)?\s+)?load\s*(of\s+|=\s*)?[0-7](\.\d+)?\b|` +
+		`\b(offload|fractal)\b[\s,]*load\s*(of\s+|=\s*)?[0-7](\.\d+)?\b`)
+	// routeAnswer: the route is the SUBJECT of an answer, or the agent of a refusal.
+	routeAnswer = regexp.MustCompile(`(?i)\b(offload(-ccdps\S*)?|fractal)\b\)?(,?\s+which)?(\s+(bench|test|status))?\s+(was\s+|were\s+|is\s+|had\s+been\s+)?` +
+		`(unreachable|unavailable|refused|declined|busy|held|down|timed\s+out|exit(ed|s)?\s+(code\s+|status\s+)?\d+)\b|` +
+		`\b(refused|declined|held|answered)\s+by\s+(the\s+)?(offload|fractal)\b`)
+	// routeNegated: the route is named as not used, or as a plan.
+	routeNegated = regexp.MustCompile(`(?i)\b(not|never|without)\s+(on\s+|via\s+|using\s+|with\s+|through\s+)?(the\s+)?(offload|fractal)\b|` +
+		`\b(will|shall|until|once|later)\b[^.;,]{0,30}\b(offload|fractal)\b|` +
+		`\b(offload|fractal)\b[^.;,]{0,40}\b((did\s+)?not|never|didn't)\s+(tried|try|used?|ask(ed)?|run|reach\w*|consult\w*)\b|` +
+		`\b(offload|fractal)\b[^.;,]{0,40}\b(later|once|until|will)\b`)
+	// resultSentence: a result from the route, read inside ONE clause.
+	resultSentence = regexp.MustCompile(`(?i)\bexit(ed|s)?\s+(code\s+|status\s+)?\W?\s*(7\d|80)\b|` +
+		`\b(ran|(were|was|been)\s+run|measured|benchmarked|timed|built|tested|fuzzed)\b[^.,;]{0,40}\b(on|via|with|through)\s+(the\s+)?(offload|fractal)|` +
+		`\bns/op\b`)
+	result = regexp.MustCompile(`(?i)\bexit(ed|s)?\s+(code\s+|status\s+)?\W?\s*(7\d|80)\b|` +
 		`\b(ran|run|measured|benchmarked|timed|built|tested|fuzzed)\b[^.]{0,40}\b(on|via|with|through)\s+(the\s+)?(offload|fractal)|` +
 		`\boffload\s+(bench|test|status)\b[^.]{0,60}?\b(ran|gave|returned|printed|refused|reported|exit\w*|busy|unavailable|held|green|passed)\b|` +
 		`\bns/op\b`)
@@ -128,10 +144,16 @@ func Scan(text string) []Finding {
 		if quiet.MatchString(u.Text) {
 			continue
 		}
-		if (route.MatchString(u.Text) && (result.MatchString(u.Text) || answered.MatchString(u.Text))) || fixing.MatchString(u.Text) {
+		if fixing.MatchString(u.Text) {
 			continue
 		}
-		if near := rawNear(lines, u.Line); route.MatchString(near) && result.MatchString(near) {
+		if route.MatchString(u.Text) && !routeNegated.MatchString(u.Text) &&
+			(resultSentence.MatchString(u.Text) || routeAnswer.MatchString(u.Text)) {
+			continue
+		}
+		// A sentence that names the route is judged alone (above): a neighbour's
+		// result does not answer for "will run on offload".
+		if near := rawNear(lines, u.Line); !route.MatchString(u.Text) && route.MatchString(near) && result.MatchString(near) {
 			continue
 		}
 		out = append(out, Finding{Sentence: u.Text, Line: u.Line})
