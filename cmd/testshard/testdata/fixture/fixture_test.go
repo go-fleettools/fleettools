@@ -1,0 +1,44 @@
+package fixture
+
+import (
+	"fmt"
+	"os"
+	"testing"
+)
+
+func TestOne(t *testing.T) {
+	t.Run("sub", func(t *testing.T) {})
+}
+
+func TestTwo(t *testing.T) {}
+
+func TestThree(t *testing.T) {
+	if os.Getenv("FIXTURE_FAIL") == "TestThree" {
+		t.Fatal("asked to fail")
+	}
+}
+
+func TestSkipped(t *testing.T) { t.Skip("on purpose") }
+
+func TestReadsData(t *testing.T) {
+	// A relative path: it resolves only if the working directory is the
+	// package directory, which is what --dir is for.
+	if _, err := os.Stat("data.txt"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func Example() {
+	fmt.Println("hello")
+	// Output: hello
+}
+
+func FuzzSeed(f *testing.F) {
+	f.Add("seed")
+	f.Fuzz(func(t *testing.T, s string) {})
+}
+
+func BenchmarkNothing(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+	}
+}
