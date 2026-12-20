@@ -20,6 +20,19 @@
 !/go.mod
 !/go.sum
 
+# `go build` run INSIDE a command directory writes the binary there, named after
+# the directory: a 10.1 MiB cmd/commentclaim/commentclaim was committed that way
+# (refused at push by gitsafe's big-blob guard). Same allow-list reasoning: in a
+# cmd/<name>/ directory, an extensionless file is ignored; sources, test data
+# directories and dotted files stay tracked.
+/cmd/*/*
+!/cmd/*/*.*
+!/cmd/*/*/
+# ... but `go test -c` writes <name>.test and Windows builds write <name>.exe,
+# both dotted, so the rule above would let them through.
+/cmd/*/*.test
+/cmd/*/*.exe
+
 # mutsweep temp copies, left in any directory when a sweep is killed; two were
 # committed under cmd/orgedit.
 .*.atomicwrite-*
