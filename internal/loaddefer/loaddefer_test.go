@@ -83,6 +83,13 @@ func TestScan(t *testing.T) {
 		"answer then":   "Timing not measured here (load 35); fractal was unreachable.\n",
 		"bench exit":    "Benchmark deferred, load 40.\n`offload bench` exited 72 (busy).\n",
 		"fractal bench": "- Benchmark deferred (load 40), then measured on fractal: 12 ns/op.\n",
+		// A negation that ends at a colon, parenthesis or dash does not reach the route.
+		"colon then on":  "Benchmark not run here (load 40): on fractal 12 ns/op.\n",
+		"dash then on":   "Benchmark not run here, load 40 - on fractal 12 ns/op.\n",
+		"emdash then on": "Benchmark not run here, load 40 \u2014 on fractal 12 ns/op.\n",
+		"paren then on":  "Timing not measured on the Mac (load 40) on fractal 12 ns/op.\n",
+		"times out":      "Not run: the CI gates; one times out under load, unrelated to this change.\n",
+		"not refbench":   "Interleaved at load 18 (indicative, not the refbench run): 162 -> 88 ns/element.\n",
 	}
 	for name, s := range allowed {
 		if got := Scan(s); len(got) != 0 {
@@ -152,6 +159,26 @@ func TestScanReviews(t *testing.T) {
 		"Benchmark deferred (load 40). offload was not used, 12 ns/op on the Mac.\n",
 		"Benchmark deferred (load 40). 12 ns/op, measured without fractal.\n",
 		"Benchmark deferred (load 40). fractal tried nothing, 12 ns/op on the Mac.\n",
+		// The negated routes still refuse after a colon, a dash or a hyphenated word.
+		"Benchmark deferred (load 40): fractal was not tried, 12 ns/op on the Mac.\n",
+		"Benchmark deferred (load 40) - not on fractal, 12 ns/op on the Mac.\n",
+		"Benchmark deferred (load 40). Not re-run on fractal, 12 ns/op on the Mac.\n",
+		"Benchmark deferred (load 40). Never measured on fractal: 12 ns/op on the old kernel.\n",
+		// Seventh review: other negations of the route.
+		"Benchmark deferred (load 40). fractal wasn't tried, 12 ns/op on the Mac.\n",
+		"Benchmark deferred (load 40). None of it ran on fractal, 12 ns/op on the Mac.\n",
+		// Nouns a deferral names without the word "measurement".
+		"Machine load was 17, so no times are quoted.\n",
+		"Its load average was 99-150, so the M4 comparison is deferred.\n",
+		"A dedicated A/B could not run (host load 9-17).\n",
+		"Not re-measured: hosts under load.\n",
+		"Times unmeasured (machine load above 8).\n",
+		"Load above 8, so times are not reported.\n",
+		"No speed claim: the machine is loaded.\n",
+		"refbench vs Julia: deferred (load above 8).\n",
+		"Speed effect: unmeasured (host load above 8).\n",
+		"The refbench run against SciPy is deferred (load 10 to 30).\n",
+		"The README said it had not been re-measured, because the machine's load was too high.\n",
 	}
 	for _, s := range refused {
 		if len(Scan(s)) == 0 {
@@ -255,6 +282,11 @@ func TestResultIn(t *testing.T) {
 		"Measured on fractal: 5 MB/s":                  true,
 		"fractal was not tried, 12 ns/op":              false, // route negated
 		"Never measured on fractal, 12 ns/op":          false,
+		"fractal wasn't tried, 12 ns/op":               false,
+		"None of it ran on fractal, 12 ns/op":          false,
+		"Not run (load 40): on fractal 12 ns/op":       true, // the negation ends at the parenthesis
+		"Not run: on fractal 12 ns/op":                 true,
+		"Not run - on fractal 12 ns/op":                true,
 		"12 ns/op on the Mac, not on fractal":          false,
 		"fractal unreachable, not tried again":         true, // a failure is an answer
 		"Not on the Mac but on fractal: 12 ns/op":      true,
