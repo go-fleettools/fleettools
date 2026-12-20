@@ -1,0 +1,502 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
+)
+
+// Exit statuses of winexec itself, sysexits.h. The test's own status is
+// returned only when the remote process ran and reported it; anything else
+// is one of these, never 0 or 1.
+const (
+	ExUsage       = 64 // bad flags, a refused argument or host
+	ExDataErr     = 65 // a testdata file that cannot be copied faithfully, or too much of it
+	ExNoInput     = 66 // the test binary cannot be read
+	ExUnavailable = 69 // host unreachable
+	ExIOErr       = 74 // copy failed, connection lost
+	ExTempFail    = 75 // timeout, interrupt
+	ExProtocol    = 76 // the remote end did not report a status, or contradicted itself
+	ExNoPerm      = 77 // host key or authentication refused
+	ExConfig      = 78 // identity or known_hosts unreadable
+)
+
+// Failure is an infrastructure failure: no verdict about the test.
+type Failure struct {
+	Code   int
+	Reason string
+}
+
+func (f *Failure) Error() string { return f.Reason }
+
+func fail(code int, format string, a ...any) error {
+	return &Failure{Code: code, Reason: fmt.Sprintf(format, a...)}
+}
+
+// Options is everything a run needs; none of it is a secret.
+type Options struct {
+	Host        string
+	Port        int
+	User        string
+	Identity    string // private key file, unencrypted
+	KnownHosts  string
+	AllowRemote bool // a host that is not loopback
+	Testdata    string
+	Timeout     time.Duration
+	MaxBytes    int64
+	MaxFiles    int
+}
+
+const (
+	defaultMaxBytes = 256 << 20
+	defaultMaxFiles = 5000
+	maxRelBytes     = 200
+)
+
+func (o Options) validate() error {
+	switch {
+	case o.User == "":
+		return fail(ExUsage, "--user is required")
+	case o.Identity == "":
+		return fail(ExUsage, "--identity is required (key authentication only)")
+	case o.Port < 1 || o.Port > 65535:
+		return fail(ExUsage, "--port %d is not a port", o.Port)
+	case o.Timeout <= 0:
+		return fail(ExUsage, "--timeout must be positive")
+	case o.MaxBytes <= 0 || o.MaxFiles <= 0:
+		return fail(ExUsage, "--max-bytes and --max-files must be positive")
+	case !o.AllowRemote && !isLoopback(o.Host):
+		return fail(ExUsage, "host %q is not loopback: pass --allow-remote-host to run on another host", o.Host)
+	}
+
+	return nil
+}
+
+func isLoopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+
+	ip := net.ParseIP(host)
+
+	return ip != nil && ip.IsLoopback()
+}
+
+type entry struct {
+	local, remote string
+	size          int64
+}
+
+// reserved are the device names Windows refuses as a file name, with or
+// without an extension.
+var reserved = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$`)
+
+// checkName refuses a path component that Windows would store as another
+// file, or not at all.
+func checkName(c string) error {
+	switch {
+	case c == "" || c == "." || c == "..":
+		return fmt.Errorf("component %q", c)
+	case strings.ContainsAny(c, "<>:\"|?*\\/") || strings.IndexFunc(c, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0:
+		return fmt.Errorf("component %q holds a character Windows refuses", c)
+	case strings.HasSuffix(c, ".") || strings.HasSuffix(c, " "):
+		return fmt.Errorf("component %q ends with a dot or a space, which Windows strips", c)
+	case reserved.MatchString(c):
+		return fmt.Errorf("component %q is a reserved device name", c)
+	case !utf8.ValidString(c):
+		return fmt.Errorf("component %q is not UTF-8", c)
+	}
+
+	return nil
+}
+
+// plan lists what is copied: the binary and the testdata tree, bounded.
+func plan(bin string, o Options) ([]entry, error) {
+	st, err := os.Stat(bin)
+	if err != nil || !st.Mode().IsRegular() {
+		return nil, fail(ExNoInput, "test binary %q is not a readable regular file", bin)
+	}
+
+	files := []entry{{local: bin, remote: "pkg/test.exe", size: st.Size()}}
+	total := st.Size()
+
+	root := o.Testdata
+	if _, err := os.Lstat(root); err == nil {
+		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+
+			if p == root || d.IsDir() {
+				return nil
+			}
+
+			if !d.Type().IsRegular() {
+				return fmt.Errorf("%s is not a regular file (symbolic links and devices are not copied)", p)
+			}
+
+			rel, _ := filepath.Rel(root, p)
+			rel = filepath.ToSlash(rel)
+
+			for _, c := range strings.Split(rel, "/") {
+				if err := checkName(c); err != nil {
+					return fmt.Errorf("%s: %w", p, err)
+				}
+			}
+
+			if len(rel) > maxRelBytes {
+				return fmt.Errorf("%s: path longer than %d bytes", p, maxRelBytes)
+			}
+
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+
+			total += info.Size()
+			if total > o.MaxBytes {
+				return fmt.Errorf("more than --max-bytes %d to copy", o.MaxBytes)
+			}
+
+			if len(files) >= o.MaxFiles {
+				return fmt.Errorf("more than --max-files %d to copy", o.MaxFiles)
+			}
+
+			files = append(files, entry{local: p, remote: "pkg/testdata/" + rel, size: info.Size()})
+
+			return nil
+		})
+		if err != nil {
+			return nil, fail(ExDataErr, "testdata: %v", err)
+		}
+	}
+
+	if total > o.MaxBytes {
+		return nil, fail(ExDataErr, "binary and testdata total %d bytes, more than --max-bytes %d", total, o.MaxBytes)
+	}
+
+	return files, nil
+}
+
+func loadSigner(path string) (ssh.Signer, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fail(ExConfig, "identity file: %v", err)
+	}
+
+	s, err := ssh.ParsePrivateKey(b)
+	if err != nil {
+		var pm *ssh.PassphraseMissingError
+		if errors.As(err, &pm) {
+			return nil, fail(ExConfig, "identity file %q is encrypted: there is no passphrase option, use a key made for this runner", path)
+		}
+
+		return nil, fail(ExConfig, "identity file %q: %v", path, err)
+	}
+
+	return s, nil
+}
+
+// connect dials, then checks the host key against known_hosts and
+// authenticates by key. There is no way to skip either.
+func connect(ctx context.Context, o Options, signer ssh.Signer) (*ssh.Client, error) {
+	kh := o.KnownHosts
+	if kh == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, fail(ExConfig, "known_hosts: no --known-hosts and no home directory: %v", err)
+		}
+
+		kh = filepath.Join(home, ".ssh", "known_hosts")
+	}
+
+	cb, err := knownhosts.New(kh)
+	if err != nil {
+		return nil, fail(ExConfig, "known_hosts %q: %v (host key checking cannot be turned off)", kh, err)
+	}
+
+	addr := net.JoinHostPort(o.Host, strconv.Itoa(o.Port))
+
+	d := net.Dialer{Timeout: 30 * time.Second}
+
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctxFailure(ctx)
+		}
+
+		return nil, fail(ExUnavailable, "host %s unreachable: %v", addr, err)
+	}
+
+	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+
+	cfg := &ssh.ClientConfig{
+		User:            o.User,
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		HostKeyCallback: cb,
+	}
+
+	c, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
+	if err != nil {
+		_ = conn.Close()
+
+		var ke *knownhosts.KeyError
+
+		switch {
+		case errors.As(err, &ke) && len(ke.Want) == 0:
+			return nil, fail(ExNoPerm, "host key of %s refused: it is not in %s", addr, kh)
+		case errors.As(err, &ke):
+			return nil, fail(ExNoPerm, "host key of %s refused: it does not match %s", addr, kh)
+		case strings.Contains(err.Error(), "unable to authenticate"):
+			return nil, fail(ExNoPerm, "authentication refused for %s@%s: %v", o.User, addr, err)
+		}
+
+		return nil, fail(ExUnavailable, "ssh handshake with %s failed: %v", addr, err)
+	}
+
+	_ = conn.SetDeadline(time.Time{})
+
+	return ssh.NewClient(c, chans, reqs), nil
+}
+
+func ctxFailure(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fail(ExTempFail, "timeout: the remote process was killed and its directory removed")
+	}
+
+	return fail(ExTempFail, "interrupted: the remote process was killed and its directory removed")
+}
+
+var errNoStatus = errors.New("the remote command ended without an exit status")
+
+// execOnce runs one script in its own session and returns its exit status.
+func execOnce(ctx context.Context, c *ssh.Client, script string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	cmd, err := remoteCommand(script)
+	if err != nil {
+		return 0, err
+	}
+
+	s, err := c.NewSession()
+	if err != nil {
+		return 0, err
+	}
+	defer s.Close()
+
+	s.Stdin, s.Stdout, s.Stderr = stdin, stdout, stderr
+
+	if err := s.Start(cmd); err != nil {
+		return 0, err
+	}
+
+	done := make(chan error, 1)
+
+	go func() { done <- s.Wait() }()
+
+	select {
+	case <-ctx.Done():
+		// The caller's writers are still in use by the session until Wait
+		// returns: close it, and wait (bounded) so none is written to after
+		// this function has returned.
+		_ = s.Close()
+
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+		}
+
+		return 0, ctx.Err()
+	case err := <-done:
+		var ee *ssh.ExitError
+
+		var em *ssh.ExitMissingError
+
+		switch {
+		case err == nil:
+			return 0, nil
+		case errors.As(err, &ee) && ee.Signal() == "":
+			return ee.ExitStatus(), nil
+		case errors.As(err, &ee), errors.As(err, &em):
+			return 0, errNoStatus
+		}
+
+		return 0, err
+	}
+}
+
+// lost reports a failed step: a timeout or interrupt, a connection that is
+// gone, or one that is up but sent no status.
+func lost(ctx context.Context, c *ssh.Client, what string, err error) error {
+	if ctx.Err() != nil {
+		return ctxFailure(ctx)
+	}
+
+	if errors.Is(err, errNoStatus) {
+		if _, _, kerr := c.SendRequest("keepalive@openssh.com", true, nil); kerr == nil {
+			return fail(ExProtocol, "%s: the host closed the command without an exit status", what)
+		}
+
+		return fail(ExIOErr, "%s: connection lost", what)
+	}
+
+	return fail(ExIOErr, "%s: %v", what, err)
+}
+
+var statusLine = regexp.MustCompile(`^winexec-status (-?[0-9]+|none)$`)
+
+// Run copies bin and the testdata to a fresh directory on the Windows host,
+// runs the test there with args, and removes the directory. The result is the
+// test's own status when err is nil, otherwise err is a *Failure.
+func Run(ctx context.Context, o Options, bin string, args []string, stdout, stderr io.Writer) (int, error) {
+	if err := o.validate(); err != nil {
+		return failCode(err), err
+	}
+
+	for _, a := range args {
+		if !utf8.ValidString(a) || strings.ContainsRune(a, 0) {
+			err := fail(ExUsage, "an argument is not valid UTF-8 text or holds a NUL")
+
+			return failCode(err), err
+		}
+	}
+
+	files, err := plan(bin, o)
+	if err != nil {
+		return failCode(err), err
+	}
+
+	signer, err := loadSigner(o.Identity)
+	if err != nil {
+		return failCode(err), err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
+	defer cancel()
+
+	c, err := connect(ctx, o, signer)
+	if err != nil {
+		return failCode(err), err
+	}
+	defer c.Close()
+
+	code, err := session(ctx, c, o, files, args, stdout, stderr)
+	if err != nil {
+		return failCode(err), err
+	}
+
+	return code, nil
+}
+
+func failCode(err error) int {
+	var f *Failure
+	if errors.As(err, &f) {
+		return f.Code
+	}
+
+	return ExIOErr
+}
+
+func session(ctx context.Context, c *ssh.Client, o Options, files []entry, args []string, stdout, stderr io.Writer) (int, error) {
+	var rnd [16]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return 0, fail(ExIOErr, "random directory name: %v", err)
+	}
+
+	name := "winexec-" + hex.EncodeToString(rnd[:])
+
+	// The directory is removed after every outcome: a failure, a timeout, an
+	// interrupt. The cleanup has its own bound, the run's is spent.
+	defer func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+
+		if st, err := execOnce(cctx, c, cleanupScript(name), nil, io.Discard, io.Discard); err != nil || st != 0 {
+			fmt.Fprintf(stderr, "winexec: warning: remote directory %s may remain (status %d, %v)\n", name, st, err)
+		}
+	}()
+
+	if st, err := execOnce(ctx, c, prepareScript(name), nil, io.Discard, stderr); err != nil || st != 0 {
+		if err == nil {
+			return 0, fail(ExIOErr, "creating the remote directory: status %d", st)
+		}
+
+		return 0, lost(ctx, c, "creating the remote directory", err)
+	}
+
+	for _, f := range files {
+		fh, err := os.Open(f.local)
+		if err != nil {
+			return 0, fail(ExNoInput, "%s: %v", f.local, err)
+		}
+
+		st, err := execOnce(ctx, c, putScript(name, f.remote, f.size), fh, io.Discard, stderr)
+
+		fh.Close()
+
+		if err != nil {
+			return 0, lost(ctx, c, "copying "+f.remote, err)
+		}
+
+		if st != 0 {
+			return 0, fail(ExIOErr, "copying %s: the host answered status %d", f.remote, st)
+		}
+	}
+
+	line := []byte(commandLine(args))
+	if st, err := execOnce(ctx, c, putScript(name, "args.txt", int64(len(line))), bytes.NewReader(line), io.Discard, stderr); err != nil || st != 0 {
+		if err == nil {
+			return 0, fail(ExIOErr, "copying the arguments: the host answered status %d", st)
+		}
+
+		return 0, lost(ctx, c, "copying the arguments", err)
+	}
+
+	st, err := execOnce(ctx, c, runScript(name), nil, stdout, stderr)
+	if err != nil {
+		return 0, lost(ctx, c, "running the test", err)
+	}
+
+	var out bytes.Buffer
+
+	if _, err := execOnce(ctx, c, statusScript(name), nil, &out, stderr); err != nil {
+		return 0, lost(ctx, c, "reading the status of the test", err)
+	}
+
+	m := statusLine.FindStringSubmatch(strings.TrimSpace(out.String()))
+	if m == nil || m[1] == "none" {
+		return 0, fail(ExProtocol, "the host reported status %d but the test left no status record: it did not run to the end", st)
+	}
+
+	rec, _ := strconv.ParseInt(m[1], 10, 64)
+	if uint32(rec) != uint32(st) && int64(st) != rec&0xff {
+		return 0, fail(ExProtocol, "the host reported status %d but the test recorded %d", st, rec)
+	}
+
+	switch {
+	case rec >= 0 && rec <= 255:
+		if rec != 0 && rec != 1 {
+			fmt.Fprintf(stderr, "winexec: the TEST exited with status %d (its own status, not a winexec failure)\n", rec)
+		}
+
+		return int(rec), nil
+	default:
+		fmt.Fprintf(stderr, "winexec: the TEST exited with status %d, outside 0-255: reported as 1\n", rec)
+
+		return 1, nil
+	}
+}
