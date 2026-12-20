@@ -562,6 +562,22 @@ func TestAPIErrorIsQuoted(t *testing.T) {
 	}
 }
 
+func TestLoadDeferGateOnBodiesAndTitles(t *testing.T) {
+	deferred := "Performance rows: DEFERRED, host load was 248 (limit 8).\n"
+	s := newServer(t)
+	_, err := exec(t, s, "o/r", "7", "edit", "--body-file", bodyFile(t, deferred))
+	if err == nil || !strings.Contains(err.Error(), "offload bench") || s.writes() != 0 {
+		t.Fatalf("a deferred body was not refused: %v", err)
+	}
+	if _, err := exec(t, s, "o/r", "7", "edit", "--title", "perf: timing deferred, machine load 40"); err == nil || !strings.Contains(err.Error(), "offload bench") {
+		t.Fatalf("a deferred title: %v", err)
+	}
+	ok := "Timing not taken locally (load 35); `offload bench` exited 72, so the row stays empty.\n"
+	if _, err := exec(t, s, "o/r", "7", "edit", "--body-file", bodyFile(t, ok)); err != nil {
+		t.Fatalf("a tried offload route was refused: %v", err)
+	}
+}
+
 func TestParityGateOnBodiesAndTitles(t *testing.T) {
 	parked := "We do not use FMA in the default kernel because it would break bit-parity.\n"
 	s := newServer(t)

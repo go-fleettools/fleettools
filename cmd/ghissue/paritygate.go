@@ -1,6 +1,9 @@
 package main
 
-import "github.com/go-fleettools/fleettools/internal/paritytext"
+import (
+	"github.com/go-fleettools/fleettools/internal/loaddefer"
+	"github.com/go-fleettools/fleettools/internal/paritytext"
+)
 
 // ⛔ THE BIT-PARITY GATE. Decision of 2026-11-11 (go-fft/fft#121): bit identity
 // with a reference implementation is a PORTING STEP, never the contract; the
@@ -31,9 +34,20 @@ func (o opts) waivers() waivers { return waivers{private: o.waiver, parity: o.pa
 // identity unless it cites a measured bound; a waiver's reason is STAMPED into
 // the returned text.
 func gateParityBody(text, waiver string) (string, error) {
-	return paritytext.Gate(text, waiver, parityFlag)
+	text, err := paritytext.Gate(text, waiver, parityFlag)
+	if err != nil {
+		return "", err
+	}
+	// The load-deferral gate (internal/loaddefer) rides the same door: a
+	// measurement is never deferred for this machine's load. No waiver.
+	return loaddefer.Gate(text)
 }
 
 // gateParityTitle refuses such a title, and no waiver covers it: a title cannot
 // carry the reason, and it is republished everywhere an edit never reaches.
-func gateParityTitle(t string) error { return paritytext.GateTitle(t, parityFlag) }
+func gateParityTitle(t string) error {
+	if err := paritytext.GateTitle(t, parityFlag); err != nil {
+		return err
+	}
+	return loaddefer.GateTitle(t)
+}
