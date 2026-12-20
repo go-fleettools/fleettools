@@ -143,6 +143,15 @@ func TestScanReviews(t *testing.T) {
 		"Timing TBD, load 40.\n",
 		"Benchmark deferred, load 40. I expect fractal to exit 72 later.\n",
 		"Benchmark deferred, load 40. Need benchmarks on fractal.\n",
+		// Sixth review: a route named as NOT used answers nothing, whatever figure
+		// stands beside it.
+		"Benchmark deferred (load 40). fractal was not tried, 12 ns/op on the Mac.\n",
+		"Benchmark deferred (load 40). Never measured on fractal, 12 ns/op on the old kernel.\n",
+		"Benchmark deferred (load 40). Nothing was run on fractal, 12 ns/op from last week.\n",
+		"Benchmark deferred (load 40). 12 ns/op on the Mac, not on fractal.\n",
+		"Benchmark deferred (load 40). offload was not used, 12 ns/op on the Mac.\n",
+		"Benchmark deferred (load 40). 12 ns/op, measured without fractal.\n",
+		"Benchmark deferred (load 40). fractal tried nothing, 12 ns/op on the Mac.\n",
 	}
 	for _, s := range refused {
 		if len(Scan(s)) == 0 {
@@ -193,6 +202,11 @@ func TestScanReviews(t *testing.T) {
 		"Adds --max-load: the benchmark is skipped when the host load is above the limit.\n",
 		"No measurement was deferred.\n",
 		"None of the benchmarks were skipped, load 40.\n",
+		// Sixth review: the lowQual guard of loadedIn (a low bound is a quiet machine).
+		"Benchmark skipped for the old kernel, load below 8.\n",
+		// Sixth review: a negation that is not about the route stays allowed.
+		"Not timed on the Mac (load 40), not even once. Measured on fractal: 12 ns/op.\n",
+		"Benchmark was not run on the Mac (load 40) but on fractal: 12 ns/op.\n",
 	}
 	for _, s := range allowed {
 		if got := Scan(s); len(got) != 0 {
@@ -239,6 +253,11 @@ func TestResultIn(t *testing.T) {
 		"Measured on fractal: 1.4x":                    true,
 		"Measured on fractal: 20% faster":              true,
 		"Measured on fractal: 5 MB/s":                  true,
+		"fractal was not tried, 12 ns/op":              false, // route negated
+		"Never measured on fractal, 12 ns/op":          false,
+		"12 ns/op on the Mac, not on fractal":          false,
+		"fractal unreachable, not tried again":         true, // a failure is an answer
+		"Not on the Mac but on fractal: 12 ns/op":      true,
 	} {
 		if got := resultIn(s); got != want {
 			t.Errorf("resultIn(%q) = %v, want %v", s, got, want)

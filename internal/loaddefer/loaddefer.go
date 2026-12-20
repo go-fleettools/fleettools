@@ -50,7 +50,9 @@
 //     version's figure beside it does not cancel it, and is not the only one
 //     that may stand. How old the result is, is not read. After a failure the
 //     list is read only up to ", so": what follows is its consequence ("fractal
-//     was unreachable, so the A/B is deferred").
+//     was unreachable, so the A/B is deferred"). A figure beside a route named as
+//     NOT used is no result ("fractal was not tried, 12 ns/op on the Mac", "never
+//     measured on fractal", "12 ns/op, not on fractal").
 //
 // # Limits
 //
@@ -179,6 +181,17 @@ var (
 	// a time (ns, us, ms), a rate (/op, /s, fps) or a ratio (1.4x, 20% faster).
 	// Coverage, a plain %, plain seconds or bytes are results of a test run.
 	perf = regexp.MustCompile(`(?i)\d(\.\d+)?\s*(ns|[µμu]s|ms|fps|[a-zµμ]*/(op|s)|[×x]|%\s*(faster|slower)|times\s+(faster|slower))\b|\bratio\s*:?\s*\d`)
+	// routeNegated: the route is named as NOT used, so a figure in the segment is
+	// not its answer ("fractal was not tried, 12 ns/op on the Mac", "never measured
+	// on fractal", "12 ns/op on the Mac, not on fractal"). Read only for a figure:
+	// a failure of the route ("fractal unreachable") is itself an answer.
+	routeNegated = regexp.MustCompile(`(?i)\b(not|never|without)\s+(on\s+|via\s+|using\s+|with\s+|through\s+)?(the\s+)?(offload|fractal)\b|` +
+		`\b(offload|fractal)\b[^.;,]{0,40}\b((did\s+)?not|never|didn't)\s+(tried|try|used?|ask(ed)?|run|consult\w*)\b|` +
+		`\b(offload|fractal)\b[^.;,]{0,40}\b(tried|used|asked|answered)\s+nothing\b|` +
+		`\bnothing\b[^.;,]{0,20}\b(on|via|with|from)\s+(the\s+)?(offload|fractal)\b`)
+	// negatedOn: "never measured on fractal": a negation, then the route as the
+	// place, in one clause; a conjunction between them ends the negation.
+	negatedOn = regexp.MustCompile(`(?i)(?:\b(?:not|never)\b|n't)([^.;,]{0,30}?)\b(?:on|via|with|from|using|through|by)\s+(?:the\s+)?(?:offload|fractal)\b`)
 	// failure: the route did not answer, from its own words. The exit codes are
 	// those `offload bench --help` documents (71-77, 80); 0 or go's own is none.
 	failure = regexp.MustCompile(`(?i)\b(offload(-ccdps\S*)?|fractal)\b[^.;]{0,40}?\b(exit(ed|s)?\s+(code\s+|status\s+)?\W?\s*(7[1-7]|80)|unreachable|unavailable|busy|(is|was|were|went)\s+down|timed\s+out)\b|` +
@@ -272,6 +285,19 @@ func answered(block string) bool {
 	return false
 }
 
+// negatedRoute reads whether seg says the route was not used.
+func negatedRoute(seg string) bool {
+	if routeNegated.MatchString(seg) {
+		return true
+	}
+	for _, m := range negatedOn.FindAllStringSubmatch(seg, -1) {
+		if !joined.MatchString(m[1]) {
+			return true
+		}
+	}
+	return false
+}
+
 // resultIn reads whether seg holds evidence: a performance figure beside the
 // route, or a failure of the route from its own words. The deferrals before the
 // evidence ("skipped on the Mac, then run on fractal: 12 ns/op") are the ones it
@@ -290,7 +316,7 @@ func resultIn(seg string) bool {
 			end = ev[1] + i
 		}
 	}
-	if p := perf.FindStringIndex(seg); p != nil && (ev == nil || p[0] < ev[0]) {
+	if p := perf.FindStringIndex(seg); p != nil && (ev == nil || p[0] < ev[0]) && !negatedRoute(seg) {
 		ev, end = p, len(seg)
 	}
 	if ev == nil {
