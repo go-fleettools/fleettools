@@ -18,6 +18,28 @@ func TestScan(t *testing.T) {
 		"wait":        "Not measured: load was 35, I will wait for load 3.\n",
 		"did not ask": "Benchmark deferred, load 40, fractal refused nothing because I did not ask.\n",
 		"later":       "Benchmarks will be run later, once the machine is quiet; load is 40.\n",
+		// Review of fleettools#621: excuses are local to the deferral.
+		"quiet last week": "Benchmark taken at load 1.9 last week, deferred now, load 40.\n",
+		"target and load": "Benchmark deferred until the machine is at load 2; load is 40.\n",
+		"replaces other":  "Benchmark deferred, host load 40; the new kernel replaces the scalar loop.\n",
+		"instead of":      "Performance row deferred, load 248, instead of publishing a noisy number.\n",
+		"need fractal":    "Timing deferred, load 40: the ns/op figures need fractal.\n",
+		"expect exit":     "Timing deferred, load 40, tried nothing on fractal, exit 72 is what I expect.\n",
+		"other paragraph": "Benchmark deferred, host load 248.\n\nTests were run on fractal, green.\n",
+		"tests not bench": "Benchmark deferred, host load 248. Tests were run on fractal, green.\n",
+		"colon load":      "Benchmark deferred: load: 248.\n",
+		"because of load": "Benchmark deferred because of load.\n",
+		"overloaded":      "I did not benchmark: the machine is overloaded.\n",
+		"semicolon":       "DEFERRED; host load was 248, so the benchmark was skipped.\n",
+		"no timing 1":     "No timing under load above 8.\n",
+		"hoped route":     "Timing deferred, load 40; if fractal is busy I will wait.\n",
+		"arch":            "arm64 not measured (host load above 8).\n",
+		"bare ns/op":      "Timing deferred, load 40; 12 ns/op on the old kernel.\n",
+		"replaces comma":  "Replaces the scalar loop, timing deferred (load 40).\n",
+		"target below":    "End-to-end timing at load below 8 is pending and goes on #35.\n",
+		"load1":           "Timing against macOS was deferred: reported load1 15.78.\n",
+		"tilde":           "Timing deferred (load ~18).\n",
+		"exit far":        "Timing deferred, load 40; exit 72, which I read about, and fractal is far.\n",
 	}
 	for name, s := range refused {
 		if got := Scan(s); len(got) == 0 {
@@ -46,6 +68,21 @@ func TestScan(t *testing.T) {
 		"ratios":        "Rejected alternatives (M4 Max, load above 8: ratios, not certified times)\n",
 		// Known limit: the three cues must share a sentence.
 		"split sentences": "Timing was deferred. The host load was 248.\n",
+		// Review of fleettools#621: negations and descriptions.
+		"docs#61":       "It replaces the earlier 4.2 ms on a loaded machine sentence and the not measured yet line in the v0.16.0 paragraph.\n",
+		"integrate#27":  "Timings (the deferred re-measurement of the three rows, load 5.0 to 6.7, gate 8, valid; all 42 rows re-recorded): every row is faster than SciPy.\n",
+		"not deferred":  "The benchmark was not deferred although host load was 40.\n",
+		"none deferred": "No measurement was deferred because of host load.\n",
+		"none skipped":  "Benchmarks ran under load 40 and none were skipped.\n",
+		"never skipped": "Adds a gate: a benchmark is never skipped because of machine load.\n",
+		"now done":      "The measurement pending since load was 248 is now done: 12 ns/op.\n",
+		"not by unit":   "Performance under load is not measured by this unit test.\n",
+		"deferred load": "perf: avoid deferred load of 16 pages\n",
+		"load balancer": "Timing skipped: the load balancer was removed.\n",
+		"low reading":   "Timing deferred; load 1.9 on the quiet host.\n",
+		"answer then":   "Timing not measured here (load 35); fractal was unreachable.\n",
+		"bench exit":    "Benchmark deferred, load 40.\n`offload bench` exited 72 (busy).\n",
+		"fractal bench": "- Benchmark deferred (load 40), then measured on fractal: 12 ns/op.\n",
 	}
 	for name, s := range allowed {
 		if got := Scan(s); len(got) != 0 {
@@ -78,6 +115,71 @@ func TestGate(t *testing.T) {
 	many := strings.Repeat("Timing deferred, load 248.\n\n", 7)
 	if err := Refusal("text", Scan(many)); err == nil || !strings.Contains(err.Error(), "and 2 more") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestRefusalArch(t *testing.T) {
+	err := Refusal("text", Scan("arm64 not measured (host load above 8).\n"))
+	if err == nil || !strings.Contains(err.Error(), "ubuntu-24.04-arm") || !strings.Contains(err.Error(), "macOS") {
+		t.Fatalf("arm64 refusal must name the arm runner, got %v", err)
+	}
+	err = Refusal("text", Scan("Benchmark deferred, host load 248.\n"))
+	if err == nil || strings.Contains(err.Error(), "ubuntu-24.04-arm") || !strings.Contains(err.Error(), "reword") {
+		t.Fatalf("amd64 refusal must not name the arm runner and must say how to reword, got %v", err)
+	}
+}
+
+// stepsFor scans n deferral lines in ONE paragraph and returns the steps taken.
+func stepsFor(n int) int {
+	Scan(strings.Repeat("Timing deferred, load 248.\n", n))
+	return steps
+}
+
+// The scan is linear: counted in steps, not seconds, so that load cannot move it.
+func TestScanLinear(t *testing.T) {
+	a, b := stepsFor(100), stepsFor(800)
+	if a == 0 || b > 9*a {
+		t.Fatalf("steps for 100 lines = %d, for 800 = %d: not linear", a, b)
+	}
+	// Paragraphs of many sentences with a route answer: still one read each.
+	para := strings.Repeat("Timing deferred, load 248. ", 50) + "Benchmarks were run on fractal.\n\n"
+	Scan(strings.Repeat(para, 10))
+	small := steps
+	Scan(strings.Repeat(para, 80))
+	if steps > 9*small {
+		t.Fatalf("steps %d -> %d: not linear", small, steps)
+	}
+}
+
+// One paragraph of 50 judged sentences reads its answer once: without the
+// per-paragraph memo the count is about 50 x 52.
+func TestScanMemo(t *testing.T) {
+	para := strings.Repeat("Timing deferred, load 248. ", 50) + "Benchmarks were run on fractal.\n"
+	Scan(para)
+	if steps > 200 {
+		t.Fatalf("steps = %d for one paragraph: the answer is read more than once", steps)
+	}
+}
+
+func TestAnsweredAtBounds(t *testing.T) {
+	b := newBlocks([]string{"Benchmarks were run on fractal.", "", "other"})
+	for _, line := range []int{-1, 0, 4, 99} {
+		if b.answeredAt(line) {
+			t.Fatalf("line %d is outside the text yet answered", line)
+		}
+	}
+	if !b.answeredAt(1) {
+		t.Fatal("line 1 holds the answer")
+	}
+	if b.answeredAt(3) {
+		t.Fatal("line 3 is another paragraph")
+	}
+}
+
+func TestScanHostileSize(t *testing.T) {
+	for _, unit := range []string{"Timing deferred, load 248.\n", "fractal fractal fractal ", "load load load ", "not not not deferred "} {
+		s := strings.Repeat(unit, MaxText/len(unit))
+		Scan(s)
 	}
 }
 
