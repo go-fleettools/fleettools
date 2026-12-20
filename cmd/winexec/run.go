@@ -415,9 +415,13 @@ func failCode(err error) int {
 	return ExIOErr
 }
 
+// randRead is a variable so that a test can make the source of the random
+// directory name fail, which the real one does not do.
+var randRead = rand.Read
+
 func session(ctx context.Context, c *ssh.Client, o Options, files []entry, args []string, stdout, stderr io.Writer) (int, error) {
 	var rnd [16]byte
-	if _, err := rand.Read(rnd[:]); err != nil {
+	if _, err := randRead(rnd[:]); err != nil {
 		return 0, fail(ExIOErr, "random directory name: %v", err)
 	}
 

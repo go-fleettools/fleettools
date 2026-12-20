@@ -279,13 +279,29 @@ func TestSessionAndExecGuards(t *testing.T) {
 	e := newEnv(t, behaviour{})
 	c := clientOf(t, e)
 
+	// no random name, no remote directory: nothing is sent
+	saved := randRead
+
+	defer func() { randRead = saved }()
+
+	randRead = func([]byte) (int, error) { return 0, errors.New("no entropy") }
+
+	_, err := session(context.Background(), c, e.opts, nil, nil, io.Discard, io.Discard)
+	wantFail(t, failCode(err), err, ExIOErr, "no entropy")
+
+	if len(e.host.dirs) != 0 {
+		t.Fatal("a directory was made without a name")
+	}
+
+	randRead = saved
+
 	// a file that vanished between the plan and the copy
 	missing := filepath.Join(e.dir, "vanished")
 	files := []entry{{local: missing, remote: "pkg/test.exe", size: 1}}
 
 	var out, errb bytes.Buffer
 
-	_, err := session(context.Background(), c, e.opts, files, nil, &out, &errb)
+	_, err = session(context.Background(), c, e.opts, files, nil, &out, &errb)
 	wantFail(t, failCode(err), err, ExNoInput, "vanished")
 
 	// a script too long for the command line is refused before anything is sent
