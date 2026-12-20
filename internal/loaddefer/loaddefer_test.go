@@ -95,6 +95,16 @@ func TestScan(t *testing.T) {
 // every wording the refusal recommends passes.
 func TestScanReviews(t *testing.T) {
 	refused := []string{
+		// Fourth review: a test report is no performance result, exit 0 is no failure.
+		"Benchmark deferred (load 40). Full suite green via offload (Go 1.27.5), coverage 100.0%.\n",
+		"Not benchmarked (load 40). Suite ok on fractal, 100.0 % of statements.\n",
+		"Timing not measured here, load 248. Full suite on offload-ccdps-9 (Go 1.27.5): ok, 342.615 s, coverage 100.0 % of statements.\n",
+		"Timing deferred, load 40. Mutsweep through offload: 0 survivors, 4 GiB limit.\n",
+		"Benchmark deferred, load 40. offload test exited 0.\n",
+		"Benchmark deferred, load 40. offload bench exited 0.\n",
+		"Benchmark deferred, load 40. `offload bench` ran the tests.\n",
+		"No numbers pending a quiet host, load 40.\n",
+		"No benchmark numbers pending a quiet host, load 40.\n",
 		// Third review: a route that is named, planned or itself deferred answers nothing.
 		"Benchmarks on fractal deferred (load 40).\n",
 		"Benchmarks on fractal are pending: load 40.\n",
@@ -140,6 +150,15 @@ func TestScanReviews(t *testing.T) {
 		}
 	}
 	allowed := []string{
+		// Fourth review: the deferral and its answer share a clause; ratios; real failures.
+		"Benchmark skipped on the Mac because of load 40 and run on fractal instead: 12 ns/op.\n",
+		"Benchmark not run on the Mac because of load 40 but measured on fractal: 12 ns/op.\n",
+		"Deferred on the Mac at load 40 then measured on fractal: 12 ns/op.\n",
+		"Not timed on the Mac (load 40). Measured on fractal: 1.4 times faster.\n",
+		"Not timed on the Mac (load 40). Measured on fractal, ratio 0.83.\n",
+		"Benchmark deferred, load 40. offload bench exited 71 (unreachable).\n",
+		"Load 40 and fractal was unreachable, so the A/B is deferred.\n",
+		"Benchmark deferred, load 40. offload bench exited 80 (disk).\n",
 		"Not timed on the Mac (load 40), measured on fractal: 12 ns/op.\n",
 		"Benchmark not run, host load 40, `offload bench` exited 72.\n",
 		"Not timed on the Mac (load 40). Measured with `offload bench`: 12 ns/op.\n",
@@ -210,6 +229,16 @@ func TestResultIn(t *testing.T) {
 		"Deferred, then measured on fractal: 12 ns/op": true,  // deferral before it
 		"Fractal planned, 12 ns/op expected":           false,
 		"":                                             false,
+		"offload bench exited 72":                      true,
+		"offload bench exited 80":                      true,
+		"offload bench exited 0":                       false, // success is no failure
+		"offload bench exited 64":                      false, // usage is no failure of the route
+		"offload bench exited 78":                      false, // undocumented
+		"Suite ok on fractal, 100.0 % of statements":   false,
+		"Fractal: 342.615 s, 4 GiB":                    false, // no performance unit
+		"Measured on fractal: 1.4x":                    true,
+		"Measured on fractal: 20% faster":              true,
+		"Measured on fractal: 5 MB/s":                  true,
 	} {
 		if got := resultIn(s); got != want {
 			t.Errorf("resultIn(%q) = %v, want %v", s, got, want)
