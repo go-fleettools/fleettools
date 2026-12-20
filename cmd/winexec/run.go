@@ -126,6 +126,10 @@ func checkName(c string) error {
 	return nil
 }
 
+// entryInfo is a variable so that a test can make the stat of an entry fail,
+// which a real file system does only when the file vanishes during the walk.
+var entryInfo = func(d fs.DirEntry) (fs.FileInfo, error) { return d.Info() }
+
 // plan lists what is copied: the binary and the testdata tree, bounded.
 func plan(bin string, o Options) ([]entry, error) {
 	st, err := os.Stat(bin)
@@ -164,7 +168,7 @@ func plan(bin string, o Options) ([]entry, error) {
 				return fmt.Errorf("%s: path longer than %d bytes", p, maxRelBytes)
 			}
 
-			info, err := d.Info()
+			info, err := entryInfo(d)
 			if err != nil {
 				return err
 			}

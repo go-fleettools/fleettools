@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -326,12 +327,43 @@ func TestTestdataRefusals(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(td(e), "big"), make([]byte, 2<<20), 0o644)
 
 	code, err, _, _ := runEnv(t, e)
-	wantFail(t, code, err, ExDataErr, "max-bytes")
+	wantFail(t, code, err, ExDataErr, "more than --max-bytes")
 
 	e = newEnv(t, behaviour{})
 	e.opts.MaxBytes = 10
 	code, err, _, _ = runEnv(t, e)
-	wantFail(t, code, err, ExDataErr, "max-bytes")
+	wantFail(t, code, err, ExDataErr, "binary and testdata total")
+
+	// the walk fails: an unreadable directory, and an entry that cannot be stat'ed
+	e = newEnv(t, behaviour{})
+
+	sub := filepath.Join(td(e), "locked")
+	_ = os.MkdirAll(sub, 0o755)
+	_ = os.WriteFile(filepath.Join(sub, "f"), []byte("x"), 0o644)
+
+	if err := os.Chmod(sub, 0); err == nil {
+		if _, rerr := os.ReadDir(sub); rerr != nil {
+			code, err, _, _ = runEnv(t, e)
+			wantFail(t, code, err, ExDataErr, "testdata")
+		}
+
+		_ = os.Chmod(sub, 0o755)
+	}
+
+	e = newEnv(t, behaviour{})
+	_ = os.MkdirAll(td(e), 0o755)
+	_ = os.WriteFile(filepath.Join(td(e), "f"), []byte("x"), 0o644)
+
+	saved := entryInfo
+
+	defer func() { entryInfo = saved }()
+
+	entryInfo = func(fs.DirEntry) (fs.FileInfo, error) { return nil, errors.New("vanished") }
+
+	code, err, _, _ = runEnv(t, e)
+	wantFail(t, code, err, ExDataErr, "vanished")
+
+	entryInfo = saved
 
 	e = newEnv(t, behaviour{})
 	e.opts.MaxFiles = 2
