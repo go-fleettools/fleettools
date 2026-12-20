@@ -91,6 +91,76 @@ func TestScan(t *testing.T) {
 	}
 }
 
+// Second review of fleettools#621: a negation never crosses punctuation, and
+// every wording the refusal recommends passes.
+func TestScanSecondReview(t *testing.T) {
+	refused := []string{
+		"Not measured, deferred (load 40).\n",
+		"No benchmark numbers: deferred, load 40.\n",
+		"No timings yet, pending a quiet machine (load 40).\n",
+		"Wall time not measured, postponed: host load 40.\n",
+		"Not measured (load 40).\n",
+		"Benchmark: deferred, load 40.\n",
+		"Benchmark deferred, load 40, not on fractal.\n",
+		"The new kernel replaces the scalar loop (benchmark deferred, load 40).\n",
+		"This removes the old path and the timing is deferred, load 40.\n",
+		"Benchmark deferred because the load was 40 when it was run.\n",
+		"Last month benchmarks were run on fractal. The timing of this change is deferred, load 40.\n",
+		"Benchmark left out, load 40.\n",
+		"Benchmarks omitted: load 40.\n",
+		"Timing TBD, load 40.\n",
+		"Benchmark deferred, load 40. I expect fractal to exit 72 later.\n",
+		"Benchmark deferred, load 40. Need benchmarks on fractal.\n",
+	}
+	for _, s := range refused {
+		if len(Scan(s)) == 0 {
+			t.Errorf("allowed: %q", s)
+		}
+	}
+	allowed := []string{
+		"Not timed on the Mac (load 40), measured on fractal: 12 ns/op.\n",
+		"Benchmark not run, host load 40, `offload bench` exited 72.\n",
+		"Not timed on the Mac (load 40). Measured with `offload bench`: 12 ns/op.\n",
+		"Not timed on the Mac (load 40).\nMeasured on\nfractal: 12 ns/op.\n",
+		"Not timed on the Mac (load 40). Measured on the bare-metal fractal.\n",
+		"Not timed on the Mac (load 40). Measured on an offload-ccdps VM.\n",
+		"Not timed on the Mac (load 40). Fractal gives 12 ns/op.\n",
+		"Not timed on the Mac (load 40). Fractal gives 12 ns/op, not the Mac.\n",
+		"Not timed on the Mac (load 40). Measured on the ubuntu-24.04-arm runner: 12 ns/op.\n",
+		"Not measured on macOS: no offload host runs macOS code and the Mac was at load 40.\n",
+		"Benchmarks on fractal (load1 9.3, exclusive core): 1.4x faster; cold start was not measured.\n",
+		"Benchmarks on fractal (load 14, exclusive core): 12 ns/op, no timing regressions.\n",
+		"Throughput at load 100 connections: 5 GB/s, TLS not measured.\n",
+		"The benchmark harness skips rounds when the load is above 8.\n",
+		"Adds --max-load: the benchmark is skipped when the host load is above the limit.\n",
+		"No measurement was deferred.\n",
+		"None of the benchmarks were skipped, load 40.\n",
+	}
+	for _, s := range allowed {
+		if got := Scan(s); len(got) != 0 {
+			t.Errorf("refused: %q: %v", s, got)
+		}
+	}
+}
+
+func TestRefusalExamplesPass(t *testing.T) {
+	_, err := Gate("Timing deferred, load 40.\n")
+	if err == nil {
+		t.Fatal("want a refusal")
+	}
+	for _, ex := range Examples {
+		if !strings.Contains(err.Error(), ex) {
+			t.Errorf("refusal does not print %q", ex)
+		}
+		for _, form := range []string{"Not timed on the Mac (load 40), %s.\n", "Not timed on the Mac (load 40). It was %s.\n", "Benchmark not run, host load 40; %s: 12 ns/op.\n"} {
+			s := strings.Replace(form, "%s", ex, 1)
+			if got := Scan(s); len(got) != 0 {
+				t.Errorf("the refusal's own example is refused: %q: %v", s, got)
+			}
+		}
+	}
+}
+
 func TestGate(t *testing.T) {
 	if _, err := Gate("Timing deferred, host load was 248 (limit 8).\n"); err == nil || !strings.Contains(err.Error(), "offload bench") {
 		t.Fatalf("want a refusal naming offload bench, got %v", err)

@@ -185,6 +185,20 @@ func TestRefusals(t *testing.T) {
 	}
 }
 
+// The 1 ms floor: a positive interval below it is refused, the floor itself is not.
+func TestIntervalFloor(t *testing.T) {
+	for _, iv := range []string{"1ns", "999µs", "500us"} {
+		reads, _ := rig(t, 1)
+		if code, _, _ := drive("--max-load", "8", "--timeout", "1m", "--interval", iv); code != 2 || *reads != 0 {
+			t.Errorf("--interval %s: code %d after %d readings, want 2 after 0", iv, code, *reads)
+		}
+	}
+	rig(t, 1)
+	if code, _, _ := drive("--max-load", "8", "--timeout", "1m", "--interval", "1ms", "--settle", "1"); code != 0 {
+		t.Errorf("--interval 1ms: code %d, want 0", code)
+	}
+}
+
 func TestUnreadableOrNaNLoadRefuses(t *testing.T) {
 	rig(t, 1)
 	readLoad = func() (float64, error) { return 0, errors.New("sysctl failed") }
