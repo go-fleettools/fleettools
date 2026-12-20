@@ -93,8 +93,30 @@ func TestScan(t *testing.T) {
 
 // Second review of fleettools#621: a negation never crosses punctuation, and
 // every wording the refusal recommends passes.
-func TestScanSecondReview(t *testing.T) {
+func TestScanReviews(t *testing.T) {
 	refused := []string{
+		// Third review: a route that is named, planned or itself deferred answers nothing.
+		"Benchmarks on fractal deferred (load 40).\n",
+		"Benchmarks on fractal are pending: load 40.\n",
+		"Benchmarks on fractal skipped, the Mac was at load 40.\n",
+		"Benchmark deferred (load 40); benchmarks on fractal to follow.\n",
+		"Benchmark deferred, load 40. Numbers from fractal are still to come.\n",
+		"Benchmark deferred, load 40. TODO: numbers from fractal.\n",
+		"Benchmark deferred, load 40. Numbers on fractal are missing.\n",
+		"Benchmark deferred, load 40. Run it on fractal later: 12 ns/op expected.\n",
+		"Benchmark deferred, load 40. Fractal: 12 ns/op, pending.\n",
+		"Benchmark deferred, load 40. Fractal timings to be added.\n",
+		// Third review: a conjunction ends a negation.
+		"Not measured and deferred, load 40.\n",
+		"Not benchmarked so deferred, load 40.\n",
+		"Could not benchmark and skipped it, host load 40.\n",
+		"Not measured yet pending a quiet machine, load 40.\n",
+		// Third review: a load target with a verb.
+		"The benchmark is deferred until the load drops below 8.\n",
+		"The benchmark is deferred until load falls to 3.\n",
+		// Third review: arm64 has a route (the arm runner), so it is not excused.
+		"No offload host runs arm64 code, so the benchmark is deferred until load 2.\n",
+		"No fractal run is possible for arm64: benchmark deferred, load 40.\n",
 		"Not measured, deferred (load 40).\n",
 		"No benchmark numbers: deferred, load 40.\n",
 		"No timings yet, pending a quiet machine (load 40).\n",
@@ -122,8 +144,25 @@ func TestScanSecondReview(t *testing.T) {
 		"Benchmark not run, host load 40, `offload bench` exited 72.\n",
 		"Not timed on the Mac (load 40). Measured with `offload bench`: 12 ns/op.\n",
 		"Not timed on the Mac (load 40).\nMeasured on\nfractal: 12 ns/op.\n",
-		"Not timed on the Mac (load 40). Measured on the bare-metal fractal.\n",
-		"Not timed on the Mac (load 40). Measured on an offload-ccdps VM.\n",
+		"Not timed on the Mac (load 40). Measured on the bare-metal fractal: 12 ns/op.\n",
+		"Not timed on the Mac (load 40). Measured on an offload-ccdps VM: 12 ns/op.\n",
+		// Third review: a comparison with an earlier version is the normal report.
+		"Not timed on the Mac (load 40). Measured on fractal: 12 ns/op against 17 ns/op for the previous release.\n",
+		"Not timed on the Mac (load 40). Benchmarked on fractal, 20% faster than the last release.\n",
+		"Not timed on the Mac (load 40). Measured on fractal against the previous version: 12 ns/op.\n",
+		"Not timed on the Mac (load 40). Measured on fractal: 12 ns/op, previously 17 ns/op.\n",
+		"Not timed on the Mac (load 40). Measured on fractal an hour ago: 12 ns/op.\n",
+		"Not timed on the Mac (load 40), measured on fractal: 1.4x faster than the previous version.\n",
+		"Not timed on the Mac (load 40). Fractal, 3.2 ms per run against 4.1 ms before.\n",
+		// Third review: honest wordings that were refused.
+		"Not timed on the Mac (load 40). Ran it on fractal instead: 12 ns/op.\n",
+		"Not timed on the Mac (load 40). On fractal: 12 ns/op.\n",
+		"| fractal | load 12 | 12 ns/op | arm64 not measured |\n",
+		"Benchmark deferred, load 40. `offload bench` exited 73 (busy) twice, then 72.\n",
+		// Third review: negations that are real.
+		"The benchmark is not deferred until the load drops below 8; it ran on fractal: 12 ns/op.\n",
+		"None of the benchmarks were skipped, host load 40.\n",
+		"No benchmark was postponed, load 40.\n",
 		"Not timed on the Mac (load 40). Fractal gives 12 ns/op.\n",
 		"Not timed on the Mac (load 40). Fractal gives 12 ns/op, not the Mac.\n",
 		"Not timed on the Mac (load 40). Measured on the ubuntu-24.04-arm runner: 12 ns/op.\n",
@@ -139,6 +178,41 @@ func TestScanSecondReview(t *testing.T) {
 	for _, s := range allowed {
 		if got := Scan(s); len(got) != 0 {
 			t.Errorf("refused: %q: %v", s, got)
+		}
+	}
+}
+
+// The known limits of the rule, written down so that a change of them is a
+// decision: an answer needs a figure with a unit in its own sentence.
+func TestAnswerLimits(t *testing.T) {
+	for _, s := range []string{
+		"Not timed on the Mac (load 40). Numbers below are from fractal.\n",
+		"Not timed on the Mac (load 40). Measured on fractal.\n",
+	} {
+		if len(Scan(s)) == 0 {
+			t.Errorf("the limit moved, update the PR body: %q", s)
+		}
+	}
+	// An old result passes: its age is not read.
+	if s := "Not timed on the Mac (load 40). Measured on fractal last month: 12 ns/op.\n"; len(Scan(s)) != 0 {
+		t.Errorf("the limit moved, update the PR body: %q", s)
+	}
+}
+
+// TestResultIn holds both sides of each guard of resultIn.
+func TestResultIn(t *testing.T) {
+	for s, want := range map[string]bool{
+		"Fractal: 12 ns/op":                            true, // route at offset 0
+		"Measured on fractal: 12 ns/op":                true,
+		"12 ns/op":                                     false, // a figure names no route
+		"Measured on fractal":                          false, // a route shows no figure
+		"Fractal: 12 ns/op, pending":                   false, // deferral after the evidence
+		"Deferred, then measured on fractal: 12 ns/op": true,  // deferral before it
+		"Fractal planned, 12 ns/op expected":           false,
+		"":                                             false,
+	} {
+		if got := resultIn(s); got != want {
+			t.Errorf("resultIn(%q) = %v, want %v", s, got, want)
 		}
 	}
 }
@@ -212,7 +286,7 @@ func TestScanLinear(t *testing.T) {
 		t.Fatalf("steps for 100 lines = %d, for 800 = %d: not linear", a, b)
 	}
 	// Paragraphs of many sentences with a route answer: still one read each.
-	para := strings.Repeat("Timing deferred, load 248. ", 50) + "Benchmarks were run on fractal.\n\n"
+	para := strings.Repeat("Timing deferred, load 248. ", 50) + "Benchmarks were run on fractal: 12 ns/op.\n\n"
 	Scan(strings.Repeat(para, 10))
 	small := steps
 	Scan(strings.Repeat(para, 80))
@@ -224,7 +298,7 @@ func TestScanLinear(t *testing.T) {
 // One paragraph of 50 judged sentences reads its answer once: without the
 // per-paragraph memo the count is about 50 x 52.
 func TestScanMemo(t *testing.T) {
-	para := strings.Repeat("Timing deferred, load 248. ", 50) + "Benchmarks were run on fractal.\n"
+	para := strings.Repeat("Timing deferred, load 248. ", 50) + "Benchmarks were run on fractal: 12 ns/op.\n"
 	Scan(para)
 	if steps > 200 {
 		t.Fatalf("steps = %d for one paragraph: the answer is read more than once", steps)
@@ -232,7 +306,7 @@ func TestScanMemo(t *testing.T) {
 }
 
 func TestAnsweredAtBounds(t *testing.T) {
-	b := newBlocks([]string{"Benchmarks were run on fractal.", "", "other"})
+	b := newBlocks([]string{"Benchmarks were run on fractal: 12 ns/op.", "", "other"})
 	for _, line := range []int{-1, 0, 4, 99} {
 		if b.answeredAt(line) {
 			t.Fatalf("line %d is outside the text yet answered", line)

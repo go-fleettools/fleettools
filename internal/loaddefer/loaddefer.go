@@ -33,12 +33,17 @@
 //
 //   - the sentence replaces or removes the deferral it names ("replaces the
 //     timings deferred"), or says it is done ("pending ... is now done");
-//   - the PARAGRAPH (blank line, list item, heading or table row bounds it) holds a
-//     real answer from the offload route about a measurement: "benchmarks were run
-//     on fractal", "`offload bench` exited 72", "fractal was unreachable". A route
-//     that is only named, planned, hoped for or hedged ("tried nothing on fractal",
-//     "exit 72 is what I expect", "need fractal") answers nothing, and neither does
-//     a "tests ran on fractal" for a benchmark.
+//   - the PARAGRAPH (blank line, list item, heading or table row bounds it) holds
+//     positive evidence from the offload route, in one of two forms:
+//     a RESULT, a number with a unit (12 ns/op, 1.4x, 20%) in a sentence that
+//     also names fractal or offload; or a FAILURE of the route read from its own
+//     words ("`offload bench` exited 72", "fractal was unreachable").
+//     Naming the route never answers by itself ("benchmarks on fractal to
+//     follow", "tests ran on fractal"). Neither does an evidence clause that is
+//     wished, planned, negated or itself deferred ("need fractal", "exit 72 is what
+//     I expect", "12 ns/op still pending"). Any one current figure is enough: an
+//     older version's figure beside it ("against 17 ns/op for the previous
+//     release") does not cancel it. How old the result is, is not read.
 //
 // Fenced code, inline code, quotes and HTML comments are blanked in the sentence
 // (the paritytext reader); the route is read in the raw lines of the paragraph,
@@ -90,8 +95,9 @@ var (
 		`\b(when|if|whenever)\s+(the\s+)?(\w+\s+)?load\s+(is|exceeds|goes|rises|gets)\s+(above|over|higher|too)\b`)
 
 	// archFact: the fact the refusal asks for, that no offload host runs macOS code.
-	archFact = regexp.MustCompile(`(?i)\bno\s+(offload|fractal)\b[^.;]{0,40}\b(macos|darwin|arm64|apple)|` +
-		`\b(offload|fractal)\b[^.;]{0,30}\b(cannot|can't|does\s+not|doesn't|do\s+not|don't)\s+(run|measure|build)\b[^.;]{0,20}\b(macos|darwin|arm64)`)
+	// arm64 is not excused: the ubuntu-24.04-arm runner is a route for it.
+	archFact = regexp.MustCompile(`(?i)\bno\s+(offload|fractal)\b[^.;]{0,40}\b(macos|darwin|apple)|` +
+		`\b(offload|fractal)\b[^.;]{0,30}\b(cannot|can't|does\s+not|doesn't|do\s+not|don't)\s+(run|measure|build)\b[^.;]{0,20}\b(macos|darwin)`)
 	// unitNoun: "load 100 connections" is a parameter of a test, not a load average.
 	unitNoun = regexp.MustCompile(`(?i)^\s*(connections?|conns?|clients?|requests?|users?|threads?|workers?|goroutines?|sessions?|streams?|tasks?|jobs?|peers?)\b`)
 
@@ -112,6 +118,9 @@ var (
 	// It reaches over at most two words and never over punctuation: "not measured,
 	// deferred" is a deferral, "none were skipped" is not.
 	negated = regexp.MustCompile(`(?i)(\b(no|not|never|nor|neither|without)\b|n't)(\s+\w+){0,2}\s*$|\bnone(\s+\w+){0,4}\s*$`)
+	// joined: a conjunction between the negation and the word ends the negation:
+	// "not measured and deferred" says the deferral.
+	joined = regexp.MustCompile(`(?i)\b(and|so|but|yet|then|or|it|instead)\b`)
 
 	// Load: a low reading is a quiet machine, blanked before the cues are read.
 	lowReading = regexp.MustCompile(`(?i)\bload(1|5|15)?(\s+(average|avg))?(\s+|\s*[:=~<])\s*((of|at|=|:|~|below|under|<)\s*)?[0-7](\.\d+)?\b`)
@@ -125,7 +134,7 @@ var (
 		`1-?min(ute)?\s+load|overload\w*|` +
 		`because\s+of\s+(the\s+)?(\w+\s+)?load|due\s+to\s+(the\s+)?(\w+\s+)?load)\b|\(limit\s+\d+\)|load\s*>\s*\d`)
 	// loadTarget: a load the author waits for ("until load 2", "once load is below 3").
-	loadTarget = regexp.MustCompile(`(?i)\b(until|wait\w*\s+for|once|when)\b[^.;,]{0,30}\bload\s*:?\s*((is|of|at|below|under|<|=)\s*)*\d|` +
+	loadTarget = regexp.MustCompile(`(?i)\b(until|wait\w*\s+for|once|when)\b[^.;,]{0,30}\bload\s*:?\s*((is|of|at|to|below|under|<|=|drops?|falls?|goes|go|gets?|comes?)\s*)*\d|` +
 		`\b(at|under)\s+(a\s+)?(1-?min(ute)?\s+)?load\s*(average\s+)?(of\s+)?(below|under|<)\s*\d`)
 
 	// fixing: the sentence replaces or removes the deferral it names. It binds the
@@ -151,20 +160,18 @@ var (
 		`\b(offload|fractal)\b[^.;,]{0,40}\b(tried|used|asked|refused|answered)\s+nothing\b|` +
 		`\bnothing\b[^.;,]{0,20}\b(on|via|with|from)\s+(the\s+)?(offload|fractal)\b|` +
 		`\b(offload|fractal)\b[^.;,]{0,40}\b(later|once|until|will)\b`)
-	// answerUse: a measurement made on the route, a bench run there, an exit code
-	// of the route within a few words of its name.
-	answerMeasured = regexp.MustCompile(`(?i)\b(measured|benchmarked|timed|(benchmarks?|timings?|measurements?)\s+((was|were|been)\s+)?(ran|run|taken|made|done))\b[^.;,]{0,40}\b(on|via|with|through|using)\s+(the\s+|an?\s+)?([\w-]+\s+){0,2}[\x60'"]?(offload|fractal|ubuntu-24\.04-arm)`)
-	// answerOn: "benchmarks on fractal", "numbers from `offload bench`".
-	answerOn = regexp.MustCompile(`(?i)\b(benchmarks?|timings?|measurements?|numbers|results|figures)\s+(on|from|via|with)\s+(the\s+|an?\s+)?([\w-]+\s+){0,2}[\x60'"]?(offload|fractal|ubuntu-24\.04-arm)`)
-	// answerGives: the route gives a number.
-	answerGives = regexp.MustCompile(`(?i)\b(offload|fractal)\b[^.;,]{0,20}\b(gives?|gave|reports?|reported|shows?|showed|prints?|printed|returns?|returned)\b[^.;]{0,30}\d`)
-	// stale: an old result answers nothing about this change.
-	stale       = regexp.MustCompile(`(?i)\b(last|previous|earlier|prior|old|former)\s+(month|week|year|quarter|run|time|release|version|measurement)s?\b|\b(ago|previously|formerly)\b`)
+	// figure: a number with a unit, the evidence that something was measured.
+	figure = regexp.MustCompile(`(?i)\d(\.\d+)?\s*(%|×|x\b|((ns|[µμu]s|ms|s|secs?|seconds?|min|fps|ops)(/(op|s))?|[kmgt]?i?b(/(op|s))?|allocs/op)\b)`)
+	// voided: a deferral word anywhere in the sentence voids a result in it.
+	voided = regexp.MustCompile(`(?i)\b(defer\w*|pending|skipp\w*|missing|todo|tbd|follow\w*|to\s+come|postpon\w+|omit\w*)\b`)
+	// answerBench: a failure of the route read from its own words, no figure needed.
 	answerBench = regexp.MustCompile(`(?i)\boffload\s+(bench|status)\b[^.;]{0,60}?\b(ran|gave|returned|printed|refused|reported|exit\w*|busy|unavailable|held|answered)\b`)
 	answerExit  = regexp.MustCompile(`(?i)\b(offload|fractal)\b[^,.;]{0,25}\bexit(ed|s)?\s+(code\s+|status\s+)?\W?\s*(7\d|80)\b|` +
 		`\bexit(ed|s)?\s+(code\s+|status\s+)?\W?\s*(7\d|80)\b[^,.;]{0,25}\b(offload|fractal)\b`)
 	// hedge: a segment that wishes, plans or conditions does not report.
-	hedge = regexp.MustCompile(`(?i)\b(not|never|without|nothing|none|expect\w*|would|could|should|might|if|unless|need\w*|require\w*|want\w*|wait\w*|will|until|once|later|plan\w*)\b`)
+	// A deferral word voids it too: an answer that is itself deferred answers nothing.
+	hedge = regexp.MustCompile(`(?i)\b(not|never|without|nothing|none|expect\w*|would|could|should|might|if|unless|need\w*|require\w*|want\w*|wait\w*|will|until|once|later|plan\w*|` +
+		`defer\w*|pending|skipp\w*|missing|todo|tbd|follow\w*|come|coming|postpon\w+|omit\w*|still)\b`)
 	// segments: a paragraph is read sentence by sentence.
 	segments = regexp.MustCompile(`[.;!?](\s|$)|\n`)
 
@@ -204,7 +211,7 @@ func deferredIn(c string) bool {
 		if lo < 0 {
 			lo = 0
 		}
-		if !negated.MatchString(c[lo:p[0]]) {
+		if m := negated.FindString(c[lo:p[0]]); m == "" || joined.MatchString(m) {
 			return true
 		}
 	}
@@ -248,9 +255,6 @@ func answered(block string) bool {
 				return true
 			}
 		}
-		if stale.MatchString(seg) {
-			continue
-		}
 		for _, re := range answerForms {
 			for _, p := range re.FindAllStringIndex(seg, -1) {
 				if !hedged(seg, p[0], p[1]) {
@@ -258,12 +262,50 @@ func answered(block string) bool {
 				}
 			}
 		}
+		if resultIn(seg) {
+			return true
+		}
 	}
 	return false
 }
 
-// answerForms are the shapes of a route answer that a hedge can void.
-var answerForms = []*regexp.Regexp{answerMeasured, answerBench, answerExit, answerOn, answerGives}
+// answerForms are the shapes of a failure of the route that a hedge can void.
+var answerForms = []*regexp.Regexp{answerBench, answerExit}
+
+// resultIn reads whether seg holds a result: a figure with a unit and the route
+// named, neither of them wished, planned or itself deferred. Naming the route
+// alone never answers; a figure for an older version beside a current one does
+// not cancel it.
+func resultIn(seg string) bool {
+	figs := figure.FindAllStringIndex(seg, -1)
+	if len(figs) == 0 {
+		return false
+	}
+	from := -1
+	for _, p := range route.FindAllStringIndex(seg, -1) {
+		if !hedged(seg, p[0], p[1]) {
+			from = p[0]
+			break
+		}
+	}
+	if from < 0 {
+		return false
+	}
+	// A deferral said before the evidence ("deferred, then measured on fractal")
+	// is the one the evidence answers; one said from it on voids it.
+	if figs[0][0] < from {
+		from = figs[0][0]
+	}
+	if voided.MatchString(seg[from:]) {
+		return false
+	}
+	for _, p := range figs {
+		if !hedged(seg, p[0], p[1]) {
+			return true
+		}
+	}
+	return false
+}
 
 // hedged reads whether the match seg[from:to] is wished, planned or conditioned:
 // a hedge word in its own clause (back to the last comma, colon, semicolon or
@@ -274,7 +316,7 @@ func hedged(seg string, from, to int) bool {
 		lo = 0
 	}
 	pre := seg[lo:from]
-	if i := strings.LastIndexAny(pre, ",;:()"); i >= 0 {
+	if i := strings.LastIndexAny(pre, ",;:()|"); i >= 0 {
 		pre = pre[i+1:]
 	}
 	hi := to + 40
@@ -282,7 +324,7 @@ func hedged(seg string, from, to int) bool {
 		hi = len(seg)
 	}
 	post := seg[to:hi]
-	if i := strings.IndexAny(post, ",;:()"); i >= 0 {
+	if i := strings.IndexAny(post, ",;:()|"); i >= 0 {
 		post = post[:i]
 	}
 	return hedge.MatchString(pre) || hedge.MatchString(seg[from:to]) || hedge.MatchString(post)
@@ -351,7 +393,7 @@ func Scan(text string) []Finding {
 
 // Examples are the honest wordings the refusal recommends; a test feeds each
 // of them back through the gate, so that the advice can never be refused.
-var Examples = []string{"measured on fractal", "`offload bench` exited 72"}
+var Examples = []string{"measured on fractal: 12 ns/op", "`offload bench` exited 72"}
 
 // Refusal is what the author reads: the rule, the sentences, the way forward.
 func Refusal(what string, found []Finding) error {
