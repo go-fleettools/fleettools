@@ -34,6 +34,10 @@ type behaviour struct {
 	dropOnPut   bool
 	prepareBusy bool // the directory already exists
 	refuseAll   bool // every request is refused
+	rejectExec  bool // the exec request itself is refused
+	failArgs    bool // the put of the arguments file answers status 74
+	dropArgs    bool // the connection dies during the put of the arguments file
+	dropStatus  bool // the connection dies when the status is read
 }
 
 // fakeHost is an in-process SSH server speaking just enough of what the
@@ -234,6 +238,12 @@ func (h *fakeHost) session(sc ssh.Conn, ch ssh.Channel, reqs <-chan *ssh.Request
 		var p struct{ Cmd string }
 		_ = ssh.Unmarshal(r.Payload, &p)
 
+		if h.b.rejectExec {
+			_ = r.Reply(false, nil)
+
+			return
+		}
+
 		_ = r.Reply(true, nil)
 
 		script, ok := decodeCommand(p.Cmd)
@@ -285,7 +295,7 @@ func (h *fakeHost) handle(sc ssh.Conn, ch ssh.Channel, script string) {
 			rel = string(b)
 		}
 
-		if h.b.dropOnPut {
+		if h.b.dropOnPut || (h.b.dropArgs && rel == "args.txt") {
 			sc.Close()
 
 			return
@@ -293,7 +303,7 @@ func (h *fakeHost) handle(sc ssh.Conn, ch ssh.Channel, script string) {
 
 		data, _ := io.ReadAll(ch)
 
-		if h.b.failPut {
+		if h.b.failPut || (h.b.failArgs && rel == "args.txt") {
 			h.exit(ch, 74)
 
 			return
@@ -306,6 +316,12 @@ func (h *fakeHost) handle(sc ssh.Conn, ch ssh.Channel, script string) {
 	case "# winexec:run":
 		h.run(sc, ch)
 	case "# winexec:status":
+		if h.b.dropStatus {
+			sc.Close()
+
+			return
+		}
+
 		h.mu.Lock()
 		out := "winexec-status none"
 		if h.b.marker != "" {

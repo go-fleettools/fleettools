@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -19,14 +20,48 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
+// safeRun is Run with a crash turned into a failed assertion: a guard that
+// stops a nil dereference is asserted by the failure it returns, so a test
+// that meets the crash instead says so rather than aborting the whole binary.
+func safeRun(t *testing.T, ctx context.Context, o Options, bin string, args []string, out, errb io.Writer) (int, error) {
+	t.Helper()
+
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("Run crashed instead of returning a failure: %v", r)
+		}
+	}()
+
+	return Run(ctx, o, bin, args, out, errb)
+}
+
 func runEnv(t *testing.T, e *env, args ...string) (int, error, string, string) {
 	t.Helper()
 
 	var out, errb bytes.Buffer
 
-	code, err := Run(context.Background(), e.opts, e.bin, args, &out, &errb)
+	code, err := safeRun(t, context.Background(), e.opts, e.bin, args, &out, &errb)
 
 	return code, err, out.String(), errb.String()
+}
+
+// clientOf connects to the fake host the way Run does.
+func clientOf(t *testing.T, e *env) *ssh.Client {
+	t.Helper()
+
+	signer, err := loadSigner(e.keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := connect(context.Background(), e.opts, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { c.Close() })
+
+	return c
 }
 
 func wantFail(t *testing.T, code int, err error, want int, frag string) {
@@ -180,7 +215,7 @@ func TestConfigRefusals(t *testing.T) {
 
 	e.opts.Identity = filepath.Join(e.dir, "absent")
 	code, err, _, _ = runEnv(t, e)
-	wantFail(t, code, err, ExConfig, "identity file")
+	wantFail(t, code, err, ExConfig, "identity file: ") // the read failed, not the parse
 
 	if err := os.WriteFile(e.keyFile, []byte("not a key"), 0o600); err != nil {
 		t.Fatal(err)
@@ -194,6 +229,76 @@ func TestConfigRefusals(t *testing.T) {
 	e.opts.KnownHosts = filepath.Join(e.dir, "absent")
 	code, err, _, _ = runEnv(t, e)
 	wantFail(t, code, err, ExConfig, "cannot be turned off")
+
+	// no --known-hosts and no home directory to look it up in
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+
+	e = newEnv(t, behaviour{})
+	e.opts.KnownHosts = ""
+	code, err, _, _ = runEnv(t, e)
+	wantFail(t, code, err, ExConfig, "no home directory")
+}
+
+func TestCancelledBeforeDialIsAnInterrupt(t *testing.T) {
+	e := newEnv(t, behaviour{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	var out, errb bytes.Buffer
+
+	code, err := safeRun(t, ctx, e.opts, e.bin, nil, &out, &errb)
+	wantFail(t, code, err, ExTempFail, "interrupted")
+}
+
+func TestStepFailures(t *testing.T) {
+	cases := []struct {
+		name string
+		b    behaviour
+		code int
+		frag string
+	}{
+		{"exec refused", behaviour{rejectExec: true}, ExIOErr, "ssh: command powershell"},
+		{"busy directory", behaviour{prepareBusy: true}, ExIOErr, "status 73"},
+		{"arguments refused", behaviour{failArgs: true}, ExIOErr, "copying the arguments: the host answered status 74"},
+		{"connection lost on the arguments", behaviour{dropArgs: true}, ExIOErr, "copying the arguments: connection lost"},
+		{"connection lost on the status", behaviour{dropStatus: true}, ExIOErr, "reading the status of the test: connection lost"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t, c.b)
+			code, err, _, _ := runEnv(t, e)
+			wantFail(t, code, err, c.code, c.frag)
+		})
+	}
+}
+
+func TestSessionAndExecGuards(t *testing.T) {
+	e := newEnv(t, behaviour{})
+	c := clientOf(t, e)
+
+	// a file that vanished between the plan and the copy
+	missing := filepath.Join(e.dir, "vanished")
+	files := []entry{{local: missing, remote: "pkg/test.exe", size: 1}}
+
+	var out, errb bytes.Buffer
+
+	_, err := session(context.Background(), c, e.opts, files, nil, &out, &errb)
+	wantFail(t, failCode(err), err, ExNoInput, "vanished")
+
+	// a script too long for the command line is refused before anything is sent
+	runs := e.host.runs
+
+	st, err := execOnce(context.Background(), c, strings.Repeat("a", 10000), nil, io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "exceeds") || st != 0 {
+		t.Fatalf("an over-long script: status %d err %v", st, err)
+	}
+
+	if e.host.runs != runs {
+		t.Fatal("an over-long script reached the host")
+	}
 }
 
 func TestUsageRefusals(t *testing.T) {
@@ -305,7 +410,7 @@ func TestInterruptKillsAndCleans(t *testing.T) {
 
 	var out, errb bytes.Buffer
 
-	code, err := Run(ctx, e.opts, e.bin, nil, &out, &errb)
+	code, err := safeRun(t, ctx, e.opts, e.bin, nil, &out, &errb)
 	wantFail(t, code, err, ExTempFail, "interrupted")
 
 	select {
@@ -328,6 +433,11 @@ func TestTestdataRefusals(t *testing.T) {
 
 	code, err, _, _ := runEnv(t, e)
 	wantFail(t, code, err, ExDataErr, "more than --max-bytes")
+
+	// refused while walking (the walk stops there), not by the total at the end
+	if !strings.Contains(err.Error(), "to copy") || strings.Contains(err.Error(), "binary and testdata total") {
+		t.Fatalf("a file that alone crosses the bound is refused by the walk: %v", err)
+	}
 
 	e = newEnv(t, behaviour{})
 	e.opts.MaxBytes = 10
