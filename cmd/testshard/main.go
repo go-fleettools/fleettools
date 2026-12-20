@@ -52,7 +52,8 @@ binary's own timeout is killed with its process group (a hang in TestMain or
 in the emulator is not covered by -test.timeout). SIGINT and SIGTERM to
 testshard stop every process the same way, and so do SIGHUP and SIGQUIT on
 unix, where each process has its own process group and the kill reaches the
-whole group (elsewhere only the process itself is killed).
+whole group (elsewhere only the process itself is killed). A signal that was
+ignored when testshard started (SIGHUP under nohup) stays ignored.
 The working directory is --dir (default: the current one), the directory go
 test would have used, so testdata/ paths keep working.
 
@@ -93,12 +94,20 @@ run in EACH process, so a fixture they create at a fixed path, a fixed port,
 or state one test leaves for the next one collides or breaks. Two different
 tests that write the same fixed path can collide. t.TempDir() is safe.
 
-⚠ Limit: the testing package marks only its own framing lines; a test that
-writes the marker bytes to the raw stdout itself could forge a result, and a
-child test binary that a test runs with -test.v=test2json on the inherited
-stdout frames its results exactly as the testing package does, which cannot
-be told apart: its test names read as results of this run (a name twice is
-a red run, never a green one).
+A test name must also BEGIN once: the framed "=== RUN" lines are counted too.
+A child test binary that a test runs with -test.v=test2json on the inherited
+stdout frames its lines exactly as the testing package does, and cannot be
+told apart, but it begins a name the shard already began; so when the last
+test of a shard re-runs itself that way and ends the process with exit 0, the
+child's result is the only one the name has and the run is RED ("began 2
+times"). -test.count and several -test.cpu values, the only ways to begin a
+name twice on purpose, are refused.
+
+⚠ Outside the guarantee: the testing package marks only its own framing
+lines, so a test that writes the marker bytes to the raw stdout itself can
+forge a result line for its own name, and the run cannot tell it from the real
+one. A child that frames results for tests the shard never reached is caught
+only through the test that ran it, which has no result of its own.
 
 Output: each line of every shard is printed with a "[k/N] " prefix as it
 arrives, minus the "=== RUN" and "--- PASS" chatter that -test.v adds (--raw
@@ -136,11 +145,35 @@ func RootCmd() *cobra.Command {
 		if len(args) == 0 {
 			return cli.Unanswerable("usage: testshard --count N [flags] TESTBINARY [test flags...]")
 		}
-		ctx, stop := signal.NotifyContext(context.Background(), stopSignals()...)
+		ctx, stop := stopContext(context.Background(), watched(stopSignals(), signal.Ignored))
 		defer stop()
 		return run(ctx, cli.Out(cmd), o, args[0], args[1:])
 	}
 	return c
+}
+
+// watched is the part of all that is not ignored: a signal that was ignored
+// when the program started (SIGHUP under nohup) must stay ignored, and
+// registering it would make the program die on it. all is read before
+// anything registers, because a registered signal is no longer ignored.
+func watched(all []os.Signal, ignored func(os.Signal) bool) []os.Signal {
+	var out []os.Signal
+	for _, s := range all {
+		if !ignored(s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// stopContext is cancelled by one of sigs. With none, it is cancelled by
+// nothing but its stop function: signal.NotifyContext with an empty list
+// would watch EVERY signal.
+func stopContext(parent context.Context, sigs []os.Signal) (context.Context, context.CancelFunc) {
+	if len(sigs) == 0 {
+		return context.WithCancel(parent)
+	}
+	return signal.NotifyContext(parent, sigs...)
 }
 
 // refused are the test flags that change which tests run.
@@ -280,11 +313,11 @@ var unmark = strings.NewReplacer("\x16", "", "\x0f", "", "\x0e", "")
 type verdicts struct {
 	n       map[string]int
 	failed  map[string]bool
-	started map[string]bool
+	started map[string]int // framed "=== RUN" lines per top-level name
 }
 
 func newVerdicts() verdicts {
-	return verdicts{n: map[string]int{}, failed: map[string]bool{}, started: map[string]bool{}}
+	return verdicts{n: map[string]int{}, failed: map[string]bool{}, started: map[string]int{}}
 }
 
 // startRE is the framed "=== RUN" line of a test that began.
@@ -305,7 +338,7 @@ func (v verdicts) note(line string) {
 	}
 	for _, m := range startRE.FindAllStringSubmatch(line, -1) {
 		if !strings.Contains(m[1], "/") {
-			v.started[m[1]] = true
+			v.started[m[1]]++
 		}
 	}
 }
@@ -321,6 +354,13 @@ func prove(assigned []string, got verdicts) []string {
 			bad = append(bad, "assigned but no result: "+n)
 		case c > 1:
 			bad = append(bad, fmt.Sprintf("ran %d times: %s", c, n))
+		}
+		// A name testshard runs once begins once (-test.count and several
+		// -test.cpu values are refused): a second "=== RUN" is a child test2json
+		// binary framing on the inherited stdout, whose result may be the only
+		// one the name has, the parent having ended the process green.
+		if b := got.started[n]; b > 1 {
+			bad = append(bad, fmt.Sprintf("began %d times: %s", b, n))
 		}
 	}
 	for n := range got.n {

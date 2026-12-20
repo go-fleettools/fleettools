@@ -80,7 +80,9 @@ func fakeBinary(mode string, args []string) int {
 		}
 	}
 	if mode == "sleep" {
-		time.Sleep(6 * time.Second)
+		// Far longer than any wait of a test (10 s): a victim that dies by itself
+		// would pass the group-kill assertions. Bounded, so it never lingers.
+		time.Sleep(grandchildLife)
 		return 0
 	}
 	if flag("-test.list") != "" {
@@ -146,6 +148,12 @@ func fakeBinary(mode string, args []string) int {
 			time.Sleep(time.Hour)
 		}
 	}
+	var runs []string // what this process runs, in order
+	for _, n := range fakeNames {
+		if re.MatchString(n) && !skip.MatchString(n) {
+			runs = append(runs, n)
+		}
+	}
 	for _, n := range append(fakeNames, "BenchmarkX") {
 		if !re.MatchString(n) || skip.MatchString(n) || strings.HasPrefix(n, "Benchmark") {
 			continue
@@ -153,6 +161,17 @@ func fakeBinary(mode string, args []string) int {
 		ran++
 		fmt.Printf("%s=== RUN   %s\n", pf, n)
 		switch {
+		case mode == "childlast" && n == runs[len(runs)-1]:
+			// A test that re-runs itself as a test2json child on the inherited
+			// stdout, then ends the process green: the child's framed lines are
+			// the only result this name has.
+			runChild(n)
+			return 0
+		case mode == "childother" && n == runs[len(runs)-1] && n != runs[0]:
+			runChild(runs[0]) // a test of the same shard, run by the last one
+			return 0
+		case mode == "childnotlast" && n == runs[0] && len(runs) > 1:
+			runChild(n) // and the process goes on to print its own result
 		case mode == "swallowexit" && n == "TestA":
 			return 0 // began, printed no result, ended the process green
 		case mode == "forgedfail" && n == "TestD":
@@ -194,6 +213,22 @@ func fakeBinary(mode string, args []string) int {
 		fmt.Println("PASS")
 	}
 	return code
+}
+
+// grandchildLife bounds the grandchild "sleep" mode starts: far above every
+// wait of a test, so it only ends if something kills it, and finite so it
+// never lingers after a run that failed to.
+const grandchildLife = 2 * time.Minute
+
+// runChild runs this binary as a test2json child that runs the test name, with
+// the stdout and stderr of the caller.
+func runChild(name string) {
+	c := exec.Command(os.Args[0], "-test.run", "^"+name+"$", "-test.v=test2json")
+	c.Env = append(os.Environ(), "TESTSHARD_FAKE=ok")
+	c.Stdout, c.Stderr = os.Stdout, os.Stderr
+	if err := c.Run(); err != nil {
+		fmt.Println(err)
+	}
 }
 
 // swallowed reports whether, in this mode, an init printed "BenchmarkSetup"
@@ -588,6 +623,18 @@ func pids(t *testing.T, dir, kind string) []int {
 	return out
 }
 
+// killRecorded kills every process the fake binary recorded in dir.
+func killRecorded(t *testing.T, dir string) {
+	t.Helper()
+	for _, kind := range []string{"shard", "gc"} {
+		for _, pid := range pids(t, dir, kind) {
+			if p, err := os.FindProcess(pid); err == nil {
+				p.Kill()
+			}
+		}
+	}
+}
+
 // waitGone fails unless every recorded process of kind has ended within 10 s.
 func waitGone(t *testing.T, dir, kind string) {
 	t.Helper()
@@ -602,6 +649,9 @@ func waitGone(t *testing.T, dir, kind string) {
 		}
 		if !gone {
 			t.Errorf("%s process %d is still running", kind, pid)
+			if p, err := os.FindProcess(pid); err == nil {
+				p.Kill() // do not leave the survivor behind
+			}
 		}
 	}
 }
@@ -678,7 +728,9 @@ func TestARunWaitsOnlyBrieflyForAChildHoldingItsOutput(t *testing.T) {
 	}
 	self, _ := os.Executable()
 	setVar(t, &waitDelay, 300*time.Millisecond)
-	t.Setenv("TESTSHARD_PIDDIR", t.TempDir())
+	dir := t.TempDir()
+	t.Setenv("TESTSHARD_PIDDIR", dir)
+	t.Cleanup(func() { killRecorded(t, dir) }) // the children outlive the run by design
 	start := time.Now()
 	// The shards pass and exit at once, but each left a child that holds the
 	// output pipe for 6 s.
@@ -796,6 +848,80 @@ func TestRunIsRedWhenALostTestEndedTheSweepWithoutAResult(t *testing.T) {
 	code, out := drive(t, "swallowexit", "--count", "2", self)
 	if code != 1 || !strings.Contains(out, "ran but is not in the test list (the listing lost its name): TestA") {
 		t.Fatalf("exit %d, want 1 naming TestA:\n%s", code, out)
+	}
+}
+
+// The shape of the miss: the last test of a shard runs itself as a test2json
+// child on the inherited stdout and ends the process with exit 0. The child's
+// framed lines are the only result the name has, so without a count of the
+// starts the shard is green with the parent's own result missing.
+func TestRunIsRedWhenAShardsLastTestRanItselfAsAChildAndExited(t *testing.T) {
+	self, _ := os.Executable()
+	code, out := drive(t, "childlast", "--count", "2", self)
+	if code != 1 {
+		t.Fatalf("exit %d, want 1:\n%s", code, out)
+	}
+	// Shard 1 is TestA TestC TestE FuzzG, shard 2 TestB TestD ExampleF.
+	for _, w := range []string{"shard 1/2: began 2 times: FuzzG", "shard 2/2: began 2 times: ExampleF"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("missing %q in\n%s", w, out)
+		}
+	}
+	if strings.Contains(out, "began 2 times: TestA") || strings.Contains(out, "began 2 times: TestB") {
+		t.Errorf("a test that ran once was reported:\n%s", out)
+	}
+}
+
+func TestRunIsRedWhenATestRanItselfAsAChildAndWentOn(t *testing.T) {
+	self, _ := os.Executable()
+	code, out := drive(t, "childnotlast", "--count", "2", self)
+	if code != 1 || !strings.Contains(out, "began 2 times: TestA") || !strings.Contains(out, "ran 2 times: TestA") {
+		t.Fatalf("exit %d, want 1 naming TestA twice:\n%s", code, out)
+	}
+}
+
+func TestRunIsRedWhenTheLastTestRanAnotherTestOfItsShardAsAChild(t *testing.T) {
+	self, _ := os.Executable()
+	code, out := drive(t, "childother", "--count", "2", self)
+	if code != 1 || !strings.Contains(out, "assigned but no result: FuzzG") || !strings.Contains(out, "ran 2 times: TestA") {
+		t.Fatalf("exit %d, want 1 naming FuzzG and TestA:\n%s", code, out)
+	}
+}
+
+// -test.count and several -test.cpu values are what would make a name begin
+// twice on purpose: both are refused before anything runs, and one -test.cpu
+// value does not repeat a name.
+func TestRunRefusesWhatWouldRepeatANameOnPurpose(t *testing.T) {
+	self, _ := os.Executable()
+	for _, a := range [][]string{{"-test.count=2"}, {"-test.count", "2"}, {"-test.cpu=1,2"}} {
+		code, out := drive(t, "ok", append([]string{"--count", "2", self}, a...)...)
+		if code != 2 || !strings.Contains(out, "refused") {
+			t.Errorf("%v: exit %d, want 2 refused:\n%s", a, code, out)
+		}
+	}
+	code, out := drive(t, "ok", "--count", "2", self, "-test.cpu=2")
+	if code != 0 {
+		t.Fatalf("one -test.cpu value: exit %d, want 0:\n%s", code, out)
+	}
+}
+
+func TestProveReadsHowManyTimesATestBegan(t *testing.T) {
+	got := newVerdicts()
+	for _, l := range []string{
+		"\x16=== RUN   TestA", "\x16--- PASS: TestA (0.00s)",
+		"\x16=== RUN   TestB", "\x16=== RUN   TestB", "\x16--- PASS: TestB (0.00s)",
+		"\x16=== RUN   TestB/sub", "\x16=== RUN   TestB/sub",
+		"\x16=== RUN   TestC", "\x16=== RUN   TestC", "\x16=== RUN   TestC", "\x16--- PASS: TestC (0.00s)",
+		"=== RUN   TestA", "    x_test.go:1: === RUN   TestA",
+	} {
+		got.note(l)
+	}
+	want := []string{"began 2 times: TestB", "began 3 times: TestC"}
+	if bad := prove([]string{"TestA", "TestB", "TestC"}, got); !reflect.DeepEqual(bad, want) {
+		t.Fatalf("got %q, want %q", bad, want)
+	}
+	if bad := proveUnlisted(got); len(bad) != 3 {
+		t.Fatalf("the sweep names each started test once: %q", bad)
 	}
 }
 
