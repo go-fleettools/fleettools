@@ -217,7 +217,8 @@ func fakeBinary(mode string, args []string) int {
 
 // grandchildLife bounds the grandchild "sleep" mode starts: far above every
 // wait of a test, so it only ends if something kills it, and finite so it
-// never lingers after a run that failed to.
+// cannot outlive a run that failed to by more than this (the tests also kill
+// what they recorded).
 const grandchildLife = 2 * time.Minute
 
 // runChild runs this binary as a test2json child that runs the test name, with
@@ -699,6 +700,7 @@ func TestCancellingTheRunStopsEveryShard(t *testing.T) {
 	t.Setenv("TESTSHARD_FAKE", "hangrun")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	t.Cleanup(func() { killRecorded(t, dir) }) // what a failed run left behind
 	var out bytes.Buffer
 	done := make(chan error, 1)
 	go func() {
@@ -733,7 +735,7 @@ func TestARunWaitsOnlyBrieflyForAChildHoldingItsOutput(t *testing.T) {
 	t.Cleanup(func() { killRecorded(t, dir) }) // the children outlive the run by design
 	start := time.Now()
 	// The shards pass and exit at once, but each left a child that holds the
-	// output pipe for 6 s.
+	// output pipe for 2 minutes.
 	code, out := drive(t, "orphan", "--count", "2", self)
 	if code != 1 || !strings.Contains(out, "WaitDelay") {
 		t.Errorf("exit %d, want 1 naming WaitDelay:\n%s", code, out)
@@ -943,9 +945,10 @@ func TestASignalToTheProgramStopsEveryShard(t *testing.T) {
 			}
 			done := make(chan error, 1)
 			go func() { done <- c.Wait() }()
-			defer func() {
+			t.Cleanup(func() {
 				c.Process.Kill() // a no-op once it has gone
-			}()
+				killRecorded(t, dir)
+			})
 			for end := time.Now().Add(20 * time.Second); len(pids(t, dir, "gc")) < 3 && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 			}
 			if len(pids(t, dir, "gc")) < 3 {

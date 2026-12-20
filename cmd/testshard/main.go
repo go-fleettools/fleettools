@@ -53,14 +53,16 @@ in the emulator is not covered by -test.timeout). SIGINT and SIGTERM to
 testshard stop every process the same way, and so do SIGHUP and SIGQUIT on
 unix, where each process has its own process group and the kill reaches the
 whole group (elsewhere only the process itself is killed). A signal that was
-ignored when testshard started (SIGHUP under nohup) stays ignored.
+ignored when testshard started stays ignored, for SIGHUP (nohup) and SIGINT
+only: the Go runtime reports no other inherited ignore, so SIGTERM and SIGQUIT
+always stop the run.
 The working directory is --dir (default: the current one), the directory go
 test would have used, so testdata/ paths keep working.
 
 ⛔ THE PARTITION IS PROVEN, NOT ASSUMED. Every shard's -test.v output is read
 back and each top-level "--- PASS|FAIL|SKIP: Name" line that the testing
 package itself framed (a 0x16 marker, which -test.v=test2json adds and which
-a test's own t.Log or a child binary run with plain -test.v cannot forge) is
+a plain t.Log or a child binary run with plain -test.v does not carry) is
 counted, every result on a line. The run
 fails when a test was assigned and printed no result, ran twice, or ran in a
 shard it was not assigned to; when ANY test reported FAIL, whatever the exit
@@ -98,16 +100,23 @@ A test name must also BEGIN once: the framed "=== RUN" lines are counted too.
 A child test binary that a test runs with -test.v=test2json on the inherited
 stdout frames its lines exactly as the testing package does, and cannot be
 told apart, but it begins a name the shard already began; so when the last
-test of a shard re-runs itself that way and ends the process with exit 0, the
-child's result is the only one the name has and the run is RED ("began 2
-times"). -test.count and several -test.cpu values, the only ways to begin a
-name twice on purpose, are refused.
+test of a shard re-runs itself that way and ends the process with
+syscall.Exit(0), the child's result is the only one the name has and the run
+is RED ("began 2 times"). -test.count and several -test.cpu values, the only
+ways to begin a name twice on purpose, are refused.
+
+⚠ A passing test that re-runs itself with the parent's own -test.v=test2json
+(for example a crash test that expects the child to die), or that logs the
+output of such a child, is RED too: it cannot be told from the case above.
+Give the child plain -test.v or none. A child started with a fresh
+exec.Command(os.Args[0], "-test.run=...") is not affected.
 
 ⚠ Outside the guarantee: the testing package marks only its own framing
-lines, so a test that writes the marker bytes to the raw stdout itself can
-forge a result line for its own name, and the run cannot tell it from the real
-one. A child that frames results for tests the shard never reached is caught
-only through the test that ran it, which has no result of its own.
+lines, so a test that writes the marker bytes to the raw stdout itself (or
+whose t.Log text contains them) can forge a result line, and the run cannot
+tell it from the real one. A child that frames results for tests the shard
+never reached is NOT caught when the test that ran it also reports its own
+result.
 
 Output: each line of every shard is printed with a "[k/N] " prefix as it
 arrives, minus the "=== RUN" and "--- PASS" chatter that -test.v adds (--raw

@@ -4,42 +4,36 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
-	"os/signal"
 	"reflect"
 	"syscall"
 	"testing"
 	"time"
 )
 
-// startIgnoring starts this test binary as the testshard program, hanging shards
-// included, with the signals in ignored set to SIG_IGN at its start: what nohup
-// does to SIGHUP. An ignored disposition survives exec.
-func startIgnoring(t *testing.T, dir string, ignored ...os.Signal) (*exec.Cmd, chan error) {
+// startIgnoringHUP starts this test binary as the testshard program, hanging
+// shards included, with SIGHUP set to SIG_IGN at its start: what nohup does. A
+// shell sets the disposition and execs the program (same pid; an ignored
+// disposition survives exec), so this test process's own signals are never
+// touched.
+func startIgnoringHUP(t *testing.T, dir string) (*exec.Cmd, chan error) {
 	t.Helper()
 	self, _ := os.Executable()
-	c := exec.Command(self, "--count", "2", "--timeout", "2m", self)
+	c := exec.Command("sh", "-c", `trap "" HUP; exec "$@"`, "sh", self, "--count", "2", "--timeout", "2m", self)
 	c.Env = append(os.Environ(), "TESTSHARD_AS_CLI=1", "TESTSHARD_FAKE=hangrun", "TESTSHARD_PIDDIR="+dir)
-	var was []os.Signal // already ignored here (this suite under nohup): leave them so
-	for _, s := range ignored {
-		if signal.Ignored(s) {
-			was = append(was, s)
+	t.Cleanup(func() {
+		if c.Process != nil {
+			c.Process.Kill() // a no-op once it has gone
 		}
-	}
-	signal.Ignore(ignored...)
-	err := c.Start()
-	signal.Reset(ignored...) // this test process goes back to its own dispositions
-	signal.Ignore(was...)
-	if err != nil {
+		killRecorded(t, dir)
+	})
+	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
 	go func() { done <- c.Wait() }()
-	t.Cleanup(func() {
-		c.Process.Kill() // a no-op once it has gone
-		killRecorded(t, dir)
-	})
 	for end := time.Now().Add(20 * time.Second); len(pids(t, dir, "gc")) < 3 && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 	}
 	if len(pids(t, dir, "gc")) < 3 {
@@ -58,7 +52,7 @@ func alive(pid int) bool {
 // shards, while a SIGTERM still does.
 func TestSIGHUPIgnoredAtStartDoesNotStopTheRun(t *testing.T) {
 	dir := t.TempDir()
-	c, done := startIgnoring(t, dir, syscall.SIGHUP)
+	c, done := startIgnoringHUP(t, dir)
 	if err := c.Process.Signal(syscall.SIGHUP); err != nil {
 		t.Fatal(err)
 	}
@@ -79,8 +73,9 @@ func TestSIGHUPIgnoredAtStartDoesNotStopTheRun(t *testing.T) {
 	}
 	select {
 	case err := <-done:
-		if err == nil {
-			t.Error("testshard exited 0 after a SIGTERM")
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+			t.Errorf("testshard ended with %v after a SIGTERM, want exit status 1", err)
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("testshard did not stop after SIGTERM")
