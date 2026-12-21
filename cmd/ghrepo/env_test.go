@@ -225,6 +225,8 @@ func TestEnvironmentRefusals(t *testing.T) {
 		{"secret name", []string{"o/r", "secret-delete", "1BAD", "--confirm", "o/r"}},
 		{"--env \"a/b\"", []string{"o/r", "secret-set", "ZPKG_KEY", "--value-stdin", "--env", "a/b"}},
 		{"--env \"a/b\"", []string{"o/r", "secret-delete", "ZPKG_KEY", "--confirm", "o/r", "--env", "a/b"}},
+		{"--env \"..\"", []string{"o/r", "secret-delete", "ZPKG_KEY", "--confirm", "o/r", "--env", ".."}},
+		{"environment name \"..\"", []string{"o/r", "environment", "..", "--branch", "main"}},
 	} {
 		if _, err := s.run(t, c.args...); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%v: err %v, want %q", c.args, err, c.want)
@@ -416,6 +418,16 @@ func TestSecretDeleteDetectsSurvivor(t *testing.T) {
 	s.secrets[""]["ZPKG_KEY"] = "x"
 	s.ignoreDel = true
 	if _, err := s.run(t, "o/r", "secret-delete", "ZPKG_KEY", "--confirm", "o/r"); err == nil || !strings.Contains(err.Error(), "still lists") {
+		t.Fatalf("err %v", err)
+	}
+}
+
+// A lower-case request for a secret GitHub keeps upper-cased must still be seen as a survivor.
+func TestSecretDeleteSurvivorIsFoundCaseInsensitively(t *testing.T) {
+	s := newEnvServer(t)
+	s.secrets[""]["ZPKG_KEY"] = "x"
+	s.fault = faultAt("DELETE /repos/o/r/actions/secrets/zpkg_key", 1, 204, "")
+	if _, err := s.run(t, "o/r", "secret-delete", "zpkg_key", "--confirm", "o/r"); err == nil || !strings.Contains(err.Error(), "still lists") {
 		t.Fatalf("err %v", err)
 	}
 }

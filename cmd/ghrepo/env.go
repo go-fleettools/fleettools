@@ -14,7 +14,8 @@ import (
 
 var envName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,255}$`)
 
-func envNameOK(s string) bool { return envName.MatchString(s) }
+// envNameOK refuses "." and "..": they are path segments, not names.
+func envNameOK(s string) bool { return envName.MatchString(s) && s != "." && s != ".." }
 
 // checkEnvArgs refuses locally, before the token is read.
 func checkEnvArgs(name string, o opts) error {
@@ -200,7 +201,7 @@ func doSecretDelete(out io.Writer, c *http.Client, repoURL, tok string, r repoIn
 		return fmt.Errorf("deleted (204); could not read the list back: %w", err)
 	}
 	for _, n := range names {
-		if n == name {
+		if strings.EqualFold(n, name) { // GitHub stores secret names upper-cased
 			return fmt.Errorf("deleted (204) but %s still lists %s", where, name)
 		}
 	}
