@@ -223,7 +223,7 @@ var (
 	void = regexp.MustCompile(`(?i)\b(expect\w*|would|could|should|might|if|unless|need\w*|require\w*|want\w*|wait\w*|will|until|once|later|plan\w*|` +
 		`defer\w*|pending|skipp\w*|missing|todo|tbd|follow\w*|to\s+come|come|coming|postpon\w+|omit\w*|still)\b`)
 	// hedge: a wish, a plan or a condition, read in the clause before the route.
-	hedge = regexp.MustCompile(`(?i)\b(expect\w*|would|could|should|might|if|unless|whether|will|shall|until|once|hope\w*|plan\w*)\b`)
+	hedge = regexp.MustCompile(`(?i)\b(expect\w*|would|could|should|might|if|unless|whether|will|shall|until|once|later|follow-?ups?|hope\w*|plan\w*)\b`)
 	// segments: a paragraph is read sentence by sentence.
 	segments = regexp.MustCompile(`[.;!?](\s|$)|\n`)
 
@@ -299,8 +299,19 @@ func judged(sentence string) bool {
 func answered(block string) bool {
 	for _, seg := range segments.Split(block, -1) {
 		steps++
-		if addsIt.MatchString(seg) || resultIn(seg) {
+		if resultIn(seg) {
 			return true
+		}
+	}
+	// "This PR adds that measurement" answers only with a figure in the paragraph,
+	// and not when the addition is conditioned or put off ("once the host is
+	// quiet", "in a later commit", "a follow-up").
+	if perf.MatchString(block) {
+		for _, seg := range segments.Split(block, -1) {
+			steps++
+			if addsIt.MatchString(seg) && !hedge.MatchString(seg) {
+				return true
+			}
 		}
 	}
 	return false

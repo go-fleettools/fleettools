@@ -95,7 +95,7 @@ func TestScan(t *testing.T) {
 		"no speed change":     "Ran the comparison on fractal, the Mac being under heavy load: no speed change.\n",
 		"no comparison need":  "No comparison with main is needed under heavy load: the change is a comment.\n",
 		"times is a count":    "The flaky test failed 3 times under load and was skipped.\n",
-		"adds that measure":   "The README said the default had not been re-measured, because the machine's load was too high at the time. This PR adds that measurement, taken on a clean checkout.\n",
+		"adds that measure":   "The README said the default had not been re-measured, because the machine's load was too high at the time. This PR adds that measurement, taken on a clean checkout.\nStrict: 4.27 ms.\n",
 	}
 	for name, s := range allowed {
 		if got := Scan(s); len(got) != 0 {
@@ -177,6 +177,14 @@ func TestScanReviews(t *testing.T) {
 		"Benchmark deferred, load 40. We would run it on fractal for 12 ns/op.\n",
 		"Benchmark deferred, load 40. I expect fractal gives 12 ns/op.\n",
 		"Benchmark deferred, load 40. If fractal answers it gives 12 ns/op.\n",
+		// "adds the missing measurement" is no answer when conditioned, put off, or
+		// without a figure.
+		"Benchmark deferred, load 40. Once the host is quiet, this PR adds the missing measurement.\n",
+		"Benchmark deferred, load 40, so this PR adds the missing benchmark in a later commit.\n",
+		"Benchmark deferred, load 40. A follow-up: it adds the missing benchmark.\n",
+		"Benchmark deferred under load 40; this change adds the missing benchmark.\n",
+		"Benchmark deferred, load 40.\nThis PR adds the missing benchmark.\n",
+		"Benchmark deferred, load 40.\nOnce quiet, this PR adds the missing benchmark: 12 ns/op.\n",
 		// Seventh review: other negations of the route.
 		"Benchmark deferred (load 40). fractal wasn't tried, 12 ns/op on the Mac.\n",
 		"Benchmark deferred (load 40). None of it ran on fractal, 12 ns/op on the Mac.\n",
