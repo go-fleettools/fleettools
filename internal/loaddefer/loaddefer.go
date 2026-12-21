@@ -116,7 +116,10 @@ var (
 	measure = regexp.MustCompile(`(?i)\b(measur\w+|benchmark\w*|bench|timings?|timed|wall[\s-]?(clock\s+)?time|ns/op|performance|perf|throughput|speed-?ups?|latenc\w+|runtimes?|` +
 		// Nouns a deferral names without the word "measurement" (the corpus review
 		// of the fifth review): "no times are quoted", "the A/B is deferred".
-		`comparisons?|a/b|refbench|times|speed|unmeasured|re-?measur\w+)\b`)
+		// "times" and "speed" count only where they name the figure: "failed 3 times
+		// under load" is a count.
+		`comparisons?|a/b|refbench|speed|unmeasured|re-?measur\w+|` +
+		`no\s+times|times\s+(\([^)]*\)\s+)?(are|were|is|was|not|unmeasured)\b)\b`)
 
 	// neutral blanks phrases that look like the cues and are not: a load
 	// balancer, a deferred load of pages, "is not measured by this unit test".
@@ -126,6 +129,10 @@ var (
 		// "times out under load" is a timeout; "not the refbench run" labels a
 		// measurement taken anyway ("indicative, not the refbench run: 162 -> 88 ns").
 		`\btimes\s+out\b|\bnot\s+the\s+refbench(\s+(gate|run))?\b`)
+	// addsIt: the paragraph says the change adds the measurement a deferral names
+	// ("The README said X had not been re-measured, because of load. This PR adds
+	// that measurement").
+	addsIt = regexp.MustCompile(`(?i)\b(this\s+(pr|change)|it)\s+adds\s+(that|those|the\s+missing)\s+(measurement|timing|benchmark|number|figure|comparison)s?\b`)
 
 	// archFact: the fact the refusal asks for, that no offload host runs macOS code.
 	// arm64 is not excused: the ubuntu-24.04-arm runner is a route for it.
@@ -146,7 +153,10 @@ var (
 		// Participles only: "never measure at a load above 8" is the rule being
 		// stated, "was not measured" is a deferral.
 		`(not|never)\s+(\w+\s+){0,2}(re-?)?(measured|benchmarked|timed|run|taken|made|done|collected|recorded|available|attempted|quoted|reported|claimed|published)|` +
-		`no\s+(\w+\s+){0,2}(measurements?|timings?|benchmarks?|numbers|figures|times|speed|comparisons?|claims?)|` +
+		`no\s+(\w+\s+){0,2}(measurements?|timings?|benchmarks?|numbers|figures|claims?)|` +
+		// "no speed claim", "no times are quoted"; not "no speed regression" or "no
+		// comparison with main is needed", which are results.
+		`no\s+(\w+\s+){0,2}(speed|times|comparisons?)\s+(\w+\s+)?(claims?|figures?|numbers?|quoted|reported|given|taken|made|measured|recorded|available|claimed)|` +
 		`(could|can|did|do|does|was|were|will|would|is|are|have|has)n'?t\s+(\w+\s+){0,3}(re-?)?(measur|benchmark|time|run|taken|made)\w*|` +
 		`(could|can|did|do|does|was|were|will|would)\s+not\s+(\w+\s+){0,3}(re-?)?(measur|benchmark|time|run|taken|made)\w*|` +
 		`unable\s+to\s+(\w+\s+){0,2}(measure|benchmark|time))\b`)
@@ -196,9 +206,11 @@ var (
 		`\b(offload|fractal)\b[^.;,]{0,40}\b(tried|used|asked|answered)\s+nothing\b|` +
 		`\b(nothing|none)\b[^.;,]{0,20}\b(on|via|with|from)\s+(the\s+)?(offload|fractal)\b`)
 	// negatedOn: "never measured on fractal": a negation, then the route as the
-	// place, in one clause; a conjunction, a colon, a parenthesis or a dash between
-	// them ends the negation ("not run here (load 40): on fractal 12 ns/op").
-	negatedOn = regexp.MustCompile(`(?i)(?:\b(?:not|never)\b|n't)((?:[^.;,:()—–-]|-\w){0,30}?)\b(?:on|via|with|from|using|through|by)\s+(?:the\s+)?(?:offload|fractal)\b`)
+	// place, in one clause; a conjunction or a colon between them ends the negation
+	// ("not run here (load 40): on fractal 12 ns/op" says what the route gave). An
+	// aside in parentheses or dashes does not: "not (today) run on fractal",
+	// "never - this week - measured on fractal" are still negated.
+	negatedOn = regexp.MustCompile(`(?i)(?:\b(?:not|never)\b|n't)([^.;,:]{0,30}?)\b(?:on|via|with|from|using|through|by)\s+(?:the\s+)?(?:offload|fractal)\b`)
 	// failure: the route did not answer, from its own words. The exit codes are
 	// those `offload bench --help` documents (71-77, 80); 0 or go's own is none.
 	failure = regexp.MustCompile(`(?i)\b(offload(-ccdps\S*)?|fractal)\b[^.;]{0,40}?\b(exit(ed|s)?\s+(code\s+|status\s+)?\W?\s*(7[1-7]|80)|unreachable|unavailable|busy|(is|was|were|went)\s+down|timed\s+out)\b|` +
@@ -210,6 +222,8 @@ var (
 	// voids it. A deferral said BEFORE the evidence is the one it answers.
 	void = regexp.MustCompile(`(?i)\b(expect\w*|would|could|should|might|if|unless|need\w*|require\w*|want\w*|wait\w*|will|until|once|later|plan\w*|` +
 		`defer\w*|pending|skipp\w*|missing|todo|tbd|follow\w*|to\s+come|come|coming|postpon\w+|omit\w*|still)\b`)
+	// hedge: a wish, a plan or a condition, read in the clause before the route.
+	hedge = regexp.MustCompile(`(?i)\b(expect\w*|would|could|should|might|if|unless|whether|will|shall|until|once|hope\w*|plan\w*)\b`)
 	// segments: a paragraph is read sentence by sentence.
 	segments = regexp.MustCompile(`[.;!?](\s|$)|\n`)
 
@@ -285,7 +299,7 @@ func judged(sentence string) bool {
 func answered(block string) bool {
 	for _, seg := range segments.Split(block, -1) {
 		steps++
-		if resultIn(seg) {
+		if addsIt.MatchString(seg) || resultIn(seg) {
 			return true
 		}
 	}
@@ -310,7 +324,20 @@ func negatedRoute(seg string) bool {
 // evidence ("skipped on the Mac, then run on fractal: 12 ns/op") are the ones it
 // answers; a wish, plan or deferral from the evidence on voids it.
 func resultIn(seg string) bool {
-	r := route.FindStringIndex(seg)
+	// The route counts where its own clause does not wish, plan or condition it:
+	// "We would run it on fractal for 12 ns/op", "I expect fractal gives ...",
+	// "If fractal answers ...". The clause runs back to the last , ; : ( ) or |.
+	var r []int
+	for _, p := range route.FindAllStringIndex(seg, -1) {
+		pre := seg[:p[0]]
+		if i := strings.LastIndexAny(pre, ",;:()|"); i >= 0 {
+			pre = pre[i+1:]
+		}
+		if !hedge.MatchString(pre) {
+			r = p
+			break
+		}
+	}
 	if r == nil {
 		return false
 	}
