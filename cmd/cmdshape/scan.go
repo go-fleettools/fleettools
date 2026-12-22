@@ -236,14 +236,28 @@ func useOf(n ast.Node) (use string, ok bool) {
 	return s, true
 }
 
+// commandAt answers the command node n is, or nil. A node that only wraps a
+// command (&, parentheses) answers nil: the literal under it is visited on its
+// own, so each command is counted once. A statement or a file is not an
+// expression and cmdExpr(nil) is nil; cmdExpr never answers a unary with
+// itself. TestScanFileFilterIsEquivalentToTheGuardedOne holds this filter
+// equal to the one with explicit "not an expression" and "unary" guards.
+func commandAt(n ast.Node) ast.Node {
+	e, _ := n.(ast.Expr)
+	c := cmdExpr(e)
+	if c == nil || c != n {
+		return nil
+	}
+	return c
+}
+
 func scanFile(fset *token.FileSet, f *ast.File, rel string) []Command {
 	roots := markRoots(f)
 	var out []Command
 	ast.Inspect(f, func(n ast.Node) bool {
-		e, _ := n.(ast.Expr) // nil for a statement or a file; cmdExpr(nil) is nil
-		c := cmdExpr(e)
-		if c == nil || c != n {
-			return true // the literal under & is visited on its own
+		c := commandAt(n)
+		if c == nil {
+			return true
 		}
 		use, ok := useOf(c)
 		out = append(out, Command{
