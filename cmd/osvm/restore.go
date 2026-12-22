@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/gophercloud/gophercloud/v2"
 	"github.com/gophercloud/gophercloud/v2/openstack/blockstorage/v3/volumes"
 	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/keypairs"
 	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/servers"
@@ -21,6 +22,7 @@ type restoreOpts struct {
 	Manifest             string
 	Confirm, Wait, AnyIP bool
 	Timeout              time.Duration
+	WithoutVolume        []string
 }
 
 func restoreCmd(cloud *string) *cobra.Command {
@@ -36,6 +38,9 @@ func restoreCmd(cloud *string) *cobra.Command {
 			"printed before and after. Booting needs the cores backup freed: Nova answers 403 when the quota has no room. The server boots in\n" +
 			"the availability zone of the manifest. NOT RESTORED: floating IPs, user data, tags, server groups and scheduler hints, config\n" +
 			"drive, the server description, port settings, ephemeral and swap disks, and the content of memory.\n" +
+			"A volume of the manifest that was deleted on purpose makes restore fail with 404; list its id with --without-volume (repeatable) to\n" +
+			"restore without it: the id must be in the manifest and Cinder must answer 404 for it (a volume that still exists, in any status, is\n" +
+			"refused: reattach it), the plan says it will NOT be reattached, and only the volumes really reattached make restore wait for ACTIVE.\n" +
 			"Nova API: https://docs.openstack.org/api-ref/compute/#create-server and #attach-a-volume-to-an-instance",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -56,12 +61,35 @@ func restoreCmd(cloud *string) *cobra.Command {
 	f.BoolVar(&o.Confirm, "confirm", false, "act; without it the plan is printed and nothing is created")
 	f.BoolVar(&o.Wait, "wait", false, "wait until the server is ACTIVE and its volumes are attached, bounded by --timeout")
 	f.BoolVar(&o.AnyIP, "any-ip", false, "when a fixed IP of the manifest is taken, let Nova pick another address on that network instead of refusing")
+	f.StringArrayVar(&o.WithoutVolume, "without-volume", nil, "id of a manifest volume that was deleted on purpose: restore without it (repeatable); refused when the id is not in the manifest or the volume still exists")
 	f.DurationVar(&o.Timeout, "timeout", 10*time.Minute, "bound of each wait")
 	return c
 }
 
+// withoutVolumes turns the --without-volume ids into a set, refusing an id the manifest does not list.
+func withoutVolumes(m *manifest, ids []string) (map[string]bool, error) {
+	skip := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		found := false
+		for _, v := range m.Volumes {
+			if v.ID == id {
+				found = true
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf("--without-volume %s: not a volume of the manifest: refusing", id)
+		}
+		skip[id] = true
+	}
+	return skip, nil
+}
+
 func restore(ctx context.Context, cloud string, o restoreOpts, w io.Writer) error {
 	m, err := readManifest(o.Manifest)
+	if err != nil {
+		return err
+	}
+	skip, err := withoutVolumes(m, o.WithoutVolume)
 	if err != nil {
 		return err
 	}
@@ -98,14 +126,25 @@ func restore(ctx context.Context, cloud string, o restoreOpts, w io.Writer) erro
 	if len(m.Volumes) > 0 && c.volume == nil {
 		return errors.New("the manifest has volumes and the catalog has no block storage service: refusing")
 	}
+	attach := make([]manifestVolume, 0, len(m.Volumes))
 	for _, v := range m.Volumes {
 		got, err := volumes.Get(ctx, c.volume, v.ID).Extract()
+		if gophercloud.ResponseCodeIs(err, 404) {
+			if !skip[v.ID] {
+				return fmt.Errorf("volume %s is gone (404); pass --without-volume %s to restore without it", v.ID, v.ID)
+			}
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("volume %s: %w", v.ID, err)
+		}
+		if skip[v.ID] {
+			return fmt.Errorf("volume %s exists (status %q) and cannot be dropped with --without-volume: it must be reattached: refusing", v.ID, got.Status)
 		}
 		if got.Status != "available" {
 			return fmt.Errorf("volume %s is %q, not available: refusing", v.ID, got.Status)
 		}
+		attach = append(attach, v)
 	}
 	nets := make([]servers.Network, 0, len(m.Networks))
 	var taken []string
@@ -135,6 +174,10 @@ func restore(ctx context.Context, cloud string, o restoreOpts, w io.Writer) erro
 		if dev == "" {
 			dev = "auto"
 		}
+		if skip[v.ID] {
+			fmt.Fprintf(w, "plan: volume %s (%s) is gone and will NOT be reattached (--without-volume)\n", v.ID, dev)
+			continue
+		}
 		fmt.Fprintf(w, "plan: reattach volume %s as %s\n", v.ID, dev)
 	}
 	if !o.Confirm {
@@ -151,14 +194,14 @@ func restore(ctx context.Context, cloud string, o restoreOpts, w io.Writer) erro
 		return fmt.Errorf("boot %s: %w", m.Server.Name, err)
 	}
 	fmt.Fprintf(w, "server created: %s id=%s\n", m.Server.Name, srv.ID)
-	if o.Wait || len(m.Volumes) > 0 {
+	if o.Wait || len(attach) > 0 {
 		never := func(string) bool { return false }
 		if _, err := pollServerStatus(ctx, c, *srv, o.Timeout, "ACTIVE", func(s string) bool { return s == "ACTIVE" }, never); err != nil {
 			return err
 		}
 		fmt.Fprintf(w, "server ACTIVE: %s id=%s\n", m.Server.Name, srv.ID)
 	}
-	for _, v := range m.Volumes {
+	for _, v := range attach {
 		if _, err := volumeattach.Create(ctx, c.compute, srv.ID, volumeattach.CreateOpts{VolumeID: v.ID, Device: v.Device}).Extract(); err != nil {
 			return fmt.Errorf("attach volume %s to %s: %w (the server %s is kept)", v.ID, m.Server.Name, err, srv.ID)
 		}

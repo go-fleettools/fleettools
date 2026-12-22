@@ -46,6 +46,7 @@ type bkCloud struct {
 	attached       bool
 	attachFail     bool
 	volMissing     bool
+	volFail        bool   // Cinder answers 500 for volume v2
 	namedFail      bool   // the image listing answers 500
 	noAddr         bool   // the server has no addresses
 	imgGone        bool   // the snapshot image answers 404
@@ -200,6 +201,10 @@ func (b *bkCloud) handle(w http.ResponseWriter, r *http.Request) bool {
 	case "GET /volume/v3/p1/volumes/v2":
 		if b.volMissing {
 			reply(404, `{}`)
+			return true
+		}
+		if b.volFail {
+			reply(500, `{}`)
 			return true
 		}
 		st := orDefault(b.volStatus, "available")
