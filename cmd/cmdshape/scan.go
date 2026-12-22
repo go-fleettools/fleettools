@@ -240,16 +240,10 @@ func scanFile(fset *token.FileSet, f *ast.File, rel string) []Command {
 	roots := markRoots(f)
 	var out []Command
 	ast.Inspect(f, func(n ast.Node) bool {
-		e, isExpr := n.(ast.Expr)
-		if !isExpr {
-			return true
-		}
-		if _, isUnary := e.(*ast.UnaryExpr); isUnary {
-			return true // the literal under & is visited on its own
-		}
+		e, _ := n.(ast.Expr) // nil for a statement or a file; cmdExpr(nil) is nil
 		c := cmdExpr(e)
 		if c == nil || c != n {
-			return true
+			return true // the literal under & is visited on its own
 		}
 		use, ok := useOf(c)
 		out = append(out, Command{

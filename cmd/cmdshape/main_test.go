@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"go/ast"
+	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
@@ -328,6 +329,43 @@ func TestUnreadableFileExitsTwo(t *testing.T) {
 // Holds scan.go:109 (the tie-break on File): the order is by file, then line.
 // a.go's command is on a LATER line than b.go's, so sorting by line alone gives
 // b.go first.
+// A literal behind & or ( ) is counted exactly once, by value or by address, and
+// the nodes that are not expressions (the file, statements) yield nothing.
+func TestScanFileCountsEachLiteralOnce(t *testing.T) {
+	src := `package p
+
+import "github.com/spf13/cobra"
+
+var a = &cobra.Command{Use: "a-b"}
+var b = cobra.Command{Use: "c-d"}
+var c = (&cobra.Command{Use: "e-f"})
+
+func f() {
+	x := 1
+	_ = x
+}
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "p.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := scanFile(fset, f, "p.go")
+	if len(got) != 3 || got[0].Word != "a-b" || got[1].Word != "c-d" || got[2].Word != "e-f" {
+		t.Fatalf("got %+v", got)
+	}
+	if cmdExpr(nil) != nil {
+		t.Fatal("cmdExpr(nil) must be nil")
+	}
+	none, err := parser.ParseFile(fset, "q.go", "package q\n\nfunc g() { _ = 1 }\n", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scanFile(fset, none, "q.go"); len(got) != 0 {
+		t.Fatalf("no literal, got %+v", got)
+	}
+}
+
 func TestScanOrdersByFileThenLine(t *testing.T) {
 	late := "package main\n\nimport \"github.com/spf13/cobra\"\n\n\n\n\n\n\nvar a = &cobra.Command{Use: \"a-one\"}\nvar b = &cobra.Command{Use: \"a-two\"}\n"
 	early := "package main\n\nimport \"github.com/spf13/cobra\"\n\nvar c = &cobra.Command{Use: \"b-one\"}\n"
