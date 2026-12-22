@@ -39,7 +39,8 @@ func restoreCmd(cloud *string) *cobra.Command {
 			"printed before and after. Booting needs the cores backup freed: Nova answers 403 when the quota has no room. The server boots in\n" +
 			"the availability zone of the manifest. NOT RESTORED: floating IPs, user data, tags, server groups and scheduler hints, config\n" +
 			"drive, the server description, port settings, ephemeral and swap disks, and the content of memory.\n" +
-			"A volume of the manifest that was deleted on purpose makes restore fail with 404; list its id with --without-volume (repeatable) to\n" +
+			"A volume of the manifest that was deleted on purpose makes restore fail naming this flag, but only when Cinder answers 404 with its\n" +
+			"itemNotFound body (any other 404 gets the generic volume error); list its id with --without-volume (repeatable) to\n" +
 			"restore without it: the id must be in the manifest and Cinder must answer 404 with its itemNotFound body for it (a volume that still\n" +
 			"exists, in any status, is refused: reattach it; a 404 without that body is refused too: --without-volume trusts Cinder's itemNotFound\n" +
 			"answer and nothing else), the plan says it will NOT be reattached, and only the volumes really reattached make restore wait for ACTIVE.\n" +
@@ -69,19 +70,31 @@ func restoreCmd(cloud *string) *cobra.Command {
 }
 
 // cinderVolumeGone reports whether err is Cinder's own "volume not found" answer: a 404 whose body is
-// {"itemNotFound": {...}}. Any other 404 (a proxy, a wrong path) is not proof the volume is gone; raw is its body.
+// {"itemNotFound": {...}}. Any other 404 (a proxy, a wrong path) is not proof the volume is gone; raw is its body, clipped when it is not Cinder's.
 func cinderVolumeGone(err error) (gone bool, raw string) {
 	var ue gophercloud.ErrUnexpectedResponseCode
 	if !errors.As(err, &ue) || ue.Actual != 404 {
 		return false, ""
 	}
-	var b struct {
-		ItemNotFound *json.RawMessage `json:"itemNotFound"`
+	// encoding/json matches struct field names case-insensitively, so look the exact key up in a map.
+	var b map[string]json.RawMessage
+	if json.Unmarshal(ue.Body, &b) == nil {
+		if _, ok := b["itemNotFound"]; ok {
+			return true, string(ue.Body)
+		}
 	}
-	if json.Unmarshal(ue.Body, &b) == nil && b.ItemNotFound != nil {
-		return true, string(ue.Body)
+	return false, clipBody(string(ue.Body))
+}
+
+// maxRawBody bounds the body quoted in an error: a proxy's 404 page can be a whole HTML document.
+const maxRawBody = 256
+
+// clipBody returns raw cut to maxRawBody bytes, with a visible marker of the full length when it was cut.
+func clipBody(raw string) string {
+	if len(raw) <= maxRawBody {
+		return raw
 	}
-	return false, string(ue.Body)
+	return fmt.Sprintf("%s…(%d bytes)", raw[:maxRawBody], len(raw))
 }
 
 // withoutVolumes turns the --without-volume ids into a set, refusing an id the manifest does not list.

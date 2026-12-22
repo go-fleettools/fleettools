@@ -454,6 +454,39 @@ func TestRestoreWithoutVolumeNeedsCindersItemNotFound(t *testing.T) {
 	}
 }
 
+func TestRestoreBare404BodyIsClipped(t *testing.T) {
+	b := rsReady(t)
+	b.volBare404 = true
+	b.volBareBody = "<html>" + strings.Repeat("x", 600) + "</html>" // 613 bytes: a proxy's error page
+	_, err := run(rsArgs(rsManifest(t, nil), "--confirm", "--without-volume=v2")...)
+	if err == nil || !strings.Contains(err.Error(), "…(613 bytes)") || strings.Contains(err.Error(), strings.Repeat("x", 257)) ||
+		!strings.Contains(err.Error(), strings.Repeat("x", 200)) {
+		t.Fatal(err)
+	}
+}
+
+func TestRestoreBody256BytesIsNotClipped(t *testing.T) {
+	b := rsReady(t)
+	b.volBare404 = true
+	b.volBareBody = strings.Repeat("y", 256)
+	_, err := run(rsArgs(rsManifest(t, nil), "--confirm", "--without-volume=v2")...)
+	if err == nil || !strings.Contains(err.Error(), strings.Repeat("y", 256)+`")`) || strings.Contains(err.Error(), "bytes)") {
+		t.Fatal(err)
+	}
+}
+
+func TestRestoreItemNotFoundKeyIsCaseSensitive(t *testing.T) {
+	for _, body := range []string{`{"ItemNotFound":{"code":404}}`, `{"itemnotfound":{"code":404}}`} {
+		b := rsReady(t)
+		b.volBare404 = true
+		b.volBareBody = body
+		_, err := run(rsArgs(rsManifest(t, nil), "--confirm", "--without-volume=v2")...)
+		if err == nil || !strings.Contains(err.Error(), "without an itemNotFound body") || strings.Contains(err.Error(), "is gone") {
+			t.Fatalf("%s: %v", body, err)
+		}
+	}
+}
+
 func TestRestoreBare404OfAnUnlistedVolumeIsNotCalledGone(t *testing.T) {
 	b := rsReady(t)
 	b.volBare404 = true

@@ -47,6 +47,7 @@ type bkCloud struct {
 	attachFail     bool
 	volMissing     bool
 	volBare404     bool   // a 404 for volume v2 whose body is not Cinder's itemNotFound
+	volBareBody    string // the body of that 404 (default {})
 	volFail        bool   // Cinder answers 500 for volume v2
 	namedFail      bool   // the image listing answers 500
 	noAddr         bool   // the server has no addresses
@@ -208,7 +209,7 @@ func (b *bkCloud) handle(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		if b.volBare404 {
-			reply(404, `{}`)
+			reply(404, orDefault(b.volBareBody, `{}`))
 			return true
 		}
 		if b.volFail {
