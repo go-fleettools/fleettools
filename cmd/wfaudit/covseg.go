@@ -15,20 +15,51 @@ type rawSeg struct {
 	after  string   // what joins it to the next: "", ";", "&&", "||", "|" or "&"
 	cond   bool     // the condition of an if, elif, while or until, or negated with !
 	group  bool     // it opens a { } or ( ) group, which the caller reads as a whole
+	subst  bool     // it runs inside a $( ) or backticks: its exit status is the substitution's, not the step's
+	sets   []string // the names its leading assignments set (NAME=value before the command word)
 }
 
 // rawSegments splits s into its simple commands, the commands nested in $( ),
 // backticks and ( ) included, in one pass.
 func rawSegments(s string) []rawSeg {
+	segs, _ := rawSegmentsBounded(s)
+	return segs
+}
+
+// maxNest bounds how deep $( ), backticks and ( ) may nest. Every level keeps
+// its own copy of the text it holds, so the cost of a nest of depth d over n
+// bytes is d*n: a hand-written script nests a few levels, and 64 costs 64 times
+// the text, where unbounded it was quadratic (10 KB of "$(" allocated 27 MB,
+// 40 KB 419 MB).
+const maxNest = 64
+
+// rawSegmentsBounded is rawSegments with the nesting bound: deep reports that s
+// nests past maxNest, and then the segments are incomplete and must not be
+// judged: the caller refuses.
+func rawSegmentsBounded(s string) (segs []rawSeg, deep bool) {
+	segs, deep, _ = rawSegmentsChecked(s)
+	return segs, deep
+}
+
+// rawSegmentsChecked is rawSegmentsBounded that also reports unbalanced: s
+// closes a ( ) or { } group it did not open, or leaves one open (XCU 2.9.4: a
+// group is one compound command, so text that splits one cannot be cut out
+// line by line). It is only meaningful when deep is false.
+func rawSegmentsChecked(s string) (segs []rawSeg, deep, unbalanced bool) {
 	p := &segParser{s: s}
 	p.parse(0, "", false)
-	return p.out
+	return p.out, p.deep, p.unbalanced || p.brace != 0
 }
 
 type segParser struct {
-	s   string
-	i   int
-	out []rawSeg
+	s          string
+	i          int
+	out        []rawSeg
+	depth      int
+	deep       bool // the nesting passed maxNest: the parse stopped
+	sub        int  // $( ) and backtick levels the cursor is inside
+	brace      int  // { opened and not yet closed
+	unbalanced bool // a ) or } without its opener, or a ( or $( never closed
 }
 
 // closeSingle is the index of the quote that closes the single quote opened at
@@ -56,6 +87,13 @@ func closeSingle(s string, i int) int {
 // text it read, closer excluded. before is what joins its first command to the
 // one before; group marks that command as opening a group.
 func (p *segParser) parse(closer byte, before string, group bool) string {
+	if p.depth >= maxNest {
+		p.deep = true
+		p.i = len(p.s)
+		return ""
+	}
+	p.depth++
+	defer func() { p.depth-- }()
 	start := p.i
 	var raw, wb strings.Builder
 	emit := func(after string) {
@@ -63,16 +101,26 @@ func (p *segParser) parse(closer byte, before string, group bool) string {
 		if text != "" {
 			w := strings.Fields(wb.String())
 			cond, grp := false, group
+			var sets []string
 			for len(w) > 0 && (shellKeywords[w[0]] || assignWord.MatchString(w[0])) {
+				if k := strings.IndexByte(w[0], '='); k > 0 && !shellKeywords[w[0]] {
+					sets = append(sets, w[0][:k])
+				}
 				switch w[0] {
 				case "if", "elif", "while", "until", "!":
 					cond = true
 				case "{":
 					grp = true
+					p.brace++
+				case "}":
+					if p.brace--; p.brace < 0 {
+						p.brace = 0
+						p.unbalanced = true
+					}
 				}
 				w = w[1:]
 			}
-			p.out = append(p.out, rawSeg{words: w, raw: text, piped: before == "|", before: before, after: after, cond: cond, group: grp})
+			p.out = append(p.out, rawSeg{words: w, raw: text, piped: before == "|", before: before, after: after, cond: cond, group: grp, subst: p.sub > 0, sets: sets})
 			group = false
 		}
 		raw.Reset()
@@ -118,6 +166,7 @@ func (p *segParser) parse(closer byte, before string, group bool) string {
 				return p.s[start : p.i-1]
 			}
 			emit(";")
+			p.unbalanced = true // a ) that closes nothing
 		case c == ';' || c == '\n':
 			p.i++
 			emit(";")
@@ -145,6 +194,9 @@ func (p *segParser) parse(closer byte, before string, group bool) string {
 		}
 	}
 	emit("")
+	if closer == ')' {
+		p.unbalanced = true // the text ended before the )
+	}
 	return p.s[start:]
 }
 
@@ -156,7 +208,9 @@ func (p *segParser) nested(raw *strings.Builder) bool {
 	case strings.HasPrefix(rest, "$("):
 		p.i += 2
 		raw.WriteString("$(")
+		p.sub++
 		raw.WriteString(p.parse(')', "", false))
+		p.sub--
 		raw.WriteByte(')')
 	case strings.HasPrefix(rest, "`"):
 		end := len(p.s)
@@ -165,9 +219,15 @@ func (p *segParser) nested(raw *strings.Builder) bool {
 		}
 		inner := p.s[p.i+1 : end]
 		raw.WriteString(p.s[p.i:min(end+1, len(p.s))])
-		sub := &segParser{s: inner}
+		sub := &segParser{s: inner, depth: p.depth, sub: p.sub + 1}
 		sub.parse(0, "", false)
 		p.out = append(p.out, sub.out...)
+		if sub.deep {
+			p.deep = true
+		}
+		if sub.unbalanced || sub.brace != 0 {
+			p.unbalanced = true
+		}
 		p.i = min(end+1, len(p.s))
 	case strings.HasPrefix(rest, "${{"), strings.HasPrefix(rest, "${"):
 		term := "}"
