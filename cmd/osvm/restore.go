@@ -8,6 +8,7 @@ import (
 	"io"
 	"regexp"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gophercloud/gophercloud/v2"
 	"github.com/gophercloud/gophercloud/v2/openstack/blockstorage/v3/volumes"
@@ -79,7 +80,9 @@ func cinderVolumeGone(err error) (gone bool, raw string) {
 	// encoding/json matches struct field names case-insensitively, so look the exact key up in a map.
 	var b map[string]json.RawMessage
 	if json.Unmarshal(ue.Body, &b) == nil {
-		if _, ok := b["itemNotFound"]; ok {
+		// the value must be a JSON object: null, a string, a number or an array is not Cinder's answer.
+		var item map[string]json.RawMessage
+		if v, ok := b["itemNotFound"]; ok && json.Unmarshal(v, &item) == nil && item != nil {
 			return true, string(ue.Body)
 		}
 	}
@@ -94,7 +97,11 @@ func clipBody(raw string) string {
 	if len(raw) <= maxRawBody {
 		return raw
 	}
-	return fmt.Sprintf("%s…(%d bytes)", raw[:maxRawBody], len(raw))
+	cut := maxRawBody
+	for cut > 0 && !utf8.RuneStart(raw[cut]) { // never end the quote inside a multi-byte character
+		cut--
+	}
+	return fmt.Sprintf("%s…(%d bytes)", raw[:cut], len(raw))
 }
 
 // withoutVolumes turns the --without-volume ids into a set, refusing an id the manifest does not list.
