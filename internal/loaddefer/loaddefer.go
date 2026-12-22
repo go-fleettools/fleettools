@@ -129,11 +129,6 @@ var (
 		// "times out under load" is a timeout; "not the refbench run" labels a
 		// measurement taken anyway ("indicative, not the refbench run: 162 -> 88 ns").
 		`\btimes\s+out\b|\bnot\s+the\s+refbench(\s+(gate|run))?\b`)
-	// addsIt: the paragraph says the change adds the measurement a deferral names
-	// ("The README said X had not been re-measured, because of load. This PR adds
-	// that measurement").
-	addsIt = regexp.MustCompile(`(?i)\b(this\s+(pr|change)|it)\s+adds\s+(that|those|the\s+missing)\s+(measurement|timing|benchmark|number|figure|comparison)s?\b`)
-
 	// archFact: the fact the refusal asks for, that no offload host runs macOS code.
 	// arm64 is not excused: the ubuntu-24.04-arm runner is a route for it.
 	archFact = regexp.MustCompile(`(?i)\bno\s+(offload|fractal)\b[^.;]{0,40}\b(macos|darwin|apple)|` +
@@ -301,28 +296,6 @@ func answered(block string) bool {
 		steps++
 		if resultIn(seg) {
 			return true
-		}
-	}
-	// "This PR adds that measurement" answers only with a figure in the paragraph,
-	// and not when the addition is conditioned or put off ("once the host is
-	// quiet", "in a later commit", "a follow-up").
-	// The figure must come AFTER the phrase: one before it is the old figure the
-	// deferral quotes ("main was 12 ns/op").
-	segs := segments.Split(block, -1)
-	for i, seg := range segs {
-		steps++
-		m := addsIt.FindStringIndex(seg)
-		if m == nil || hedge.MatchString(seg) {
-			continue
-		}
-		if perf.MatchString(seg[m[1]:]) {
-			return true
-		}
-		for _, later := range segs[i+1:] {
-			steps++
-			if perf.MatchString(later) {
-				return true
-			}
 		}
 	}
 	return false

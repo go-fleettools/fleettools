@@ -3,6 +3,7 @@ package loaddefer
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestScan(t *testing.T) {
@@ -95,8 +96,6 @@ func TestScan(t *testing.T) {
 		"no speed change":     "Ran the comparison on fractal, the Mac being under heavy load: no speed change.\n",
 		"no comparison need":  "No comparison with main is needed under heavy load: the change is a comment.\n",
 		"times is a count":    "The flaky test failed 3 times under load and was skipped.\n",
-		"adds same sentence":  "The README said the default had not been re-measured, because the machine's load was too high at the time. This PR adds that measurement: 4.27 ms.\n",
-		"adds that measure":   "The README said the default had not been re-measured, because the machine's load was too high at the time. This PR adds that measurement, taken on a clean checkout.\nStrict: 4.27 ms.\n",
 	}
 	for name, s := range allowed {
 		if got := Scan(s); len(got) != 0 {
@@ -193,6 +192,12 @@ func TestScanReviews(t *testing.T) {
 		"Benchmark deferred under load 40, main was 3x slower before. This change adds the missing comparison soon.\n",
 		"Benchmark deferred under load 40, main was 12 ns/op. This PR adds the missing benchmark.\n",
 		"Benchmark deferred under load 40, main was 12 ns/op. Afterwards, it adds the missing benchmark.\n",
+		// "Adds the missing benchmark" is not an answer: an old figure after it,
+		// "when", "eventually" and a hedge in the previous sentence all defer.
+		"Benchmark deferred under load 40. This PR adds the missing benchmark. Main was 12 ns/op last month.\n",
+		"Benchmark deferred under load 40. This PR adds the missing measurement when the host is quiet; main is 12 ns/op.\n",
+		"Benchmark deferred under load 40. Eventually this PR adds the missing benchmark, 12 ns/op on main today.\n",
+		"Benchmark deferred under load 40, to be redone. This PR adds the missing benchmark. Main is 12 ns/op.\n",
 		// Seventh review: other negations of the route.
 		"Benchmark deferred (load 40). fractal wasn't tried, 12 ns/op on the Mac.\n",
 		"Benchmark deferred (load 40). None of it ran on fractal, 12 ns/op on the Mac.\n",
@@ -456,9 +461,13 @@ func TestGuardReturns(t *testing.T) {
 }
 
 func TestScanHostileSize(t *testing.T) {
-	for _, unit := range []string{"Timing deferred, load 248.\n", "fractal fractal fractal ", "load load load ", "not not not deferred "} {
+	for _, unit := range []string{"Timing deferred, load 248.\n", "fractal fractal fractal ", "load load load ", "not not not deferred ", "Benchmark deferred, load 40. This PR adds the missing benchmark. "} {
 		s := strings.Repeat(unit, MaxText/len(unit))
+		start := time.Now()
 		Scan(s)
+		if d := time.Since(start); d > 10*time.Second {
+			t.Fatalf("%q: Scan took %v", unit, d)
+		}
 	}
 }
 
