@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -31,16 +32,17 @@ func restoreCmd(cloud *string) *cobra.Command {
 		Use:   "restore",
 		Short: "boot a server again from a manifest written by backup: same image, flavor, keypair, groups, network and fixed IP; reattach its volumes; dry run unless --confirm",
 		Long: "Restore reads the manifest, checks that it was written in the project of the token, that the image is active, was made from the\n" +
-			"manifest's server and has the size and checksum the manifest records, that no server of that name exists yet, that every volume is available and that each fixed IP is free, and\n" +
+			"manifest's server and has the size and checksum the manifest records, that no server of that name exists yet, that every volume to reattach is available and that each fixed IP is free, and\n" +
 			"prints the plan. A fixed IP that another port holds is reported and REFUSED unless --any-ip lets Nova pick another address on that\n" +
 			"network. With --confirm it boots the server, then reattaches the volumes (on their old device names) once it is ACTIVE: Nova\n" +
-			"attaches to an ACTIVE server only, so a manifest with volumes always waits for ACTIVE. The project's cores and ram in use are\n" +
+			"attaches to an ACTIVE server only, so restore waits for ACTIVE whenever a volume is to be reattached. The project's cores and ram in use are\n" +
 			"printed before and after. Booting needs the cores backup freed: Nova answers 403 when the quota has no room. The server boots in\n" +
 			"the availability zone of the manifest. NOT RESTORED: floating IPs, user data, tags, server groups and scheduler hints, config\n" +
 			"drive, the server description, port settings, ephemeral and swap disks, and the content of memory.\n" +
 			"A volume of the manifest that was deleted on purpose makes restore fail with 404; list its id with --without-volume (repeatable) to\n" +
-			"restore without it: the id must be in the manifest and Cinder must answer 404 for it (a volume that still exists, in any status, is\n" +
-			"refused: reattach it), the plan says it will NOT be reattached, and only the volumes really reattached make restore wait for ACTIVE.\n" +
+			"restore without it: the id must be in the manifest and Cinder must answer 404 with its itemNotFound body for it (a volume that still\n" +
+			"exists, in any status, is refused: reattach it; a 404 without that body is refused too: --without-volume trusts Cinder's itemNotFound\n" +
+			"answer and nothing else), the plan says it will NOT be reattached, and only the volumes really reattached make restore wait for ACTIVE.\n" +
 			"Nova API: https://docs.openstack.org/api-ref/compute/#create-server and #attach-a-volume-to-an-instance",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -64,6 +66,22 @@ func restoreCmd(cloud *string) *cobra.Command {
 	f.StringArrayVar(&o.WithoutVolume, "without-volume", nil, "id of a manifest volume that was deleted on purpose: restore without it (repeatable); refused when the id is not in the manifest or the volume still exists")
 	f.DurationVar(&o.Timeout, "timeout", 10*time.Minute, "bound of each wait")
 	return c
+}
+
+// cinderVolumeGone reports whether err is Cinder's own "volume not found" answer: a 404 whose body is
+// {"itemNotFound": {...}}. Any other 404 (a proxy, a wrong path) is not proof the volume is gone; raw is its body.
+func cinderVolumeGone(err error) (gone bool, raw string) {
+	var ue gophercloud.ErrUnexpectedResponseCode
+	if !errors.As(err, &ue) || ue.Actual != 404 {
+		return false, ""
+	}
+	var b struct {
+		ItemNotFound *json.RawMessage `json:"itemNotFound"`
+	}
+	if json.Unmarshal(ue.Body, &b) == nil && b.ItemNotFound != nil {
+		return true, string(ue.Body)
+	}
+	return false, string(ue.Body)
 }
 
 // withoutVolumes turns the --without-volume ids into a set, refusing an id the manifest does not list.
@@ -129,17 +147,19 @@ func restore(ctx context.Context, cloud string, o restoreOpts, w io.Writer) erro
 	attach := make([]manifestVolume, 0, len(m.Volumes))
 	for _, v := range m.Volumes {
 		got, err := volumes.Get(ctx, c.volume, v.ID).Extract()
-		if gophercloud.ResponseCodeIs(err, 404) {
+		if gone, raw := cinderVolumeGone(err); gone {
 			if !skip[v.ID] {
 				return fmt.Errorf("volume %s is gone (404); pass --without-volume %s to restore without it", v.ID, v.ID)
 			}
 			continue
+		} else if skip[v.ID] && gophercloud.ResponseCodeIs(err, 404) {
+			return fmt.Errorf("volume %s: Cinder answered 404 without an itemNotFound body (%q): not treated as gone, refusing --without-volume", v.ID, raw)
 		}
 		if err != nil {
 			return fmt.Errorf("volume %s: %w", v.ID, err)
 		}
 		if skip[v.ID] {
-			return fmt.Errorf("volume %s exists (status %q) and cannot be dropped with --without-volume: it must be reattached: refusing", v.ID, got.Status)
+			return fmt.Errorf("volume %s still exists (status %q): refusing to drop it with --without-volume", v.ID, got.Status)
 		}
 		if got.Status != "available" {
 			return fmt.Errorf("volume %s is %q, not available: refusing", v.ID, got.Status)

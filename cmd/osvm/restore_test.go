@@ -330,8 +330,8 @@ func TestRestoreWithoutVolumeRefusals(t *testing.T) {
 	}{
 		{"id not in the manifest", nil, []string{"--without-volume=v9"}, "--without-volume v9: not a volume of the manifest"},
 		{"second id not in the manifest", func(b *bkCloud) { b.volMissing = true }, []string{"--without-volume=v2", "--without-volume=v9"}, "--without-volume v9: not a volume of the manifest"},
-		{"volume still exists", nil, []string{"--without-volume=v2"}, `volume v2 exists (status "available")`},
-		{"volume in use still exists", func(b *bkCloud) { b.volStatus = "in-use" }, []string{"--without-volume=v2"}, `volume v2 exists (status "in-use")`},
+		{"volume still exists", nil, []string{"--without-volume=v2"}, `volume v2 still exists (status "available")`},
+		{"volume in use still exists", func(b *bkCloud) { b.volStatus = "in-use" }, []string{"--without-volume=v2"}, `volume v2 still exists (status "in-use")`},
 		{"volume unreadable", func(b *bkCloud) { b.volFail = true }, []string{"--without-volume=v2"}, "volume v2: "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -426,14 +426,48 @@ func TestRestoreWithoutVolumeKeepsTheOthers(t *testing.T) {
 	}
 }
 
-func TestRestoreWithoutVolumeUnlistedGoneVolumeNamesTheFlag(t *testing.T) {
+func TestRestoreUnlistedGoneVolumeNamesTheFlag(t *testing.T) {
+	v2, v3 := manifestVolume{ID: "v2", Device: "/dev/vdb"}, manifestVolume{ID: "v3", Device: "/dev/vdc"}
+	for name, vols := range map[string][]manifestVolume{"gone first": {v3, v2}, "gone last": {v2, v3}, "only the gone one": {v3}} {
+		t.Run(name, func(t *testing.T) {
+			b := rsReady(t)
+			_, err := run(rsArgs(rsManifest(t, func(m *manifest) { m.Volumes = vols }), "--confirm")...)
+			if err == nil || !strings.Contains(err.Error(), "volume v3 is gone (404); pass --without-volume v3 to restore without it") {
+				t.Fatal(err)
+			}
+			if b.attached || strings.Contains(b.created(), "POST /compute/v2.1/servers") {
+				t.Fatalf("something was written: %v", b.f.created)
+			}
+		})
+	}
+}
+
+func TestRestoreWithoutVolumeNeedsCindersItemNotFound(t *testing.T) {
 	b := rsReady(t)
-	mf := rsManifest(t, func(m *manifest) {
-		m.Volumes = []manifestVolume{{ID: "v3", Device: "/dev/vdc"}, {ID: "v2", Device: "/dev/vdb"}}
-	})
-	_, err := run(rsArgs(mf, "--confirm", "--without-volume=v2")...)
-	if err == nil || !strings.Contains(err.Error(), "volume v3 is gone (404); pass --without-volume v3 to restore without it") {
+	b.volBare404 = true // a 404 that is not Cinder's answer: a proxy, a wrong path
+	out, err := run(rsArgs(rsManifest(t, nil), "--confirm", "--without-volume=v2")...)
+	if err == nil || !strings.Contains(err.Error(), "without an itemNotFound body") || !strings.Contains(err.Error(), "{}") {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	if b.attached || strings.Contains(b.created(), "POST /compute/v2.1/servers") {
+		t.Fatalf("something was written: %v", b.f.created)
+	}
+}
+
+func TestRestoreBare404OfAnUnlistedVolumeIsNotCalledGone(t *testing.T) {
+	b := rsReady(t)
+	b.volBare404 = true
+	_, err := run(rsArgs(rsManifest(t, nil), "--confirm")...)
+	if err == nil || !strings.Contains(err.Error(), "volume v2: ") || strings.Contains(err.Error(), "is gone") {
 		t.Fatal(err)
 	}
-	_ = b
+}
+
+func TestRestoreWithoutVolumeStillExistingNamesTheStatus(t *testing.T) {
+	b := rsReady(t)
+	b.volStatus = "deleting"
+	_, err := run(rsArgs(rsManifest(t, nil), "--without-volume=v2")...)
+	if err == nil || !strings.Contains(err.Error(), `volume v2 still exists (status "deleting"): refusing to drop it`) {
+		t.Fatal(err)
+	}
 }

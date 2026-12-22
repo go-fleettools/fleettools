@@ -46,6 +46,7 @@ type bkCloud struct {
 	attached       bool
 	attachFail     bool
 	volMissing     bool
+	volBare404     bool   // a 404 for volume v2 whose body is not Cinder's itemNotFound
 	volFail        bool   // Cinder answers 500 for volume v2
 	namedFail      bool   // the image listing answers 500
 	noAddr         bool   // the server has no addresses
@@ -198,8 +199,15 @@ func (b *bkCloud) handle(w http.ResponseWriter, r *http.Request) bool {
 		b.attached = true
 		reply(200, `{"volumeAttachment":{"id":"v2","volumeId":"v2"}}`)
 		return true
+	case "GET /volume/v3/p1/volumes/v3": // a volume that was deleted: Cinder's own answer
+		reply(404, itemNotFound("v3"))
+		return true
 	case "GET /volume/v3/p1/volumes/v2":
 		if b.volMissing {
+			reply(404, itemNotFound("v2"))
+			return true
+		}
+		if b.volBare404 {
 			reply(404, `{}`)
 			return true
 		}
@@ -1338,4 +1346,9 @@ func TestBackupHelpListsTheVolatileRoots(t *testing.T) {
 			t.Errorf("the help lacks %q", want)
 		}
 	}
+}
+
+// itemNotFound is the body Cinder answers with when a volume does not exist.
+func itemNotFound(id string) string {
+	return `{"itemNotFound": {"code": 404, "message": "Volume ` + id + ` could not be found."}}`
 }
