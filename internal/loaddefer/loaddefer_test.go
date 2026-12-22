@@ -95,6 +95,7 @@ func TestScan(t *testing.T) {
 		"no speed change":     "Ran the comparison on fractal, the Mac being under heavy load: no speed change.\n",
 		"no comparison need":  "No comparison with main is needed under heavy load: the change is a comment.\n",
 		"times is a count":    "The flaky test failed 3 times under load and was skipped.\n",
+		"adds same sentence":  "The README said the default had not been re-measured, because the machine's load was too high at the time. This PR adds that measurement: 4.27 ms.\n",
 		"adds that measure":   "The README said the default had not been re-measured, because the machine's load was too high at the time. This PR adds that measurement, taken on a clean checkout.\nStrict: 4.27 ms.\n",
 	}
 	for name, s := range allowed {
