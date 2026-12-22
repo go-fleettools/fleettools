@@ -83,6 +83,18 @@ func TestScan(t *testing.T) {
 		"answer then":   "Timing not measured here (load 35); fractal was unreachable.\n",
 		"bench exit":    "Benchmark deferred, load 40.\n`offload bench` exited 72 (busy).\n",
 		"fractal bench": "- Benchmark deferred (load 40), then measured on fractal: 12 ns/op.\n",
+		// A negation that ends at a colon, parenthesis or dash does not reach the route.
+		"colon then on":  "Benchmark not run here (load 40): on fractal 12 ns/op.\n",
+		"dash then on":   "Benchmark not run here, load 40 - on fractal 12 ns/op.\n",
+		"emdash then on": "Benchmark not run here, load 40 \u2014 on fractal 12 ns/op.\n",
+		"paren then on":  "Timing not measured on the Mac (load 40) on fractal 12 ns/op.\n",
+		"times out":      "Not run: the CI gates; one times out under load, unrelated to this change.\n",
+		"not refbench":   "Interleaved at load 18 (indicative, not the refbench run): 162 -> 88 ns/element.\n",
+		// Review of #624: texts that report a measurement are not deferrals.
+		"no speed regression": "The A/B ran on fractal while the Mac sat at load 40: no speed regression.\n",
+		"no speed change":     "Ran the comparison on fractal, the Mac being under heavy load: no speed change.\n",
+		"no comparison need":  "No comparison with main is needed under heavy load: the change is a comment.\n",
+		"times is a count":    "The flaky test failed 3 times under load and was skipped.\n",
 	}
 	for name, s := range allowed {
 		if got := Scan(s); len(got) != 0 {
@@ -152,6 +164,54 @@ func TestScanReviews(t *testing.T) {
 		"Benchmark deferred (load 40). offload was not used, 12 ns/op on the Mac.\n",
 		"Benchmark deferred (load 40). 12 ns/op, measured without fractal.\n",
 		"Benchmark deferred (load 40). fractal tried nothing, 12 ns/op on the Mac.\n",
+		// The negated routes still refuse after a colon, a dash or a hyphenated word.
+		"Benchmark deferred (load 40): fractal was not tried, 12 ns/op on the Mac.\n",
+		"Benchmark deferred (load 40) - not on fractal, 12 ns/op on the Mac.\n",
+		"Benchmark deferred (load 40). Not re-run on fractal, 12 ns/op on the Mac.\n",
+		"Benchmark deferred (load 40). Never measured on fractal: 12 ns/op on the old kernel.\n",
+		// Review of #624: an aside in parentheses or dashes does not end the negation,
+		// and a hedge before the route voids the figure.
+		"Benchmark deferred, load 40. 12 ns/op on the Mac, not (today) run on fractal.\n",
+		"Benchmark deferred, load 40. 12 ns/op on the Mac, never - this week - measured on fractal.\n",
+		"Benchmark deferred, load 40. We would run it on fractal for 12 ns/op.\n",
+		"Benchmark deferred, load 40. I expect fractal gives 12 ns/op.\n",
+		"Benchmark deferred, load 40. If fractal answers it gives 12 ns/op.\n",
+		// "adds the missing measurement" is no answer when conditioned, put off, or
+		// without a figure.
+		"Benchmark deferred, load 40. Once the host is quiet, this PR adds the missing measurement.\n",
+		"Benchmark deferred, load 40, so this PR adds the missing benchmark in a later commit.\n",
+		"Benchmark deferred, load 40. A follow-up: it adds the missing benchmark.\n",
+		"Benchmark deferred under load 40; this change adds the missing benchmark.\n",
+		"Benchmark deferred, load 40.\nThis PR adds the missing benchmark.\n",
+		"Benchmark deferred, load 40.\nOnce quiet, this PR adds the missing benchmark: 12 ns/op.\n",
+		// The figure must come after the phrase: one before it is the old figure the
+		// deferral quotes, and next/tomorrow/soon/afterwards put the addition off.
+		"Benchmark deferred under load 40; main was 12 ns/op last month. This PR adds the missing benchmark next week.\n",
+		"Benchmark deferred under load 40 (main: 12 ns/op). This PR adds the missing measurement tomorrow.\n",
+		"Benchmark deferred under load 40, main was 3x slower before. This change adds the missing comparison soon.\n",
+		"Benchmark deferred under load 40, main was 12 ns/op. This PR adds the missing benchmark.\n",
+		"Benchmark deferred under load 40, main was 12 ns/op. Afterwards, it adds the missing benchmark.\n",
+		// "Adds the missing benchmark" is not an answer: an old figure after it,
+		// "when", "eventually" and a hedge in the previous sentence all defer.
+		"Benchmark deferred under load 40. This PR adds the missing benchmark. Main was 12 ns/op last month.\n",
+		"Benchmark deferred under load 40. This PR adds the missing measurement when the host is quiet; main is 12 ns/op.\n",
+		"Benchmark deferred under load 40. Eventually this PR adds the missing benchmark, 12 ns/op on main today.\n",
+		"Benchmark deferred under load 40, to be redone. This PR adds the missing benchmark. Main is 12 ns/op.\n",
+		// Seventh review: other negations of the route.
+		"Benchmark deferred (load 40). fractal wasn't tried, 12 ns/op on the Mac.\n",
+		"Benchmark deferred (load 40). None of it ran on fractal, 12 ns/op on the Mac.\n",
+		// Nouns a deferral names without the word "measurement".
+		"Machine load was 17, so no times are quoted.\n",
+		"Its load average was 99-150, so the M4 comparison is deferred.\n",
+		"A dedicated A/B could not run (host load 9-17).\n",
+		"Not re-measured: hosts under load.\n",
+		"Times unmeasured (machine load above 8).\n",
+		"Load above 8, so times are not reported.\n",
+		"No speed claim: the machine is loaded.\n",
+		"refbench vs Julia: deferred (load above 8).\n",
+		"Speed effect: unmeasured (host load above 8).\n",
+		"The refbench run against SciPy is deferred (load 10 to 30).\n",
+		"The README said it had not been re-measured, because the machine's load was too high.\n",
 	}
 	for _, s := range refused {
 		if len(Scan(s)) == 0 {
@@ -235,29 +295,39 @@ func TestAnswerLimits(t *testing.T) {
 // TestResultIn holds both sides of each guard of resultIn.
 func TestResultIn(t *testing.T) {
 	for s, want := range map[string]bool{
-		"Fractal: 12 ns/op":                            true, // route at offset 0
-		"Measured on fractal: 12 ns/op":                true,
-		"12 ns/op":                                     false, // a figure names no route
-		"Measured on fractal":                          false, // a route shows no figure
-		"Fractal: 12 ns/op, pending":                   false, // deferral after the evidence
-		"Deferred, then measured on fractal: 12 ns/op": true,  // deferral before it
-		"Fractal planned, 12 ns/op expected":           false,
-		"":                                             false,
-		"offload bench exited 72":                      true,
-		"offload bench exited 80":                      true,
-		"offload bench exited 0":                       false, // success is no failure
-		"offload bench exited 64":                      false, // usage is no failure of the route
-		"offload bench exited 78":                      false, // undocumented
-		"Suite ok on fractal, 100.0 % of statements":   false,
-		"Fractal: 342.615 s, 4 GiB":                    false, // no performance unit
-		"Measured on fractal: 1.4x":                    true,
-		"Measured on fractal: 20% faster":              true,
-		"Measured on fractal: 5 MB/s":                  true,
-		"fractal was not tried, 12 ns/op":              false, // route negated
-		"Never measured on fractal, 12 ns/op":          false,
-		"12 ns/op on the Mac, not on fractal":          false,
-		"fractal unreachable, not tried again":         true, // a failure is an answer
-		"Not on the Mac but on fractal: 12 ns/op":      true,
+		"Fractal: 12 ns/op":                                 true, // route at offset 0
+		"Measured on fractal: 12 ns/op":                     true,
+		"12 ns/op":                                          false, // a figure names no route
+		"Measured on fractal":                               false, // a route shows no figure
+		"Fractal: 12 ns/op, pending":                        false, // deferral after the evidence
+		"Deferred, then measured on fractal: 12 ns/op":      true,  // deferral before it
+		"Fractal planned, 12 ns/op expected":                false,
+		"":                                                  false,
+		"offload bench exited 72":                           true,
+		"offload bench exited 80":                           true,
+		"offload bench exited 0":                            false, // success is no failure
+		"offload bench exited 64":                           false, // usage is no failure of the route
+		"offload bench exited 78":                           false, // undocumented
+		"Suite ok on fractal, 100.0 % of statements":        false,
+		"Fractal: 342.615 s, 4 GiB":                         false, // no performance unit
+		"Measured on fractal: 1.4x":                         true,
+		"Measured on fractal: 20% faster":                   true,
+		"Measured on fractal: 5 MB/s":                       true,
+		"fractal was not tried, 12 ns/op":                   false, // route negated
+		"Never measured on fractal, 12 ns/op":               false,
+		"fractal wasn't tried, 12 ns/op":                    false,
+		"None of it ran on fractal, 12 ns/op":               false,
+		"Not run (load 40): on fractal 12 ns/op":            true, // the negation ends at the parenthesis
+		"Not run: on fractal 12 ns/op":                      true,
+		"Not run (today) on fractal, 12 ns/op":              false, // an aside does not end the negation
+		"We would run it on fractal for 12 ns/op":           false, // a hedge before the route
+		"I expect fractal gives 12 ns/op":                   false,
+		"If fractal answers it gives 12 ns/op":              false,
+		"Skipped on the Mac, then run on fractal: 12 ns/op": true,
+		"Not run - on fractal 12 ns/op":                     false, // a dash is an aside, it does not end the negation
+		"12 ns/op on the Mac, not on fractal":               false,
+		"fractal unreachable, not tried again":              true, // a failure is an answer
+		"Not on the Mac but on fractal: 12 ns/op":           true,
 	} {
 		if got := resultIn(s); got != want {
 			t.Errorf("resultIn(%q) = %v, want %v", s, got, want)
@@ -368,10 +438,35 @@ func TestAnsweredAtBounds(t *testing.T) {
 	}
 }
 
+// TestGuardReturns pins the value each early return hands back, so a mutant that
+// flips it is caught by an assertion and not by a crash.
+func TestGuardReturns(t *testing.T) {
+	// resultIn: no unhedged route; route but no evidence.
+	for _, s := range []string{"We would run it on fractal for 12 ns/op", "If fractal answers: 12 ns/op", "Measured on fractal", "fractal"} {
+		if resultIn(s) {
+			t.Errorf("resultIn(%q) = true, want false", s)
+		}
+	}
+	// answeredAt: out of range is unanswered, in range answered.
+	b := newBlocks([]string{"Run on fractal: 12 ns/op."})
+	for _, line := range []int{-5, 0, 2, 100} {
+		if b.answeredAt(line) {
+			t.Errorf("answeredAt(%d) = true, want false", line)
+		}
+	}
+	if !b.answeredAt(1) {
+		t.Error("answeredAt(1) = false, want true")
+	}
+}
+
 func TestScanHostileSize(t *testing.T) {
-	for _, unit := range []string{"Timing deferred, load 248.\n", "fractal fractal fractal ", "load load load ", "not not not deferred "} {
+	for _, unit := range []string{"Timing deferred, load 248.\n", "fractal fractal fractal ", "load load load ", "not not not deferred ", "Benchmark deferred, load 40. This PR adds the missing benchmark. "} {
 		s := strings.Repeat(unit, MaxText/len(unit))
 		Scan(s)
+		// Steps, not wall time: a quadratic path makes steps ~ (len/unit)^2.
+		if steps > len(s) {
+			t.Fatalf("%q: %d steps for %d bytes: not linear", unit, steps, len(s))
+		}
 	}
 }
 
