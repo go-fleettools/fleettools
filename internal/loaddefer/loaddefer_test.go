@@ -3,7 +3,6 @@ package loaddefer
 import (
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestScan(t *testing.T) {
@@ -463,10 +462,10 @@ func TestGuardReturns(t *testing.T) {
 func TestScanHostileSize(t *testing.T) {
 	for _, unit := range []string{"Timing deferred, load 248.\n", "fractal fractal fractal ", "load load load ", "not not not deferred ", "Benchmark deferred, load 40. This PR adds the missing benchmark. "} {
 		s := strings.Repeat(unit, MaxText/len(unit))
-		start := time.Now()
 		Scan(s)
-		if d := time.Since(start); d > 10*time.Second {
-			t.Fatalf("%q: Scan took %v", unit, d)
+		// Steps, not wall time: a quadratic path makes steps ~ (len/unit)^2.
+		if steps > len(s) {
+			t.Fatalf("%q: %d steps for %d bytes: not linear", unit, steps, len(s))
 		}
 	}
 }
