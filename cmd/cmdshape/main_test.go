@@ -1,0 +1,266 @@
+// Copyright (c) the go-fleettools authors.
+// SPDX-License-Identifier: BSD-3-Clause
+
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	cli "github.com/go-fleettools/fleettools/internal/hcli"
+)
+
+// tree writes files (relative path -> content) under a fresh directory.
+func tree(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, body := range files {
+		p := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// exec runs the command and returns its status and its output.
+func exec(t *testing.T, args ...string) (int, string) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	code := cli.Drive(RootCmd(), args, &out, &errOut)
+	return code, out.String() + errOut.String()
+}
+
+const rootHyphenated = `package main
+
+import "github.com/spf13/cobra"
+
+func RootCmd() *cobra.Command {
+	root := &cobra.Command{Use: "git-pre-push-guard [flags]"}
+	root.AddCommand(&cobra.Command{Use: "image"})
+	return root
+}
+`
+
+const nested = `package main
+
+import "github.com/spf13/cobra"
+
+func RootCmd() *cobra.Command {
+	root := &cobra.Command{Use: "osvm"}
+	image := &cobra.Command{Use: "image"}
+	image.AddCommand(&cobra.Command{Use: "upload FILE"})
+	root.AddCommand(image)
+	return root
+}
+`
+
+const flat = `package main
+
+import "github.com/spf13/cobra"
+
+func RootCmd() *cobra.Command {
+	root := &cobra.Command{Use: "osvm"}
+	root.AddCommand(&cobra.Command{Use: "image-upload FILE"})
+	return root
+}
+`
+
+func TestHyphenatedSubcommandIsRefused(t *testing.T) {
+	code, out := exec(t, tree(t, map[string]string{"cmd/osvm/main.go": flat}))
+	if code != 1 {
+		t.Fatalf("status %d, want 1\n%s", code, out)
+	}
+	for _, want := range []string{`cmd/osvm/main.go:7:`, `"image-upload"`, `"image upload"`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestNestedNounVerbPasses(t *testing.T) {
+	if code, out := exec(t, tree(t, map[string]string{"main.go": nested})); code != 0 {
+		t.Fatalf("status %d, want 0\n%s", code, out)
+	}
+}
+
+func TestHyphenatedRootPasses(t *testing.T) {
+	if code, out := exec(t, tree(t, map[string]string{"main.go": rootHyphenated})); code != 0 {
+		t.Fatalf("status %d, want 0\n%s", code, out)
+	}
+}
+
+func TestHyphenatedRootThroughCliNewAndPackageVar(t *testing.T) {
+	src := `package main
+
+import (
+	cli "x/internal/hcli"
+	"github.com/spf13/cobra"
+)
+
+var rootCmd = &cobra.Command{Use: "my-tool"}
+
+func newRootCmd() *cobra.Command {
+	c := cli.New("other-tool [flags]", "s", "l")
+	return c
+}
+`
+	if code, out := exec(t, tree(t, map[string]string{"main.go": src})); code != 0 {
+		t.Fatalf("status %d, want 0\n%s", code, out)
+	}
+}
+
+// A hyphenated command that is not returned by RootCmd is a subcommand, even
+// when it is the variable called root in another function.
+func TestHyphenatedCommandOutsideRootCmdIsRefused(t *testing.T) {
+	src := `package main
+
+import (
+	cli "x/internal/hcli"
+	"github.com/spf13/cobra"
+)
+
+func newBuildCmd() *cobra.Command {
+	c := cli.New("image-build [flags]", "s", "l")
+	return c
+}
+
+func RootCmd() *cobra.Command {
+	root := &cobra.Command{Use: "tool"}
+	root.AddCommand(newBuildCmd())
+	return root
+}
+`
+	code, out := exec(t, tree(t, map[string]string{"main.go": src}))
+	if code != 1 || !strings.Contains(out, `"image-build"`) {
+		t.Fatalf("status %d\n%s", code, out)
+	}
+}
+
+func TestAllowlistedSubcommandPasses(t *testing.T) {
+	dir := tree(t, map[string]string{
+		"cmd/osvm/main.go": flat,
+		"allow.txt":        "# header\n\ncmd/osvm/main.go image-upload # deprecated alias, to move under image\n",
+	})
+	if code, out := exec(t, "--allowlist", filepath.Join(dir, "allow.txt"), dir); code != 0 {
+		t.Fatalf("status %d, want 0\n%s", code, out)
+	}
+}
+
+func TestStaleAllowlistEntryIsRefused(t *testing.T) {
+	dir := tree(t, map[string]string{
+		"main.go": nested,
+		"allow.txt": "main.go image-upload # deprecated alias, to move under image\n" +
+			"gone.go old-verb # deprecated alias, to move under old\n",
+	})
+	code, out := exec(t, "--allowlist", filepath.Join(dir, "allow.txt"), dir)
+	if code != 1 {
+		t.Fatalf("status %d, want 1\n%s", code, out)
+	}
+	if strings.Count(out, "matches no hyphenated subcommand") != 2 {
+		t.Errorf("want both stale entries named:\n%s", out)
+	}
+}
+
+func TestParseErrorExitsTwoNeverClean(t *testing.T) {
+	dir := tree(t, map[string]string{"main.go": nested, "bad.go": "package main\nfunc ("})
+	code, out := exec(t, dir)
+	if code != 2 || !strings.Contains(out, "UNREAD: bad.go") {
+		t.Fatalf("status %d, want 2 with UNREAD\n%s", code, out)
+	}
+}
+
+// 2 outranks 1: a refusal beside an unreadable file is still "not a verdict".
+func TestUnreadOutranksRefusal(t *testing.T) {
+	dir := tree(t, map[string]string{"main.go": flat, "bad.go": "package"})
+	if code, out := exec(t, dir); code != 2 {
+		t.Fatalf("status %d, want 2\n%s", code, out)
+	}
+}
+
+func TestBadUsage(t *testing.T) {
+	dir := tree(t, map[string]string{"main.go": nested})
+	if code, _ := exec(t, "--allowlist", filepath.Join(dir, "missing.txt"), dir); code != 2 {
+		t.Errorf("missing allowlist: status %d, want 2", code)
+	}
+	bad := tree(t, map[string]string{"a.txt": "main.go image-upload\n"})
+	if code, _ := exec(t, "--allowlist", filepath.Join(bad, "a.txt"), dir); code != 2 {
+		t.Errorf("allowlist entry without a reason: status %d, want 2", code)
+	}
+	if code, _ := exec(t, dir, dir); code != 2 {
+		t.Errorf("two directories: status %d, want 2", code)
+	}
+}
+
+func TestSkippedDirsAndTestFiles(t *testing.T) {
+	dir := tree(t, map[string]string{
+		"main.go":                nested,
+		"x_test.go":              flat,
+		"testdata/a.go":          flat,
+		"vendor/v.go":            flat,
+		".hidden/h.go":           flat,
+		"testdata/unparsable.go": "package",
+	})
+	if code, out := exec(t, dir); code != 0 {
+		t.Fatalf("status %d, want 0\n%s", code, out)
+	}
+}
+
+func TestNonLiteralUseIsCountedNotJudged(t *testing.T) {
+	src := `package main
+
+import "github.com/spf13/cobra"
+
+func g(use string) *cobra.Command { return &cobra.Command{Use: use} }
+`
+	code, out := exec(t, tree(t, map[string]string{"main.go": src}))
+	if code != 0 || !strings.Contains(out, "1 with a Use that is not a literal") {
+		t.Fatalf("status %d\n%s", code, out)
+	}
+}
+
+func TestSplitUse(t *testing.T) {
+	for in, want := range map[string]string{
+		"image-upload":        "image upload",
+		"image-build-windows": "image build windows",
+		"a--b":                "a b",
+		"-x-":                 "x",
+		"plain":               "plain",
+		"":                    "",
+	} {
+		if got := strings.Join(SplitUse(in), " "); got != want {
+			t.Errorf("SplitUse(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if UseWord("  image-upload FILE [flags]") != "image-upload" || UseWord("   ") != "" {
+		t.Error("UseWord")
+	}
+}
+
+// FuzzSplitUse: any name splits into non-empty, hyphen-free parts that lose
+// nothing but the hyphens.
+func FuzzSplitUse(f *testing.F) {
+	for _, s := range []string{"image-upload", "a--b", "-", "", "image-build-windows-kvm", "x-\x00-y", "é-è"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		parts := SplitUse(s)
+		for _, p := range parts {
+			if p == "" || strings.Contains(p, "-") {
+				t.Fatalf("SplitUse(%q) has a bad part %q", s, p)
+			}
+		}
+		if got, want := strings.Join(parts, ""), strings.ReplaceAll(s, "-", ""); got != want {
+			t.Fatalf("SplitUse(%q) = %q lost text: %q != %q", s, parts, got, want)
+		}
+		if w := UseWord(s); strings.ContainsAny(w, " \t\n") {
+			t.Fatalf("UseWord(%q) = %q holds whitespace", s, w)
+		}
+	})
+}

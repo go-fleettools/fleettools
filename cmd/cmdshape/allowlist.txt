@@ -1,0 +1,23 @@
+# Hyphenated subcommands that shipped before cmdshape (fleettools, 2026-12-22).
+#
+# Each entry is "<file> <use word> # <reason>". Entries are grandfathered, not
+# approved: the fleet rule is NOUN VERB as nested cobra commands. cmdshape
+# refuses an entry that matches nothing any more, so this list only shrinks;
+# delete a line in the PR that moves the command (fleettools#615 is the model).
+#
+# Generated from the tree by `cmdshape .` and reviewed by hand: 8 osvm verbs
+# and one git hook name.
+
+cmd/osvm/build.go image-build # deprecated alias, to move under image (osvm image build)
+cmd/osvm/cleanup.go image-delete # deprecated alias, to move under image (osvm image delete)
+cmd/osvm/image.go image-upload # deprecated alias, to move under image (osvm image upload)
+cmd/osvm/imagefetch.go image-download # deprecated alias, to move under image (osvm image download)
+cmd/osvm/screentimeline.go screen-timeline # deprecated alias, to move under screen (osvm screen timeline)
+cmd/osvm/servervolumes.go server-volumes # deprecated alias, to move under server (osvm server volumes)
+cmd/osvm/winbuild.go image-build-windows # deprecated alias, to move under image (osvm image build windows)
+cmd/osvm/winkvm.go image-build-windows-kvm # deprecated alias, to move under image (osvm image build windows kvm)
+
+# Not a noun-verb pair: git runs a hook by its file name, and `pre-push` is what
+# the installed hook script calls. To move under a noun, `budgetgate hook
+# pre-push`, together with the script that invokes it.
+cmd/budgetgate/prepush.go pre-push # git hook name, to move under hook (budgetgate hook pre-push)

@@ -85,6 +85,12 @@ jobs:
         run: CGO_ENABLED=0 go build ./...
       - name: vet
         run: go vet ./...
+      # cmdshape: fleet CLIs name subcommands NOUN VERB as nested cobra commands,
+      # never a hyphenated image-upload. Run on this very tree; the shipped
+      # offenders are grandfathered in cmd/cmdshape/allowlist.txt, which may only
+      # shrink (a stale entry is refused). Exit 2 = a file was unreadable.
+      - name: cmdshape (no hyphenated subcommand)
+        run: go run ./cmd/cmdshape --allowlist cmd/cmdshape/allowlist.txt .
       - name: test
         run: go test -race -timeout 15m ./...
 
@@ -124,6 +130,12 @@ jobs:
       # internal/paritytext/testdata/fuzz.
       - name: fuzz the paritycheck text scanner
         run: go test -run '^$' -fuzz FuzzScan -fuzztime 30s ./internal/paritytext
+
+      # cmdshape's name splitter: any name splits into non-empty hyphen-free parts
+      # that lose nothing but the hyphens. Corpus committed under
+      # cmd/cmdshape/testdata/fuzz.
+      - name: fuzz the cmdshape name splitter
+        run: go test -run '^$' -fuzz FuzzSplitUse -fuzztime 15s ./cmd/cmdshape
 
       # loaddefer is the sibling gate behind ghissue and ghpr (text that defers
       # a measurement because of load): any bytes must scan without a panic.
