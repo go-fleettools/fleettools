@@ -185,6 +185,13 @@ func TestScanReviews(t *testing.T) {
 		"Benchmark deferred under load 40; this change adds the missing benchmark.\n",
 		"Benchmark deferred, load 40.\nThis PR adds the missing benchmark.\n",
 		"Benchmark deferred, load 40.\nOnce quiet, this PR adds the missing benchmark: 12 ns/op.\n",
+		// The figure must come after the phrase: one before it is the old figure the
+		// deferral quotes, and next/tomorrow/soon/afterwards put the addition off.
+		"Benchmark deferred under load 40; main was 12 ns/op last month. This PR adds the missing benchmark next week.\n",
+		"Benchmark deferred under load 40 (main: 12 ns/op). This PR adds the missing measurement tomorrow.\n",
+		"Benchmark deferred under load 40, main was 3x slower before. This change adds the missing comparison soon.\n",
+		"Benchmark deferred under load 40, main was 12 ns/op. This PR adds the missing benchmark.\n",
+		"Benchmark deferred under load 40, main was 12 ns/op. Afterwards, it adds the missing benchmark.\n",
 		// Seventh review: other negations of the route.
 		"Benchmark deferred (load 40). fractal wasn't tried, 12 ns/op on the Mac.\n",
 		"Benchmark deferred (load 40). None of it ran on fractal, 12 ns/op on the Mac.\n",
@@ -423,6 +430,27 @@ func TestAnsweredAtBounds(t *testing.T) {
 	}
 	if b.answeredAt(3) {
 		t.Fatal("line 3 is another paragraph")
+	}
+}
+
+// TestGuardReturns pins the value each early return hands back, so a mutant that
+// flips it is caught by an assertion and not by a crash.
+func TestGuardReturns(t *testing.T) {
+	// resultIn: no unhedged route; route but no evidence.
+	for _, s := range []string{"We would run it on fractal for 12 ns/op", "If fractal answers: 12 ns/op", "Measured on fractal", "fractal"} {
+		if resultIn(s) {
+			t.Errorf("resultIn(%q) = true, want false", s)
+		}
+	}
+	// answeredAt: out of range is unanswered, in range answered.
+	b := newBlocks([]string{"Run on fractal: 12 ns/op."})
+	for _, line := range []int{-5, 0, 2, 100} {
+		if b.answeredAt(line) {
+			t.Errorf("answeredAt(%d) = true, want false", line)
+		}
+	}
+	if !b.answeredAt(1) {
+		t.Error("answeredAt(1) = false, want true")
 	}
 }
 

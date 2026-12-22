@@ -223,7 +223,7 @@ var (
 	void = regexp.MustCompile(`(?i)\b(expect\w*|would|could|should|might|if|unless|need\w*|require\w*|want\w*|wait\w*|will|until|once|later|plan\w*|` +
 		`defer\w*|pending|skipp\w*|missing|todo|tbd|follow\w*|to\s+come|come|coming|postpon\w+|omit\w*|still)\b`)
 	// hedge: a wish, a plan or a condition, read in the clause before the route.
-	hedge = regexp.MustCompile(`(?i)\b(expect\w*|would|could|should|might|if|unless|whether|will|shall|until|once|later|follow-?ups?|hope\w*|plan\w*)\b`)
+	hedge = regexp.MustCompile(`(?i)\b(expect\w*|would|could|should|might|if|unless|whether|will|shall|until|once|later|next|tomorrow|soon|afterwards?|follow-?ups?|hope\w*|plan\w*)\b`)
 	// segments: a paragraph is read sentence by sentence.
 	segments = regexp.MustCompile(`[.;!?](\s|$)|\n`)
 
@@ -306,10 +306,21 @@ func answered(block string) bool {
 	// "This PR adds that measurement" answers only with a figure in the paragraph,
 	// and not when the addition is conditioned or put off ("once the host is
 	// quiet", "in a later commit", "a follow-up").
-	if perf.MatchString(block) {
-		for _, seg := range segments.Split(block, -1) {
+	// The figure must come AFTER the phrase: one before it is the old figure the
+	// deferral quotes ("main was 12 ns/op").
+	segs := segments.Split(block, -1)
+	for i, seg := range segs {
+		steps++
+		m := addsIt.FindStringIndex(seg)
+		if m == nil || hedge.MatchString(seg) {
+			continue
+		}
+		if perf.MatchString(seg[m[1]:]) {
+			return true
+		}
+		for _, later := range segs[i+1:] {
 			steps++
-			if addsIt.MatchString(seg) && !hedge.MatchString(seg) {
+			if perf.MatchString(later) {
 				return true
 			}
 		}
