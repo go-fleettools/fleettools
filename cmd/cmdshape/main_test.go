@@ -5,6 +5,8 @@ package main
 
 import (
 	"bytes"
+	"go/ast"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -263,4 +265,96 @@ func FuzzSplitUse(f *testing.F) {
 			t.Fatalf("UseWord(%q) = %q holds whitespace", s, w)
 		}
 	})
+}
+
+// chmodOrSkip makes p unreadable, or skips where the mode is not honoured
+// (running as root, or a filesystem without permission bits).
+func chmodOrSkip(t *testing.T, p string) {
+	t.Helper()
+	if err := os.Chmod(p, 0); err != nil {
+		t.Skip(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(p, 0o755) })
+	if _, err := os.ReadFile(p); err == nil {
+		if _, err := os.ReadDir(p); err == nil {
+			t.Skip("permission bits are not enforced here")
+		}
+	}
+}
+
+// Holds main.go:174 (os.Open of the allowlist): without the guard the nil file
+// panics, which Drive also reports as 2, so the MESSAGE is what is asserted: the
+// refusal names the missing file and is not a panic.
+func TestMissingAllowlistIsNamedNotAPanic(t *testing.T) {
+	dir := tree(t, map[string]string{"main.go": nested})
+	code, out := exec(t, "--allowlist", filepath.Join(dir, "missing.txt"), dir)
+	if code != 2 || !strings.Contains(out, "missing.txt") || !strings.Contains(out, "no such file") || strings.Contains(out, "panic") {
+		t.Fatalf("status %d\n%s", code, out)
+	}
+}
+
+// Holds scan.go:74 (the WalkDir callback's err): an unreadable directory is
+// UNREAD and exits 2, not a quiet clean.
+func TestUnreadableDirectoryExitsTwo(t *testing.T) {
+	dir := tree(t, map[string]string{"main.go": nested, "locked/x.go": nested})
+	chmodOrSkip(t, filepath.Join(dir, "locked"))
+	code, out := exec(t, dir)
+	if code != 2 || !strings.Contains(out, "UNREAD: "+filepath.Join(dir, "locked")) {
+		t.Fatalf("status %d, want 2 naming the directory\n%s", code, out)
+	}
+}
+
+// Also scan.go:74: a root that does not exist reaches the callback with a nil
+// entry; the guard is what stops the dereference, and the answer is 2.
+func TestMissingRootExitsTwo(t *testing.T) {
+	code, out := exec(t, filepath.Join(t.TempDir(), "absent"))
+	if code != 2 || !strings.Contains(out, "UNREAD:") {
+		t.Fatalf("status %d, want 2 with UNREAD\n%s", code, out)
+	}
+}
+
+// Holds scan.go:92 (os.ReadFile of a Go file): an unreadable source is UNREAD
+// and exits 2; without the guard the empty source parses as an error with a
+// different message, so the message is asserted too.
+func TestUnreadableFileExitsTwo(t *testing.T) {
+	dir := tree(t, map[string]string{"main.go": nested, "locked.go": nested})
+	chmodOrSkip(t, filepath.Join(dir, "locked.go"))
+	code, out := exec(t, dir)
+	if code != 2 || !strings.Contains(out, "UNREAD: locked.go: open ") || !strings.Contains(out, "permission denied") {
+		t.Fatalf("status %d, want 2 with a permission error\n%s", code, out)
+	}
+}
+
+// Holds scan.go:109 (the tie-break on File): the order is by file, then line.
+// a.go's command is on a LATER line than b.go's, so sorting by line alone gives
+// b.go first.
+func TestScanOrdersByFileThenLine(t *testing.T) {
+	late := "package main\n\nimport \"github.com/spf13/cobra\"\n\n\n\n\n\n\nvar a = &cobra.Command{Use: \"a-one\"}\nvar b = &cobra.Command{Use: \"a-two\"}\n"
+	early := "package main\n\nimport \"github.com/spf13/cobra\"\n\nvar c = &cobra.Command{Use: \"b-one\"}\n"
+	cmds, unread := Scan(tree(t, map[string]string{"a.go": late, "b.go": early}))
+	if len(unread) != 0 {
+		t.Fatal(unread)
+	}
+	var got []string
+	for _, c := range cmds {
+		got = append(got, c.File+":"+c.Word)
+	}
+	if want := "a.go:a-one a.go:a-two b.go:b-one"; strings.Join(got, " ") != want {
+		t.Fatalf("order %q, want %q", strings.Join(got, " "), want)
+	}
+}
+
+// Holds scan.go:233 (strconv.Unquote). go/parser rejects a malformed string
+// literal itself, so no parsed file reaches the guard; it is held at the unit
+// level with a hand-built literal: a Use that cannot be unquoted was not read.
+func TestUseOfUnquotableLiteralIsNotRead(t *testing.T) {
+	bad := &ast.BasicLit{Kind: token.STRING, Value: `"image-up`}
+	call := &ast.CallExpr{Args: []ast.Expr{bad}}
+	if use, ok := useOf(call); ok || use != "" {
+		t.Fatalf("useOf = %q, %v; want \"\", false", use, ok)
+	}
+	good := &ast.CallExpr{Args: []ast.Expr{&ast.BasicLit{Kind: token.STRING, Value: `"x y"`}}}
+	if use, ok := useOf(good); !ok || use != "x y" {
+		t.Fatalf("useOf = %q, %v", use, ok)
+	}
 }
