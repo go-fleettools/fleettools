@@ -66,7 +66,9 @@ func runScript(name string) string {
 		"try{\n" +
 		"$psi=New-Object Diagnostics.ProcessStartInfo\n" +
 		"$psi.FileName=Join-Path $d 'pkg\\test.exe'\n" +
-		"$psi.Arguments=[IO.File]::ReadAllText((Join-Path $d 'args.txt'),(New-Object Text.UTF8Encoding $false))\n" +
+		// ReadAllText strips a leading BOM, which would eat an argument that
+		// starts with U+FEFF: decode the bytes, GetString keeps it.
+		"$psi.Arguments=(New-Object Text.UTF8Encoding $false).GetString([IO.File]::ReadAllBytes((Join-Path $d 'args.txt')))\n" +
 		"$psi.WorkingDirectory=Join-Path $d 'pkg'\n" +
 		"$psi.UseShellExecute=$false\n" +
 		"$p=[Diagnostics.Process]::Start($psi);$p.WaitForExit();$c=$p.ExitCode\n" +
