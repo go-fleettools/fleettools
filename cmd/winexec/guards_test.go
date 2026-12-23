@@ -19,9 +19,7 @@ func TestSessionRefusedByHostFailsTheRun(t *testing.T) {
 	e := newEnv(t, behaviour{rejectChans: true})
 
 	code, err, _, _ := runEnv(t, e)
-	if err == nil || code == 0 {
-		t.Fatalf("code %d err %v", code, err)
-	}
+	wantFail(t, code, err, ExIOErr, "")
 
 	if strings.Contains(err.Error(), "timeout") {
 		t.Fatalf("a refusal reported as a timeout: %v", err)

@@ -336,11 +336,17 @@ func hostKeyAlgorithms(cb ssh.HostKeyCallback, addr string, remote net.Addr) []s
 	}
 
 	for _, w := range ke.Want {
+		// A key of a @cert-authority line is in Want too: the host then
+		// presents a certificate, so each key type is also asked for as its
+		// certificate algorithm (cert first, as the library's own default).
 		switch t := w.Key.Type(); t {
 		case ssh.KeyAlgoRSA:
+			add(ssh.CertAlgoRSASHA512v01)
+			add(ssh.CertAlgoRSASHA256v01)
 			add(ssh.KeyAlgoRSASHA512)
 			add(ssh.KeyAlgoRSASHA256)
 		default:
+			add(t + "-cert-v01@openssh.com")
 			add(t)
 		}
 	}

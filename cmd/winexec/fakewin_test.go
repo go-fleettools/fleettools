@@ -43,6 +43,7 @@ type behaviour struct {
 	freeze       bool // after the handshake no channel is ever opened
 	noExecReply  bool // an exec request is never answered
 	rejectChans  bool // every session channel is refused
+	caSigned     bool // the host key is a certificate; known_hosts holds only the CA (@cert-authority)
 	extraHostKey bool // the host also holds an ECDSA key, absent from known_hosts
 }
 
@@ -150,6 +151,29 @@ func newEnv(t *testing.T, b behaviour) *env {
 		h.conf.AddHostKey(es)
 	}
 
+	var caKey ssh.PublicKey
+
+	if b.caSigned {
+		_, caPriv, _ := ed25519.GenerateKey(rand.Reader)
+		caSigner, _ := ssh.NewSignerFromKey(caPriv)
+		caKey = caSigner.PublicKey()
+
+		cert := &ssh.Certificate{
+			Key: hostSigner.PublicKey(), CertType: ssh.HostCert, ValidPrincipals: []string{"127.0.0.1"},
+			ValidAfter: 0, ValidBefore: ssh.CertTimeInfinity,
+		}
+		if err := cert.SignCert(rand.Reader, caSigner); err != nil {
+			t.Fatal(err)
+		}
+
+		cs, err := ssh.NewCertSigner(cert, hostSigner)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		h.conf.AddHostKey(cs)
+	}
+
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -176,6 +200,10 @@ func newEnv(t *testing.T, b behaviour) *env {
 	e.khFile = filepath.Join(dir, "known_hosts")
 
 	line := knownhosts.Line([]string{net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}, hostSigner.PublicKey())
+	if b.caSigned {
+		line = "@cert-authority " + knownhosts.Line([]string{net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}, caKey)
+	}
+
 	if err := os.WriteFile(e.khFile, []byte(line+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}

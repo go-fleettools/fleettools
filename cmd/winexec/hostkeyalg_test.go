@@ -24,6 +24,18 @@ func TestHostWithAKeyKnownHostsLacksStillConnects(t *testing.T) {
 	}
 }
 
+// known_hosts holds only a @cert-authority key: the host presents a
+// certificate signed by it, and the client must ask for the certificate
+// algorithm.
+func TestCASignedHostStillConnects(t *testing.T) {
+	e := newEnv(t, behaviour{caSigned: true, stdout: "ok\n"})
+
+	code, err, out, _ := runEnv(t, e)
+	if err != nil || code != 0 || out != "ok\n" {
+		t.Fatalf("code %d err %v out %q", code, err, out)
+	}
+}
+
 func TestHostKeyAlgorithmsFromKnownHosts(t *testing.T) {
 	dir := t.TempDir()
 
@@ -52,7 +64,9 @@ func TestHostKeyAlgorithmsFromKnownHosts(t *testing.T) {
 	remote := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 2222}
 
 	got := strings.Join(hostKeyAlgorithms(cb, "127.0.0.1:2222", remote), ",")
-	if got != "ssh-ed25519,rsa-sha2-512,rsa-sha2-256" {
+	want := "ssh-ed25519-cert-v01@openssh.com,ssh-ed25519," +
+		"rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-256"
+	if got != want {
 		t.Fatalf("%q", got)
 	}
 
