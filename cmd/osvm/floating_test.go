@@ -199,7 +199,19 @@ func (n *neutron) written() []string {
 }
 
 func floatArgs(extra ...string) []string {
-	return append([]string{cloudArg, "floating", "--server-id=s1", "--server-name=vm"}, extra...)
+	return append([]string{cloudArg, "floating", "assign", "--server-id=s1", "--server-name=vm"}, extra...)
+}
+
+func releaseArgs(extra ...string) []string {
+	return append([]string{cloudArg, "floating", "release", "--server-id=s1", "--server-name=vm"}, extra...)
+}
+
+func TestFloatingAssignHasNoReleaseFlags(t *testing.T) {
+	for _, fl := range []string{"--release", "--delete"} {
+		if _, err := run(floatArgs(fl)...); err == nil || !strings.Contains(err.Error(), "unknown flag: "+fl) {
+			t.Errorf("assign %s: %v", fl, err)
+		}
+	}
 }
 
 func TestFloatingReuseDryRunChangesNothing(t *testing.T) {
@@ -294,15 +306,14 @@ func TestFloatingRefusals(t *testing.T) {
 		args  []string
 		want  string
 	}{
-		{"no cloud", nil, []string{"floating", "--server-id=s1", "--server-name=vm"}, "--cloud is required"},
-		{"no id", nil, []string{cloudArg, "floating", "--server-name=vm"}, "--server-id and --server-name are required"},
-		{"no name", nil, []string{cloudArg, "floating", "--server-id=s1"}, "--server-id and --server-name are required"},
-		{"wildcard id", nil, []string{cloudArg, "floating", "--server-id=s*", "--server-name=vm"}, "no wildcard"},
-		{"wildcard name", nil, []string{cloudArg, "floating", "--server-id=s1", "--server-name=*"}, "no wildcard"},
-		{"delete without release", nil, floatArgs("--delete"), "--delete only goes with --release"},
+		{"no cloud", nil, []string{"floating", "assign", "--server-id=s1", "--server-name=vm"}, "--cloud is required"},
+		{"no id", nil, []string{cloudArg, "floating", "assign", "--server-name=vm"}, "--server-id and --server-name are required"},
+		{"no name", nil, []string{cloudArg, "floating", "assign", "--server-id=s1"}, "--server-id and --server-name are required"},
+		{"wildcard id", nil, []string{cloudArg, "floating", "assign", "--server-id=s*", "--server-name=vm"}, "no wildcard"},
+		{"wildcard name", nil, []string{cloudArg, "floating", "assign", "--server-id=s1", "--server-name=*"}, "no wildcard"},
 		{"bad timeout", nil, floatArgs("--timeout=0s"), "--timeout must be positive"},
-		{"unknown id", nil, []string{cloudArg, "floating", "--server-id=nope", "--server-name=vm"}, `no server has id "nope"`},
-		{"name mismatch", nil, []string{cloudArg, "floating", "--server-id=s1", "--server-name=other"}, `is named "vm", not "other"`},
+		{"unknown id", nil, []string{cloudArg, "floating", "assign", "--server-id=nope", "--server-name=vm"}, `no server has id "nope"`},
+		{"name mismatch", nil, []string{cloudArg, "floating", "assign", "--server-id=s1", "--server-name=other"}, `is named "vm", not "other"`},
 		{"no port", func(n *neutron, _ *fakeCloud) { n.ports = nil }, floatArgs(), "has 0 ports, exactly one is required"},
 		{"two ports", func(n *neutron, _ *fakeCloud) { n.ports = append(n.ports, port("p2", "s1", "compute:nova", "sub2")) }, floatArgs(), "has 2 ports, exactly one is required"},
 		{"already has one", func(n *neutron, _ *fakeCloud) { n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")} }, floatArgs(), "already has floating IP 203.0.113.5"},
@@ -312,7 +323,7 @@ func TestFloatingRefusals(t *testing.T) {
 			n.ports = append(n.ports, port("ri2", "r2", "network:router_interface", "sub1"))
 			n.routers["r2"] = "ext2"
 		}, floatArgs(), "reaches several external networks (ext1, ext2)"},
-		{"release without one", nil, floatArgs("--release"), "has no floating IP: nothing to release"},
+		{"release without one", nil, releaseArgs(), "has no floating IP: nothing to release"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -334,12 +345,12 @@ func TestFloatingRefusals(t *testing.T) {
 func TestFloatingReleaseDryRunAndConfirm(t *testing.T) {
 	_, n := newNeutron(t)
 	n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")}
-	out, err := run(floatArgs("--release")...)
+	out, err := run(releaseArgs()...)
 	if err != nil || !strings.Contains(out, "plan: disassociate floating IP 203.0.113.5 id=f1 from server vm id=s1") ||
 		strings.Contains(out, "plan: delete") || !strings.Contains(out, "dry run: nothing changed") || len(n.written()) != 0 {
 		t.Fatalf("dry run: %v\n%s %v", err, out, n.written())
 	}
-	out, err = run(floatArgs("--release", "--confirm")...)
+	out, err = run(releaseArgs("--confirm")...)
 	if err != nil || !strings.Contains(out, "floating IP released: 203.0.113.5 id=f1 (kept in the project)") {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -354,11 +365,11 @@ func TestFloatingReleaseDryRunAndConfirm(t *testing.T) {
 func TestFloatingReleaseDelete(t *testing.T) {
 	_, n := newNeutron(t)
 	n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")}
-	out, err := run(floatArgs("--release", "--delete")...)
+	out, err := run(releaseArgs("--delete")...)
 	if err != nil || !strings.Contains(out, "plan: delete floating IP 203.0.113.5 id=f1") || len(n.written()) != 0 {
 		t.Fatalf("dry run: %v\n%s", err, out)
 	}
-	out, err = run(floatArgs("--release", "--delete", "--confirm")...)
+	out, err = run(releaseArgs("--delete", "--confirm")...)
 	if err != nil || !strings.Contains(out, "floating IP deleted: 203.0.113.5 id=f1") {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -388,10 +399,10 @@ func TestFloatingServiceFailures(t *testing.T) {
 		{"reuse re-read", func(n *neutron) { n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "")} }, "GET /network/v2.0/floatingips/f1", 1, floatArgs("--confirm"), "500"},
 		{"wait read", nil, "GET /network/v2.0/floatingips/new1", -1, floatArgs("--confirm"), "floating IP 203.0.113.99: "},
 		{"wait read cause", nil, "GET /network/v2.0/floatingips/new1", -1, floatArgs("--confirm"), "500"},
-		{"release", func(n *neutron) { n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")} }, "PUT /network/v2.0/floatingips/f1", 1, floatArgs("--release", "--confirm"), "disassociate floating IP 203.0.113.5"},
-		{"release re-read", func(n *neutron) { n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")} }, "GET /network/v2.0/floatingips/f1", 1, floatArgs("--release", "--confirm"), "read floating IP id=f1"},
-		{"release delete re-read", func(n *neutron) { n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")} }, "GET /network/v2.0/floatingips/f1", 2, floatArgs("--release", "--delete", "--confirm"), "read floating IP id=f1"},
-		{"release delete", func(n *neutron) { n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")} }, "DELETE /network/v2.0/floatingips/f1", 1, floatArgs("--release", "--delete", "--confirm"), "delete floating IP 203.0.113.5"},
+		{"release", func(n *neutron) { n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")} }, "PUT /network/v2.0/floatingips/f1", 1, releaseArgs("--confirm"), "disassociate floating IP 203.0.113.5"},
+		{"release re-read", func(n *neutron) { n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")} }, "GET /network/v2.0/floatingips/f1", 1, releaseArgs("--confirm"), "read floating IP id=f1"},
+		{"release delete re-read", func(n *neutron) { n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")} }, "GET /network/v2.0/floatingips/f1", 2, releaseArgs("--delete", "--confirm"), "read floating IP id=f1"},
+		{"release delete", func(n *neutron) { n.fips = []map[string]any{fip("f1", "203.0.113.5", "ext1", "p1")} }, "DELETE /network/v2.0/floatingips/f1", 1, releaseArgs("--delete", "--confirm"), "delete floating IP 203.0.113.5"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -631,7 +642,7 @@ func TestFloatingReleaseRefusesAnAddressMovedAfterTheListing(t *testing.T) {
 		}
 		return handled
 	}
-	out, err := run(floatArgs("--release", "--delete", "--confirm")...)
+	out, err := run(releaseArgs("--delete", "--confirm")...)
 	if err == nil || !strings.Contains(err.Error(), `now associated with port "p-of-another-server"`) || len(n.written()) != 0 || strings.Contains(out, "released") {
 		t.Fatalf("err = %v, writes %v\n%s", err, n.written(), out)
 	}
@@ -667,7 +678,7 @@ func TestFloatingReleaseDeleteRefusesAConcurrentReuse(t *testing.T) {
 				}
 				return handled
 			}
-			out, err := run(floatArgs("--release", "--delete", "--confirm")...)
+			out, err := run(releaseArgs("--delete", "--confirm")...)
 			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(strings.Join(n.written(), "|"), "DELETE") || strings.Contains(out, "deleted") {
 				t.Fatalf("err = %v, writes %v\n%s", err, n.written(), out)
 			}
@@ -688,7 +699,7 @@ func TestFloatingReleaseSendsTheRevision(t *testing.T) {
 		}
 		return inner(w, r)
 	}
-	if out, err := run(floatArgs("--release", "--delete", "--confirm")...); err != nil || strings.Join(seen, "|") != "PUT revision_number=7|DELETE revision_number=8" {
+	if out, err := run(releaseArgs("--delete", "--confirm")...); err != nil || strings.Join(seen, "|") != "PUT revision_number=7|DELETE revision_number=8" {
 		t.Fatalf("%v %v\n%s", err, seen, out)
 	}
 }
@@ -707,7 +718,7 @@ func TestFloatingReleaseRefusesAnotherProjectsAddress(t *testing.T) {
 		}
 		return handled
 	}
-	_, err := run(floatArgs("--release", "--confirm")...)
+	_, err := run(releaseArgs("--confirm")...)
 	if err == nil || !strings.Contains(err.Error(), `belongs to project "someone-else"`) || len(n.written()) != 0 {
 		t.Fatalf("err = %v, writes %v", err, n.written())
 	}
@@ -784,7 +795,7 @@ func TestFloatingHARouterInterface(t *testing.T) {
 func TestFloatingEscapesAPIText(t *testing.T) {
 	_, n := newNeutron(t)
 	n.fips = []map[string]any{fip("f1", "203.0.113.5\x1b[2J", "ext1", "p1")}
-	out, err := run(floatArgs("--release")...)
+	out, err := run(releaseArgs()...)
 	if err != nil || strings.Contains(out, "\x1b") || !strings.Contains(out, `203.0.113.5\u001b[2J`) {
 		t.Fatalf("%v\n%q", err, out)
 	}

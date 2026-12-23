@@ -45,7 +45,7 @@ func svFake(t *testing.T, attached string) (*fakeCloud, *[]string) {
 
 func TestServerVolumesListsEachVolume(t *testing.T) {
 	_, seen := svFake(t, `[{"id":"root"},{"id":"data"}]`)
-	out, err := run(cloudArg, "server-volumes", "--server=sv1")
+	out, err := run(cloudArg, "server", "volumes", "--server=sv1")
 	if err != nil {
 		t.Fatal(err, out)
 	}
@@ -69,7 +69,7 @@ func TestServerVolumesListsEachVolume(t *testing.T) {
 
 func TestServerVolumesNoVolumeIsExplicit(t *testing.T) {
 	svFake(t, `[]`)
-	out, err := run(cloudArg, "server-volumes", "--server=sv1")
+	out, err := run(cloudArg, "server", "volumes", "--server=sv1")
 	if err != nil || !strings.Contains(out, "server sv1 has no attached volume") {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -77,7 +77,7 @@ func TestServerVolumesNoVolumeIsExplicit(t *testing.T) {
 
 func TestServerVolumesUnknownServerIsNamed(t *testing.T) {
 	svFake(t, `[]`)
-	_, err := run(cloudArg, "server-volumes", "--server=nope")
+	_, err := run(cloudArg, "server", "volumes", "--server=nope")
 	if err == nil || !strings.Contains(err.Error(), "server nope not found") {
 		t.Fatalf("err = %v", err)
 	}
@@ -85,12 +85,12 @@ func TestServerVolumesUnknownServerIsNamed(t *testing.T) {
 
 func TestServerVolumesArgsAndFailures(t *testing.T) {
 	svFake(t, `[]`)
-	if _, err := run(cloudArg, "server-volumes"); err == nil || !strings.Contains(err.Error(), "--server is required") {
+	if _, err := run(cloudArg, "server", "volumes"); err == nil || !strings.Contains(err.Error(), "--server is required") {
 		t.Fatalf("args: %v", err)
 	}
 	f, _ := svFake(t, `[{"id":"root"}]`)
 	f.srv.Config.Handler = failing(f.srv.Config.Handler, "GET /volume/v3/p1/volumes/root")
-	if _, err := run(cloudArg, "server-volumes", "--server=sv1"); err == nil || !strings.Contains(err.Error(), "volume root of server sv1") {
+	if _, err := run(cloudArg, "server", "volumes", "--server=sv1"); err == nil || !strings.Contains(err.Error(), "volume root of server sv1") {
 		t.Fatalf("volume failure: %v", err)
 	}
 }
@@ -105,19 +105,19 @@ func TestServerVolumesBoundsTheAnswer(t *testing.T) {
 		}
 		inner.ServeHTTP(w, r)
 	})
-	_, err := run(cloudArg, "server-volumes", "--server=sv1")
+	_, err := run(cloudArg, "server", "volumes", "--server=sv1")
 	if err == nil || !strings.Contains(err.Error(), errBodyTooLarge.Error()) {
 		t.Fatalf("err = %v", err)
 	}
 }
 
 func TestServerVolumesNeedsACloudAndAuth(t *testing.T) {
-	if _, err := run("server-volumes", "--server=sv1"); err == nil || !strings.Contains(err.Error(), "--cloud is required") {
+	if _, err := run("server", "volumes", "--server=sv1"); err == nil || !strings.Contains(err.Error(), "--cloud is required") {
 		t.Fatalf("no cloud: %v", err)
 	}
 	f, _ := svFake(t, `[]`)
 	f.denyAuth = true
-	if _, err := run(cloudArg, "server-volumes", "--server=sv1"); err == nil || !strings.Contains(err.Error(), "authenticate") {
+	if _, err := run(cloudArg, "server", "volumes", "--server=sv1"); err == nil || !strings.Contains(err.Error(), "authenticate") {
 		t.Fatalf("denied auth: %v", err)
 	}
 }
@@ -125,13 +125,13 @@ func TestServerVolumesNeedsACloudAndAuth(t *testing.T) {
 func TestServerVolumesRefusesNonIDs(t *testing.T) {
 	for _, id := range []string{"a/b", "a?b", "a#b", "a*b", "a[b", "a]b", "a b", "a\tb", "a\x01b", "a%2fb", `a\b`} {
 		svFake(t, `[]`)
-		if _, err := run(cloudArg, "server-volumes", "--server="+id); err == nil || !strings.Contains(err.Error(), "is not an id") {
+		if _, err := run(cloudArg, "server", "volumes", "--server="+id); err == nil || !strings.Contains(err.Error(), "is not an id") {
 			t.Errorf("--server %q: %v", id, err)
 		}
 	}
 	// a volume id returned by Nova gets the same check, and no volume is read
 	_, seen := svFake(t, `[{"id":"../x"}]`)
-	if _, err := run(cloudArg, "server-volumes", "--server=sv1"); err == nil || !strings.Contains(err.Error(), "is not an id") {
+	if _, err := run(cloudArg, "server", "volumes", "--server=sv1"); err == nil || !strings.Contains(err.Error(), "is not an id") {
 		t.Fatalf("volume id: %v", err)
 	}
 	if len(*seen) != 1 {
@@ -150,7 +150,7 @@ func TestServerVolumesRefusesAnAnswerForAnotherServer(t *testing.T) {
 		}
 		inner.ServeHTTP(w, r)
 	})
-	out, err := run(cloudArg, "server-volumes", "--server=sv1")
+	out, err := run(cloudArg, "server", "volumes", "--server=sv1")
 	if err == nil || !strings.Contains(err.Error(), "the answer is for server") || strings.Contains(out, "no attached") {
 		t.Fatalf("%v\n%s", err, out)
 	}

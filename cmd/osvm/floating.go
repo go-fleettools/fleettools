@@ -43,12 +43,16 @@ func (o floatingOpts) validate() error {
 	return nil
 }
 
-func floatingCmd(cloud *string) *cobra.Command {
+// floatingGroupCmd is `osvm floating <verb>`: assign gives a server a floating
+// IP, release takes it back.
+func floatingGroupCmd(cloud *string) *cobra.Command {
+	return resourceGroup("floating", "floating IPs: assign, release",
+		floatingVerbCmd(cloud, false), floatingVerbCmd(cloud, true))
+}
+
+func floatingVerbCmd(cloud *string, release bool) *cobra.Command {
 	var o floatingOpts
-	c := &cobra.Command{
-		Use:   "floating",
-		Short: "give one private-network server a floating IP (dry run unless --confirm); --release takes it back",
-		Long: `floating gives ONE server a floating IP, to point DNS A records at it.
+	use, short, long := "assign", "give one private-network server a floating IP (dry run unless --confirm)", `floating assign gives ONE server a floating IP, to point DNS A records at it.
 
 The server is named by --server-id AND --server-name, both exact, and must have
 exactly one port and no floating IP yet. An UNASSIGNED floating IP of the
@@ -60,14 +64,26 @@ no router, or routers to several external networks, is refused.
 Without --confirm the plan is printed and nothing changes. With --confirm the
 address is printed once the floating IP is ACTIVE (bounded by --timeout).
 
---release is the way back: it disassociates the floating IP(s) of that server
-(dry run too). The address itself is kept in the project for reuse unless
---delete is given.`,
-		Args: cobra.NoArgs,
+`+"`floating release`"+` is the way back.`
+	if release {
+		use = "release"
+		short = "take the floating IP(s) off one server (dry run unless --confirm); --delete also deletes the address"
+		long = `floating release disassociates the floating IP(s) of ONE server (dry run too).
+The address itself is kept in the project for reuse unless --delete is given.
+
+The server is named by --server-id AND --server-name, both exact. Without
+--confirm the plan is printed and nothing changes.`
+	}
+	c := &cobra.Command{
+		Use:   use,
+		Short: short,
+		Long:  long,
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if *cloud == "" {
 				return errors.New("--cloud is required")
 			}
+			o.Release = release
 			if err := o.validate(); err != nil {
 				return err
 			}
@@ -77,8 +93,9 @@ address is printed once the floating IP is ACTIVE (bounded by --timeout).
 	f := c.Flags()
 	f.StringVar(&o.ServerID, "server-id", "", "server id (exact, required)")
 	f.StringVar(&o.ServerName, "server-name", "", "server name (exact, required, must match the id's server)")
-	f.BoolVar(&o.Release, "release", false, "disassociate the server's floating IP instead of giving it one")
-	f.BoolVar(&o.Delete, "delete", false, "with --release: also delete the floating IP (default: keep it for reuse)")
+	if release {
+		f.BoolVar(&o.Delete, "delete", false, "also delete the floating IP (default: keep it for reuse)")
+	}
 	f.BoolVar(&o.Confirm, "confirm", false, "act; without it the plan is printed and nothing changes")
 	f.DurationVar(&o.Timeout, "timeout", 5*time.Minute, "bound of the wait for the floating IP to be ACTIVE")
 	return c

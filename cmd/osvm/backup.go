@@ -336,7 +336,7 @@ func backupCmd(cloud *string) *cobra.Command {
 			"IPs, user data, tags, server groups and scheduler hints, config drive, the server description, port settings (security groups of\n" +
 			"the port, MAC, QoS), ephemeral and swap disks, and the content of memory; a port with several fixed IPs on one network comes\n" +
 			"back as one port per IP. The project's cores and ram in use are printed before and after.\n" +
-			"Undo with osvm restore. Nova API: https://docs.openstack.org/api-ref/compute/#create-image-createimage-action and #delete-server",
+			"Undo with osvm server restore. Nova API: https://docs.openstack.org/api-ref/compute/#create-image-createimage-action and #delete-server",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if *cloud == "" {
@@ -529,7 +529,7 @@ func backup(ctx context.Context, cloud string, o backupOpts, w io.Writer) error 
 		fmt.Fprintln(w, "deletion not awaited: pass --wait for a settled quota reading")
 	}
 	printUsage(w, "after", readUsage(ctx, c))
-	fmt.Fprintf(w, "backed up: restore with: osvm restore --manifest %s --confirm --wait\n", path)
+	fmt.Fprintf(w, "backed up: restore with: osvm server restore --manifest %s --confirm --wait\n", path)
 	return nil
 }
 

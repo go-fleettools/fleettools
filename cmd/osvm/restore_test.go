@@ -35,7 +35,7 @@ func rsReady(t *testing.T) *bkCloud {
 }
 
 func rsArgs(path string, extra ...string) []string {
-	return with([]string{cloudArg, "restore", "--manifest=" + path, "--timeout=5s"}, extra...)
+	return with([]string{cloudArg, "server", "restore", "--manifest=" + path, "--timeout=5s"}, extra...)
 }
 
 func (b *bkCloud) created() string { return strings.Join(b.f.created, "\n") }
@@ -309,10 +309,10 @@ func TestRestoreFlagsAndManifestErrors(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"restore", "--manifest=" + good}, "--cloud is required"},
-		{[]string{cloudArg, "restore"}, "--manifest is required"},
-		{[]string{cloudArg, "restore", "--manifest=" + good, "--timeout=0s"}, shelveWaitBound},
-		{[]string{cloudArg, "restore", "--manifest=" + filepath.Join(filepath.Dir(good), "absent.json")}, "no such file"},
+		{[]string{"server", "restore", "--manifest=" + good}, "--cloud is required"},
+		{[]string{cloudArg, "server", "restore"}, "--manifest is required"},
+		{[]string{cloudArg, "server", "restore", "--manifest=" + good, "--timeout=0s"}, shelveWaitBound},
+		{[]string{cloudArg, "server", "restore", "--manifest=" + filepath.Join(filepath.Dir(good), "absent.json")}, "no such file"},
 	} {
 		_, err := run(tc.args...)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {

@@ -228,7 +228,7 @@ func TestScreenTimelineStatusIsCleanedBeforePrinting(t *testing.T) {
 		s.sendStream(update(rawRect(0, 0, 8, 8, 1, 2, 3)))
 		time.Sleep(300 * time.Millisecond)
 	}
-	out, err := run(cloudArg, "screen-timeline", "--server=vm", "--interval=20ms", "--timeout=250ms", "--out="+t.TempDir())
+	out, err := run(cloudArg, "server", "screen", "capture", "--server=vm", "--interval=20ms", "--timeout=250ms", "--out="+t.TempDir())
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -258,7 +258,7 @@ func TestScreenTimelineListingIsBounded(t *testing.T) {
 		}
 		inner.ServeHTTP(w, r)
 	})
-	_, err := run(cloudArg, "screen-timeline", "--server=vm", "--timeout=30s", "--out="+t.TempDir())
+	_, err := run(cloudArg, "server", "screen", "capture", "--server=vm", "--timeout=30s", "--out="+t.TempDir())
 	if err == nil || !strings.Contains(err.Error(), "pages") {
 		t.Fatalf("err = %v, want the page bound", err)
 	}
@@ -276,7 +276,7 @@ func TestScreenTimelineListingIsBounded(t *testing.T) {
 		}
 		inner.ServeHTTP(w, r)
 	})
-	_, err = run(cloudArg, "screen-timeline", "--server=vm", "--timeout=30s", "--out="+t.TempDir())
+	_, err = run(cloudArg, "server", "screen", "capture", "--server=vm", "--timeout=30s", "--out="+t.TempDir())
 	if err == nil || !strings.Contains(err.Error(), "larger than the bound") {
 		t.Fatalf("err = %v, want the body bound", err)
 	}

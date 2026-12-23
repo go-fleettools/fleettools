@@ -1,4 +1,4 @@
-# osvm image-build-windows --specialized, second phase (RunOnce after the reboot).
+# osvm image build windows --specialized, second phase (RunOnce after the reboot).
 $ErrorActionPreference = 'Stop'
 function Say($m) {
     if (-not $script:nolog) { Add-Content -Path C:\osvm-provision.log -Value $m }

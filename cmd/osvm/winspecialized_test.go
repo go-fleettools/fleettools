@@ -38,8 +38,8 @@ func ordered(t *testing.T, name, doc string, frags ...string) {
 func TestSpecializedFlagSelectsScriptOnBothCommands(t *testing.T) {
 	curT = t
 	for _, args := range [][]string{
-		{"image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--virtio-iso=v.iso"},
-		{cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run"},
+		{"image", "build", "windows", "kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--virtio-iso=v.iso"},
+		{cloudArg, "image", "build", "windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run"},
 	} {
 		def, err := run(args...)
 		if err != nil {
@@ -66,8 +66,8 @@ func TestSpecializedFlagSelectsScriptOnBothCommands(t *testing.T) {
 
 func TestSpecializedHelpStatesSharedSID(t *testing.T) {
 	curT = t
-	for _, c := range []string{"image-build-windows", "image-build-windows-kvm"} {
-		out, err := run(c, "--help")
+	for _, c := range [][]string{{"image", "build", "windows"}, {"image", "build", "windows", "kvm"}} {
+		out, err := run(append(c, "--help")...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -296,13 +296,13 @@ func TestSpecializedDryRunGoldenThroughTheCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	const edition = "--edition=Windows Server 2025 SERVERSTANDARD"
-	got, err := run(cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run", "--specialized", edition)
+	got, err := run(cloudArg, "image", "build", "windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run", "--specialized", edition)
 	if err != nil || got != string(want) {
-		t.Fatalf("image-build-windows --dry-run --specialized differs from the golden (err %v)", err)
+		t.Fatalf("image build windows --dry-run --specialized differs from the golden (err %v)", err)
 	}
-	got, err = run("image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--specialized", edition)
+	got, err = run("image", "build", "windows", "kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--specialized", edition)
 	if err != nil || !strings.HasPrefix(got, string(want)+"qemu-system-x86_64 ") {
-		t.Fatalf("image-build-windows-kvm --dry-run --specialized does not start with the golden (err %v)", err)
+		t.Fatalf("image build windows kvm --dry-run --specialized does not start with the golden (err %v)", err)
 	}
 }
 
@@ -383,8 +383,8 @@ func TestSpecializedRefusesBadPlaceholdersEverywhere(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{
-		{"image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--virtio-iso=v.iso", "--specialized"},
-		{cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run", "--specialized"},
+		{"image", "build", "windows", "kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--virtio-iso=v.iso", "--specialized"},
+		{cloudArg, "image", "build", "windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run", "--specialized"},
 	} {
 		if _, err := run(args...); err == nil {
 			t.Fatalf("%v: a dry run accepted a short hostname", args)
@@ -400,10 +400,10 @@ func TestSpecializedBadPlaceholderErrorReachesTheUser(t *testing.T) {
 	defer func() { specializedHostname = saved }()
 	specializedHostname = "too-short"
 	for _, args := range [][]string{
-		{"image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--specialized"},
-		{"image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--specialized"},
-		{cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run", "--specialized"},
-		{cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--specialized"},
+		{"image", "build", "windows", "kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--specialized"},
+		{"image", "build", "windows", "kvm", "--iso=w.iso", "--out=o.qcow2", "--specialized"},
+		{cloudArg, "image", "build", "windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run", "--specialized"},
+		{cloudArg, "image", "build", "windows", "--network=n", "--security-group=g", "--iso=w.iso", "--specialized"},
 	} {
 		_, err := run(args...)
 		if err == nil || !strings.Contains(err.Error(), "Hostname placeholder") {
@@ -412,8 +412,8 @@ func TestSpecializedBadPlaceholderErrorReachesTheUser(t *testing.T) {
 	}
 	// without --specialized the same bad placeholder is never looked at
 	for _, args := range [][]string{
-		{"image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run"},
-		{cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run"},
+		{"image", "build", "windows", "kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run"},
+		{cloudArg, "image", "build", "windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run"},
 	} {
 		if _, err := run(args...); err != nil {
 			t.Fatalf("%v: %v", args, err)
@@ -433,8 +433,8 @@ func TestDryRunOutputIsExact(t *testing.T) {
 	}
 	defAnswer := strings.ReplaceAll(unattendXML(edition, "PASSWORD"), "\r", "")
 	specAnswer := specializedDryRunAnswer(edition, script)
-	winArgs := []string{cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run"}
-	kvmArgs := []string{"image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run"}
+	winArgs := []string{cloudArg, "image", "build", "windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run"}
+	kvmArgs := []string{"image", "build", "windows", "kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run"}
 	for _, c := range []struct {
 		args []string
 		want string
@@ -520,7 +520,7 @@ func TestWriteAnswerISOSpecialized(t *testing.T) {
 
 func TestSpecializedBuildRefusesResume(t *testing.T) {
 	curT = t
-	_, err := run(cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--specialized", "--resume-builder=x")
+	_, err := run(cloudArg, "image", "build", "windows", "--network=n", "--security-group=g", "--iso=w.iso", "--specialized", "--resume-builder=x")
 	if err == nil || !strings.Contains(err.Error(), "--specialized") {
 		t.Fatalf("err = %v", err)
 	}

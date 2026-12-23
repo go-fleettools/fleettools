@@ -86,7 +86,7 @@
   </settings>
 </unattend>
 --- osvm-provision.ps1 ---
-# osvm image-build-windows --specialized: first-logon provisioning, run once by
+# osvm image build windows --specialized: first-logon provisioning, run once by
 # autounattend.xml. Progress goes to COM1 so `osvm` can read it from the Nova
 # console log. The image is NOT generalized: no Windows Setup runs on a clone,
 # so the machine name is a placeholder that an offline editor replaces in the
@@ -311,7 +311,7 @@ try {
     # Reboot once; the verification resumes at the next logon (the answer file's
     # AutoLogon allows three) and re-reads the values from the hive Windows wrote back.
     $verify = @'
-# osvm image-build-windows --specialized, second phase (RunOnce after the reboot).
+# osvm image build windows --specialized, second phase (RunOnce after the reboot).
 $ErrorActionPreference = 'Stop'
 function Say($m) {
     if (-not $script:nolog) { Add-Content -Path C:\osvm-provision.log -Value $m }

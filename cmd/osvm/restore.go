@@ -61,7 +61,7 @@ func restoreCmd(cloud *string) *cobra.Command {
 		},
 	}
 	f := c.Flags()
-	f.StringVar(&o.Manifest, "manifest", "", "manifest file written by osvm backup (required)")
+	f.StringVar(&o.Manifest, "manifest", "", "manifest file written by osvm server backup (required)")
 	f.BoolVar(&o.Confirm, "confirm", false, "act; without it the plan is printed and nothing is created")
 	f.BoolVar(&o.Wait, "wait", false, "wait until the server is ACTIVE and its volumes are attached, bounded by --timeout")
 	f.BoolVar(&o.AnyIP, "any-ip", false, "when a fixed IP of the manifest is taken, let Nova pick another address on that network instead of refusing")

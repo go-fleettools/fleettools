@@ -134,7 +134,7 @@ type screenOpts struct {
 func screenTimelineCmd(cloud *string) *cobra.Command {
 	var o screenOpts
 	c := &cobra.Command{
-		Use:   "screen-timeline",
+		Use:   "capture",
 		Short: "capture a server's screen (Nova noVNC console, RFB) as PNG frames over time (read-only)",
 		Long: `Asks Nova for a noVNC console (compute microversion 2.6), speaks RFB 3.8 over
 the console proxy's websocket (security type None: the proxy authenticates by

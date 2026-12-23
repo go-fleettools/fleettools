@@ -124,7 +124,7 @@ func volumeDelete(ctx context.Context, cloud string, o idName, w io.Writer) erro
 func imageDeleteCmd(cloud *string) *cobra.Command {
 	var o idName
 	c := &cobra.Command{
-		Use:   "image-delete",
+		Use:   "delete",
 		Short: "delete one private image of this project by id and name (dry run unless --confirm)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {

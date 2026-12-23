@@ -149,14 +149,14 @@ func TestVolumeDeleteRefusesAnAttachedVolume(t *testing.T) {
 
 func TestImageDeleteDryRunThenConfirm(t *testing.T) {
 	f := newFake(t)
-	out, err := run(cloudArg, "image-delete", "--id=img1", "--name=new")
+	out, err := run(cloudArg, "image", "delete", "--id=img1", "--name=new")
 	if err != nil || !strings.Contains(out, "plan: delete image new id=img1") || !strings.Contains(out, "dry run") {
 		t.Fatalf("dry run: %v\n%s", err, out)
 	}
 	if d := f.deletes(); len(d) != 0 {
 		t.Fatalf("a dry run deleted %v", d)
 	}
-	out, err = run(cloudArg, "image-delete", "--id=img1", "--name=new", "--confirm")
+	out, err = run(cloudArg, "image", "delete", "--id=img1", "--name=new", "--confirm")
 	if err != nil || !strings.Contains(out, "image deleted: new id=img1") {
 		t.Fatalf("confirm: %v\n%s", err, out)
 	}
@@ -171,12 +171,12 @@ func TestImageDeleteRefusals(t *testing.T) {
 		visibility string
 		want       string
 	}{
-		"no cloud":   {[]string{"image-delete", "--id=img1", "--name=new", "--confirm"}, "private", "--cloud is required"},
-		"no id":      {[]string{cloudArg, "image-delete", "--name=new", "--confirm"}, "private", "--id and --name are required"},
-		"wildcard":   {[]string{cloudArg, "image-delete", "--id=img?", "--name=new", "--confirm"}, "private", "no wildcard"},
-		"wrong name": {[]string{cloudArg, "image-delete", "--id=img1", "--name=old", "--confirm"}, "private", `is named "new", not "old"`},
-		"public":     {[]string{cloudArg, "image-delete", "--id=img1", "--name=new", "--confirm"}, "public", "not private"},
-		"unknown":    {[]string{cloudArg, "image-delete", "--id=nope", "--name=new", "--confirm"}, "private", "nope"},
+		"no cloud":   {[]string{"image", "delete", "--id=img1", "--name=new", "--confirm"}, "private", "--cloud is required"},
+		"no id":      {[]string{cloudArg, "image", "delete", "--name=new", "--confirm"}, "private", "--id and --name are required"},
+		"wildcard":   {[]string{cloudArg, "image", "delete", "--id=img?", "--name=new", "--confirm"}, "private", "no wildcard"},
+		"wrong name": {[]string{cloudArg, "image", "delete", "--id=img1", "--name=old", "--confirm"}, "private", `is named "new", not "old"`},
+		"public":     {[]string{cloudArg, "image", "delete", "--id=img1", "--name=new", "--confirm"}, "public", "not private"},
+		"unknown":    {[]string{cloudArg, "image", "delete", "--id=nope", "--name=new", "--confirm"}, "private", "nope"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {

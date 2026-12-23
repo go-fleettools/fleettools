@@ -30,7 +30,7 @@ func failCreate(t *testing.T, n int) {
 }
 
 func tl(args ...string) (string, error) {
-	return run(append([]string{cloudArg, "screen-timeline", "--server=vm"}, args...)...)
+	return run(append([]string{cloudArg, "server", "screen", "capture", "--server=vm"}, args...)...)
 }
 
 func holdOpen(t *testing.T, s *fakeWSServer, w, h int) {

@@ -23,7 +23,7 @@ func TestSecServerVolumesImageNameCannotForgeALine(t *testing.T) {
 		}
 		inner.ServeHTTP(w, r)
 	})
-	out, err := run(cloudArg, "server-volumes", "--server=sv1")
+	out, err := run(cloudArg, "server", "volumes", "--server=sv1")
 	if err != nil {
 		t.Fatal(err, out)
 	}
@@ -52,7 +52,7 @@ func TestSecServerVolumesReplyThatIsNotTheServer(t *testing.T) {
 		}
 		inner.ServeHTTP(w, r)
 	})
-	out, err := run(cloudArg, "server-volumes", "--server=detail")
+	out, err := run(cloudArg, "server", "volumes", "--server=detail")
 	t.Logf("out=%q err=%v", out, err)
 	if err == nil {
 		t.Errorf("a reply that is not server %q was accepted:\n%s", "detail", out)

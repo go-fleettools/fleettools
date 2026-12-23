@@ -148,7 +148,7 @@ func TestRunQemuVerdicts(t *testing.T) {
 }
 
 func TestKVMDryRunPrintsAndRunsNothing(t *testing.T) {
-	out, err := run("image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--virtio-iso=v.iso")
+	out, err := run("image", "build", "windows", "kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--virtio-iso=v.iso")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ func TestKVMRefusals(t *testing.T) {
 		{[]string{"--iso=w.iso", "--out=" + existing, "--no-kvm"}, "already exists"},
 		{[]string{"--iso=" + existing, "--iso-sha256=00", "--out=" + existing + ".new", "--no-kvm"}, "is not the expected"},
 	} {
-		_, err := run(append([]string{"image-build-windows-kvm"}, c.args...)...)
+		_, err := run(append([]string{"image", "build", "windows", "kvm"}, c.args...)...)
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%v: err = %v, want %q", c.args, err, c.want)
 		}

@@ -1,4 +1,4 @@
-# osvm image-build-windows --specialized: first-logon provisioning, run once by
+# osvm image build windows --specialized: first-logon provisioning, run once by
 # autounattend.xml. Progress goes to COM1 so `osvm` can read it from the Nova
 # console log. The image is NOT generalized: no Windows Setup runs on a clone,
 # so the machine name is a placeholder that an offline editor replaces in the

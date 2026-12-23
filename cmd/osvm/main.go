@@ -166,6 +166,10 @@ func RootCmd() *cobra.Command {
 		},
 	})
 
+	// The verbs of the resource groups (osvm <noun> <verb>) are collected here
+	// and registered once, below.
+	var secgroupVerbs, serverVerbs []*cobra.Command
+
 	var a allowOpts
 	allow := &cobra.Command{
 		Use:   "allow",
@@ -192,7 +196,7 @@ func RootCmd() *cobra.Command {
 	allow.Flags().BoolVar(&a.AllowShared, "allow-shared", false, "allow a group that more than one server carries")
 	allow.Flags().BoolVar(&a.WorldACME, "world-acme", false, "open tcp/80 from 0.0.0.0/0 and ::/0 (with --port 80): Let's Encrypt HTTP-01 publishes no validation source addresses, so no narrower rule can work; exclusive with --from, --from-json-url, --allow-shared and --create-group, and the group must be carried by exactly one server")
 	allow.Flags().BoolVar(&a.WorldService, "world-service", false, "open each --port (with --proto) from 0.0.0.0/0 and ::/0, for a VPN endpoint that cannot be narrowed to a /32 --proto is required, one per call; ONLY tcp/443, udp/443, udp/51820, tcp/1194, udp/1194, udp/500 and udp/4500 are accepted (VPN endpoints), anything else is refused; exclusive with --from, --from-json-url, --from-group, --allow-shared, --create-group and --world-acme, and the group must be carried by exactly one server")
-	root.AddCommand(allow)
+	secgroupVerbs = append(secgroupVerbs, allow)
 
 	var r allowOpts
 	revoke := &cobra.Command{
@@ -215,7 +219,7 @@ func RootCmd() *cobra.Command {
 	revoke.Flags().StringVar(&r.Proto, "proto", "", "protocol of the rules to delete: tcp (the default) or udp; required with --world-service")
 	revoke.Flags().BoolVar(&r.WorldACME, "world-acme", false, "close the tcp/80 world rules that allow --world-acme opened (with --port 80)")
 	revoke.Flags().BoolVar(&r.WorldService, "world-service", false, "close the world rules for each --port and --proto (required), whatever the port, including one allow refuses; says so when no rule matched")
-	root.AddCommand(revoke)
+	secgroupVerbs = append(secgroupVerbs, revoke)
 
 	var group, server string
 	attachCmd := &cobra.Command{
@@ -234,7 +238,7 @@ func RootCmd() *cobra.Command {
 	}
 	attachCmd.Flags().StringVar(&group, "group", "", "security group name")
 	attachCmd.Flags().StringVar(&server, "server", "", "server name (exact)")
-	root.AddCommand(attachCmd)
+	secgroupVerbs = append(secgroupVerbs, attachCmd)
 
 	var rg string
 	rulesCmd := &cobra.Command{
@@ -252,7 +256,7 @@ func RootCmd() *cobra.Command {
 		},
 	}
 	rulesCmd.Flags().StringVar(&rg, "group", "", "security group name")
-	root.AddCommand(rulesCmd)
+	secgroupVerbs = append(secgroupVerbs, rulesCmd)
 
 	var o createOpts
 	create := &cobra.Command{
@@ -282,9 +286,24 @@ func RootCmd() *cobra.Command {
 	f.StringVar(&o.SGName, "sg-name", "", "name of the dedicated security group to create (default <name>-ssh)")
 	f.IntVar(&o.VolumeGB, "volume-gb", 0, "create and attach a data volume of this many GB (0: none)")
 	f.BoolVar(&o.DryRun, "dry-run", false, "resolve everything, create nothing")
-	root.AddCommand(create)
-	root.AddCommand(imageCmd(&cloud), quotaCmd(&cloud), hostKeysCmd(&cloud), groupCmd(&cloud), imageBuildCmd(&cloud), resizeCmd(&cloud), deleteCmd(&cloud), floatingCmd(&cloud), rebootCmd(&cloud), shelveCmd(&cloud), unshelveCmd(&cloud), backupCmd(&cloud), restoreCmd(&cloud), imageBuildWindowsCmd(&cloud), imageDeleteCmd(&cloud), imageDownloadCmd(&cloud), imageBuildWindowsKVMCmd(&cloud), serverVolumesCmd(&cloud), volumeGroupCmd(&cloud))
-	root.AddCommand(screenTimelineCmd(&cloud))
+	serverVerbs = append(serverVerbs, create, hostKeysCmd(&cloud), resizeCmd(&cloud), deleteCmd(&cloud),
+		rebootCmd(&cloud), shelveCmd(&cloud), unshelveCmd(&cloud), backupCmd(&cloud), restoreCmd(&cloud),
+		serverVolumesCmd(&cloud), resourceGroup("screen", "a server's console screen: capture", screenTimelineCmd(&cloud)))
+	secgroupVerbs = append([]*cobra.Command{groupCmd(&cloud)}, secgroupVerbs...)
+
+	buildWindows := imageBuildWindowsCmd(&cloud)
+	buildWindows.AddCommand(imageBuildWindowsKVMCmd(&cloud))
+	build := imageBuildCmd(&cloud)
+	build.AddCommand(buildWindows)
+
+	root.AddCommand(
+		resourceGroup("server", "Nova servers: create, delete, reboot, resize, shelve, unshelve, backup, restore, hostkeys, volumes, screen capture", serverVerbs...),
+		resourceGroup("secgroup", "Neutron security groups: create, allow, revoke, rules, attach", secgroupVerbs...),
+		resourceGroup("image", "Glance images: list, build, upload, download, delete", imageListCmd(&cloud), build, imageCmd(&cloud), imageDownloadCmd(&cloud), imageDeleteCmd(&cloud)),
+		floatingGroupCmd(&cloud),
+		volumeGroupCmd(&cloud),
+		quotaCmd(&cloud),
+	)
 	return root
 }
 
@@ -663,7 +682,7 @@ func allowRules(ctx context.Context, cloud string, a allowOpts, w io.Writer) err
 		return fmt.Errorf("security group %q: %w", a.Group, err)
 	}
 	if len(gs) == 0 && a.CreateGroup {
-		g, err := groups.Create(ctx, c.network, groups.CreateOpts{Name: a.Group, Description: "created by osvm allow --create-group"}).Extract()
+		g, err := groups.Create(ctx, c.network, groups.CreateOpts{Name: a.Group, Description: "created by osvm secgroup allow --create-group"}).Extract()
 		if err != nil {
 			return fmt.Errorf("create security group %q: %w", a.Group, err)
 		}

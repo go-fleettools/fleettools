@@ -70,7 +70,7 @@ func (o winOpts) validate() error {
 func imageBuildWindowsCmd(cloud *string) *cobra.Command {
 	o := winOpts{}
 	c := &cobra.Command{
-		Use:   "image-build-windows",
+		Use:   "windows",
 		Short: "upload the Windows installer ISO, install Windows unattended on a builder VM, install the CI tools and cloudbase-init, sysprep, snapshot to a private image",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {

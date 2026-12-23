@@ -307,7 +307,7 @@ func TestScreenTimelineFramesResizeCopyRectAndReconnect(t *testing.T) {
 		fc.status.Store("SHUTOFF")
 	}()
 	dir := t.TempDir()
-	out, err := run(cloudArg, "screen-timeline", "--server=vm", "--interval=20ms", "--timeout=20s", "--out="+dir)
+	out, err := run(cloudArg, "server", "screen", "capture", "--server=vm", "--interval=20ms", "--timeout=20s", "--out="+dir)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -361,7 +361,7 @@ func TestScreenTimelineWaitsWhileTheServerBuilds(t *testing.T) {
 		s.sendStream(update(rawRect(0, 0, 8, 8, 1, 2, 3)))
 		time.Sleep(300 * time.Millisecond)
 	}
-	out, err := run(cloudArg, "screen-timeline", "--server=vm", "--interval=20ms", "--timeout=250ms", "--out="+t.TempDir())
+	out, err := run(cloudArg, "server", "screen", "capture", "--server=vm", "--interval=20ms", "--timeout=250ms", "--out="+t.TempDir())
 	if err != nil || !strings.Contains(out, "[status BUILD]") || !strings.Contains(out, " 8x8\n") {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -372,19 +372,19 @@ func TestScreenTimelineWaitsWhileTheServerBuilds(t *testing.T) {
 	fc = newFakeConsole(t)
 	fc.status.Store("ERROR")
 	fc.notReady.Store(1000)
-	if _, err := run(cloudArg, "screen-timeline", "--server=vm", "--interval=20ms", "--timeout=2s", "--out="+t.TempDir()); err == nil || !strings.Contains(err.Error(), "status ERROR") {
+	if _, err := run(cloudArg, "server", "screen", "capture", "--server=vm", "--interval=20ms", "--timeout=2s", "--out="+t.TempDir()); err == nil || !strings.Contains(err.Error(), "status ERROR") {
 		t.Fatalf("a server in ERROR while its console is refused: %v", err)
 	}
 
 	fc = newFakeConsole(t)
 	fc.notReady.Store(1000)
-	if out, err := run(cloudArg, "screen-timeline", "--server=vm", "--interval=20ms", "--timeout=100ms", "--out="+t.TempDir()); err != nil {
+	if out, err := run(cloudArg, "server", "screen", "capture", "--server=vm", "--interval=20ms", "--timeout=100ms", "--out="+t.TempDir()); err != nil {
 		t.Fatalf("--timeout while waiting must end cleanly: %v\n%s", err, out)
 	}
 
 	fc = newFakeConsole(t)
 	fc.noURL = true
-	if _, err := run(cloudArg, "screen-timeline", "--server=vm", "--interval=20ms", "--timeout=2s", "--out="+t.TempDir()); err == nil || !strings.Contains(err.Error(), "noVNC console") {
+	if _, err := run(cloudArg, "server", "screen", "capture", "--server=vm", "--interval=20ms", "--timeout=2s", "--out="+t.TempDir()); err == nil || !strings.Contains(err.Error(), "noVNC console") {
 		t.Fatalf("a 400 must not be waited on: %v", err)
 	}
 }
@@ -398,7 +398,7 @@ func TestScreenTimelineTokenQueryStyleUsesWebsockify(t *testing.T) {
 		time.Sleep(300 * time.Millisecond)
 	}
 	dir := t.TempDir()
-	out, err := run(cloudArg, "screen-timeline", "--server=s1", "--interval=20ms", "--timeout=200ms", "--out="+dir)
+	out, err := run(cloudArg, "server", "screen", "capture", "--server=s1", "--interval=20ms", "--timeout=200ms", "--out="+dir)
 	if err != nil || !strings.Contains(out, " 8x8\n") {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -412,7 +412,7 @@ func TestScreenTimelineUnchangedScreenWritesOneFrame(t *testing.T) {
 		time.Sleep(400 * time.Millisecond)
 	}
 	dir := t.TempDir()
-	out, err := run(cloudArg, "screen-timeline", "--server=vm", "--interval=20ms", "--timeout=300ms", "--out="+dir)
+	out, err := run(cloudArg, "server", "screen", "capture", "--server=vm", "--interval=20ms", "--timeout=300ms", "--out="+dir)
 	if err != nil || strings.Count(out, " frame ") != 1 {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -423,12 +423,12 @@ func TestScreenTimelineRefusals(t *testing.T) {
 		args []string
 		want string
 	}{
-		"no cloud":     {[]string{"screen-timeline", "--server=vm"}, "--cloud is required"},
-		"no server":    {[]string{cloudArg, "screen-timeline"}, "--server is required"},
-		"zero timeout": {[]string{cloudArg, "screen-timeline", "--server=vm", "--timeout=0s"}, "must be positive"},
-		"zero poll":    {[]string{cloudArg, "screen-timeline", "--server=vm", "--interval=0s"}, "must be positive"},
-		"out in .git":  {[]string{cloudArg, "screen-timeline", "--server=vm", "--out=" + filepath.Join(t.TempDir(), "repo", ".git", "frames")}, "under a .git directory"},
-		"unknown":      {[]string{cloudArg, "screen-timeline", "--server=nope"}, "want exactly one, got 0"},
+		"no cloud":     {[]string{"server", "screen", "capture", "--server=vm"}, "--cloud is required"},
+		"no server":    {[]string{cloudArg, "server", "screen", "capture"}, "--server is required"},
+		"zero timeout": {[]string{cloudArg, "server", "screen", "capture", "--server=vm", "--timeout=0s"}, "must be positive"},
+		"zero poll":    {[]string{cloudArg, "server", "screen", "capture", "--server=vm", "--interval=0s"}, "must be positive"},
+		"out in .git":  {[]string{cloudArg, "server", "screen", "capture", "--server=vm", "--out=" + filepath.Join(t.TempDir(), "repo", ".git", "frames")}, "under a .git directory"},
+		"unknown":      {[]string{cloudArg, "server", "screen", "capture", "--server=nope"}, "want exactly one, got 0"},
 	}
 	for name, tc := range cases {
 		newFakeConsole(t)
@@ -454,12 +454,12 @@ func TestScreenTimelineOutSymlinkIntoGitRefused(t *testing.T) {
 func TestScreenTimelineProxyRefusalAndNoConsoleAreNamed(t *testing.T) {
 	fc := newFakeConsole(t)
 	fc.denyWS = true
-	_, err := run(cloudArg, "screen-timeline", "--server=vm", "--out="+t.TempDir())
+	_, err := run(cloudArg, "server", "screen", "capture", "--server=vm", "--out="+t.TempDir())
 	if err == nil || !strings.Contains(err.Error(), "refused the upgrade: HTTP 403") || strings.Contains(err.Error(), "SECRETTOKEN") {
 		t.Fatalf("err = %v", err)
 	}
 	fc.noURL = true
-	_, err = run(cloudArg, "screen-timeline", "--server=vm", "--out="+t.TempDir())
+	_, err = run(cloudArg, "server", "screen", "capture", "--server=vm", "--out="+t.TempDir())
 	if err == nil || !strings.Contains(err.Error(), "remote console") && !strings.Contains(err.Error(), "noVNC") {
 		t.Fatalf("err = %v", err)
 	}
@@ -475,7 +475,7 @@ func TestScreenTimelineSecurityTypesNamed(t *testing.T) {
 	}
 	// A short --timeout: were the refusal ignored, the command would reconnect
 	// until the timeout and return nil instead of hanging for the default 40 min.
-	_, err := run(cloudArg, "screen-timeline", "--server=vm", "--out="+t.TempDir(), "--interval=20ms", "--timeout=3s")
+	_, err := run(cloudArg, "server", "screen", "capture", "--server=vm", "--out="+t.TempDir(), "--interval=20ms", "--timeout=3s")
 	if err == nil || !strings.Contains(err.Error(), "19 (VeNCrypt)") || !strings.Contains(err.Error(), "2 (VNC Authentication)") {
 		t.Fatalf("err = %v", err)
 	}

@@ -57,7 +57,7 @@ func (o imageOpts) validate() error {
 func imageCmd(cloud *string) *cobra.Command {
 	var o imageOpts
 	c := &cobra.Command{
-		Use:   "image-upload",
+		Use:   "upload",
 		Short: "download an image, verify it against a published SHA512SUMS, upload it as a private image",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {

@@ -95,7 +95,7 @@ func metaServer(t *testing.T, code int, body string) string {
 }
 
 func fromURLArgs(url string) []string {
-	return []string{cloudArg, "allow", "--group=default", "--from-json-url=" + url, "--json-key=hooks", "--port=9997"}
+	return []string{cloudArg, "secgroup", "allow", "--group=default", "--from-json-url=" + url, "--json-key=hooks", "--port=9997"}
 }
 
 func TestAllowFromJSONURLOpensEveryListedPrefixByFamily(t *testing.T) {
@@ -176,11 +176,11 @@ func TestAllowFromJSONURLRejectsPlainHTTPAndBadFlags(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{cloudArg, "allow", "--group=default", "--from-json-url=http://api.github.com/meta", "--json-key=hooks", "--port=9997"}, "https"},
-		{[]string{cloudArg, "allow", "--group=default", "--from-json-url=https://x.invalid/meta", "--port=9997"}, "needs --json-key"},
-		{[]string{cloudArg, "allow", "--group=default", "--from=192.168.1.94/32", "--from-json-url=https://x.invalid/meta", "--json-key=hooks", "--port=9997"}, "exclusive"},
-		{[]string{cloudArg, "allow", "--group=default", "--from-json-url=https://127.0.0.1:1/meta", "--json-key=hooks", "--port=9997"}, "--from-json-url"},
-		{[]string{cloudArg, "allow", "--group=default", "--from-json-url=https://x y/meta", "--json-key=hooks", "--port=9997"}, "--from-json-url"},
+		{[]string{cloudArg, "secgroup", "allow", "--group=default", "--from-json-url=http://api.github.com/meta", "--json-key=hooks", "--port=9997"}, "https"},
+		{[]string{cloudArg, "secgroup", "allow", "--group=default", "--from-json-url=https://x.invalid/meta", "--port=9997"}, "needs --json-key"},
+		{[]string{cloudArg, "secgroup", "allow", "--group=default", "--from=192.168.1.94/32", "--from-json-url=https://x.invalid/meta", "--json-key=hooks", "--port=9997"}, "exclusive"},
+		{[]string{cloudArg, "secgroup", "allow", "--group=default", "--from-json-url=https://127.0.0.1:1/meta", "--json-key=hooks", "--port=9997"}, "--from-json-url"},
+		{[]string{cloudArg, "secgroup", "allow", "--group=default", "--from-json-url=https://x y/meta", "--json-key=hooks", "--port=9997"}, "--from-json-url"},
 	}
 	for _, c := range cases {
 		if _, err := run(c.args...); err == nil || !strings.Contains(err.Error(), c.want) {

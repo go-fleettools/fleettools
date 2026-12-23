@@ -14,7 +14,7 @@ const (
 	sourceGroup   = `{"security_groups":[{"id":"g9","name":"garm-runner","security_group_rules":[{"id":"e1","direction":"egress","protocol":"","port_range_min":0,"port_range_max":0}]}]}`
 )
 
-var fromGroupArgs = []string{cloudArg, "allow", "--group=garm-ci", "--from-group=garm-runner", "--port=9997"}
+var fromGroupArgs = []string{cloudArg, "secgroup", "allow", "--group=garm-ci", "--from-group=garm-runner", "--port=9997"}
 
 func twoGroups(f *fakeCloud, target string) {
 	f.groupsByName = map[string]string{"garm-ci": target, "garm-runner": sourceGroup}
@@ -73,12 +73,12 @@ func TestAllowFromGroupRefusals(t *testing.T) {
 		args []string
 		want string
 	}{
-		"with --from":         {[]string{cloudArg, "allow", "--group=g", "--from-group=s", "--from=1.2.3.4/32", "--port=1"}, "exclusive with --from"},
-		"with --json-url":     {[]string{cloudArg, "allow", "--group=g", "--from-group=s", "--from-json-url=https://x", "--json-key=k", "--port=1"}, "exclusive with --from"},
-		"with --world-acme":   {[]string{cloudArg, "allow", "--group=g", "--from-group=s", "--world-acme", "--port=80"}, "exclusive with --from-group"},
-		"without a port":      {[]string{cloudArg, "allow", "--group=g", "--from-group=s"}, "at least one --port"},
-		"a bad protocol":      {[]string{cloudArg, "allow", "--group=g", "--from-group=s", "--port=1", "--proto=sctp"}, "tcp or udp"},
-		"a port out of range": {[]string{cloudArg, "allow", "--group=g", "--from-group=s", "--port=0"}, "out of range"},
+		"with --from":         {[]string{cloudArg, "secgroup", "allow", "--group=g", "--from-group=s", "--from=1.2.3.4/32", "--port=1"}, "exclusive with --from"},
+		"with --json-url":     {[]string{cloudArg, "secgroup", "allow", "--group=g", "--from-group=s", "--from-json-url=https://x", "--json-key=k", "--port=1"}, "exclusive with --from"},
+		"with --world-acme":   {[]string{cloudArg, "secgroup", "allow", "--group=g", "--from-group=s", "--world-acme", "--port=80"}, "exclusive with --from-group"},
+		"without a port":      {[]string{cloudArg, "secgroup", "allow", "--group=g", "--from-group=s"}, "at least one --port"},
+		"a bad protocol":      {[]string{cloudArg, "secgroup", "allow", "--group=g", "--from-group=s", "--port=1", "--proto=sctp"}, "tcp or udp"},
+		"a port out of range": {[]string{cloudArg, "secgroup", "allow", "--group=g", "--from-group=s", "--port=0"}, "out of range"},
 	} {
 		f := newFake(t)
 		if _, err := run(tc.args...); err == nil || !strings.Contains(err.Error(), tc.want) || len(f.calls) != 0 {
@@ -101,7 +101,7 @@ func TestAllowFromGroupRefusals(t *testing.T) {
 func TestGroupCreatesAnEgressOnlyGroupOnce(t *testing.T) {
 	f := newFake(t)
 	f.groupsByName = map[string]string{"x": `{"security_groups":[]}`}
-	out, err := run(cloudArg, "group", "--name=garm-runner")
+	out, err := run(cloudArg, "secgroup", "create", "--name=garm-runner")
 	if err != nil || !strings.Contains(out, "group created: vm-ssh id=g2") {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -111,7 +111,7 @@ func TestGroupCreatesAnEgressOnlyGroupOnce(t *testing.T) {
 	// Present and egress-only: nothing is created.
 	f = newFake(t)
 	twoGroups(f, targetNoRules)
-	out, err = run(cloudArg, "group", "--name=garm-runner")
+	out, err = run(cloudArg, "secgroup", "create", "--name=garm-runner")
 	if err != nil || !strings.Contains(out, "group exists: garm-runner id=g9") || len(f.created) != 0 {
 		t.Errorf("not idempotent: %v %v\n%s", err, f.created, out)
 	}
@@ -121,32 +121,32 @@ func TestGroupRefusals(t *testing.T) {
 	f := newFake(t)
 	f.groupsByName = map[string]string{"open": `{"security_groups":[{"id":"g3","name":"open","security_group_rules":[{"id":"i1","direction":"ingress","protocol":"tcp"}]}]}`,
 		"twice": `{"security_groups":[{"id":"a","name":"twice"},{"id":"b","name":"twice"}]}`}
-	if _, err := run(cloudArg, "group", "--name=open"); err == nil || !strings.Contains(err.Error(), "not egress-only") || len(f.created) != 0 {
+	if _, err := run(cloudArg, "secgroup", "create", "--name=open"); err == nil || !strings.Contains(err.Error(), "not egress-only") || len(f.created) != 0 {
 		t.Errorf("a group with ingress: %v %v", err, f.created)
 	}
-	if _, err := run(cloudArg, "group", "--name=twice"); err == nil || !strings.Contains(err.Error(), "at most one, got 2") || len(f.created) != 0 {
+	if _, err := run(cloudArg, "secgroup", "create", "--name=twice"); err == nil || !strings.Contains(err.Error(), "at most one, got 2") || len(f.created) != 0 {
 		t.Errorf("a name carried twice: %v %v", err, f.created)
 	}
-	if _, err := run(cloudArg, "group"); err == nil || !strings.Contains(err.Error(), "--name is required") {
+	if _, err := run(cloudArg, "secgroup", "create"); err == nil || !strings.Contains(err.Error(), "--name is required") {
 		t.Errorf("no name: %v", err)
 	}
-	if _, err := run("group", "--name=x"); err == nil || !strings.Contains(err.Error(), "--cloud is required") {
+	if _, err := run("secgroup", "create", "--name=x"); err == nil || !strings.Contains(err.Error(), "--cloud is required") {
 		t.Errorf("no cloud: %v", err)
 	}
 	f = newFake(t)
 	f.groupsByName = map[string]string{"x": `{"security_groups":[]}`}
 	f.fail["POST /network/v2.0/security-groups"] = 0
-	if _, err := run(cloudArg, "group", "--name=x"); err == nil || !strings.Contains(err.Error(), "create security group") {
+	if _, err := run(cloudArg, "secgroup", "create", "--name=x"); err == nil || !strings.Contains(err.Error(), "create security group") {
 		t.Errorf("creation failure: %v", err)
 	}
 	f = newFake(t)
 	f.denyAuth = true
-	if _, err := run(cloudArg, "group", "--name=x"); err == nil || !strings.Contains(err.Error(), "authenticate") || len(f.created) != 0 {
+	if _, err := run(cloudArg, "secgroup", "create", "--name=x"); err == nil || !strings.Contains(err.Error(), "authenticate") || len(f.created) != 0 {
 		t.Errorf("auth failure: %v %v", err, f.created)
 	}
 	f = newFake(t)
 	f.fail["GET /network/v2.0/security-groups"] = 0
-	if _, err := run(cloudArg, "group", "--name=x"); err == nil || !strings.Contains(err.Error(), "security group") {
+	if _, err := run(cloudArg, "secgroup", "create", "--name=x"); err == nil || !strings.Contains(err.Error(), "security group") {
 		t.Errorf("listing failure: %v", err)
 	}
 }
@@ -160,7 +160,7 @@ func fastPolls(t *testing.T) {
 	t.Cleanup(func() { pollEvery = old })
 }
 
-var buildArgs = []string{cloudArg, "image-build", "--name=snap", "--network=private-network", "--security-group=default"}
+var buildArgs = []string{cloudArg, "image", "build", "--name=snap", "--network=private-network", "--security-group=default"}
 
 func builtFake(t *testing.T) *fakeCloud {
 	t.Helper()
@@ -329,11 +329,11 @@ func TestImageBuildDefaultNameIsTheUTCTimeAndAnExistingNameIsRefused(t *testing.
 	old := now
 	now = func() time.Time { return time.Date(2026, 11, 24, 23, 59, 0, 0, time.FixedZone("x", 3600)) }
 	t.Cleanup(func() { now = old })
-	out, err := run(cloudArg, "image-build", "--network=private-network", "--security-group=default", "--dry-run")
+	out, err := run(cloudArg, "image", "build", "--network=private-network", "--security-group=default", "--dry-run")
 	if err != nil || !strings.Contains(out, "image=garm-runner-20261124-2259") {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	if _, err := run(cloudArg, "image-build", "--name=debian-13-genericcloud", "--network=private-network", "--security-group=default"); err == nil || !strings.Contains(err.Error(), "already exists") || len(f.created) != 0 {
+	if _, err := run(cloudArg, "image", "build", "--name=debian-13-genericcloud", "--network=private-network", "--security-group=default"); err == nil || !strings.Contains(err.Error(), "already exists") || len(f.created) != 0 {
 		t.Errorf("an existing name: %v %v", err, f.created)
 	}
 }
@@ -343,14 +343,14 @@ func TestImageBuildValidationRefusesBeforeAnyCall(t *testing.T) {
 		args []string
 		want string
 	}{
-		"no network":   {[]string{cloudArg, "image-build", "--security-group=g"}, "--network and --security-group"},
-		"no group":     {[]string{cloudArg, "image-build", "--network=n"}, "--network and --security-group"},
-		"bad package":  {[]string{cloudArg, "image-build", "--network=n", "--security-group=g", "--packages=ok,a;b"}, `"a;b" is not a Debian package name`},
-		"upper case":   {[]string{cloudArg, "image-build", "--network=n", "--security-group=g", "--packages=Foo"}, `"Foo"`},
-		"leading dash": {[]string{cloudArg, "image-build", "--network=n", "--security-group=g", "--packages=-x"}, `"-x"`},
-		"no packages":  {[]string{cloudArg, "image-build", "--network=n", "--security-group=g", "--packages="}, "at least one package"},
-		"no timeout":   {[]string{cloudArg, "image-build", "--network=n", "--security-group=g", "--timeout=0s"}, "--timeout must be positive"},
-		"no cloud":     {[]string{"image-build", "--network=n", "--security-group=g"}, "--cloud is required"},
+		"no network":   {[]string{cloudArg, "image", "build", "--security-group=g"}, "--network and --security-group"},
+		"no group":     {[]string{cloudArg, "image", "build", "--network=n"}, "--network and --security-group"},
+		"bad package":  {[]string{cloudArg, "image", "build", "--network=n", "--security-group=g", "--packages=ok,a;b"}, `"a;b" is not a Debian package name`},
+		"upper case":   {[]string{cloudArg, "image", "build", "--network=n", "--security-group=g", "--packages=Foo"}, `"Foo"`},
+		"leading dash": {[]string{cloudArg, "image", "build", "--network=n", "--security-group=g", "--packages=-x"}, `"-x"`},
+		"no packages":  {[]string{cloudArg, "image", "build", "--network=n", "--security-group=g", "--packages="}, "at least one package"},
+		"no timeout":   {[]string{cloudArg, "image", "build", "--network=n", "--security-group=g", "--timeout=0s"}, "--timeout must be positive"},
+		"no cloud":     {[]string{"image", "build", "--network=n", "--security-group=g"}, "--cloud is required"},
 	} {
 		f := newFake(t)
 		args := tc.args
