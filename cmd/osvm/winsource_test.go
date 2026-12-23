@@ -150,3 +150,59 @@ func TestWatchWindowsBuild(t *testing.T) {
 		}
 	}
 }
+
+// CWE-367: the file is swapped (renamed over) between the hash and the
+// upload. The bytes sent must be the bytes that were hashed.
+func TestEnsureSourceImageUploadsTheHashedBytesWhenThePathIsSwapped(t *testing.T) {
+	fastPolls(t)
+	f := newFake(t)
+	curT = t
+	p, sum := writeSource(t, "genuine-installer")
+	c, err := connect(t.Context(), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterHash = func() {
+		evil := p + ".evil"
+		if err := os.WriteFile(evil, []byte("tampered-installer"), 0o600); err != nil {
+			t.Error(err)
+		}
+		if err := os.Rename(evil, p); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { afterHash = func() {} })
+	if _, err := ensureSourceImage(t.Context(), c, sourceImage{Name: "brand-new", Path: p, Format: "iso"}, sum, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	put := has(f, "PUT /image/v2/images/img1/file")
+	if !strings.HasSuffix(put, " genuine-installer") || strings.Contains(put, "tampered") {
+		t.Errorf("uploaded bytes are not the hashed ones: %q", put)
+	}
+}
+
+// The same inode rewritten in place between the hash and the upload cannot be
+// pinned by the open file: the image must be refused and deleted.
+func TestEnsureSourceImageRefusesAFileRewrittenInPlace(t *testing.T) {
+	fastPolls(t)
+	f := newFake(t)
+	curT = t
+	p, sum := writeSource(t, "genuine-installer")
+	c, err := connect(t.Context(), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterHash = func() {
+		if err := os.WriteFile(p, []byte("tampered-installer"), 0o600); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { afterHash = func() {} })
+	_, err = ensureSourceImage(t.Context(), c, sourceImage{Name: "brand-new", Path: p, Format: "iso"}, sum, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "changed while it was uploaded") {
+		t.Fatalf("err = %v", err)
+	}
+	if has(f, "DELETE /image/v2/images/img1") == "" {
+		t.Error("the image built from changed bytes was not deleted")
+	}
+}

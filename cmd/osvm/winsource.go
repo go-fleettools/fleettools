@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"time"
@@ -38,12 +39,32 @@ func hashFile(path string) (string, int64, error) {
 		return "", 0, err
 	}
 	defer f.Close()
+	return hashReader(f)
+}
+
+func hashReader(r io.Reader) (string, int64, error) {
 	h := sha256.New()
-	n, err := io.Copy(h, f)
+	n, err := io.Copy(h, r)
 	if err != nil {
 		return "", 0, err
 	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+// afterHash is a test seam, run between hashing the source and uploading it.
+var afterHash = func() {}
+
+// digestReader hashes what flows through it, so the digest of the bytes that
+// were actually sent can be compared with the digest that was approved.
+type digestReader struct {
+	r io.Reader
+	h hash.Hash
+}
+
+func (d *digestReader) Read(b []byte) (int, error) {
+	n, err := d.r.Read(b)
+	d.h.Write(b[:n])
+	return n, err
 }
 
 // ensureSourceImage makes sure a private image named s.Name holds exactly the
@@ -52,7 +73,15 @@ func hashFile(path string) (string, int64, error) {
 // or deleted: the person decides. wantSHA, when not empty, is checked against
 // the file before anything is created.
 func ensureSourceImage(ctx context.Context, c *clients, s sourceImage, wantSHA string, w io.Writer) (string, error) {
-	sum, size, err := hashFile(s.Path)
+	// One open file serves both the hash and the upload: re-opening the path
+	// would let the file be swapped between the two (CWE-367, time-of-check to
+	// time-of-use), and the bytes sent would not be the bytes approved.
+	f, err := os.Open(s.Path)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", s.Path, err)
+	}
+	defer f.Close()
+	sum, size, err := hashReader(f)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", s.Path, err)
 	}
@@ -91,14 +120,22 @@ func ensureSourceImage(ctx context.Context, c *clients, s sourceImage, wantSHA s
 		return "", fmt.Errorf("image create: %w", err)
 	}
 	fmt.Fprintf(w, "image created: %s id=%s\n", s.Name, im.ID)
-	f, err := os.Open(s.Path)
-	if err != nil {
-		return "", err
+	afterHash()
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", fmt.Errorf("%s: %w", s.Path, err)
 	}
-	defer f.Close()
 	start := time.Now()
-	if err := imagedata.Upload(ctx, c.image, im.ID, &progressReader{r: f, total: size, w: w, start: start}).ExtractErr(); err != nil {
-		return "", fmt.Errorf("upload %s: %w", s.Name, err)
+	dr := &digestReader{r: f, h: sha256.New()}
+	uerr := imagedata.Upload(ctx, c.image, im.ID, &progressReader{r: dr, total: size, w: w, start: start}).ExtractErr()
+	// The same inode can still be rewritten in place while it uploads: refuse
+	// the image, before anything boots from it, if what was sent is not what
+	// was hashed.
+	if got := hex.EncodeToString(dr.h.Sum(nil)); uerr == nil && got != sum {
+		_ = images.Delete(context.WithoutCancel(ctx), c.image, im.ID).ExtractErr()
+		return "", fmt.Errorf("%s changed while it was uploaded (hashed %s, sent %s): image %s deleted, rerun", s.Path, sum, got, im.ID)
+	}
+	if uerr != nil {
+		return "", fmt.Errorf("upload %s: %w", s.Name, uerr)
 	}
 	if err := waitImageActive(ctx, c, im.ID); err != nil {
 		return "", err
