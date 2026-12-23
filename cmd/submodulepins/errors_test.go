@@ -181,8 +181,8 @@ func TestOriginSlug(t *testing.T) {
 		t.Errorf("worktree: %q %v", s, err)
 	}
 	os.Remove(filepath.Join(gd, "commondir"))
-	if _, err := originSlug(wt); err == nil {
-		t.Error("worktree without commondir: want an error")
+	if _, err := originSlug(wt); err == nil || !strings.Contains(err.Error(), "commondir") {
+		t.Errorf("worktree without commondir: want the commondir error, got %v", err)
 	}
 	// A .git file that cannot be read (stat answers, the read does not).
 	if runtime.GOOS != "windows" && os.Getuid() != 0 {
@@ -233,8 +233,8 @@ func TestRunExitCodes(t *testing.T) {
 		t.Errorf("access denied on the only candidate: exit %d, want 2", code)
 	}
 	// Tags unreadable: nothing can be mapped, so stop.
-	if _, se, code := runCase(t, map[string]route{"/repos/tannevaled/hextra/tags?page=1": {401, ""}}); code != 2 || se == "" {
-		t.Errorf("tags unreadable: exit %d, %q", code, se)
+	if so, se, code := runCase(t, map[string]route{"/repos/tannevaled/hextra/tags?page=1": {401, ""}}); code != 2 || se == "" || so != "" {
+		t.Errorf("tags unreadable: exit %d, stderr %q, stdout %q (no summary may be printed)", code, se, so)
 	}
 	// An unwritable --out is an error, not a silent drop.
 	if _, se, code := runCase(t, good, "--out", filepath.Join(t.TempDir(), "no", "such", "dir", "f")); code != 2 || se == "" {
@@ -276,8 +276,14 @@ func TestUsageErrors(t *testing.T) {
 		"no token file":  {"--upstream", "a/b", "--token-file", filepath.Join(root, "absent"), root},
 		"root not there": {"--upstream", "a/b", "--token-file", tok, filepath.Join(root, "absent")},
 	} {
-		if _, _, code := drive(args...); code != 2 {
+		_, se, code := drive(args...)
+		if code != 2 {
 			t.Errorf("%s: exit %d, want 2", name, code)
+		}
+		if strings.HasPrefix(name, "no root") || strings.HasPrefix(name, "bad upstream") {
+			if !strings.Contains(se, "want --upstream OWNER/NAME") {
+				t.Errorf("%s: the usage line is missing: %q", name, se)
+			}
 		}
 	}
 }
