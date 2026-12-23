@@ -89,16 +89,10 @@ var slugRe = regexp.MustCompile(`github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?$
 // worktree's .git file to its common dir.
 func originSlug(dir string) (string, error) {
 	g := filepath.Join(dir, ".git")
-	fi, err := os.Stat(g)
-	if err != nil {
-		return "", err
-	}
 	cfgDir := g
-	if !fi.IsDir() {
-		b, err := os.ReadFile(g)
-		if err != nil {
-			return "", err
-		}
+	// A worktree's .git is a FILE (gitdir: ...); a clone's is a directory,
+	// which os.ReadFile refuses.
+	if b, err := os.ReadFile(g); err == nil {
 		gd := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(b)), "gitdir:"))
 		cd, err := os.ReadFile(filepath.Join(gd, "commondir"))
 		if err != nil {
