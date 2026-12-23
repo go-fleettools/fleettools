@@ -4,6 +4,7 @@
 package main
 
 import (
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -15,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Command is one place where the source declares a cobra command.
@@ -124,7 +126,11 @@ func Scan(dir string) (cmds []Command, unread []string) {
 	pkgs := map[string]*pkgInfo{}
 	for d, files := range byDir {
 		pkgs[d] = collectPkg(files)
-		pkgs[d].elided = typedCommands(fset, files)
+		el, terr := typedCommands(fset, files)
+		if terr != nil {
+			unread = append(unread, d+": "+terr.Error())
+		}
+		pkgs[d].elided = el
 	}
 	for _, pf := range parsed {
 		cmds = append(cmds, scanFileWith(pf.fset, pf.f, pf.rel, pkgs[path.Dir(pf.rel)])...)
@@ -535,19 +541,55 @@ func (im *stubImporter) Import(p string) (*types.Package, error) {
 // per package name, so a type declared in a sibling file is known. What stays
 // unknown is a type declared in ANOTHER package (it is imported as an empty
 // package) and code that does not type-check in this package.
-func typedCommands(fset *token.FileSet, files []*ast.File) map[ast.Node]bool {
+//
+// Two more reads close what a stub cannot type. A literal whose container
+// mentions a type of another package (a map keyed by kit.Key, an array of
+// length kit.N) has no type here, so its elided elements are read from the
+// literal's own type expression (fillElided). And each file is also checked
+// alone, because two files of one directory may declare the same name for two
+// build constraints; a name declared twice inside ONE file does not compile
+// and is refused. A check that outlasts checkBudget (go/types, like go build,
+// can take exponential time on some generic code) is refused, never waited on.
+func typedCommands(fset *token.FileSet, files []*ast.File) (map[ast.Node]bool, error) {
+	type result struct {
+		out map[ast.Node]bool
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		out, err := typedCommandsUnbounded(fset, files)
+		done <- result{out, err}
+	}()
+	select {
+	case r := <-done:
+		return r.out, r.err
+	case <-time.After(checkBudget):
+		return map[ast.Node]bool{}, errors.New("type check exceeded " + checkBudget.String() + ": the commands of this directory were not read")
+	}
+}
+
+// checkBudget bounds the type check of one directory.
+var checkBudget = 20 * time.Second
+
+func typedCommandsUnbounded(fset *token.FileSet, files []*ast.File) (map[ast.Node]bool, error) {
 	out := map[ast.Node]bool{}
 	byPkg := map[string][]*ast.File{}
 	for _, f := range files {
 		byPkg[f.Name.Name] = append(byPkg[f.Name.Name], f)
 	}
-	for name, group := range byPkg {
+	var redeclared error
+	check := func(name string, group []*ast.File) {
 		im := newStubImporter()
 		info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}}
-		conf := types.Config{Importer: im, Error: func(error) {}, FakeImportC: true}
+		conf := types.Config{Importer: im, FakeImportC: true, Error: func(e error) {
+			if te, ok := e.(types.Error); ok && len(group) == 1 && strings.Contains(te.Msg, "redeclared") && redeclared == nil {
+				redeclared = errors.New(fset.Position(te.Pos).String() + ": " + te.Msg + ": the file does not compile, so its commands were not read")
+			}
+		}}
 		_, _ = conf.Check(name, fset, group, info)
 		want := im.command.Underlying()
 		for _, f := range group {
+			names := namesOf(f)
 			ast.Inspect(f, func(n ast.Node) bool {
 				switch lit := n.(type) {
 				case *ast.CompositeLit:
@@ -558,17 +600,70 @@ func typedCommands(fset *token.FileSet, files []*ast.File) map[ast.Node]bool {
 					if t != nil && t.Underlying() == want {
 						out[lit] = true
 					}
+					fillElided(lit, lit.Type, names, out)
 				}
 				return true
 			})
 		}
 	}
-	return out
+	for name, group := range byPkg {
+		check(name, group)
+		if len(group) > 1 {
+			for _, f := range group {
+				check(name, []*ast.File{f})
+			}
+		}
+	}
+	return out, redeclared
+}
+
+// fillElided reads the elided elements of lit from its written type t: an
+// element of an array, slice or map type whose element type is (a pointer to)
+// cobra.Command is a command, and so, recursively, is the elided element of an
+// elided container.
+func fillElided(lit *ast.CompositeLit, t ast.Expr, names importNames, out map[ast.Node]bool) {
+	for {
+		switch x := t.(type) {
+		case *ast.ParenExpr:
+			t = x.X
+			continue
+		case *ast.StarExpr:
+			t = x.X
+			continue
+		}
+		break
+	}
+	switch tt := t.(type) {
+	case *ast.SelectorExpr:
+		if tt.Sel.Name == "Command" && inSet(tt.X, names.cobra) {
+			out[lit] = true
+		}
+	case *ast.ArrayType:
+		for _, el := range lit.Elts {
+			if kv, ok := el.(*ast.KeyValueExpr); ok {
+				el = kv.Value
+			}
+			if c, ok := el.(*ast.CompositeLit); ok && c.Type == nil {
+				fillElided(c, tt.Elt, names, out)
+			}
+		}
+	case *ast.MapType:
+		for _, el := range lit.Elts {
+			if kv, ok := el.(*ast.KeyValueExpr); ok {
+				if c, ok := kv.Key.(*ast.CompositeLit); ok && c.Type == nil {
+					fillElided(c, tt.Key, names, out)
+				}
+				if c, ok := kv.Value.(*ast.CompositeLit); ok && c.Type == nil {
+					fillElided(c, tt.Value, names, out)
+				}
+			}
+		}
+	}
 }
 
 func scanFile(fset *token.FileSet, f *ast.File, rel string) []Command {
 	p := collectPkg([]*ast.File{f})
-	p.elided = typedCommands(fset, []*ast.File{f})
+	p.elided, _ = typedCommands(fset, []*ast.File{f})
 	return scanFileWith(fset, f, rel, p)
 }
 

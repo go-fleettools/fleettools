@@ -195,6 +195,55 @@ func TestRepeatedRecursiveTypeNamesEndQuickly(t *testing.T) {
 	}
 }
 
+// A container that names a type of another package has no type here (that
+// package is empty), yet its elided elements are commands. Each case failed on
+// the first type-checked scanner.
+func TestContainersOfForeignTypesAreStillRead(t *testing.T) {
+	const head = "package main\nimport (\n\"example.com/kit\"\n\"github.com/spf13/cobra\"\n)\nvar _ = kit.K\nvar _ cobra.Command\n"
+	cases := map[string]map[string]string{
+		"map keyed by a foreign type":     {"a.go": head + "var b = map[kit.Key]*cobra.Command{kit.K: {Use: \"foreign-key\"}}\n"},
+		"array with a foreign length":     {"a.go": head + "var c = [kit.N]*cobra.Command{{Use: \"foreign-len\"}}\n"},
+		"map of foreign key, slice value": {"a.go": head + "var d = map[kit.Key][]*cobra.Command{kit.K: {{Use: \"foreign-nested\"}}}\n"},
+		"name declared twice in two files (build tags)": {
+			"a.go": "package main\ntype dup []int\n",
+			"b.go": "package main\nimport \"github.com/spf13/cobra\"\ntype dup []*cobra.Command\nvar h = dup{{Use: \"dup-decl\"}}\n",
+		},
+	}
+	for name, files := range cases {
+		if r := scanSources(t, files); len(r.Refused) != 1 {
+			t.Errorf("%s: refused %d, want 1: %v", name, len(r.Refused), r.Refused)
+		}
+	}
+}
+
+// A name declared twice in ONE file does not compile: its commands cannot be
+// read by type, so the directory is refused as unread.
+func TestRedeclaredNameInOneFileIsUnread(t *testing.T) {
+	dir := t.TempDir()
+	src := "package main\nimport \"github.com/spf13/cobra\"\ntype dup []int\ntype dup []*cobra.Command\nvar h = dup{{Use: \"dup-decl\"}}\n"
+	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, unread := Scan(dir); len(unread) != 1 || !strings.Contains(unread[0], "redeclared") {
+		t.Errorf("unread = %v, want one redeclared entry", unread)
+	}
+}
+
+// A type check that outlasts its budget is refused, never waited on.
+func TestTypeCheckOverBudgetIsUnread(t *testing.T) {
+	old := checkBudget
+	checkBudget = time.Nanosecond
+	defer func() { checkBudget = old }()
+	dir := t.TempDir()
+	src := "package main\nimport \"github.com/spf13/cobra\"\nvar _ = []*cobra.Command{{Use: \"x\"}}\n"
+	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, unread := Scan(dir); len(unread) != 1 || !strings.Contains(unread[0], "exceeded") {
+		t.Errorf("unread = %v, want one budget entry", unread)
+	}
+}
+
 // A helper that takes the name in a later parameter is read at that index.
 func TestHelperNameInALaterParameter(t *testing.T) {
 	files := map[string]string{
