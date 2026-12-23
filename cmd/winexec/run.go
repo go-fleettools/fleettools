@@ -142,7 +142,19 @@ func plan(bin string, o Options) ([]entry, error) {
 	total := st.Size()
 
 	root := o.Testdata
-	if _, err := os.Lstat(root); err == nil {
+	// No testdata directory is fine; anything else that is not a directory
+	// (a symbolic link, a file) or cannot be examined is refused, never skipped.
+	rst, lerr := os.Lstat(root)
+
+	switch {
+	case errors.Is(lerr, fs.ErrNotExist):
+	case lerr != nil:
+		return nil, fail(ExDataErr, "testdata %q: %v", root, lerr)
+	case !rst.IsDir():
+		return nil, fail(ExDataErr, "testdata %q is not a directory (a symbolic link or a file is not copied)", root)
+	}
+
+	if lerr == nil {
 		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
