@@ -48,6 +48,34 @@ func TestImageListEmptyAndUnread(t *testing.T) {
 	}
 }
 
+// A repeated image id means the pages loop: UNREAD, no rows, never a listing.
+func TestImageListRepeatedIDIsUnread(t *testing.T) {
+	f := newFake(t)
+	f.images = `{"images":[{"id":"i1","name":"a"},{"id":"i1","name":"b"}]}`
+	out, err := run(cloudArg, "image", "list")
+	if err == nil || !strings.HasPrefix(err.Error(), "UNREAD: ") || !strings.Contains(err.Error(), "listed twice") || exitCodeOf(err) != 4 || out != "" {
+		t.Errorf("repeated id: %q %v", out, err)
+	}
+}
+
+// Rows with the same name keep a fixed order, by id, whatever the service's order.
+func TestImageListSortsEqualNamesByID(t *testing.T) {
+	f := newFake(t)
+	f.images = `{"images":[{"id":"i2","name":"same"},{"id":"i1","name":"same"},{"id":"i0","name":"zzz"},{"id":"i9","name":"aaa"}]}`
+	out, err := run(cloudArg, "image", "list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := -1
+	for _, id := range []string{"image=i9 ", "image=i1 ", "image=i2 ", "image=i0 "} {
+		at := strings.Index(out, id)
+		if at <= last {
+			t.Fatalf("order wrong at %q:\n%s", id, out)
+		}
+		last = at
+	}
+}
+
 // TestCommandTreeIsNounVerb pins the shape: every command below the root is a
 // noun group whose children are verbs, no Use word has a hyphen, and none of the
 // old flat names exists any more (no deprecated alias is kept).
