@@ -104,6 +104,19 @@ func randomPassword(n int) (string, error) {
 // no product key (the system stays unactivated), skips OOBE and its network
 // requirement, logs Administrator on once and runs the provisioning script.
 func unattendXML(edition, password string) string {
+	return unattendXMLFor(edition, password, false)
+}
+
+// unattendXMLFor is unattendXML; specialized leaves out the specialize pass's
+// SetupComplete.cmd writer: a specialized image never runs Setup again, and
+// must not carry that file.
+func unattendXMLFor(edition, password string, specialized bool) string {
+	specialize := `        <RunSynchronousCommand wcm:action="add"><Order>3</Order><Path>` + setupCompleteWriter + `</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>4</Order><Path>` + defenderExcludeRoot + `</Path></RunSynchronousCommand>      </RunSynchronous>`
+	if specialized {
+		specialize = `        <RunSynchronousCommand wcm:action="add"><Order>3</Order><Path>` + defenderExcludeRoot + `</Path></RunSynchronousCommand>
+      </RunSynchronous>`
+	}
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
@@ -154,8 +167,7 @@ func unattendXML(edition, password string) string {
       <RunSynchronous>
         <RunSynchronousCommand wcm:action="add"><Order>1</Order><Path>reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
         <RunSynchronousCommand wcm:action="add"><Order>2</Order><Path>cmd.exe /c echo OSVM: specialize pass&gt;\\.\COM1</Path></RunSynchronousCommand>
-        <RunSynchronousCommand wcm:action="add"><Order>3</Order><Path>` + setupCompleteWriter + `</Path></RunSynchronousCommand>
-        <RunSynchronousCommand wcm:action="add"><Order>4</Order><Path>` + defenderExcludeRoot + `</Path></RunSynchronousCommand>      </RunSynchronous>
+` + specialize + `
     </component>
   </settings>
   <settings pass="oobeSystem">

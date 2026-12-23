@@ -30,7 +30,7 @@
 // is given: a rule there opens every one of them.
 //
 //	osvm --cloud NAME backup --server-id ID --server-name N --manifest FILE [--confirm] [--wait]
-//	osvm --cloud NAME restore --manifest FILE [--any-ip] [--confirm] [--wait]
+//	osvm --cloud NAME restore --manifest FILE [--any-ip] [--without-volume ID]... [--confirm] [--wait]
 //
 // backup frees a server's quota where shelving does not: it writes a manifest
 // (flavor, keypair, groups, networks and fixed IPs, metadata, volumes, root

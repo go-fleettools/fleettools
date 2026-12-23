@@ -1,0 +1,403 @@
+<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+  <settings pass="windowsPE">
+    <component name="Microsoft-Windows-International-Core-WinPE" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <SetupUILanguage><UILanguage>en-US</UILanguage></SetupUILanguage>
+      <InputLocale>en-US</InputLocale><SystemLocale>en-US</SystemLocale><UILanguage>en-US</UILanguage><UserLocale>en-US</UserLocale>
+    </component>
+    <component name="Microsoft-Windows-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <RunSynchronous>
+        <RunSynchronousCommand wcm:action="add"><Order>1</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>2</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>3</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>4</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassCPUCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>5</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassStorageCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+      </RunSynchronous>
+      <DiskConfiguration>
+        <Disk wcm:action="add">
+          <DiskID>0</DiskID>
+          <WillWipeDisk>true</WillWipeDisk>
+          <CreatePartitions>
+            <CreatePartition wcm:action="add"><Order>1</Order><Type>EFI</Type><Size>100</Size></CreatePartition>
+            <CreatePartition wcm:action="add"><Order>2</Order><Type>MSR</Type><Size>16</Size></CreatePartition>
+            <CreatePartition wcm:action="add"><Order>3</Order><Type>Primary</Type><Extend>true</Extend></CreatePartition>
+          </CreatePartitions>
+          <ModifyPartitions>
+            <ModifyPartition wcm:action="add"><Order>1</Order><PartitionID>1</PartitionID><Format>FAT32</Format><Label>System</Label></ModifyPartition>
+            <ModifyPartition wcm:action="add"><Order>2</Order><PartitionID>2</PartitionID></ModifyPartition>
+            <ModifyPartition wcm:action="add"><Order>3</Order><PartitionID>3</PartitionID><Format>NTFS</Format><Label>Windows</Label><Letter>C</Letter></ModifyPartition>
+          </ModifyPartitions>
+        </Disk>
+      </DiskConfiguration>
+      <ImageInstall>
+        <OSImage>
+          <InstallFrom><MetaData wcm:action="add"><Key>/IMAGE/NAME</Key><Value>Windows Server 2025 SERVERSTANDARD</Value></MetaData></InstallFrom>
+          <InstallTo><DiskID>0</DiskID><PartitionID>3</PartitionID></InstallTo>
+        </OSImage>
+      </ImageInstall>
+      <UserData>
+        <AcceptEula>true</AcceptEula>
+        <ProductKey><Key></Key><WillShowUI>Never</WillShowUI></ProductKey>
+      </UserData>
+    </component>
+  </settings>
+  <settings pass="specialize">
+    <component name="Microsoft-Windows-Deployment" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <RunSynchronous>
+        <RunSynchronousCommand wcm:action="add"><Order>1</Order><Path>reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>2</Order><Path>cmd.exe /c echo OSVM: specialize pass&gt;\\.\COM1</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>3</Order><Path>reg add "HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths" /v C:\ /t REG_DWORD /d 0 /f</Path></RunSynchronousCommand>
+      </RunSynchronous>
+    </component>
+  </settings>
+  <settings pass="oobeSystem">
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <OOBE>
+        <HideEULAPage>true</HideEULAPage>
+        <HideLocalAccountScreen>true</HideLocalAccountScreen>
+        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
+        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
+        <ProtectYourPC>3</ProtectYourPC>
+        <SkipMachineOOBE>true</SkipMachineOOBE>
+        <SkipUserOOBE>true</SkipUserOOBE>
+      </OOBE>
+      <TimeZone>UTC</TimeZone>
+      <UserAccounts>
+        <AdministratorPassword><Value>PASSWORD</Value><PlainText>true</PlainText></AdministratorPassword>
+        <LocalAccounts>
+          <LocalAccount wcm:action="add">
+            <Password><Value>PASSWORD</Value><PlainText>true</PlainText></Password>
+            <Name>osvmbuild</Name>
+            <Group>Administrators</Group>
+          </LocalAccount>
+        </LocalAccounts>
+      </UserAccounts>
+      <AutoLogon>
+        <Enabled>true</Enabled>
+        <LogonCount>3</LogonCount>
+        <Username>osvmbuild</Username>
+        <Password><Value>PASSWORD</Value><PlainText>true</PlainText></Password>
+      </AutoLogon>
+      <FirstLogonCommands>
+        <SynchronousCommand wcm:action="add"><Order>1</Order><Description>osvm first-logon marker</Description><CommandLine>cmd.exe /c echo OSVM: firstlogon pass&gt;\\.\COM1</CommandLine></SynchronousCommand>
+        <SynchronousCommand wcm:action="add"><Order>2</Order><Description>osvm provisioning</Description><CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Normal -Command "foreach ($d in Get-PSDrive -PSProvider FileSystem) { $p = Join-Path $d.Root 'osvm-firstlogon.ps1'; if (Test-Path $p) { &amp; $p; break } }"</CommandLine></SynchronousCommand>
+      </FirstLogonCommands>
+    </component>
+  </settings>
+</unattend>
+--- osvm-provision.ps1 ---
+# osvm image-build-windows --specialized: first-logon provisioning, run once by
+# autounattend.xml. Progress goes to COM1 so `osvm` can read it from the Nova
+# console log. The image is NOT generalized: no Windows Setup runs on a clone,
+# so the machine name is a placeholder that an offline editor replaces in the
+# SYSTEM hive of the cloned volume. This script installs the tools, prepares the
+# hive, reboots once and resumes in C:\osvm-verify.ps1 (RunOnce), which checks the
+# placeholders after the reboot, prints the marker and powers the machine off.
+# On any failure the machine stays up (no marker, no shutdown) so the build times
+# out, never publishing a half-built image.
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+function Say($m) {
+    Add-Content -Path C:\osvm-provision.log -Value $m
+    Write-Host $m
+    # cmd /c ">\\.\COM1 echo ...": same device as the form that reached the host from the specialize
+    # pass of run 46121232483 (the first-logon command writes the same way);
+    # shell metacharacters are blanked so a message cannot inject a command
+    # (redirection first: a message ending in a digit would read as a handle)
+    $c = $m -replace '[&|<>^%"]', ' ' -replace '[\r\n]', ' '
+    try { cmd.exe /c ">\\.\COM1 echo OSVM: $c" | Out-Null } catch { }
+}
+
+# Rest: a REST call with the same retries as Fetch. Run 46290231186 died
+# on the first, unretried call (api.github.com) with "The underlying connection
+# was closed" four minutes after "git": the guest network is not ready or flaky
+# for a while after logon, and one failure ended a two-hour build.
+function Rest($url, $headers) {
+    for ($i = 1; $i -le 10; $i++) {
+        try {
+            if ($headers) { return Invoke-RestMethod -UseBasicParsing -Uri $url -Headers $headers }
+            return Invoke-RestMethod -UseBasicParsing -Uri $url
+        } catch { Say "request retry $i of ${url}: $_"; Start-Sleep 15 }
+    }
+    throw "request failed: $url"
+}
+
+function Fetch($url, $out) {
+    for ($i = 1; $i -le 10; $i++) {
+        try { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $out; return } catch { Say "download retry $i of ${url}: $_"; Start-Sleep 5 }
+    }
+    throw "download failed: $url"
+}
+
+# Wait for an installer while telling the host every minute that it is still
+# running: the host bounds the console's silence (run 46270302698 ended at the
+# 20-minute bound inside a slow Go install, with the disk still growing).
+function Wait-Process-Say($p, $what) {
+    $n = 0
+    while (-not $p.WaitForExit(60000)) { $n++; Say "$what still running after $n min" }
+    $p.WaitForExit()
+}
+
+function Install-Exe($path, $argList) {
+    $p = Start-Process -FilePath $path -ArgumentList $argList -PassThru
+    Wait-Process-Say $p (Split-Path $path -Leaf)
+    if ($p.ExitCode -ne 0) { throw "$path exited $($p.ExitCode)" }
+}
+
+function Install-Msi($path, $props) {
+    $log = "C:\osvm-msi-$([IO.Path]::GetFileNameWithoutExtension($path)).log"
+    $p = Start-Process -FilePath msiexec.exe -ArgumentList (@('/i', "`"$path`"", '/qn', '/norestart', '/l*v', "`"$log`"") + $props) -PassThru
+    Wait-Process-Say $p (Split-Path $path -Leaf)
+    if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "msiexec $path exited $($p.ExitCode), see $log" }
+}
+
+# Every ControlSet00N of the SYSTEM hive: an offline editor may write any of
+# them, and the one a clone boots from is chosen by Select\Current.
+function Get-ControlSets {
+    @(Get-ChildItem -Path 'HKLM:\SYSTEM' | Where-Object { $_.PSChildName -match '^ControlSet\d{3}$' } | ForEach-Object { $_.PSChildName })
+}
+
+try {
+    Say 'provision start (specialized image: no generalize)'
+    $work = 'C:\osvm-work'
+    New-Item -ItemType Directory -Force -Path $work | Out-Null
+
+    # A CI machine is not a desktop: no sleep, no automatic updates (an update
+    # between install and the final shutdown changes the image under test).
+    powercfg /change standby-timeout-ac 0 | Out-Null
+    powercfg /change monitor-timeout-ac 0 | Out-Null
+    reg add 'HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' /v NoAutoUpdate /t REG_DWORD /d 1 /f | Out-Null
+    reg add 'HKLM\SOFTWARE\Policies\Microsoft\WindowsStore' /v AutoDownload /t REG_DWORD /d 2 /f | Out-Null
+    # (the Defender exclusion and policy are set by the answer file's specialize
+    # pass: asking for them from here is what AMSI blocked the script for)
+
+    Say 'git'
+    # pinned: Git for Windows v2.56.1.windows.2, SHA-256 from the release's asset
+    # digest (github.com/git-for-windows/git/releases/tag/v2.56.1.windows.2); a
+    # new release is adopted by changing this version and hash
+    $gitSha = '4666c08263a3d9e2b2631cc27a4b4b4fac67ce9815470b8fe10219dc09bd8b1f'
+    Fetch 'https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/Git-2.56.1.2-64-bit.exe' "$work\git.exe"
+    $got = (Get-FileHash -Algorithm SHA256 "$work\git.exe").Hash.ToLower()
+    if ($got -ne $gitSha) { throw "git sha256 $got is not the pinned $gitSha" }
+    Install-Exe "$work\git.exe" '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES /NOCANCEL /SP-'
+
+    Say 'go'
+    $rels = Rest 'https://go.dev/dl/?mode=json' $null
+    $file = ($rels | Where-Object { $_.stable } | Select-Object -First 1).files | Where-Object { $_.os -eq 'windows' -and $_.arch -eq 'amd64' -and $_.kind -eq 'installer' } | Select-Object -First 1
+    if (-not $file) { throw 'no Go windows-amd64 installer in the newest stable release' }
+    Fetch "https://go.dev/dl/$($file.filename)" "$work\$($file.filename)"
+    $got = (Get-FileHash -Algorithm SHA256 "$work\$($file.filename)").Hash.ToLower()
+    if ($got -ne $file.sha256) { throw "go sha256 $got is not the published $($file.sha256)" }
+    Install-Msi "$work\$($file.filename)" @()
+
+    Say 'cloudbase-init'
+    # pinned: a new stable release is adopted by changing this version and hash
+    $cbSha = '0e7fa42e0cbc0ce7657f85730b0c6cc7afc4087a3639df0ff51a721a0be19bd5'
+    Fetch 'https://cloudbase.it/downloads/CloudbaseInitSetup_1_1_8_x64.msi' "$work\cloudbase-init.msi"
+    $got = (Get-FileHash -Algorithm SHA256 "$work\cloudbase-init.msi").Hash.ToLower()
+    if ($got -ne $cbSha) { throw "cloudbase-init sha256 $got is not the pinned $cbSha" }
+    Install-Msi "$work\cloudbase-init.msi" @('USERNAME=Administrator', 'LOGGINGSERIALPORTNAME=COM1')
+
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    Say ((& git --version) -join ' ')
+    Say ((& go version) -join ' ')
+    $cb = 'C:\Program Files\Cloudbase Solutions\Cloudbase-Init'
+    if (-not (Test-Path "$cb\conf\Unattend.xml")) { throw 'cloudbase-init Unattend.xml is missing' }
+    if (-not (Get-Service cloudbase-init -ErrorAction SilentlyContinue)) { throw 'cloudbase-init service is missing' }
+
+    # No Windows Setup runs on a clone, so SetupComplete.cmd would never fire:
+    # the service stays AUTOMATIC and cloudbase-init re-runs its plugins when it
+    # sees a new instance id. The machine name is set offline, so the list below
+    # has no SetHostNamePlugin (it would rename and reboot). debug=false: debug
+    # plus the COM1 log would print the multipart userdata (a runner registration
+    # token) on the Nova console log.
+    $plugins = 'cloudbaseinit.plugins.common.mtu.MTUPlugin,cloudbaseinit.plugins.windows.ntpclient.NTPClientPlugin,cloudbaseinit.plugins.windows.createuser.CreateUserPlugin,cloudbaseinit.plugins.common.networkconfig.NetworkConfigPlugin,cloudbaseinit.plugins.common.sshpublickeys.SetUserSSHPublicKeysPlugin,cloudbaseinit.plugins.common.setuserpassword.SetUserPasswordPlugin,cloudbaseinit.plugins.windows.extendvolumes.ExtendVolumesPlugin,cloudbaseinit.plugins.windows.winrmlistener.ConfigWinRMListenerPlugin,cloudbaseinit.plugins.windows.winrmcertificateauth.ConfigWinRMCertificateAuthPlugin,cloudbaseinit.plugins.common.localscripts.LocalScriptsPlugin,cloudbaseinit.plugins.common.userdata.UserDataPlugin'
+    foreach ($name in 'cloudbase-init.conf', 'cloudbase-init-unattend.conf') {
+        $conf = "$cb\conf\$name"
+        if (-not (Test-Path $conf)) {
+            if ($name -eq 'cloudbase-init.conf') { throw "$name is missing" }
+            continue
+        }
+        $text = [IO.File]::ReadAllText($conf)
+        $text = [regex]::Replace($text, '(?m)^[ \t]*(plugins|debug)[ \t]*=.*\r?\n?', '')
+        if ($text -notmatch '(?m)^\[DEFAULT\][ \t]*$') { throw "$name has no [DEFAULT] section" }
+        $text = [regex]::Replace($text, '(?m)^\[DEFAULT\][ \t]*\r?\n?', "[DEFAULT]`r`ndebug=false`r`nplugins=$plugins`r`n")
+        [IO.File]::WriteAllText($conf, $text)
+        $back = [IO.File]::ReadAllText($conf)
+        if ($back -notmatch '(?m)^debug=false\s*$') { throw "$name: debug=false was not written" }
+        if ($back -notmatch '(?m)^plugins=') { throw "$name: plugins= was not written" }
+        if ($back -match '(?i)SetHostNamePlugin') { throw "$name still names SetHostNamePlugin" }
+        Say "$name: plugins list set, debug off"
+    }
+    Set-Service -Name cloudbase-init -StartupType Automatic
+    if ((Get-Service cloudbase-init).StartType -ne 'Automatic') { throw 'cloudbase-init is not an Automatic service' }
+    $sc = "$env:windir\Setup\Scripts\SetupComplete.cmd"
+    Remove-Item -Force $sc -ErrorAction SilentlyContinue
+    if (Test-Path $sc) { throw 'a SetupComplete.cmd is present' }
+    Say 'cloudbase-init Automatic, no SetupComplete.cmd'
+
+    # virtio drivers (when the virtio-win CD is attached): staged in the driver
+    # store so a virtio NIC or disk can be switched on later; best effort.
+    try {
+        $vol = Get-Volume | Where-Object { $_.FileSystemLabel -like 'virtio-win*' } | Select-Object -First 1
+        if ($vol) {
+            $n = 0
+            Get-ChildItem -Path "$($vol.DriveLetter):\" -Recurse -Filter '*.inf' | Where-Object { $_.FullName -match '\\w11\\amd64\\' } | ForEach-Object { pnputil /add-driver $_.FullName /install | Out-Null; $n++ }
+            Say "virtio drivers staged: $n inf files"
+        } else { Say 'no virtio-win CD attached' }
+    } catch { Say "virtio staging failed (not fatal): $_" }
+
+    # A fresh firmware (a new instance has an empty NVRAM) boots only the
+    # removable-media path of the ESP: give it Windows Boot Manager there.
+    $esp = 'S:'
+    mountvol $esp /S
+    if (-not (Test-Path "$esp\EFI\Microsoft\Boot\bootmgfw.efi")) { throw 'bootmgfw.efi is not on the ESP' }
+    New-Item -ItemType Directory -Force -Path "$esp\EFI\Boot" | Out-Null
+    Copy-Item "$esp\EFI\Microsoft\Boot\bootmgfw.efi" "$esp\EFI\Boot\bootx64.efi" -Force
+    mountvol $esp /D
+    Say 'ESP fallback boot path written'
+
+    Remove-Item -Recurse -Force $work
+
+    # The answer file's specialize pass excluded all of C:\ from Defender so this
+    # script could run; the published image must not keep that. Remove it
+    # (never ask Defender for an exclusion from here: AMSI) and verify before the marker.
+    # Registry cmdlets, no native stderr: under 'Stop' on PowerShell 5.1 a redirected
+    # reg.exe error line terminates the script exactly when the removal worked.
+    $k = 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths'
+    Remove-MpPreference -ExclusionPath 'C:\'
+    Remove-ItemProperty -Path $k -Name 'C:\' -ErrorAction SilentlyContinue
+    if ((Get-MpPreference).ExclusionPath -contains 'C:\') { throw 'Defender still excludes C:\ (Get-MpPreference)' }
+    if ($null -ne (Get-ItemProperty -Path $k -Name 'C:\' -ErrorAction SilentlyContinue)) { throw 'Defender still excludes C:\ (registry)' }
+    Say 'Defender exclusion of C:\ removed'
+
+    # Fast Startup off and no hibernation: a clone must boot cold, so the hive
+    # an offline editor changed is the one Windows reads (a hybrid shutdown would
+    # resume a saved kernel session and ignore the edit).
+    powercfg /h off | Out-Null
+    foreach ($cs in Get-ControlSets) {
+        New-ItemProperty -Path "HKLM:\SYSTEM\$cs\Control\Session Manager\Power" -Name HiberbootEnabled -PropertyType DWord -Value 0 -Force | Out-Null
+    }
+    Say 'Fast Startup off (HiberbootEnabled=0), hibernation off'
+
+    # NetBIOS over TCP/IP off for NICs that do not exist yet: a clone gets a new
+    # interface GUID, so a per-interface NetbiosOptions written now would not
+    # follow it. The NetBT driver itself is disabled (Start=4) in every
+    # ControlSet; the existing interfaces also get NetbiosOptions=2.
+    foreach ($cs in Get-ControlSets) {
+        New-ItemProperty -Path "HKLM:\SYSTEM\$cs\Services\NetBT" -Name Start -PropertyType DWord -Value 4 -Force | Out-Null
+        $ifs = "HKLM:\SYSTEM\$cs\Services\NetBT\Parameters\Interfaces"
+        if (Test-Path $ifs) {
+            Get-ChildItem -Path $ifs | ForEach-Object { New-ItemProperty -Path $_.PSPath -Name NetbiosOptions -PropertyType DWord -Value 2 -Force | Out-Null }
+        }
+    }
+    Say 'NetBIOS over TCP/IP off (NetBT Start=4)'
+
+    # Placeholders of the final length, in EVERY ControlSet: an offline editor
+    # overwrites the values in place and cannot grow a REG_SZ past its recorded
+    # size without the hive allocator, so the build reserves the room.
+    $cn = 'OSVMPLACEHOLDER'
+    $hn = 'osvm-placeholder-0000000000000000000000000000000000000000000000'
+    foreach ($cs in Get-ControlSets) {
+        New-ItemProperty -Path "HKLM:\SYSTEM\$cs\Control\ComputerName\ComputerName" -Name ComputerName -PropertyType String -Value $cn -Force | Out-Null
+        $tp = "HKLM:\SYSTEM\$cs\Services\Tcpip\Parameters"
+        New-ItemProperty -Path $tp -Name Hostname -PropertyType String -Value $hn -Force | Out-Null
+        New-ItemProperty -Path $tp -Name 'NV Hostname' -PropertyType String -Value $hn -Force | Out-Null
+    }
+    Say 'placeholders written in every ControlSet'
+
+    # Reboot once; the verification resumes at the next logon (the answer file's
+    # AutoLogon allows three) and re-reads the values from the hive Windows wrote back.
+    $verify = @'
+# osvm image-build-windows --specialized, second phase (RunOnce after the reboot).
+$ErrorActionPreference = 'Stop'
+function Say($m) {
+    if (-not $script:nolog) { Add-Content -Path C:\osvm-provision.log -Value $m }
+    Write-Host $m
+    $c = $m -replace '[&|<>^%"]', ' ' -replace '[\r\n]', ' '
+    try { cmd.exe /c ">\\.\COM1 echo OSVM: $c" | Out-Null } catch { }
+}
+try {
+    Say 'verify start (after the reboot)'
+    $cn = 'OSVMPLACEHOLDER'
+    $hn = 'osvm-placeholder-0000000000000000000000000000000000000000000000'
+    $sets = @(Get-ChildItem -Path 'HKLM:\SYSTEM' | Where-Object { $_.PSChildName -match '^ControlSet\d{3}$' } | ForEach-Object { $_.PSChildName })
+    if ($sets.Count -lt 1) { throw 'no ControlSet in the SYSTEM hive' }
+    foreach ($cs in $sets) {
+        $a = (Get-ItemProperty -Path "HKLM:\SYSTEM\$cs\Control\ComputerName\ComputerName" -Name ComputerName).ComputerName
+        $tp = "HKLM:\SYSTEM\$cs\Services\Tcpip\Parameters"
+        $b = (Get-ItemProperty -Path $tp -Name Hostname).Hostname
+        $c = (Get-ItemProperty -Path $tp -Name 'NV Hostname').'NV Hostname'
+        if ($a.Length -lt $cn.Length) { throw "$cs ComputerName is $($a.Length) characters, want $($cn.Length)" }
+        if ($b.Length -lt $hn.Length) { throw "$cs Hostname is $($b.Length) characters, want $($hn.Length)" }
+        if ($c.Length -lt $hn.Length) { throw "$cs NV Hostname is $($c.Length) characters, want $($hn.Length)" }
+        $h = (Get-ItemProperty -Path "HKLM:\SYSTEM\$cs\Control\Session Manager\Power" -Name HiberbootEnabled).HiberbootEnabled
+        if ($h -ne 0) { throw "$cs HiberbootEnabled is $h" }
+    }
+    Say "placeholders verified in $($sets.Count) ControlSets"
+
+    # The refusal condition of the offline editor: a generalized image.
+    foreach ($v in 'SystemSetupInProgress', 'OOBEInProgress', 'SetupType') {
+        $got = (Get-ItemProperty -Path 'HKLM:\SYSTEM\Setup' -Name $v -ErrorAction SilentlyContinue).$v
+        if ($null -ne $got -and $got -ne 0) { throw "HKLM\SYSTEM\Setup $v is $got, want 0" }
+    }
+    Say 'HKLM SYSTEM Setup keys are 0'
+
+    # No generalize pass runs, so nothing else disarms the build login: disable the
+    # build account and remove the AutoLogon the answer file armed (the
+    # plaintext DefaultPassword is the Administrator password). Each step is
+    # ASSERTED; any failure throws before the marker, so no image is published.
+    net user osvmbuild /active:no | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "net user osvmbuild /active:no exited $LASTEXITCODE" }
+    if ((Get-LocalUser -Name osvmbuild).Enabled) { throw 'the osvmbuild account is still enabled' }
+    Say 'osvmbuild account disabled'
+    $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    Set-ItemProperty -Path $wl -Name AutoAdminLogon -Value '0'
+    foreach ($v in 'DefaultPassword', 'AutoLogonCount') {
+        Remove-ItemProperty -Path $wl -Name $v -ErrorAction SilentlyContinue
+    }
+    if ((Get-ItemProperty -Path $wl -Name DefaultUserName -ErrorAction SilentlyContinue).DefaultUserName -eq 'osvmbuild') {
+        Remove-ItemProperty -Path $wl -Name DefaultUserName
+    }
+    $wlp = Get-ItemProperty -Path $wl
+    if ($wlp.AutoAdminLogon -ne '0') { throw "Winlogon AutoAdminLogon is $($wlp.AutoAdminLogon), want 0" }
+    foreach ($v in 'DefaultPassword', 'AutoLogonCount') {
+        if ($null -ne $wlp.$v) { throw "Winlogon $v is still present" }
+    }
+    if ($wlp.DefaultUserName -eq 'osvmbuild') { throw 'Winlogon DefaultUserName still names osvmbuild' }
+    Say 'AutoLogon disarmed (AutoAdminLogon 0, no DefaultPassword, no AutoLogonCount)'
+
+    # Build leftovers: the log of this build, the msi logs and this very script
+    # must not ship in every clone. Say stops writing the log first.
+    $script:nolog = $true
+    Remove-Item -Force -ErrorAction SilentlyContinue C:\osvm-provision.log, C:\osvm-verify.ps1
+    Get-ChildItem -Path C:\ -Filter 'osvm-msi-*.log' -Force | Remove-Item -Force -ErrorAction SilentlyContinue
+    foreach ($p in 'C:\osvm-provision.log', 'C:\osvm-verify.ps1') {
+        if (Test-Path $p) { throw "$p is still present" }
+    }
+    if (@(Get-ChildItem -Path C:\ -Filter 'osvm-msi-*.log' -Force).Count -ne 0) { throw 'an osvm-msi log is still present' }
+    Say 'build leftovers removed'
+
+    Say 'OSVM-IMAGE-BUILD-OK'
+    Start-Sleep 20
+    shutdown /s /t 0
+    Start-Sleep 600
+    throw 'the machine did not shut down'
+}
+catch {
+    Say "FAILED: $_"
+}
+'@
+    Set-Content -Path C:\osvm-verify.ps1 -Value $verify -Encoding Ascii
+    New-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name osvmverify -PropertyType String -Value 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\osvm-verify.ps1' -Force | Out-Null
+    Say 'rebooting once to verify the placeholders'
+    Start-Sleep 5
+    Restart-Computer -Force
+    Start-Sleep 600
+    throw 'the machine did not restart'
+}
+catch {
+    Say "FAILED: $_"
+}

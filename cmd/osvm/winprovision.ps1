@@ -76,10 +76,13 @@ try {
     # pass: asking for them from here is what AMSI blocked the script for)
 
     Say 'git'
-    $rel = Rest 'https://api.github.com/repos/git-for-windows/git/releases/latest' @{ 'User-Agent' = 'osvm' }
-    $asset = $rel.assets | Where-Object { $_.name -match '^Git-[0-9.]+-64-bit\.exe$' } | Select-Object -First 1
-    if (-not $asset) { throw 'no Git for Windows 64-bit installer in the latest release' }
-    Fetch $asset.browser_download_url "$work\git.exe"
+    # pinned: Git for Windows v2.56.1.windows.2, SHA-256 from the release's asset
+    # digest (github.com/git-for-windows/git/releases/tag/v2.56.1.windows.2); a
+    # new release is adopted by changing this version and hash
+    $gitSha = '4666c08263a3d9e2b2631cc27a4b4b4fac67ce9815470b8fe10219dc09bd8b1f'
+    Fetch 'https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/Git-2.56.1.2-64-bit.exe' "$work\git.exe"
+    $got = (Get-FileHash -Algorithm SHA256 "$work\git.exe").Hash.ToLower()
+    if ($got -ne $gitSha) { throw "git sha256 $got is not the pinned $gitSha" }
     Install-Exe "$work\git.exe" '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES /NOCANCEL /SP-'
 
     Say 'go'

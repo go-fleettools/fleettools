@@ -1,0 +1,2 @@
+go test fuzz v1
+string("## Not verified\n\n- Performance rows (`internal/bench`) and the pending bzip2 row of #66: DEFERRED, host load was 248 (limit 8).\n")

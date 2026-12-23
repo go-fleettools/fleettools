@@ -187,7 +187,8 @@ func TestRestoreRefusals(t *testing.T) {
 		{"server of that name exists", func(b *bkCloud) { b.existing = `[{"id":"s7","name":"vm"}]` }, func(m *manifest) { m.Volumes = []manifestVolume{} }, `a server named "vm" already exists`},
 		{"servers unreadable", func(b *bkCloud) { b.serversFail = true }, nil, `look for a server already named "vm"`},
 		{"volume in use", func(b *bkCloud) { b.volStatus = "in-use" }, nil, `volume v2 is "in-use", not available`},
-		{"volume missing", func(b *bkCloud) { b.volMissing = true }, nil, "volume v2: "},
+		{"volume missing", func(b *bkCloud) { b.volMissing = true }, nil, "volume v2 is gone (404); pass --without-volume v2 to restore without it"},
+		{"volume unreadable", func(b *bkCloud) { b.volFail = true }, nil, "volume v2: "},
 		{"authentication refused", func(b *bkCloud) { b.f.denyAuth = true }, nil, "authenticate"},
 		{"no block storage", func(b *bkCloud) { b.f.services = []string{"compute", "network", "image", "identity"} }, nil, "no block storage service"},
 		{"ports unreadable", func(b *bkCloud) { b.f.fail["GET /network/v2.0/ports"] = 0 }, nil, "look for a port holding 192.168.1.94"},
@@ -317,5 +318,213 @@ func TestRestoreFlagsAndManifestErrors(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%v: err = %v, want %q", tc.args, err, tc.want)
 		}
+	}
+}
+
+func TestRestoreWithoutVolumeRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(b *bkCloud)
+		extra []string
+		want  string
+	}{
+		{"id not in the manifest", nil, []string{"--without-volume=v9"}, "--without-volume v9: not a volume of the manifest"},
+		{"second id not in the manifest", func(b *bkCloud) { b.volMissing = true }, []string{"--without-volume=v2", "--without-volume=v9"}, "--without-volume v9: not a volume of the manifest"},
+		{"volume still exists", nil, []string{"--without-volume=v2"}, `volume v2 still exists (status "available")`},
+		{"volume in use still exists", func(b *bkCloud) { b.volStatus = "in-use" }, []string{"--without-volume=v2"}, `volume v2 still exists (status "in-use")`},
+		{"volume unreadable", func(b *bkCloud) { b.volFail = true }, []string{"--without-volume=v2"}, "volume v2: "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := rsReady(t)
+			if tc.setup != nil {
+				tc.setup(b)
+			}
+			out, err := run(rsArgs(rsManifest(t, nil), append([]string{"--confirm"}, tc.extra...)...)...)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q\n%s", err, tc.want, out)
+			}
+			if b.attached || strings.Contains(b.created(), "POST /compute/v2.1/servers") {
+				t.Fatalf("something was written after a refusal: %v attached=%v", b.f.created, b.attached)
+			}
+		})
+	}
+}
+
+func TestRestoreWithoutVolumeDryRun(t *testing.T) {
+	b := rsReady(t)
+	b.volMissing = true
+	out, err := run(rsArgs(rsManifest(t, nil), "--without-volume=v2")...)
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	for _, want := range []string{"plan: volume v2 (/dev/vdb) is gone and will NOT be reattached (--without-volume)", "dry run: nothing created"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "plan: reattach") || len(b.f.created) != 0 {
+		t.Fatalf("dry run:\n%s\n%v", out, b.f.created)
+	}
+}
+
+func TestRestoreWithoutVolumeNamesAutoDevice(t *testing.T) {
+	b := rsReady(t)
+	b.volMissing = true
+	out, err := run(rsArgs(rsManifest(t, func(m *manifest) { m.Volumes[0].Device = "" }), "--without-volume=v2")...)
+	if err != nil || !strings.Contains(out, "plan: volume v2 (auto) is gone") {
+		t.Fatal(err, out)
+	}
+}
+
+func TestRestoreWithoutVolumeBootsAndSkipsTheAttach(t *testing.T) {
+	b := rsReady(t)
+	b.volMissing = true
+	b.buildReads = 100
+	out, err := run(rsArgs(rsManifest(t, nil), "--confirm", "--without-volume=v2")...)
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	if b.attached || strings.Contains(out, "volume attached") || strings.Contains(b.created(), "volumeId") {
+		t.Fatalf("the dropped volume was attached:\n%s\n%v", out, b.f.created)
+	}
+	// nothing was reattached, so restore has no reason to wait for ACTIVE
+	if strings.Contains(out, "server ACTIVE") || b.buildReads != 100 {
+		t.Fatalf("restore waited with no volume to attach:\n%s", out)
+	}
+	if !strings.Contains(out, "restored: vm id=s1") {
+		t.Fatal(out)
+	}
+}
+
+func TestRestoreWithoutVolumeWaitsWhenAsked(t *testing.T) {
+	b := rsReady(t)
+	b.volMissing = true
+	out, err := run(rsArgs(rsManifest(t, nil), "--confirm", "--wait", "--without-volume=v2")...)
+	if err != nil || !strings.Contains(out, "server ACTIVE: vm id=s1") {
+		t.Fatal(err, out)
+	}
+}
+
+// v3 is routed by no fake handler beyond "not found": a second manifest volume that is gone while v2 is present.
+func TestRestoreWithoutVolumeKeepsTheOthers(t *testing.T) {
+	b := rsReady(t)
+	b.buildReads = 2
+	mf := rsManifest(t, func(m *manifest) {
+		m.Volumes = []manifestVolume{{ID: "v3", Device: "/dev/vdc"}, {ID: "v2", Device: "/dev/vdb"}}
+	})
+	out, err := run(rsArgs(mf, "--confirm", "--without-volume=v3")...)
+	if err != nil {
+		t.Fatal(err, out)
+	}
+	for _, want := range []string{"plan: volume v3 (/dev/vdc) is gone", "plan: reattach volume v2 as /dev/vdb", "server ACTIVE: vm id=s1", "volume attached: v2"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in\n%s", want, out)
+		}
+	}
+	if c := b.created(); strings.Contains(c, `"volumeId":"v3"`) || !strings.Contains(c, `"volumeId":"v2"`) || b.buildReads != 0 {
+		t.Fatalf("attach requests:\n%s buildReads=%d", c, b.buildReads)
+	}
+}
+
+func TestRestoreUnlistedGoneVolumeNamesTheFlag(t *testing.T) {
+	v2, v3 := manifestVolume{ID: "v2", Device: "/dev/vdb"}, manifestVolume{ID: "v3", Device: "/dev/vdc"}
+	for name, vols := range map[string][]manifestVolume{"gone first": {v3, v2}, "gone last": {v2, v3}, "only the gone one": {v3}} {
+		t.Run(name, func(t *testing.T) {
+			b := rsReady(t)
+			_, err := run(rsArgs(rsManifest(t, func(m *manifest) { m.Volumes = vols }), "--confirm")...)
+			if err == nil || !strings.Contains(err.Error(), "volume v3 is gone (404); pass --without-volume v3 to restore without it") {
+				t.Fatal(err)
+			}
+			if b.attached || strings.Contains(b.created(), "POST /compute/v2.1/servers") {
+				t.Fatalf("something was written: %v", b.f.created)
+			}
+		})
+	}
+}
+
+func TestRestoreWithoutVolumeNeedsCindersItemNotFound(t *testing.T) {
+	b := rsReady(t)
+	b.volBare404 = true // a 404 that is not Cinder's answer: a proxy, a wrong path
+	out, err := run(rsArgs(rsManifest(t, nil), "--confirm", "--without-volume=v2")...)
+	if err == nil || !strings.Contains(err.Error(), "without an itemNotFound body") || !strings.Contains(err.Error(), "{}") {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	if b.attached || strings.Contains(b.created(), "POST /compute/v2.1/servers") {
+		t.Fatalf("something was written: %v", b.f.created)
+	}
+}
+
+func TestRestoreBare404BodyIsClipped(t *testing.T) {
+	b := rsReady(t)
+	b.volBare404 = true
+	b.volBareBody = "<html>" + strings.Repeat("x", 600) + "</html>" // 613 bytes: a proxy's error page
+	_, err := run(rsArgs(rsManifest(t, nil), "--confirm", "--without-volume=v2")...)
+	// 256 bytes kept: "<html>" (6) + 250 x, then the marker with the full length
+	if err == nil || !strings.Contains(err.Error(), `("<html>`+strings.Repeat("x", 250)+`…(613 bytes)")`) {
+		t.Fatal(err)
+	}
+}
+
+func TestRestoreBodyIsClippedOnARuneBoundary(t *testing.T) {
+	b := rsReady(t)
+	b.volBare404 = true
+	// the 3 bytes of the euro sign sit at offsets 255-257: byte 256 is a continuation byte
+	b.volBareBody = strings.Repeat("a", 255) + "€tail" // 262 bytes
+	_, err := run(rsArgs(rsManifest(t, nil), "--confirm", "--without-volume=v2")...)
+	if err == nil || !strings.Contains(err.Error(), `("`+strings.Repeat("a", 255)+`…(262 bytes)")`) ||
+		strings.Contains(err.Error(), "€") || strings.Contains(err.Error(), `\x`) {
+		t.Fatal(err)
+	}
+}
+
+func TestRestoreItemNotFoundValueMustBeAnObject(t *testing.T) {
+	for _, body := range []string{`{"itemNotFound":null}`, `{"itemNotFound":"gone"}`, `{"itemNotFound":404}`, `{"itemNotFound":[{"code":404}]}`} {
+		b := rsReady(t)
+		b.volBare404 = true
+		b.volBareBody = body
+		_, err := run(rsArgs(rsManifest(t, nil), "--confirm", "--without-volume=v2")...)
+		if err == nil || !strings.Contains(err.Error(), "without an itemNotFound body") || strings.Contains(err.Error(), "is gone") {
+			t.Fatalf("%s: %v", body, err)
+		}
+	}
+}
+
+func TestRestoreBody256BytesIsNotClipped(t *testing.T) {
+	b := rsReady(t)
+	b.volBare404 = true
+	b.volBareBody = strings.Repeat("y", 256)
+	_, err := run(rsArgs(rsManifest(t, nil), "--confirm", "--without-volume=v2")...)
+	if err == nil || !strings.Contains(err.Error(), strings.Repeat("y", 256)+`")`) || strings.Contains(err.Error(), "bytes)") {
+		t.Fatal(err)
+	}
+}
+
+func TestRestoreItemNotFoundKeyIsCaseSensitive(t *testing.T) {
+	for _, body := range []string{`{"ItemNotFound":{"code":404}}`, `{"itemnotfound":{"code":404}}`} {
+		b := rsReady(t)
+		b.volBare404 = true
+		b.volBareBody = body
+		_, err := run(rsArgs(rsManifest(t, nil), "--confirm", "--without-volume=v2")...)
+		if err == nil || !strings.Contains(err.Error(), "without an itemNotFound body") || strings.Contains(err.Error(), "is gone") {
+			t.Fatalf("%s: %v", body, err)
+		}
+	}
+}
+
+func TestRestoreBare404OfAnUnlistedVolumeIsNotCalledGone(t *testing.T) {
+	b := rsReady(t)
+	b.volBare404 = true
+	_, err := run(rsArgs(rsManifest(t, nil), "--confirm")...)
+	if err == nil || !strings.Contains(err.Error(), "volume v2: ") || strings.Contains(err.Error(), "is gone") {
+		t.Fatal(err)
+	}
+}
+
+func TestRestoreWithoutVolumeStillExistingNamesTheStatus(t *testing.T) {
+	b := rsReady(t)
+	b.volStatus = "deleting"
+	_, err := run(rsArgs(rsManifest(t, nil), "--without-volume=v2")...)
+	if err == nil || !strings.Contains(err.Error(), `volume v2 still exists (status "deleting"): refusing to drop it`) {
+		t.Fatal(err)
 	}
 }
