@@ -44,6 +44,8 @@ type winOpts struct {
 	Timeout                                           time.Duration
 	UploadOnly, KeepBuilder, DryRun                   bool
 	Resume                                            string
+	Specialized                                       bool
+	script                                            string // the specialized script, composed before any branch
 }
 
 func (o winOpts) validate() error {
@@ -58,6 +60,9 @@ func (o winOpts) validate() error {
 	}
 	if o.Timeout <= 0 {
 		return errors.New("--timeout must be positive")
+	}
+	if o.Specialized && o.Resume != "" {
+		return errors.New("--specialized chooses the script of a new build: it cannot be combined with --resume-builder")
 	}
 	return nil
 }
@@ -76,6 +81,9 @@ func imageBuildWindowsCmd(cloud *string) *cobra.Command {
 				o.Name = "garm-runner-windows-" + now().UTC().Format("20060102-1504")
 			}
 			if err := o.validate(); err != nil {
+				return err
+			}
+			if err := o.composeScript(); err != nil {
 				return err
 			}
 			return imageBuildWindows(cmd.Context(), *cloud, o, cmd.OutOrStdout())
@@ -97,6 +105,7 @@ func imageBuildWindowsCmd(cloud *string) *cobra.Command {
 	f.BoolVar(&o.UploadOnly, "upload-only", false, "upload the installer ISO and stop")
 	f.BoolVar(&o.KeepBuilder, "keep-builder", false, "leave the builder and its disks after a failure, for inspection")
 	f.BoolVar(&o.DryRun, "dry-run", false, "resolve everything and print the answer file (password masked), create nothing")
+	f.BoolVar(&o.Specialized, "specialized", false, specializedHelp)
 	return c
 }
 
@@ -136,7 +145,11 @@ func prepareBootDisk(ctx context.Context, o winOpts, dst string, w io.Writer) (s
 	}
 	answer := answerISOPath(dst)
 	fmt.Fprintf(w, "building answer ISO %s\n", answer)
-	files := map[string][]byte{"autounattend.xml": []byte(unattendXML(o.Edition, pw)), provisionName: []byte(provisionScript), firstLogonName: []byte(firstLogonScript)}
+	files, err := mediaFiles(o.Edition, pw, o.Specialized)
+	if err != nil {
+		os.Remove(dst)
+		return "", err
+	}
 	if err := buildAnswerISO(answer, files); err != nil {
 		os.Remove(dst)
 		os.Remove(answer)
@@ -151,6 +164,10 @@ func answerISOPath(dst string) string {
 }
 
 func imageBuildWindows(ctx context.Context, cloud string, o winOpts, w io.Writer) error {
+	if o.DryRun && o.Specialized {
+		fmt.Fprint(w, specializedDryRunAnswer(o.Edition, o.script))
+		return nil
+	}
 	if o.DryRun {
 		fmt.Fprint(w, strings.Replace(unattendXML(o.Edition, "PASSWORD"), "\r", "", -1))
 		return nil
