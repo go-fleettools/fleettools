@@ -136,6 +136,11 @@ func TestTagMap(t *testing.T) {
 	if err := r.tagMap("tannevaled/hextra"); err != nil || len(r.tags) != 3 {
 		t.Fatalf("err %v, %d tags, want 3", err, len(r.tags))
 	}
+	// A non-200 whose body is a valid empty page must still be refused.
+	r = readerFor(t, map[string]route{p + "?page=1": {500, "[]"}})
+	if err := r.tagMap("tannevaled/hextra"); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Errorf("500 with a valid body: want the HTTP 500 error, got %v", err)
+	}
 	for name, rt := range map[string]route{"access denied": {401, ""}, "server error": {500, ""}, "not JSON": {200, "{"}} {
 		r = readerFor(t, map[string]route{p + "?page=1": rt})
 		if err := r.tagMap("tannevaled/hextra"); err == nil {
