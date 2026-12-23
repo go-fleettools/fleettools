@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // scanSources writes the files into a fresh directory, scans it and returns
@@ -91,6 +92,22 @@ func TestHyphenatedNameShapesThatEvadedTheGate(t *testing.T) {
 		"elided map key": {
 			"a.go": head + "var cmds = map[*cobra.Command]bool{{Use: \"do-it\"}: true}\n",
 		},
+		"generic container instantiated with cobra.Command": {
+			"a.go": head + "type L[T any] []T\nvar cmds = L[*cobra.Command]{{Use: \"do-it\"}}\n",
+		},
+		"slice of a generic container": {
+			"a.go": head + "type L[T any] []T\nvar cmds = []L[*cobra.Command]{{{Use: \"do-it\"}}}\n",
+		},
+		"generic map with two parameters": {
+			"a.go": head + "type M[K comparable, V any] map[K]V\nvar cmds = M[string, *cobra.Command]{\"k\": {Use: \"do-it\"}}\n",
+		},
+		"container type declared in a sibling file": {
+			"a.go": head + "var cmds = list{{Use: \"do-it\"}}\n",
+			"b.go": "package main\nimport \"github.com/spf13/cobra\"\ntype list []*cobra.Command\n",
+		},
+		"alias of cobra.Command used as a literal type": {
+			"a.go": head + "type c = cobra.Command\nvar cmd = c{Use: \"do-it\"}\n",
+		},
 		"parenthesised element type": {
 			"a.go": head + "var cmds = []((*cobra.Command)){{Use: \"do-it\"}}\n",
 		},
@@ -158,6 +175,23 @@ func TestCyclicTypeNamesDoNotLoop(t *testing.T) {
 	}
 	if r := scanSources(t, files); len(r.Refused) != 0 {
 		t.Errorf("a cycle of names was read as commands: %v", r.Refused)
+	}
+}
+
+// A name declared many times as a container of itself, with a literal nested
+// deep, must end quickly: the type checker is not walked once per declaration.
+func TestRepeatedRecursiveTypeNamesEndQuickly(t *testing.T) {
+	const head = "package main\nimport \"github.com/spf13/cobra\"\nvar _ cobra.Command\n"
+	body := "func f() { type T []T }\nfunc g() { type T []T }\nfunc h() { type T []T }\n"
+	lit := "{Use: \"do-it\"}"
+	for i := 0; i < 64; i++ {
+		lit = "{" + lit + "}"
+	}
+	files := map[string]string{"a.go": head + body + "var x = [][]cobra.Command" + lit + "\n"}
+	start := time.Now()
+	scanSources(t, files)
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("a deeply nested literal took %v", d)
 	}
 }
 

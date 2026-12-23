@@ -7,6 +7,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io/fs"
 	"os"
 	"path"
@@ -78,6 +79,7 @@ type parsedFile struct {
 // returned in unread: a file that does not parse is never counted as clean.
 func Scan(dir string) (cmds []Command, unread []string) {
 	var parsed []parsedFile
+	fset := token.NewFileSet()
 	werr := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			unread = append(unread, p+": "+err.Error())
@@ -101,7 +103,6 @@ func Scan(dir string) (cmds []Command, unread []string) {
 			unread = append(unread, filepath.ToSlash(rel)+": "+rerr.Error())
 			return nil
 		}
-		fset := token.NewFileSet()
 		f, perr := parser.ParseFile(fset, rel, src, 0)
 		if perr != nil {
 			unread = append(unread, filepath.ToSlash(rel)+": "+perr.Error())
@@ -123,6 +124,7 @@ func Scan(dir string) (cmds []Command, unread []string) {
 	pkgs := map[string]*pkgInfo{}
 	for d, files := range byDir {
 		pkgs[d] = collectPkg(files)
+		pkgs[d].elided = typedCommands(fset, files)
 	}
 	for _, pf := range parsed {
 		cmds = append(cmds, scanFileWith(pf.fset, pf.f, pf.rel, pkgs[path.Dir(pf.rel)])...)
@@ -349,6 +351,9 @@ type pkgInfo struct {
 	// ctorLits are the literals inside a helper whose Use is that helper's
 	// own parameter: they are judged at each call of the helper instead.
 	ctorLits map[ast.Node]bool
+	// elided are the composite literals the type checker gives the type
+	// cobra.Command (or a pointer to it): see typedCommands.
+	elided map[ast.Node]bool
 }
 
 func collectPkg(files []*ast.File) *pkgInfo {
@@ -478,116 +483,94 @@ func commandAtNames(n ast.Node, names importNames) ast.Node {
 	return c
 }
 
-// elidedCommands answers the literals whose type is left out because the
-// enclosing slice, array or map says it: []*cobra.Command{{Use: "x"}}.
-func elidedCommands(f *ast.File, names importNames) map[ast.Node]bool {
+// cobraPaths are the import paths whose Command is the one the gate reads.
+var cobraPaths = map[string]bool{
+	"github.com/spf13/cobra":                  true,
+	"github.com/go-hamadryad/hamadryad/cobra": true,
+}
+
+// stubImporter answers every import without reading any module: the two cobra
+// paths get one shared stub declaring Command, every other path an empty
+// package. The type checker then resolves, by construction, every name that
+// leads to cobra.Command through this package's own declarations (aliases,
+// defined types, generics, any scope) and reports the rest as errors, which
+// typedCommands ignores. Nothing is downloaded and nothing is compiled.
+type stubImporter struct {
+	command *types.Named
+	pkgs    map[string]*types.Package
+}
+
+func newStubImporter() *stubImporter {
+	pkg := types.NewPackage("github.com/spf13/cobra", "cobra")
+	str := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, pkg, "Use", types.Typ[types.String], false),
+		types.NewField(token.NoPos, pkg, "Aliases", types.NewSlice(types.Typ[types.String]), false),
+	}, nil)
+	obj := types.NewTypeName(token.NoPos, pkg, "Command", nil)
+	cmd := types.NewNamed(obj, str, nil)
+	pkg.Scope().Insert(obj)
+	pkg.MarkComplete()
+	im := &stubImporter{command: cmd, pkgs: map[string]*types.Package{}}
+	for p := range cobraPaths {
+		im.pkgs[p] = pkg
+	}
+	return im
+}
+
+func (im *stubImporter) Import(p string) (*types.Package, error) {
+	if pkg, ok := im.pkgs[p]; ok {
+		return pkg, nil
+	}
+	pkg := types.NewPackage(p, path.Base(p))
+	pkg.MarkComplete()
+	im.pkgs[p] = pkg
+	return pkg, nil
+}
+
+// typedCommands answers every composite literal of the files whose type, once
+// aliases are resolved and a pointer is dereferenced, has cobra.Command's
+// underlying type: elided literals ([]*cobra.Command{{Use: "x"}}), literals of
+// a named, aliased, generic or function-local type, map keys, all of them at
+// once, with no walk of its own. Files of one directory are checked together,
+// per package name, so a type declared in a sibling file is known. What stays
+// unknown is a type declared in ANOTHER package (it is imported as an empty
+// package) and code that does not type-check in this package.
+func typedCommands(fset *token.FileSet, files []*ast.File) map[ast.Node]bool {
 	out := map[ast.Node]bool{}
-	isCmdType := func(e ast.Expr) bool {
-		if s, ok := e.(*ast.StarExpr); ok {
-			e = s.X
-		}
-		sel, ok := e.(*ast.SelectorExpr)
-		return ok && sel.Sel.Name == "Command" && inSet(sel.X, names.cobra)
+	byPkg := map[string][]*ast.File{}
+	for _, f := range files {
+		byPkg[f.Name.Name] = append(byPkg[f.Name.Name], f)
 	}
-	// A type declared in this file under a name, at any scope, stands for
-	// what it is declared as. Two declarations of one name are both kept.
-	named := map[string][]ast.Expr{}
-	ast.Inspect(f, func(n ast.Node) bool {
-		if ts, ok := n.(*ast.TypeSpec); ok {
-			named[ts.Name.Name] = append(named[ts.Name.Name], ts.Type)
-		}
-		return true
-	})
-	// resolve answers the types e can stand for once pointers and names
-	// declared in this file are followed; a visited set ends a cycle of names.
-	resolve := func(e ast.Expr) []ast.Expr {
-		var res []ast.Expr
-		seen := map[string]bool{}
-		var walk func(e ast.Expr)
-		walk = func(e ast.Expr) {
-			for {
-				if s, isStar := e.(*ast.StarExpr); isStar {
-					e = s.X
-				} else if p, isParen := e.(*ast.ParenExpr); isParen {
-					e = p.X
-				} else {
-					break
+	for name, group := range byPkg {
+		im := newStubImporter()
+		info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}}
+		conf := types.Config{Importer: im, Error: func(error) {}, FakeImportC: true}
+		_, _ = conf.Check(name, fset, group, info)
+		want := im.command.Underlying()
+		for _, f := range group {
+			ast.Inspect(f, func(n ast.Node) bool {
+				lit, ok := n.(*ast.CompositeLit)
+				if !ok {
+					return true
 				}
-			}
-			id, isID := e.(*ast.Ident)
-			if !isID {
-				res = append(res, e)
-				return
-			}
-			if seen[id.Name] {
-				return
-			}
-			seen[id.Name] = true
-			for _, d := range named[id.Name] {
-				walk(d)
-			}
-		}
-		walk(e)
-		return res
-	}
-	isCmdElem := func(e ast.Expr) bool {
-		for _, r := range resolve(e) {
-			if isCmdType(r) {
-				return true
-			}
-		}
-		return false
-	}
-	// mark walks one container literal whose type is t: each type-less
-	// element is a command when t's element type is cobra.Command, and a
-	// container of the next level (a slice of slices, a map of slices)
-	// otherwise.
-	var mark func(cl *ast.CompositeLit, t ast.Expr)
-	mark = func(cl *ast.CompositeLit, t ast.Expr) {
-		for _, rt := range resolve(t) {
-			var elem, key ast.Expr
-			switch tt := rt.(type) {
-			case *ast.ArrayType:
-				elem = tt.Elt
-			case *ast.MapType:
-				elem, key = tt.Value, tt.Key
-			default:
-				continue
-			}
-			// one reads a type-less literal standing for a value of type typ.
-			one := func(e ast.Expr, typ ast.Expr) {
-				lit, isLit := e.(*ast.CompositeLit)
-				if !isLit || lit.Type != nil {
-					return
+				t := types.Unalias(info.Types[lit].Type)
+				if p, isPtr := t.(*types.Pointer); isPtr {
+					t = types.Unalias(p.Elem())
 				}
-				if isCmdElem(typ) {
+				if t != nil && t.Underlying() == want {
 					out[lit] = true
-				} else {
-					mark(lit, typ)
 				}
-			}
-			for _, el := range cl.Elts {
-				if kv, isKV := el.(*ast.KeyValueExpr); isKV {
-					if key != nil {
-						one(kv.Key, key)
-					}
-					el = kv.Value
-				}
-				one(el, elem)
-			}
+				return true
+			})
 		}
 	}
-	ast.Inspect(f, func(n ast.Node) bool {
-		if cl, ok := n.(*ast.CompositeLit); ok && cl.Type != nil {
-			mark(cl, cl.Type)
-		}
-		return true
-	})
 	return out
 }
 
 func scanFile(fset *token.FileSet, f *ast.File, rel string) []Command {
-	return scanFileWith(fset, f, rel, collectPkg([]*ast.File{f}))
+	p := collectPkg([]*ast.File{f})
+	p.elided = typedCommands(fset, []*ast.File{f})
+	return scanFileWith(fset, f, rel, p)
 }
 
 // scanFileWith judges one file with what the whole tree taught: its constants
@@ -608,7 +591,7 @@ func scanFileWith(fset *token.FileSet, f *ast.File, rel string, p *pkgInfo) []Co
 			Dynamic: !ok,
 		})
 	}
-	elided := elidedCommands(f, names)
+	elided := p.elided
 	ast.Inspect(f, func(n ast.Node) bool {
 		c := commandAtNames(n, names)
 		if c == nil && elided[n] {
