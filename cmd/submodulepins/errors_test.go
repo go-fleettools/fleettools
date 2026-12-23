@@ -289,6 +289,9 @@ func TestUsageErrors(t *testing.T) {
 		if code != 2 {
 			t.Errorf("%s: exit %d, want 2", name, code)
 		}
+		if name == "no token file" && (strings.Contains(se, "wrong roots") || !strings.Contains(se, "absent")) {
+			t.Errorf("%s: the token error was not reported on its own: %q", name, se)
+		}
 		if name == "root not there" && strings.Contains(se, "wrong roots") {
 			t.Errorf("%s: the scan error was swallowed into the empty-scan message: %q", name, se)
 		}
