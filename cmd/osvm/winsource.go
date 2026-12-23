@@ -52,7 +52,7 @@ func hashReader(r io.Reader) (string, int64, error) {
 }
 
 // afterHash is a test seam, run between hashing the source and uploading it.
-var afterHash = func() {}
+var afterHash = func(*os.File) {}
 
 // digestReader hashes what flows through it, so the digest of the bytes that
 // were actually sent can be compared with the digest that was approved.
@@ -120,7 +120,7 @@ func ensureSourceImage(ctx context.Context, c *clients, s sourceImage, wantSHA s
 		return "", fmt.Errorf("image create: %w", err)
 	}
 	fmt.Fprintf(w, "image created: %s id=%s\n", s.Name, im.ID)
-	afterHash()
+	afterHash(f)
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return "", fmt.Errorf("%s: %w", s.Path, err)
 	}

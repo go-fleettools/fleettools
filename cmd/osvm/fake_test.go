@@ -72,6 +72,7 @@ type fakeCloud struct {
 	// (404 afterwards); stuck keeps the server after its DELETE.
 	slowGet           time.Duration // delay of every GET of server s1
 	track, stuck      bool
+	putFails          bool // the image file upload answers 500
 	srvGone, volGone  bool
 	attachments, fips string
 	volNames          map[string]string // volume id -> name
@@ -410,6 +411,10 @@ func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 		reply(201, `{"id":"img1","name":"new","status":"queued"}`)
 	case "PUT /image/v2/images/img1/file":
 		f.record(r)
+		if f.putFails {
+			reply(500, `{"error":"boom"}`)
+			return
+		}
 		reply(204, ``)
 	case "GET /image/v2/images/i1/file":
 		w.Header().Set("Content-Type", "application/octet-stream")
