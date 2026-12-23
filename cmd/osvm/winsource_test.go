@@ -304,6 +304,28 @@ func TestEnsureSourceImageReportsADeleteThatFailed(t *testing.T) {
 	}
 }
 
+func TestEnsureSourceImageDeletesTheImageThatNeverBecomesActive(t *testing.T) {
+	fastPolls(t)
+	f := newFake(t)
+	f.imgStates = []string{"killed"}
+	curT = t
+	p, sum := writeSource(t, "installer")
+	c, err := connect(t.Context(), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ensureSourceImage(t.Context(), c, sourceImage{Name: "brand-new", Path: p, Format: "iso"}, sum, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "ended killed") || !strings.Contains(err.Error(), "deleted") {
+		t.Fatalf("err = %v", err)
+	}
+	if has(f, "DELETE /image/v2/images/img1") == "" {
+		t.Error("an image that never became active was left behind")
+	}
+	if has(f, "PATCH /image/v2/images/img1") != "" {
+		t.Error("an image that never became active was stamped with the digest")
+	}
+}
+
 func TestEnsureSourceImageDeletesTheImageWhenStampingFails(t *testing.T) {
 	fastPolls(t)
 	f := newFake(t)
