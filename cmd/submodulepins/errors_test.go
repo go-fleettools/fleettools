@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -182,6 +183,15 @@ func TestOriginSlug(t *testing.T) {
 	os.Remove(filepath.Join(gd, "commondir"))
 	if _, err := originSlug(wt); err == nil {
 		t.Error("worktree without commondir: want an error")
+	}
+	// A .git file that cannot be read (stat answers, the read does not).
+	if runtime.GOOS != "windows" && os.Getuid() != 0 {
+		un := filepath.Join(root, "unreadable")
+		os.MkdirAll(un, 0o755)
+		os.WriteFile(filepath.Join(un, ".git"), []byte("gitdir: x\n"), 0o000)
+		if s, err := originSlug(un); err == nil {
+			t.Errorf("unreadable .git file: want an error, got %q", s)
+		}
 	}
 	if _, _, err := candidates([]string{filepath.Join(root, "absent")}, "a/b"); err == nil {
 		t.Error("a missing root must be an error")

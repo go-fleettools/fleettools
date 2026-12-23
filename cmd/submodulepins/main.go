@@ -85,20 +85,35 @@ var upstreamRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$`
 var originRe = regexp.MustCompile(`(?m)^\[remote "origin"\]\s*\n(?:\s+[^\[\n]*\n)*?\s+url\s*=\s*(\S+)`)
 var slugRe = regexp.MustCompile(`github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?$`)
 
+// configDir is the directory holding a clone's config: its .git directory, or
+// for a worktree (whose .git is a file) the common dir of its gitdir.
+func configDir(dir string) (string, error) {
+	g := filepath.Join(dir, ".git")
+	fi, err := os.Stat(g)
+	if err != nil {
+		return "", err
+	}
+	if fi.IsDir() {
+		return g, nil
+	}
+	b, err := os.ReadFile(g)
+	if err != nil {
+		return "", err
+	}
+	gd := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(b)), "gitdir:"))
+	cd, err := os.ReadFile(filepath.Join(gd, "commondir"))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(gd, strings.TrimSpace(string(cd))), nil
+}
+
 // originSlug returns owner/name of a clone's origin remote, following a
 // worktree's .git file to its common dir.
 func originSlug(dir string) (string, error) {
-	g := filepath.Join(dir, ".git")
-	cfgDir := g
-	// A worktree's .git is a FILE (gitdir: ...); a clone's is a directory,
-	// which os.ReadFile refuses.
-	if b, err := os.ReadFile(g); err == nil {
-		gd := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(b)), "gitdir:"))
-		cd, err := os.ReadFile(filepath.Join(gd, "commondir"))
-		if err != nil {
-			return "", err
-		}
-		cfgDir = filepath.Join(gd, strings.TrimSpace(string(cd)))
+	cfgDir, err := configDir(dir)
+	if err != nil {
+		return "", err
 	}
 	cfg, err := os.ReadFile(filepath.Join(cfgDir, "config"))
 	if err != nil {
