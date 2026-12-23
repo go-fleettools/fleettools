@@ -41,7 +41,7 @@
 // Every other command is a subcommand. A root built elsewhere is therefore
 // refused; that costs one allowlist line, where guessing root wrongly would let
 // a subcommand through. A Use that is not a string literal (a variable, a
-// concatenation) is not read: it is counted and reported, never judged.
+// concatenation) cannot be judged and is refused, never passed.
 //
 // # The allowlist
 //
@@ -154,6 +154,9 @@ func Check(cmds []Command, allow []Entry) Result {
 		r.Total++
 		if c.Dynamic {
 			r.Dynamic++
+			r.Refused = append(r.Refused, fmt.Sprintf(
+				"%s:%d: the Use of this command is not a string literal, so its shape cannot be judged; write the Use as a literal",
+				c.File, c.Line))
 			continue
 		}
 		if c.Root || !strings.Contains(c.Word, "-") || gitHooks[c.Word] {
@@ -217,8 +220,8 @@ func run(out io.Writer, dir, allowPath string) error {
 		fmt.Fprintf(out, "cmdshape: %d hyphenated subcommand(s), %d stale allowlist entr(y/ies)\n", len(r.Refused), len(r.Stale))
 		return cli.FromStatus(1)
 	}
-	fmt.Fprintf(out, "cmdshape: clean: %d commands read, %d with a Use that is not a literal (not judged), %d allowlisted\n",
-		r.Total, r.Dynamic, len(allow))
+	fmt.Fprintf(out, "cmdshape: clean: %d commands read, every Use judged, %d allowlisted\n",
+		r.Total, len(allow))
 	return nil
 }
 

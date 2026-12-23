@@ -246,16 +246,45 @@ func TestSkippedDirsAndTestFiles(t *testing.T) {
 	}
 }
 
-func TestNonLiteralUseIsCountedNotJudged(t *testing.T) {
+// A Use the scanner cannot read as a literal is a refusal, never a pass: a
+// gate that exits 0 on what it could not judge is a gate with a hole.
+func TestNonLiteralUseIsRefused(t *testing.T) {
 	src := `package main
 
-import "github.com/spf13/cobra"
+import (
+	"fmt"
+	"github.com/spf13/cobra"
+)
 
-func g(use string) *cobra.Command { return &cobra.Command{Use: use} }
+func g(n int) *cobra.Command {
+	use := fmt.Sprintf("do-%d", n)
+	return &cobra.Command{Use: use}
+}
 `
 	code, out := exec(t, tree(t, map[string]string{"main.go": src}))
-	if code != 0 || !strings.Contains(out, "1 with a Use that is not a literal") {
-		t.Fatalf("status %d\n%s", code, out)
+	if code != 1 || !strings.Contains(out, "not a string literal") {
+		t.Fatalf("status %d, want 1\n%s", code, out)
+	}
+}
+
+// A same-named constant of another package must not answer for this one.
+func TestConstantsAreScopedToTheirPackage(t *testing.T) {
+	dir := tree(t, map[string]string{
+		"a/a.go": "package a\nconst name = \"fine\"\n",
+		"b/b.go": "package b\nimport \"github.com/spf13/cobra\"\nconst name = \"do-it\"\nfunc f() *cobra.Command { return &cobra.Command{Use: name} }\n",
+	})
+	code, out := exec(t, dir)
+	if code != 1 || !strings.Contains(out, "do-it") {
+		t.Fatalf("status %d, want 1\n%s", code, out)
+	}
+}
+
+// A local that shadows a package constant is not the constant.
+func TestShadowedConstantIsNotTrusted(t *testing.T) {
+	src := "package main\nimport \"github.com/spf13/cobra\"\nconst name = \"fine\"\nfunc f(name string) *cobra.Command { return &cobra.Command{Use: name} }\nfunc g() *cobra.Command { name := \"x\"; return &cobra.Command{Use: name} }\n"
+	code, out := exec(t, tree(t, map[string]string{"main.go": src}))
+	if code != 1 || !strings.Contains(out, "not a string literal") {
+		t.Fatalf("status %d, want 1\n%s", code, out)
 	}
 }
 

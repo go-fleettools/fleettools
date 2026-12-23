@@ -31,7 +31,7 @@ func scanSources(t *testing.T, files map[string]string) Result {
 // name that the scanner did not read as a Use literal. Each one must now be
 // refused, and the clean twin of each must stay clean.
 func TestHyphenatedNameShapesThatEvadedTheGate(t *testing.T) {
-	const head = "package main\nimport \"github.com/spf13/cobra\"\nvar _ = cobra.Command{}\n"
+	const head = "package main\nimport \"github.com/spf13/cobra\"\nvar _ cobra.Command\n"
 	cases := map[string]map[string]string{
 		"helper-passed name (resourceGroup shape), helper in another file": {
 			"a.go": head + "func group(use string) *cobra.Command { return &cobra.Command{Use: use} }\n",

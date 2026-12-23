@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -112,13 +113,19 @@ func Scan(dir string) (cmds []Command, unread []string) {
 	if werr != nil {
 		unread = append(unread, dir+": "+werr.Error())
 	}
-	asts := make([]*ast.File, len(parsed))
-	for i, pf := range parsed {
-		asts[i] = pf.f
-	}
-	pkg := collectPkg(asts)
+	// A constant or helper is visible only inside its own package, so what
+	// one directory declares never answers for another's.
+	byDir := map[string][]*ast.File{}
 	for _, pf := range parsed {
-		cmds = append(cmds, scanFileWith(pf.fset, pf.f, pf.rel, pkg)...)
+		d := path.Dir(pf.rel)
+		byDir[d] = append(byDir[d], pf.f)
+	}
+	pkgs := map[string]*pkgInfo{}
+	for d, files := range byDir {
+		pkgs[d] = collectPkg(files)
+	}
+	for _, pf := range parsed {
+		cmds = append(cmds, scanFileWith(pf.fset, pf.f, pf.rel, pkgs[path.Dir(pf.rel)])...)
 	}
 	sort.Slice(cmds, func(i, j int) bool {
 		if cmds[i].File != cmds[j].File {
@@ -339,10 +346,60 @@ func stringOf(e ast.Expr, consts map[string]string) (string, bool) {
 type pkgInfo struct {
 	consts map[string]string
 	ctors  map[string]int // function name -> index of the parameter that is Use
+	// ctorLits are the literals inside a helper whose Use is that helper's
+	// own parameter: they are judged at each call of the helper instead.
+	ctorLits map[ast.Node]bool
 }
 
 func collectPkg(files []*ast.File) *pkgInfo {
-	p := &pkgInfo{consts: map[string]string{}, ctors: map[string]int{}}
+	p := &pkgInfo{consts: map[string]string{}, ctors: map[string]int{}, ctorLits: map[ast.Node]bool{}}
+	defer func() {
+		// A name that is also declared locally somewhere (a variable, a
+		// parameter, a local const) may be a shadow at the use site, and a
+		// shadow is not the package constant: such a name is not trusted.
+		for _, f := range files {
+			ast.Inspect(f, func(n ast.Node) bool {
+				var ids []*ast.Ident
+				switch x := n.(type) {
+				case *ast.AssignStmt:
+					if x.Tok == token.DEFINE {
+						for _, l := range x.Lhs {
+							if id, ok := l.(*ast.Ident); ok {
+								ids = append(ids, id)
+							}
+						}
+					}
+				case *ast.DeclStmt:
+					if gd, ok := x.Decl.(*ast.GenDecl); ok {
+						for _, s := range gd.Specs {
+							if vs, ok := s.(*ast.ValueSpec); ok {
+								ids = append(ids, vs.Names...)
+							}
+						}
+					}
+				case *ast.FuncType:
+					for _, fl := range []*ast.FieldList{x.Params, x.Results} {
+						if fl == nil {
+							continue
+						}
+						for _, fld := range fl.List {
+							ids = append(ids, fld.Names...)
+						}
+					}
+				case *ast.RangeStmt:
+					for _, e := range []ast.Expr{x.Key, x.Value} {
+						if id, ok := e.(*ast.Ident); ok {
+							ids = append(ids, id)
+						}
+					}
+				}
+				for _, id := range ids {
+					delete(p.consts, id.Name)
+				}
+				return true
+			})
+		}
+	}()
 	for _, f := range files {
 		names := namesOf(f)
 		for _, d := range f.Decls {
@@ -392,6 +449,7 @@ func collectPkg(files []*ast.File) *pkgInfo {
 						if id, ok := kv.Value.(*ast.Ident); ok {
 							if idx, isParam := params[id.Name]; isParam {
 								p.ctors[d.Name.Name] = idx
+								p.ctorLits[cl] = true
 							}
 						}
 					}
@@ -445,7 +503,9 @@ func scanFileWith(fset *token.FileSet, f *ast.File, rel string, p *pkgInfo) []Co
 	ast.Inspect(f, func(n ast.Node) bool {
 		if c := commandAtNames(n, names); c != nil {
 			use, ok := useOfWith(c, p.consts)
-			add(c.Pos(), use, ok, roots[c])
+			if !p.ctorLits[c] {
+				add(c.Pos(), use, ok, roots[c])
+			}
 			if cl, isLit := c.(*ast.CompositeLit); isLit {
 				for _, el := range cl.Elts {
 					kv, isKV := el.(*ast.KeyValueExpr)

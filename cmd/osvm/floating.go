@@ -52,7 +52,7 @@ func floatingGroupCmd(cloud *string) *cobra.Command {
 
 func floatingVerbCmd(cloud *string, release bool) *cobra.Command {
 	var o floatingOpts
-	use, short, long := "assign", "give one private-network server a floating IP (dry run unless --confirm)", `floating assign gives ONE server a floating IP, to point DNS A records at it.
+	short, long := "give one private-network server a floating IP (dry run unless --confirm)", `floating assign gives ONE server a floating IP, to point DNS A records at it.
 
 The server is named by --server-id AND --server-name, both exact, and must have
 exactly one port and no floating IP yet. An UNASSIGNED floating IP of the
@@ -66,7 +66,6 @@ address is printed once the floating IP is ACTIVE (bounded by --timeout).
 
 `+"`floating release`"+` is the way back.`
 	if release {
-		use = "release"
 		short = "take the floating IP(s) off one server (dry run unless --confirm); --delete also deletes the address"
 		long = `floating release disassociates the floating IP(s) of ONE server (dry run too).
 The address itself is kept in the project for reuse unless --delete is given.
@@ -75,7 +74,7 @@ The server is named by --server-id AND --server-name, both exact. Without
 --confirm the plan is printed and nothing changes.`
 	}
 	c := &cobra.Command{
-		Use:   use,
+		Use:   "assign",
 		Short: short,
 		Long:  long,
 		Args:  cobra.NoArgs,
@@ -89,6 +88,9 @@ The server is named by --server-id AND --server-name, both exact. Without
 			}
 			return floatingServer(cmd.Context(), *cloud, o, cmd.OutOrStdout())
 		},
+	}
+	if release {
+		c.Use = "release"
 	}
 	f := c.Flags()
 	f.StringVar(&o.ServerID, "server-id", "", "server id (exact, required)")
