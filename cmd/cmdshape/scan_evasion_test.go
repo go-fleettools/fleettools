@@ -80,6 +80,25 @@ func TestCleanTwinsOfTheEvasionShapesStayClean(t *testing.T) {
 	}
 }
 
+// A type-less literal is a command only when the enclosing slice or map says
+// it is a cobra.Command: other element types, and pointer or plain command
+// elements, are told apart.
+func TestElidedLiteralsAreCommandsOnlyInACommandContainer(t *testing.T) {
+	const head = "package main\nimport \"github.com/spf13/cobra\"\nvar _ cobra.Command\n"
+	other := map[string]string{
+		"a.go": head + "var a = []struct{ Use string }{{Use: \"do-it\"}}\nvar b = map[string]struct{ Use string }{\"k\": {Use: \"do-it\"}}\n",
+	}
+	if r := scanSources(t, other); len(r.Refused) != 0 {
+		t.Errorf("a container of another type was read as commands: %v", r.Refused)
+	}
+	plain := map[string]string{
+		"a.go": head + "var a = []cobra.Command{{Use: \"do-it\"}}\n",
+	}
+	if r := scanSources(t, plain); len(r.Refused) != 1 {
+		t.Errorf("want one refusal for a plain element, got %v", r.Refused)
+	}
+}
+
 // A helper that takes the name in a later parameter is read at that index.
 func TestHelperNameInALaterParameter(t *testing.T) {
 	files := map[string]string{
