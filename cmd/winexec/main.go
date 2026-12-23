@@ -24,6 +24,11 @@ import (
 
 var osExit = os.Exit
 
+// stopSignals end the run like a timeout: the remote process is killed and its
+// directory removed. SIGQUIT is what `go test` sends its -exec wrapper at
+// -timeout plus one minute, before winexec's own --timeout can expire.
+var stopSignals = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT}
+
 // refusedFlags write files on the remote host that would never come back.
 var refusedFlags = []string{
 	"-test.gocoverdir", "-test.outputdir", "-test.cpuprofile", "-test.memprofile",
@@ -88,7 +93,7 @@ A test that itself exits with 64-78 is named as such on stderr.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			ctx, stop := signal.NotifyContext(cmd.Context(), stopSignals...)
 			defer stop()
 
 			targs, err := filterArgs(args[1:])

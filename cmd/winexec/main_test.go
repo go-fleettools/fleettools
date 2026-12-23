@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -141,5 +142,18 @@ func TestMainUsesOsExit(t *testing.T) {
 
 	if got != ExUsage {
 		t.Fatalf("exit %d", got)
+	}
+}
+
+func itoa(n int) string { return strconv.Itoa(n) }
+
+func TestStopSignalsIncludeQuit(t *testing.T) {
+	want := map[os.Signal]bool{os.Interrupt: true, syscall.SIGTERM: true, syscall.SIGQUIT: true}
+	for _, s := range stopSignals {
+		delete(want, s)
+	}
+
+	if len(want) != 0 {
+		t.Fatalf("signals not handled: %v", want)
 	}
 }
