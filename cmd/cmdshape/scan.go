@@ -489,16 +489,54 @@ func elidedCommands(f *ast.File, names importNames) map[ast.Node]bool {
 		sel, ok := e.(*ast.SelectorExpr)
 		return ok && sel.Sel.Name == "Command" && inSet(sel.X, names.cobra)
 	}
-	// A container type declared in this file under a name is followed too.
-	named := map[string]ast.Expr{}
-	for _, d := range f.Decls {
-		if gd, ok := d.(*ast.GenDecl); ok && gd.Tok == token.TYPE {
-			for _, s := range gd.Specs {
-				if ts, isType := s.(*ast.TypeSpec); isType && !ts.Assign.IsValid() {
-					named[ts.Name.Name] = ts.Type
+	// A type declared in this file under a name, at any scope, stands for
+	// what it is declared as. Two declarations of one name are both kept.
+	named := map[string][]ast.Expr{}
+	ast.Inspect(f, func(n ast.Node) bool {
+		if ts, ok := n.(*ast.TypeSpec); ok {
+			named[ts.Name.Name] = append(named[ts.Name.Name], ts.Type)
+		}
+		return true
+	})
+	// resolve answers the types e can stand for once pointers and names
+	// declared in this file are followed; a visited set ends a cycle of names.
+	resolve := func(e ast.Expr) []ast.Expr {
+		var res []ast.Expr
+		seen := map[string]bool{}
+		var walk func(e ast.Expr)
+		walk = func(e ast.Expr) {
+			for {
+				if s, isStar := e.(*ast.StarExpr); isStar {
+					e = s.X
+				} else if p, isParen := e.(*ast.ParenExpr); isParen {
+					e = p.X
+				} else {
+					break
 				}
 			}
+			id, isID := e.(*ast.Ident)
+			if !isID {
+				res = append(res, e)
+				return
+			}
+			if seen[id.Name] {
+				return
+			}
+			seen[id.Name] = true
+			for _, d := range named[id.Name] {
+				walk(d)
+			}
 		}
+		walk(e)
+		return res
+	}
+	isCmdElem := func(e ast.Expr) bool {
+		for _, r := range resolve(e) {
+			if isCmdType(r) {
+				return true
+			}
+		}
+		return false
 	}
 	// mark walks one container literal whose type is t: each type-less
 	// element is a command when t's element type is cobra.Command, and a
@@ -506,33 +544,36 @@ func elidedCommands(f *ast.File, names importNames) map[ast.Node]bool {
 	// otherwise.
 	var mark func(cl *ast.CompositeLit, t ast.Expr)
 	mark = func(cl *ast.CompositeLit, t ast.Expr) {
-		// A name declared in this file stands for its declared type, one
-		// step at a time: the walk descends only into literals, so it ends
-		// even for `type A B; type B A`.
-		if id, isID := t.(*ast.Ident); isID && named[id.Name] != nil {
-			t = named[id.Name]
-		}
-		var elem ast.Expr
-		switch tt := t.(type) {
-		case *ast.ArrayType:
-			elem = tt.Elt
-		case *ast.MapType:
-			elem = tt.Value
-		default:
-			return
-		}
-		for _, el := range cl.Elts {
-			if kv, isKV := el.(*ast.KeyValueExpr); isKV {
-				el = kv.Value
-			}
-			lit, isLit := el.(*ast.CompositeLit)
-			if !isLit || lit.Type != nil {
+		for _, rt := range resolve(t) {
+			var elem, key ast.Expr
+			switch tt := rt.(type) {
+			case *ast.ArrayType:
+				elem = tt.Elt
+			case *ast.MapType:
+				elem, key = tt.Value, tt.Key
+			default:
 				continue
 			}
-			if isCmdType(elem) {
-				out[lit] = true
-			} else {
-				mark(lit, elem)
+			// one reads a type-less literal standing for a value of type typ.
+			one := func(e ast.Expr, typ ast.Expr) {
+				lit, isLit := e.(*ast.CompositeLit)
+				if !isLit || lit.Type != nil {
+					return
+				}
+				if isCmdElem(typ) {
+					out[lit] = true
+				} else {
+					mark(lit, typ)
+				}
+			}
+			for _, el := range cl.Elts {
+				if kv, isKV := el.(*ast.KeyValueExpr); isKV {
+					if key != nil {
+						one(kv.Key, key)
+					}
+					el = kv.Value
+				}
+				one(el, elem)
 			}
 		}
 	}

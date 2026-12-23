@@ -67,6 +67,33 @@ func TestHyphenatedNameShapesThatEvadedTheGate(t *testing.T) {
 		"named slice type as a map value": {
 			"a.go": head + "type cmdList []*cobra.Command\nvar cmds = map[string]cmdList{\"k\": {{Use: \"image-upload\"}}}\n",
 		},
+		"two-step type name": {
+			"a.go": head + "type list []*cobra.Command\ntype chain list\nvar cmds = chain{{Use: \"do-it\"}}\n",
+		},
+		"pointer to a named container": {
+			"a.go": head + "type inner []*cobra.Command\nvar cmds = []*inner{{{Use: \"do-it\"}}}\n",
+		},
+		"pointer to an unnamed container": {
+			"a.go": head + "var cmds = []*[]cobra.Command{{{Use: \"do-it\"}}}\n",
+		},
+		"type declared inside a function": {
+			"a.go": head + "func f() { type l []*cobra.Command; _ = l{{Use: \"do-it\"}} }\n",
+		},
+		"type alias of a container": {
+			"a.go": head + "type l = []*cobra.Command\nvar cmds = l{{Use: \"do-it\"}}\n",
+		},
+		"defined type over cobra.Command": {
+			"a.go": head + "type cmd cobra.Command\nvar cmds = []cmd{{Use: \"do-it\"}}\n",
+		},
+		"pointer to a container written inline in a map": {
+			"a.go": head + "var cmds = map[string]*[]*cobra.Command{\"k\": {{Use: \"do-it\"}}}\n",
+		},
+		"elided map key": {
+			"a.go": head + "var cmds = map[*cobra.Command]bool{{Use: \"do-it\"}: true}\n",
+		},
+		"parenthesised element type": {
+			"a.go": head + "var cmds = []((*cobra.Command)){{Use: \"do-it\"}}\n",
+		},
 		"hyphenated alias": {
 			"a.go": head + "func f() *cobra.Command { return &cobra.Command{Use: \"ok\", Aliases: []string{\"do-it\"}} }\n",
 		},
