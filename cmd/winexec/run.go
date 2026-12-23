@@ -501,6 +501,10 @@ func failCode(err error) int {
 	return ExIOErr
 }
 
+// openFile is a variable so that a test can change a file between the plan and
+// the copy, which only a concurrent writer does for real.
+var openFile = os.Open
+
 // randRead is a variable so that a test can make the source of the random
 // directory name fail, which the real one does not do.
 var randRead = rand.Read
@@ -549,12 +553,20 @@ func session(ctx context.Context, c *ssh.Client, o Options, files []entry, args 
 	}
 
 	for _, f := range files {
-		fh, err := os.Open(f.local)
+		fh, err := openFile(f.local)
 		if err != nil {
 			return 0, fail(ExNoInput, "%s: %v", f.local, err)
 		}
 
-		st, err := execOnce(ctx, c, putScript(name, f.remote, f.size), fh, io.Discard, stderr)
+		// The plan was checked against --max-bytes with these sizes: a file
+		// that changed since is refused, and never read past its planned size.
+		if fi, serr := fh.Stat(); serr != nil || fi.Size() != f.size {
+			fh.Close()
+
+			return 0, fail(ExDataErr, "%s changed size after it was planned (planned %d bytes)", f.local, f.size)
+		}
+
+		st, err := execOnce(ctx, c, putScript(name, f.remote, f.size), io.LimitReader(fh, f.size), io.Discard, stderr)
 
 		fh.Close()
 
