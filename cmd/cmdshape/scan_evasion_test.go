@@ -133,6 +133,15 @@ func TestElidedLiteralsAreCommandsOnlyInACommandContainer(t *testing.T) {
 	if r := scanSources(t, other); len(r.Refused) != 0 {
 		t.Errorf("a container of another type was read as commands: %v", r.Refused)
 	}
+	// A typed literal or a non-literal element of a container of commands is
+	// not an elided command, whatever the outer type says.
+	typed := map[string]string{
+		"a.go": head + "type cmdList []*cobra.Command\nvar one cmdList\n" +
+			"var a = []cmdList{[]struct{ Use string }{{Use: \"do-it\"}}}\nvar b = []cmdList{one}\n",
+	}
+	if r := scanSources(t, typed); len(r.Refused) != 0 {
+		t.Errorf("a typed or non-literal element was read as an elided command: %v", r.Refused)
+	}
 	plain := map[string]string{
 		"a.go": head + "var a = []cobra.Command{{Use: \"do-it\"}}\n",
 	}
