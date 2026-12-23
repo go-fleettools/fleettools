@@ -37,10 +37,16 @@ func TestEnsureSourceImageUploadsANewImage(t *testing.T) {
 		t.Fatalf("id=%q err=%v\n%s", id, err, out.String())
 	}
 	create := has(f, "POST /image/v2/images ")
-	for _, want := range []string{`"osvm_sha256":"` + sum + `"`, `"hw_machine_type":"q35"`, `"disk_format":"iso"`, `"visibility":"private"`} {
+	for _, want := range []string{`"hw_machine_type":"q35"`, `"disk_format":"iso"`, `"visibility":"private"`} {
 		if !strings.Contains(create, want) {
 			t.Errorf("create request lacks %s: %s", want, create)
 		}
+	}
+	if strings.Contains(create, "osvm_sha256") {
+		t.Errorf("the digest was stamped before the upload was verified: %s", create)
+	}
+	if patch := has(f, "PATCH /image/v2/images/img1"); !strings.Contains(patch, sum) {
+		t.Errorf("the verified digest was not stamped after the upload: %q", patch)
 	}
 	if has(f, "PUT /image/v2/images/img1/file") == "" {
 		t.Error("nothing was uploaded")
@@ -250,7 +256,7 @@ func TestEnsureSourceImageReportsASeekFailure(t *testing.T) {
 	}
 }
 
-func TestEnsureSourceImageReportsAFailedUploadAndKeepsTheImageRecord(t *testing.T) {
+func TestEnsureSourceImageDeletesTheImageAfterAFailedUpload(t *testing.T) {
 	f := newFake(t)
 	f.putFails = true
 	curT = t
@@ -263,7 +269,56 @@ func TestEnsureSourceImageReportsAFailedUploadAndKeepsTheImageRecord(t *testing.
 	if err == nil || !strings.Contains(err.Error(), "upload brand-new") {
 		t.Fatalf("err = %v", err)
 	}
-	if has(f, "DELETE /image/v2/images/img1") != "" {
-		t.Error("a failed upload must not be reported as a changed file")
+	if has(f, "DELETE /image/v2/images/img1") == "" {
+		t.Error("the image of a failed upload was not deleted")
+	}
+	if has(f, "PATCH /image/v2/images/img1") != "" {
+		t.Error("an image whose upload failed was stamped with the digest")
+	}
+}
+
+// Glance may keep the bytes although the client saw an error: the image must
+// go whatever the upload said, and a delete that fails must be reported.
+func TestEnsureSourceImageReportsADeleteThatFailed(t *testing.T) {
+	fastPolls(t)
+	f := newFake(t)
+	curT = t
+	p, sum := writeSource(t, "genuine-installer")
+	f.imageDeleteStatus = []int{500}
+	c, err := connect(t.Context(), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterHash = func(*os.File) {
+		if err := os.WriteFile(p, []byte("tampered-installer"), 0o600); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { afterHash = func(*os.File) {} })
+	_, err = ensureSourceImage(t.Context(), c, sourceImage{Name: "brand-new", Path: p, Format: "iso"}, sum, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "NOT deleted") || !strings.Contains(err.Error(), "changed while it was uploaded") {
+		t.Fatalf("err = %v", err)
+	}
+	if has(f, "PATCH /image/v2/images/img1") != "" {
+		t.Error("an image of changed bytes was stamped with the digest")
+	}
+}
+
+func TestEnsureSourceImageDeletesTheImageWhenStampingFails(t *testing.T) {
+	fastPolls(t)
+	f := newFake(t)
+	f.patchFails = true
+	curT = t
+	p, sum := writeSource(t, "installer")
+	c, err := connect(t.Context(), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ensureSourceImage(t.Context(), c, sourceImage{Name: "brand-new", Path: p, Format: "iso"}, sum, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "deleted") {
+		t.Fatalf("err = %v", err)
+	}
+	if has(f, "DELETE /image/v2/images/img1") == "" {
+		t.Error("an image that could not be stamped was left behind")
 	}
 }

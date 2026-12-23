@@ -70,9 +70,14 @@ type fakeCloud struct {
 	groupsByName map[string]string
 	// track makes a deleted server, volume, floating IP or group disappear
 	// (404 afterwards); stuck keeps the server after its DELETE.
-	slowGet           time.Duration // delay of every GET of server s1
-	track, stuck      bool
-	putFails          bool // the image file upload answers 500
+	slowGet      time.Duration // delay of every GET of server s1
+	track, stuck bool
+	putFails     bool // the image file upload answers 500
+	patchFails   bool // the image property update answers 500
+	// imageDeleteStatus scripts the answers of successive DELETEs of img1 (the
+	// last repeats; none = 204): 404 is an image already gone, 409 one Glance
+	// refuses to delete yet.
+	imageDeleteStatus []int
 	srvGone, volGone  bool
 	attachments, fips string
 	volNames          map[string]string // volume id -> name
@@ -419,9 +424,25 @@ func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 	case "GET /image/v2/images/i1/file":
 		w.Header().Set("Content-Type", "application/octet-stream")
 		fmt.Fprint(w, "hello")
+	case "PATCH /image/v2/images/img1":
+		f.record(r)
+		if f.patchFails {
+			reply(500, `{}`)
+			return
+		}
+		reply(200, f.imageStatus())
 	case "DELETE /image/v2/images/img1":
 		f.record(r)
-		reply(204, ``)
+		f.mu.Lock()
+		code := 204
+		if len(f.imageDeleteStatus) > 0 {
+			code = f.imageDeleteStatus[0]
+			if len(f.imageDeleteStatus) > 1 {
+				f.imageDeleteStatus = f.imageDeleteStatus[1:]
+			}
+		}
+		f.mu.Unlock()
+		reply(code, ``)
 	case "GET /image/v2/images/img1":
 		reply(200, f.imageStatus())
 	case "GET /compute/v2.1/os-quota-sets/p1/detail":

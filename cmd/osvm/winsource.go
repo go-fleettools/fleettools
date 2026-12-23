@@ -120,7 +120,9 @@ func ensureSourceImage(ctx context.Context, c *clients, s sourceImage, wantSHA s
 		fmt.Fprintf(w, "image reused: %s id=%s\n", s.Name, have[0].ID)
 		return have[0].ID, nil
 	}
-	props := map[string]string{sha256Property: sum}
+	// The digest is recorded only AFTER the bytes are verified: an image that
+	// carries it is trusted by a rerun, so one that failed half way must not.
+	props := map[string]string{}
 	for k, v := range s.Props {
 		props[k] = v
 	}
@@ -133,25 +135,34 @@ func ensureSourceImage(ctx context.Context, c *clients, s sourceImage, wantSHA s
 		return "", fmt.Errorf("image create: %w", err)
 	}
 	fmt.Fprintf(w, "image created: %s id=%s\n", s.Name, im.ID)
+	// drop removes the half-made image and says so, or says it could not.
+	drop := func(cause error) (string, error) {
+		if derr := images.Delete(context.WithoutCancel(ctx), c.image, im.ID).ExtractErr(); derr != nil {
+			return "", fmt.Errorf("%w; image %s was NOT deleted (%v): delete it before rerunning", cause, im.ID, derr)
+		}
+		return "", fmt.Errorf("%w; image %s deleted", cause, im.ID)
+	}
 	afterHash(f)
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return "", fmt.Errorf("%s: %w", s.Path, err)
+		return drop(fmt.Errorf("%s: %w", s.Path, err))
 	}
 	start := time.Now()
 	dr := &digestReader{r: f, h: sha256.New()}
 	uerr := imagedata.Upload(ctx, c.image, im.ID, &progressReader{r: dr, total: size, w: w, start: start}).ExtractErr()
-	// The same inode can still be rewritten in place while it uploads: refuse
-	// the image, before anything boots from it, if what was sent is not what
-	// was hashed.
-	if got := hex.EncodeToString(dr.h.Sum(nil)); uerr == nil && got != sum {
-		_ = images.Delete(context.WithoutCancel(ctx), c.image, im.ID).ExtractErr()
-		return "", fmt.Errorf("%s changed while it was uploaded (hashed %s, sent %s): image %s deleted, rerun", s.Path, sum, got, im.ID)
-	}
 	if uerr != nil {
-		return "", fmt.Errorf("upload %s: %w", s.Name, uerr)
+		return drop(fmt.Errorf("upload %s: %w", s.Name, uerr))
+	}
+	// The same inode can still be rewritten in place while it uploads: refuse
+	// the image if what was sent is not what was hashed.
+	if got := hex.EncodeToString(dr.h.Sum(nil)); got != sum {
+		return drop(fmt.Errorf("%s changed while it was uploaded (hashed %s, sent %s)", s.Path, sum, got))
 	}
 	if err := waitImageActive(ctx, c, im.ID); err != nil {
-		return "", err
+		return drop(err)
+	}
+	patch := images.UpdateOpts{images.UpdateImageProperty{Op: images.AddOp, Name: sha256Property, Value: sum}}
+	if _, err := images.Update(ctx, c.image, im.ID, patch).Extract(); err != nil {
+		return drop(fmt.Errorf("record %s on %s: %w", sha256Property, s.Name, err))
 	}
 	fmt.Fprintf(w, "image active: %s id=%s (%s)\n", s.Name, im.ID, time.Since(start).Round(time.Second))
 	return im.ID, nil
