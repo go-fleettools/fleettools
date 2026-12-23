@@ -43,6 +43,7 @@ type behaviour struct {
 	freeze       bool // after the handshake no channel is ever opened
 	noExecReply  bool // an exec request is never answered
 	rejectChans  bool // every session channel is refused
+	strayCert    bool // the host also serves a certificate from an authority known_hosts lacks
 	caSigned     bool // the host key is a certificate; known_hosts holds only the CA (@cert-authority)
 	extraHostKey bool // the host also holds an ECDSA key, absent from known_hosts
 }
@@ -153,7 +154,7 @@ func newEnv(t *testing.T, b behaviour) *env {
 
 	var caKey ssh.PublicKey
 
-	if b.caSigned {
+	if b.caSigned || b.strayCert {
 		_, caPriv, _ := ed25519.GenerateKey(rand.Reader)
 		caSigner, _ := ssh.NewSignerFromKey(caPriv)
 		caKey = caSigner.PublicKey()

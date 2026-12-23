@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"errors"
 	"io"
@@ -23,6 +24,57 @@ func TestSessionRefusedByHostFailsTheRun(t *testing.T) {
 
 	if strings.Contains(err.Error(), "timeout") {
 		t.Fatalf("a refusal reported as a timeout: %v", err)
+	}
+}
+
+// A host's session step that answers with a session AND an error is a
+// failure: the error is returned and the command never runs.
+func TestStartSessionErrorWithSessionIsAFailure(t *testing.T) {
+	e := newEnv(t, behaviour{stdout: "ran\n"})
+	c := clientOf(t, e)
+	boom := errors.New("session step failed")
+
+	old := newSession
+	newSession = func(c *ssh.Client) (*ssh.Session, error) {
+		s, err := c.NewSession()
+		if err != nil {
+			return nil, err
+		}
+
+		return s, boom
+	}
+
+	t.Cleanup(func() { newSession = old })
+
+	var out bytes.Buffer
+
+	code, err := execOnce(context.Background(), c, "echo hi", nil, &out, &out)
+	if !errors.Is(err, boom) || code != 0 || out.Len() != 0 {
+		t.Fatalf("code %d err %v out %q", code, err, out.String())
+	}
+}
+
+// An opened session that carries an error is a failure, not a session to wait on.
+func TestOpenWithSessionAndErrorIsAFailure(t *testing.T) {
+	e := newEnv(t, behaviour{stdout: "ran\n"})
+	c := clientOf(t, e)
+	boom := errors.New("open failed")
+
+	old := openSession
+	openSession = func(c *ssh.Client, cmd string, in io.Reader, out, errw io.Writer) open {
+		o := startSession(c, cmd, in, out, errw)
+		o.err = boom
+
+		return o
+	}
+
+	t.Cleanup(func() { openSession = old })
+
+	var out bytes.Buffer
+
+	code, err := execOnce(context.Background(), c, "echo hi", nil, &out, &out)
+	if !errors.Is(err, boom) || code != 0 {
+		t.Fatalf("code %d err %v", code, err)
 	}
 }
 

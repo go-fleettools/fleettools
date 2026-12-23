@@ -337,21 +337,72 @@ func hostKeyAlgorithms(cb ssh.HostKeyCallback, addr string, remote net.Addr) []s
 
 	for _, w := range ke.Want {
 		// A key of a @cert-authority line is in Want too: the host then
-		// presents a certificate, so each key type is also asked for as its
-		// certificate algorithm (cert first, as the library's own default).
+		// presents a certificate, which only such a line can verify. A plain
+		// line is asked for its plain algorithm alone: a certificate from
+		// an authority the file does not hold would be refused.
+		cert := isCALine(w.Filename, w.Line)
+
 		switch t := w.Key.Type(); t {
 		case ssh.KeyAlgoRSA:
-			add(ssh.CertAlgoRSASHA512v01)
-			add(ssh.CertAlgoRSASHA256v01)
-			add(ssh.KeyAlgoRSASHA512)
-			add(ssh.KeyAlgoRSASHA256)
+			if cert {
+				add(ssh.CertAlgoRSASHA512v01)
+				add(ssh.CertAlgoRSASHA256v01)
+			} else {
+				add(ssh.KeyAlgoRSASHA512)
+				add(ssh.KeyAlgoRSASHA256)
+			}
 		default:
-			add(t + "-cert-v01@openssh.com")
-			add(t)
+			if cert {
+				if c := certAlgo(t); c != "" {
+					add(c)
+				}
+			} else {
+				add(t)
+			}
 		}
 	}
 
 	return algs
+}
+
+// certAlgo names the certificate algorithm of a key type, "" for a type with
+// none known here.
+func certAlgo(keyType string) string {
+	switch keyType {
+	case ssh.KeyAlgoED25519:
+		return ssh.CertAlgoED25519v01
+	case ssh.KeyAlgoECDSA256:
+		return ssh.CertAlgoECDSA256v01
+	case ssh.KeyAlgoECDSA384:
+		return ssh.CertAlgoECDSA384v01
+	case ssh.KeyAlgoECDSA521:
+		return ssh.CertAlgoECDSA521v01
+	case ssh.KeyAlgoSKED25519:
+		return ssh.CertAlgoSKED25519v01
+	case ssh.KeyAlgoSKECDSA256:
+		return ssh.CertAlgoSKECDSA256v01
+	}
+
+	return ""
+}
+
+// isCALine reports whether line number n (1-based) of the known_hosts file is
+// a @cert-authority line, read by the library's own parser. Unreadable: not
+// a CA line.
+func isCALine(file string, n int) bool {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return false
+	}
+
+	lines := bytes.Split(data, []byte("\n"))
+	if n < 1 || n > len(lines) {
+		return false
+	}
+
+	marker, _, _, _, _, err := ssh.ParseKnownHosts(lines[n-1])
+
+	return err == nil && marker == "cert-authority"
 }
 
 func ctxFailure(ctx context.Context) error {
@@ -397,6 +448,31 @@ type open struct {
 	err error
 }
 
+// Seams, so a test can make the host's session step answer with a session
+// AND an error.
+var (
+	newSession  = func(c *ssh.Client) (*ssh.Session, error) { return c.NewSession() }
+	openSession = startSession
+)
+
+// startSession opens a session and starts cmd in it.
+func startSession(c *ssh.Client, cmd string, stdin io.Reader, stdout, stderr io.Writer) open {
+	s, err := newSession(c)
+	if err != nil {
+		return open{err: err}
+	}
+
+	s.Stdin, s.Stdout, s.Stderr = stdin, stdout, stderr
+
+	if err := s.Start(cmd); err != nil {
+		_ = s.Close()
+
+		return open{err: err}
+	}
+
+	return open{s: s}
+}
+
 var errNoStatus = errors.New("the remote command ended without an exit status")
 
 // execOnce runs one script in its own session and returns its exit status.
@@ -415,25 +491,7 @@ func execOnce(ctx context.Context, c *ssh.Client, script string, stdin io.Reader
 	// handshake answers neither, so they run beside the context.
 	started := make(chan open, 1)
 
-	go func() {
-		s, err := c.NewSession()
-		if err != nil {
-			started <- open{err: err}
-
-			return
-		}
-
-		s.Stdin, s.Stdout, s.Stderr = stdin, gout, gerr
-
-		if err := s.Start(cmd); err != nil {
-			_ = s.Close()
-			started <- open{err: err}
-
-			return
-		}
-
-		started <- open{s: s}
-	}()
+	go func() { started <- openSession(c, cmd, stdin, gout, gerr) }()
 
 	var s *ssh.Session
 

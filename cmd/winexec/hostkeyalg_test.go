@@ -36,6 +36,60 @@ func TestCASignedHostStillConnects(t *testing.T) {
 	}
 }
 
+// The host is pinned by its plain key and also serves a certificate from an
+// authority the file does not hold: the plain algorithm must be negotiated.
+func TestStrayCertWithPlainKnownHostsStillConnects(t *testing.T) {
+	e := newEnv(t, behaviour{strayCert: true, stdout: "ok\n"})
+
+	code, err, out, _ := runEnv(t, e)
+	if err != nil || code != 0 || out != "ok\n" {
+		t.Fatalf("code %d err %v out %q", code, err, out)
+	}
+}
+
+// A mixed file: each line gives the algorithms of its own kind.
+func TestHostKeyAlgorithmsMixedFile(t *testing.T) {
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	edKey, _ := ssh.NewPublicKey(pub)
+
+	pub2, _, _ := ed25519.GenerateKey(rand.Reader)
+	caKey, _ := ssh.NewPublicKey(pub2)
+
+	rk, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rsaCA, _ := ssh.NewPublicKey(&rk.PublicKey)
+
+	h := []string{"[127.0.0.1]:2222"}
+	content := knownhosts.Line(h, edKey) + "\n# c\n@cert-authority " + knownhosts.Line(h, caKey) +
+		"\n@cert-authority " + knownhosts.Line(h, rsaCA) + "\n"
+
+	path := t.TempDir() + "/kh"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cb, err := knownhosts.New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := strings.Join(hostKeyAlgorithms(cb, "127.0.0.1:2222", &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 2222}), ",")
+	if got != "ssh-ed25519,ssh-ed25519-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com" {
+		t.Fatalf("%q", got)
+	}
+}
+
+func TestCertAlgo(t *testing.T) {
+	if certAlgo("sk-ssh-ed25519@openssh.com") != "sk-ssh-ed25519-cert-v01@openssh.com" ||
+		certAlgo("ecdsa-sha2-nistp384") != "ecdsa-sha2-nistp384-cert-v01@openssh.com" ||
+		certAlgo("ssh-dss") != "" {
+		t.Fatal("wrong certificate algorithm")
+	}
+}
+
 func TestHostKeyAlgorithmsFromKnownHosts(t *testing.T) {
 	dir := t.TempDir()
 
@@ -64,9 +118,7 @@ func TestHostKeyAlgorithmsFromKnownHosts(t *testing.T) {
 	remote := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 2222}
 
 	got := strings.Join(hostKeyAlgorithms(cb, "127.0.0.1:2222", remote), ",")
-	want := "ssh-ed25519-cert-v01@openssh.com,ssh-ed25519," +
-		"rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-256"
-	if got != want {
+	if got != "ssh-ed25519,rsa-sha2-512,rsa-sha2-256" {
 		t.Fatalf("%q", got)
 	}
 
