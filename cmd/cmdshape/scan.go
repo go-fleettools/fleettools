@@ -489,28 +489,55 @@ func elidedCommands(f *ast.File, names importNames) map[ast.Node]bool {
 		sel, ok := e.(*ast.SelectorExpr)
 		return ok && sel.Sel.Name == "Command" && inSet(sel.X, names.cobra)
 	}
-	ast.Inspect(f, func(n ast.Node) bool {
-		cl, ok := n.(*ast.CompositeLit)
-		if !ok {
-			return true
-		}
+	// mark walks one container literal whose type is t: each type-less
+	// element is a command when t's element type is cobra.Command, and a
+	// container of the next level (a slice of slices, a map of slices)
+	// otherwise.
+	var mark func(cl *ast.CompositeLit, t ast.Expr)
+	mark = func(cl *ast.CompositeLit, t ast.Expr) {
 		var elem ast.Expr
-		switch t := cl.Type.(type) {
+		switch tt := t.(type) {
 		case *ast.ArrayType:
-			elem = t.Elt
+			elem = tt.Elt
 		case *ast.MapType:
-			elem = t.Value
+			elem = tt.Value
 		}
-		if elem == nil || !isCmdType(elem) {
-			return true
+		if elem == nil {
+			return
 		}
 		for _, el := range cl.Elts {
 			if kv, isKV := el.(*ast.KeyValueExpr); isKV {
 				el = kv.Value
 			}
-			if lit, isLit := el.(*ast.CompositeLit); isLit && lit.Type == nil {
-				out[lit] = true
+			lit, isLit := el.(*ast.CompositeLit)
+			if !isLit || lit.Type != nil {
+				continue
 			}
+			if isCmdType(elem) {
+				out[lit] = true
+			} else {
+				mark(lit, elem)
+			}
+		}
+	}
+	// A container type declared in this file under a name is followed too.
+	named := map[string]ast.Expr{}
+	for _, d := range f.Decls {
+		if gd, ok := d.(*ast.GenDecl); ok && gd.Tok == token.TYPE {
+			for _, s := range gd.Specs {
+				if ts, isType := s.(*ast.TypeSpec); isType && !ts.Assign.IsValid() {
+					named[ts.Name.Name] = ts.Type
+				}
+			}
+		}
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		if cl, ok := n.(*ast.CompositeLit); ok && cl.Type != nil {
+			t := cl.Type
+			if id, isID := t.(*ast.Ident); isID && named[id.Name] != nil {
+				t = named[id.Name]
+			}
+			mark(cl, t)
 		}
 		return true
 	})
