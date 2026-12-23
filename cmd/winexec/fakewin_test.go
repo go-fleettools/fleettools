@@ -42,6 +42,7 @@ type behaviour struct {
 	dropStatus   bool // the connection dies when the status is read
 	freeze       bool // after the handshake no channel is ever opened
 	noExecReply  bool // an exec request is never answered
+	rejectChans  bool // every session channel is refused
 	extraHostKey bool // the host also holds an ECDSA key, absent from known_hosts
 }
 
@@ -230,7 +231,7 @@ func (h *fakeHost) conn(c net.Conn) {
 	}
 
 	for nc := range chans {
-		if nc.ChannelType() != "session" {
+		if nc.ChannelType() != "session" || h.b.rejectChans {
 			_ = nc.Reject(ssh.UnknownChannelType, "no")
 
 			continue

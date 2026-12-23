@@ -295,6 +295,13 @@ func connect(ctx context.Context, o Options, signer ssh.Signer) (*ssh.Client, er
 	return ssh.NewClient(c, chans, reqs), nil
 }
 
+// Seams for the probe key of hostKeyAlgorithms, so a failure of either step
+// is testable.
+var (
+	generateProbeKey = ed25519.GenerateKey
+	probeSigner      = func(k any) (ssh.Signer, error) { return ssh.NewSignerFromKey(k) }
+)
+
 // hostKeyAlgorithms lists the signature algorithms of the keys known_hosts
 // holds for the host, so the client asks the server for one it can verify:
 // by default it prefers an algorithm the file may not hold a key for, and the
@@ -302,12 +309,12 @@ func connect(ctx context.Context, o Options, signer ssh.Signer) (*ssh.Client, er
 // default) when the host has no key there, so an unknown host is still refused
 // by the callback with its own message.
 func hostKeyAlgorithms(cb ssh.HostKeyCallback, addr string, remote net.Addr) []string {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	_, priv, err := generateProbeKey(rand.Reader)
 	if err != nil {
 		return nil
 	}
 
-	probe, err := ssh.NewSignerFromKey(priv)
+	probe, err := probeSigner(priv)
 	if err != nil {
 		return nil
 	}
