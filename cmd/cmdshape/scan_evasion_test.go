@@ -61,6 +61,12 @@ func TestHyphenatedNameShapesThatEvadedTheGate(t *testing.T) {
 		"elided-type literal in a named slice type": {
 			"a.go": head + "type cmdList []*cobra.Command\nvar cmds = cmdList{{Use: \"server-create\"}}\n",
 		},
+		"named slice type as an element": {
+			"a.go": head + "type cmdList []*cobra.Command\nvar cmds = []cmdList{{{Use: \"server-create\"}}}\n",
+		},
+		"named slice type as a map value": {
+			"a.go": head + "type cmdList []*cobra.Command\nvar cmds = map[string]cmdList{\"k\": {{Use: \"image-upload\"}}}\n",
+		},
 		"hyphenated alias": {
 			"a.go": head + "func f() *cobra.Command { return &cobra.Command{Use: \"ok\", Aliases: []string{\"do-it\"}} }\n",
 		},
@@ -105,6 +111,17 @@ func TestElidedLiteralsAreCommandsOnlyInACommandContainer(t *testing.T) {
 	}
 	if r := scanSources(t, plain); len(r.Refused) != 1 {
 		t.Errorf("want one refusal for a plain element, got %v", r.Refused)
+	}
+}
+
+// Type names that refer to each other must not loop the walk.
+func TestCyclicTypeNamesDoNotLoop(t *testing.T) {
+	const head = "package main\nimport \"github.com/spf13/cobra\"\nvar _ cobra.Command\n"
+	files := map[string]string{
+		"a.go": head + "type A B\ntype B A\nvar x = A{{{Use: \"do-it\"}}}\nvar y = []A{{{Use: \"do-it\"}}}\n",
+	}
+	if r := scanSources(t, files); len(r.Refused) != 0 {
+		t.Errorf("a cycle of names was read as commands: %v", r.Refused)
 	}
 }
 

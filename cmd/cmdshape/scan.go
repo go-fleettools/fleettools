@@ -489,20 +489,36 @@ func elidedCommands(f *ast.File, names importNames) map[ast.Node]bool {
 		sel, ok := e.(*ast.SelectorExpr)
 		return ok && sel.Sel.Name == "Command" && inSet(sel.X, names.cobra)
 	}
+	// A container type declared in this file under a name is followed too.
+	named := map[string]ast.Expr{}
+	for _, d := range f.Decls {
+		if gd, ok := d.(*ast.GenDecl); ok && gd.Tok == token.TYPE {
+			for _, s := range gd.Specs {
+				if ts, isType := s.(*ast.TypeSpec); isType && !ts.Assign.IsValid() {
+					named[ts.Name.Name] = ts.Type
+				}
+			}
+		}
+	}
 	// mark walks one container literal whose type is t: each type-less
 	// element is a command when t's element type is cobra.Command, and a
 	// container of the next level (a slice of slices, a map of slices)
 	// otherwise.
 	var mark func(cl *ast.CompositeLit, t ast.Expr)
 	mark = func(cl *ast.CompositeLit, t ast.Expr) {
+		// A name declared in this file stands for its declared type, one
+		// step at a time: the walk descends only into literals, so it ends
+		// even for `type A B; type B A`.
+		if id, isID := t.(*ast.Ident); isID && named[id.Name] != nil {
+			t = named[id.Name]
+		}
 		var elem ast.Expr
 		switch tt := t.(type) {
 		case *ast.ArrayType:
 			elem = tt.Elt
 		case *ast.MapType:
 			elem = tt.Value
-		}
-		if elem == nil {
+		default:
 			return
 		}
 		for _, el := range cl.Elts {
@@ -520,24 +536,9 @@ func elidedCommands(f *ast.File, names importNames) map[ast.Node]bool {
 			}
 		}
 	}
-	// A container type declared in this file under a name is followed too.
-	named := map[string]ast.Expr{}
-	for _, d := range f.Decls {
-		if gd, ok := d.(*ast.GenDecl); ok && gd.Tok == token.TYPE {
-			for _, s := range gd.Specs {
-				if ts, isType := s.(*ast.TypeSpec); isType && !ts.Assign.IsValid() {
-					named[ts.Name.Name] = ts.Type
-				}
-			}
-		}
-	}
 	ast.Inspect(f, func(n ast.Node) bool {
 		if cl, ok := n.(*ast.CompositeLit); ok && cl.Type != nil {
-			t := cl.Type
-			if id, isID := t.(*ast.Ident); isID && named[id.Name] != nil {
-				t = named[id.Name]
-			}
-			mark(cl, t)
+			mark(cl, cl.Type)
 		}
 		return true
 	})
