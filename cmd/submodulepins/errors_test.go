@@ -157,13 +157,17 @@ func TestOriginSlug(t *testing.T) {
 	if s, err := originSlug(mk("ok", "[remote \"origin\"]\n\turl = git@github.com:O/N.git\n")); err != nil || s != "O/N" {
 		t.Errorf("clone: %q %v", s, err)
 	}
-	for name, cfg := range map[string]string{
-		"noconfig": "",
-		"noorigin": "[core]\n\tbare = false\n",
-		"notgh":    "[remote \"origin\"]\n\turl = https://example.com/o/n.git\n",
+	for name, c := range map[string]struct{ cfg, want string }{
+		"noconfig": {"", "config"},
+		"noorigin": {"[core]\n\tbare = false\n", "no origin remote"},
+		"notgh":    {"[remote \"origin\"]\n\turl = https://example.com/o/n.git\n", "is not GitHub"},
 	} {
-		if s, err := originSlug(mk(name, cfg)); err == nil {
-			t.Errorf("%s: want an error, got %q", name, s)
+		s, err := originSlug(mk(name, c.cfg))
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: want an error mentioning %q, got %q, %v", name, c.want, s, err)
+		}
+		if name == "noconfig" && err != nil && strings.Contains(err.Error(), "no origin remote") {
+			t.Errorf("noconfig: the read error was swallowed: %v", err)
 		}
 	}
 	if _, err := originSlug(filepath.Join(root, "missing")); err == nil {
@@ -279,6 +283,9 @@ func TestUsageErrors(t *testing.T) {
 		_, se, code := drive(args...)
 		if code != 2 {
 			t.Errorf("%s: exit %d, want 2", name, code)
+		}
+		if name == "root not there" && strings.Contains(se, "wrong roots") {
+			t.Errorf("%s: the scan error was swallowed into the empty-scan message: %q", name, se)
 		}
 		if strings.HasPrefix(name, "no root") || strings.HasPrefix(name, "bad upstream") {
 			if !strings.Contains(se, "want --upstream OWNER/NAME") {
