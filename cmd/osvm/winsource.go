@@ -46,12 +46,14 @@ func hashFile(path string) (string, int64, error) {
 // caller can upload exactly what was hashed. The caller closes it on success.
 func openAndHash(path string) (*os.File, string, int64, error) {
 	f, err := os.Open(path)
-	if err != nil {
-		return nil, "", 0, err
+	var sum string
+	var n int64
+	if err == nil {
+		if sum, n, err = hashReader(f); err != nil {
+			f.Close()
+		}
 	}
-	sum, n, err := hashReader(f)
 	if err != nil {
-		f.Close()
 		return nil, "", 0, err
 	}
 	return f, sum, n, nil
