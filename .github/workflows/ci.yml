@@ -125,6 +125,12 @@ jobs:
       - name: fuzz the paritycheck text scanner
         run: go test -run '^$' -fuzz FuzzScan -fuzztime 30s ./internal/paritytext
 
+      # loaddefer is the sibling gate behind ghissue and ghpr (text that defers
+      # a measurement because of load): any bytes must scan without a panic.
+      # Corpus committed under internal/loaddefer/testdata/fuzz.
+      - name: fuzz the load-deferral scanner
+        run: go test -run '^$' -fuzz FuzzScan -fuzztime 30s ./internal/loaddefer
+
       # editurl reads a base out of each repository's own hugo.yaml and walks
       # ~1300 checkouts, so that base is untrusted input from anybody who can
       # push to any of them. The path it derives is STAT-ed, and `path.Join`

@@ -25,6 +25,26 @@ func TestParityGateRefusesAParkedChange(t *testing.T) {
 	}
 }
 
+// The load-deferral gate refuses a comment that defers a measurement for the
+// machine's load, and names the offload route.
+func TestLoadDeferGateRefusesADeferral(t *testing.T) {
+	s := newServer(t)
+	_, err := exec(t, "o/r", "7", "--base", s.URL, "--token-file", tokenFile(t, "k"),
+		"--body-file", bodyFile(t, "Performance rows: DEFERRED, host load was 248 (limit 8).\n"))
+	if err == nil || !strings.Contains(err.Error(), "offload bench") {
+		t.Fatalf("not refused: %v", err)
+	}
+	if len(s.methods) != 0 {
+		t.Errorf("something reached the API: %v", s.methods)
+	}
+	if err := gateParityTitle("timing deferred, machine load 40"); err == nil {
+		t.Error("title not refused")
+	}
+	if _, err := gateParityBody("Timing not taken here (load 35); `offload bench` exited 72.\n", ""); err != nil {
+		t.Errorf("tried route refused: %v", err)
+	}
+}
+
 // The control: a mention is not a deferral, so the commonest sentence of a
 // performance pull request goes through.
 func TestParityGateLetsAMentionThrough(t *testing.T) {

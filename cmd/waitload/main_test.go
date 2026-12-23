@@ -64,6 +64,31 @@ func TestPassesAfterSettlingReadings(t *testing.T) {
 	}
 }
 
+// A busy host gets one line naming the offload route, once however long the
+// wait; a quiet host gets none; a timeout repeats it for the last reader.
+func TestBusyHostIsPointedAtOffload(t *testing.T) {
+	rig(t, 20, 12, 7, 6.2, 6.0)
+	_, _, errs := drive("--max-load", "8", "--timeout", "1h", "--settle", "3")
+	if n := strings.Count(errs, "offload bench"); n != 1 || !strings.Contains(errs, "offload status") {
+		t.Errorf("want the hint once, got %d: %q", n, errs)
+	}
+	rig(t, 3)
+	if _, _, errs := drive("--max-load", "8", "--timeout", "1h", "--settle", "1"); strings.Contains(errs, "offload") {
+		t.Errorf("a quiet host got the hint: %q", errs)
+	}
+	rig(t, 30, 12, 20)
+	if _, _, errs := drive("--max-load", "8", "--timeout", "30s"); strings.Count(errs, "offload bench") != 2 {
+		t.Errorf("a timeout wants the hint at the start and at the end: %q", errs)
+	}
+	// An unreadable load is not a busy host: no hint at the end.
+	oldLoad := readLoad
+	readLoad = func() (float64, error) { return 0, errors.New("no load") }
+	defer func() { readLoad = oldLoad }()
+	if _, _, errs := drive("--max-load", "8", "--timeout", "30s"); strings.Contains(errs, "offload bench") {
+		t.Errorf("an unreadable load got the hint: %q", errs)
+	}
+}
+
 func TestADipDoesNotPass(t *testing.T) {
 	// 7, 7, then a spike, then three quiet ones: the spike resets the count.
 	reads, _ := rig(t, 7, 7, 30, 7, 7, 7)
@@ -157,6 +182,20 @@ func TestRefusals(t *testing.T) {
 		if *reads != 0 {
 			t.Errorf("%v: read the load before refusing", args)
 		}
+	}
+}
+
+// The 1 ms floor: a positive interval below it is refused, the floor itself is not.
+func TestIntervalFloor(t *testing.T) {
+	for _, iv := range []string{"1ns", "999µs", "500us"} {
+		reads, _ := rig(t, 1)
+		if code, _, _ := drive("--max-load", "8", "--timeout", "1m", "--interval", iv); code != 2 || *reads != 0 {
+			t.Errorf("--interval %s: code %d after %d readings, want 2 after 0", iv, code, *reads)
+		}
+	}
+	rig(t, 1)
+	if code, _, _ := drive("--max-load", "8", "--timeout", "1m", "--interval", "1ms", "--settle", "1"); code != 0 {
+		t.Errorf("--interval 1ms: code %d, want 0", code)
 	}
 }
 

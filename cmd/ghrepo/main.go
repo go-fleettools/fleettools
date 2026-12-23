@@ -26,6 +26,17 @@
 //	                                                       PUT|DELETE|GET /repos/{o}/{r}/private-vulnerability-reporting;
 //	                                                       204 for the writes (admin access), GET 200 {"enabled": bool}; 422
 //
+// environments (read 2026-12-21):
+//
+//	https://docs.github.com/en/rest/deployments/environments
+//	                                                       PUT|GET /repos/{o}/{r}/environments/{name}; PUT body deployment_branch_policy
+//	                                                       {protected_branches, custom_branch_policies} (must be opposites), 200, 422
+//	https://docs.github.com/en/rest/deployments/branch-policies
+//	                                                       GET|POST .../environments/{name}/deployment-branch-policies (name, type; 200, 303 exists, 404);
+//	                                                       DELETE .../deployment-branch-policies/{id}, 204
+//	https://docs.github.com/en/rest/actions/secrets        GET|PUT|DELETE .../environments/{name}/secrets[/public-key|/{secret}];
+//	                                                       DELETE /repos/{o}/{r}/actions/secrets/{secret}, 204
+//
 // transfer (read 2026-11-20):
 //
 //	https://docs.github.com/en/rest/repos/repos#transfer-a-repository
@@ -77,7 +88,9 @@ const longHelp = `Repository-level GitHub writes, each after showing the reposit
   ghrepo <owner/repo> delete --confirm <owner/repo>
   ghrepo <owner/repo> transfer <new-owner> [--name N] --confirm <owner/repo>
   ghrepo <owner/repo> sync [--branch B]
-  ghrepo <owner/repo> secret-set <NAME> (--value-file F | --value-stdin)
+  ghrepo <owner/repo> secret-set <NAME> (--value-file F | --value-stdin) [--env E]
+  ghrepo <owner/repo> secret-delete <NAME> --confirm <owner/repo> [--env E]
+  ghrepo <owner/repo> environment <NAME> --branch B [--branch B ...]
   ghrepo <owner/repo> pages <workflow|gh-pages>
   ghrepo <owner/repo> private-reporting <enable|disable|status>
   ghrepo <owner/repo> issues <enable|disable|status>
@@ -87,6 +100,15 @@ issues switches the issues tab on or off (a fork starts with it off); the state
 is read back. actions turns GitHub Actions on and enables the workflows a fork
 left in "disabled_fork" (a fork's workflows stay off until someone enables
 them); workflows disabled by hand are listed, never switched on.
+
+environment creates or updates a deployment environment restricted to the
+given branch patterns (deployment_branch_policy: custom policies only), makes
+its branch policies EXACTLY the --branch set (extra ones are deleted), and reads
+the environment and its policies back, failing if they differ. Reviewers and
+wait timers are not sent. secret-set --env seals with the ENVIRONMENT's public
+key (the environment must exist). secret-delete removes a repository secret, or
+an environment secret with --env, and reads the secrets list back to prove it
+is gone.
 
 transfer moves the repository to another user or organization, optionally
 renaming it (--name). It is refused when <new-owner>/<name> already exists. The
@@ -142,13 +164,15 @@ type opts struct {
 	dryRun, valueStdin                                                             bool
 	descSet, homeSet, topicSet                                                     bool
 	pagesMode                                                                      string // "workflow" or "gh-pages"
+	branches                                                                       []string
+	env                                                                            string
 }
 
 // RootCmd builds the command; tests drive it with SetArgs/SetOut/SetErr.
 func RootCmd() *cobra.Command {
 	var o opts
 	cmd := &cobra.Command{
-		Use:          "ghrepo <owner/repo> <fork|edit|rename|archive|delete|transfer|sync|secret-set|pages|private-reporting|issues|actions> [arg]",
+		Use:          "ghrepo <owner/repo> <fork|edit|rename|archive|delete|transfer|sync|secret-set|secret-delete|environment|pages|private-reporting|issues|actions> [arg]",
 		Short:        "Fork, edit, rename, archive, delete, sync a GitHub repository, or set an Actions secret",
 		Long:         longHelp,
 		Args:         cobra.RangeArgs(2, 3),
@@ -158,6 +182,14 @@ func RootCmd() *cobra.Command {
 			o.descSet = fl.Changed("description")
 			o.homeSet = fl.Changed("homepage")
 			o.topicSet = fl.Changed("topic")
+			if len(args) > 1 && args[1] != "environment" {
+				if len(o.branches) > 1 {
+					return errors.New("--branch is repeatable for environment only")
+				}
+				if len(o.branches) == 1 {
+					o.branch = o.branches[0]
+				}
+			}
 			return run(cmd, args, o)
 		},
 	}
@@ -173,7 +205,8 @@ func RootCmd() *cobra.Command {
 	f.StringVar(&o.descFile, "description-file", "", "file holding the new description")
 	f.StringVar(&o.homepage, "homepage", "", "new homepage URL (empty clears it)")
 	f.StringArrayVar(&o.topics, "topic", nil, "topic; repeat; REPLACES the whole set")
-	f.StringVar(&o.branch, "branch", "", "branch to sync (default: the default branch)")
+	f.StringArrayVar(&o.branches, "branch", nil, "branch to sync (default: the default branch); for environment, a deployment branch pattern, repeatable")
+	f.StringVar(&o.env, "env", "", "secret-set, secret-delete: act on this environment's secret instead of the repository's")
 	f.StringVar(&o.valueFile, "value-file", "", "file (mode 0600) holding the secret value")
 	f.BoolVar(&o.valueStdin, "value-stdin", false, "read the secret value from stdin")
 	return cmd
@@ -265,6 +298,14 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 		if !secretName.MatchString(arg) || strings.HasPrefix(strings.ToUpper(arg), "GITHUB_") {
 			return fmt.Errorf("secret name %q: letters, digits and underscores, not starting with a digit or GITHUB_", arg)
 		}
+	case "secret-delete":
+		if !secretName.MatchString(arg) {
+			return fmt.Errorf("secret name %q: letters, digits and underscores, not starting with a digit", arg)
+		}
+	case "environment":
+		if err := checkEnvArgs(arg, o); err != nil {
+			return err
+		}
 	case "pages":
 		if arg != "workflow" && arg != "gh-pages" {
 			return fmt.Errorf("pages: want \"workflow\" or \"gh-pages\", got %q", arg)
@@ -279,7 +320,18 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 			return fmt.Errorf("actions: want enable or status, got %q", arg)
 		}
 	default:
-		return fmt.Errorf("unknown verb %q: want fork, edit, rename, archive, delete, transfer, sync, secret-set, pages, private-reporting, issues or actions", verb)
+		return fmt.Errorf("unknown verb %q: want fork, edit, rename, archive, delete, transfer, sync, secret-set, secret-delete, environment, pages, private-reporting, issues or actions", verb)
+	}
+	if o.env != "" {
+		if verb != "secret-set" && verb != "secret-delete" {
+			return errors.New("--env applies to secret-set and secret-delete only")
+		}
+		if !envNameOK(o.env) {
+			return fmt.Errorf("--env %q: letters, digits, dots, hyphens, underscores", o.env)
+		}
+	}
+	if len(o.branches) > 0 && verb != "environment" && verb != "sync" {
+		return fmt.Errorf("--branch applies to sync and environment, not %s", verb)
 	}
 	if o.org != "" && verb != "fork" {
 		return errors.New("--org applies to fork only")
@@ -290,12 +342,12 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 	if (verb == "fork" || verb == "transfer") && o.name != "" && strings.ContainsAny(o.name, "/ \t\r\n") {
 		return fmt.Errorf("--name %q: no slash, no spaces", o.name)
 	}
-	if verb == "archive" || verb == "delete" || verb == "rename" || verb == "transfer" {
+	if verb == "archive" || verb == "delete" || verb == "rename" || verb == "transfer" || verb == "secret-delete" {
 		if o.confirm != args[0] {
 			return fmt.Errorf("%s needs --confirm %s, repeated exactly", verb, args[0])
 		}
 	} else if o.confirm != "" {
-		return fmt.Errorf("--confirm applies to archive, delete, rename and transfer, not %s", verb)
+		return fmt.Errorf("--confirm applies to archive, delete, secret-delete, rename and transfer, not %s", verb)
 	}
 	var secret []byte
 	if verb == "secret-set" {
@@ -351,6 +403,10 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 		return doTransfer(out, c, o.base, repoURL, tok, r, o, repo, arg)
 	case "sync":
 		return doSync(out, c, repoURL, tok, r, o)
+	case "secret-delete":
+		return doSecretDelete(out, c, repoURL, tok, r, o, arg)
+	case "environment":
+		return doEnvironment(out, c, repoURL, tok, r, o, arg)
 	case "pages":
 		return doPages(out, c, repoURL, tok, r, o)
 	case "private-reporting":
@@ -547,7 +603,8 @@ func doSync(out io.Writer, c *http.Client, repoURL, tok string, r repoInfo, o op
 }
 
 func doSecret(out io.Writer, c *http.Client, repoURL, tok string, r repoInfo, o opts, name string, value []byte) error {
-	_, b, err := do(c, http.MethodGet, repoURL+"/actions/secrets/public-key", tok, nil, http.StatusOK)
+	base := secretsBase(repoURL, o.env)
+	_, b, err := do(c, http.MethodGet, base+"/public-key", tok, nil, http.StatusOK)
 	if err != nil {
 		return err
 	}
@@ -576,7 +633,7 @@ func doSecret(out io.Writer, c *http.Client, repoURL, tok string, r repoInfo, o 
 		"encrypted_value": base64.StdEncoding.EncodeToString(sealed),
 		"key_id":          pk.KeyID,
 	})
-	st, _, err := do(c, http.MethodPut, repoURL+"/actions/secrets/"+name, tok, payload, http.StatusCreated, http.StatusNoContent)
+	st, _, err := do(c, http.MethodPut, base+"/"+name, tok, payload, http.StatusCreated, http.StatusNoContent)
 	if err != nil {
 		return err
 	}
@@ -584,7 +641,11 @@ func doSecret(out io.Writer, c *http.Client, repoURL, tok string, r repoInfo, o 
 	if st == http.StatusNoContent {
 		verb = "updated"
 	}
-	fmt.Fprintf(out, "secret %s %s on %s (HTTP %d)\n", name, verb, r.FullName, st)
+	where := r.FullName
+	if o.env != "" {
+		where += " environment " + o.env
+	}
+	fmt.Fprintf(out, "secret %s %s on %s (HTTP %d)\n", name, verb, where, st)
 	return nil
 }
 

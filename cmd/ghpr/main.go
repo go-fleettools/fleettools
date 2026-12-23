@@ -38,6 +38,7 @@ import (
 	"github.com/go-fleettools/fleettools/internal/cli"
 	"github.com/go-fleettools/fleettools/internal/fleet"
 	"github.com/go-fleettools/fleettools/internal/ghtoken"
+	"github.com/go-fleettools/fleettools/internal/loaddefer"
 	"github.com/go-fleettools/fleettools/internal/paritytext"
 	"github.com/go-fleettools/fleettools/internal/privgate"
 	"github.com/spf13/cobra"
@@ -507,6 +508,9 @@ func checkTitle(t, privateWaiver string) (string, error) {
 	if err := paritytext.GateTitle(t, "--parity-waiver"); err != nil {
 		return "", err
 	}
+	if err := loaddefer.GateTitle(t); err != nil {
+		return "", err
+	}
 	return t, nil
 }
 
@@ -569,7 +573,13 @@ func readBody(path, parityWaiver, privateWaiver string) (string, error) {
 	// The bit-parity gate (go-fft/fft#121): a body that defers a performance
 	// change because of bit identity is refused unless it cites a measured bound
 	// or carries a waiver, whose reason is STAMPED into the text.
-	return paritytext.Gate(text, parityWaiver, "--parity-waiver")
+	text, err = paritytext.Gate(text, parityWaiver, "--parity-waiver")
+	if err != nil {
+		return "", err
+	}
+	// The load-deferral gate: a measurement is never deferred for this machine's
+	// load, offload runs it. No waiver; rewording is the way out.
+	return loaddefer.Gate(text)
 }
 
 // readToken is ghtoken.Read: the token from a file only its owner may read.

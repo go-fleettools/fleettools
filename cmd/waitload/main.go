@@ -112,7 +112,14 @@ exit 2 it refuses to decide: a missing or invalid flag, an unreadable or NaN
 		if o.interval < time.Millisecond {
 			return cli.Unanswerable("--interval must be at least 1ms, got %s", o.interval)
 		}
-		return wait(c, o)
+		err := wait(c, o)
+		// A timeout is "found" (exit 1): the host stayed busy. Say once more where
+		// to measure instead.
+		var ex *cli.Exit
+		if errors.As(err, &ex) && ex.Code == 1 {
+			fmt.Fprintln(c.ErrOrStderr(), offloadHint)
+		}
+		return err
 	}
 	return c
 }
@@ -136,6 +143,10 @@ func maxReadings(timeout, interval time.Duration) int {
 	return int(q) + 1
 }
 
+// offloadHint is the one line a waiting caller reads: this Mac's load is never
+// a reason to wait for or to defer a measurement.
+const offloadHint = "waitload: do not wait for this Mac: run `offload status`, then `offload bench` (bare-metal fractal) or use an offload-ccdps VM"
+
 func wait(c *cobra.Command, o options) error {
 	begin := now()
 	deadline := begin.Add(o.timeout)
@@ -152,6 +163,7 @@ func wait(c *cobra.Command, o options) error {
 	}
 
 	streak := 0
+	hinted := false
 	lowest := math.Inf(1)
 	var lastLoad, lastBusy float64
 	for n := 1; ; n++ {
@@ -190,6 +202,10 @@ func wait(c *cobra.Command, o options) error {
 			streak++
 		} else {
 			streak = 0
+			if !hinted {
+				hinted = true
+				fmt.Fprintln(c.ErrOrStderr(), offloadHint)
+			}
 		}
 		if streak >= o.settle {
 			fmt.Fprintf(cli.Out(c), "waitload: load1 %.1f ≤ %g%s for %d readings after %s\n",
