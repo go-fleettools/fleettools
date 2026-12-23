@@ -82,6 +82,27 @@ func TestHostKeyAlgorithmsMixedFile(t *testing.T) {
 	}
 }
 
+func TestIsCALine(t *testing.T) {
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	k, _ := ssh.NewPublicKey(pub)
+	h := []string{"h"}
+
+	path := t.TempDir() + "/kh"
+	if err := os.WriteFile(path, []byte(knownhosts.Line(h, k)+"\n@cert-authority "+knownhosts.Line(h, k)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for n, want := range map[int]bool{-1: false, 0: false, 1: false, 2: true, 3: false, 4: false, 99: false} {
+		if got := isCALine(path, n); got != want {
+			t.Errorf("line %d: %v", n, got)
+		}
+	}
+
+	if isCALine(path+"-missing", 1) {
+		t.Error("a missing file has a CA line")
+	}
+}
+
 func TestCertAlgo(t *testing.T) {
 	if certAlgo("sk-ssh-ed25519@openssh.com") != "sk-ssh-ed25519-cert-v01@openssh.com" ||
 		certAlgo("ecdsa-sha2-nistp384") != "ecdsa-sha2-nistp384-cert-v01@openssh.com" ||

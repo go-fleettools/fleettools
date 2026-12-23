@@ -390,19 +390,20 @@ func certAlgo(keyType string) string {
 // a @cert-authority line, read by the library's own parser. Unreadable: not
 // a CA line.
 func isCALine(file string, n int) bool {
-	data, err := os.ReadFile(file)
-	if err != nil {
-		return false
+	// A read error leaves no lines, so nothing matches: no guard needed.
+	data, _ := os.ReadFile(file)
+
+	for i, line := range bytes.Split(data, []byte("\n")) {
+		if i+1 != n {
+			continue
+		}
+
+		marker, _, _, _, _, err := ssh.ParseKnownHosts(line)
+
+		return err == nil && marker == "cert-authority"
 	}
 
-	lines := bytes.Split(data, []byte("\n"))
-	if n < 1 || n > len(lines) {
-		return false
-	}
-
-	marker, _, _, _, _, err := ssh.ParseKnownHosts(lines[n-1])
-
-	return err == nil && marker == "cert-authority"
+	return false
 }
 
 func ctxFailure(ctx context.Context) error {
