@@ -325,6 +325,72 @@ func TestSpecializedRefusesBadPlaceholdersEverywhere(t *testing.T) {
 	}
 }
 
+// TestSpecializedBadPlaceholderErrorReachesTheUser pins the moved guard by
+// value: composeScript's error is what both verbs return, with --dry-run or not.
+func TestSpecializedBadPlaceholderErrorReachesTheUser(t *testing.T) {
+	curT = t
+	saved := specializedHostname
+	defer func() { specializedHostname = saved }()
+	specializedHostname = "too-short"
+	for _, args := range [][]string{
+		{"image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--specialized"},
+		{"image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--specialized"},
+		{cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run", "--specialized"},
+		{cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--specialized"},
+	} {
+		_, err := run(args...)
+		if err == nil || !strings.Contains(err.Error(), "Hostname placeholder") {
+			t.Fatalf("%v: error %v, want the Hostname placeholder refusal", args, err)
+		}
+	}
+	// without --specialized the same bad placeholder is never looked at
+	for _, args := range [][]string{
+		{"image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run"},
+		{cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run"},
+	} {
+		if _, err := run(args...); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+}
+
+// TestDryRunOutputIsExact pins both dry runs, default and specialized, on both
+// verbs: the answer file (and for --specialized the script) exactly, and for
+// the KVM verb the qemu line after it.
+func TestDryRunOutputIsExact(t *testing.T) {
+	curT = t
+	const edition = "Windows 11 Pro"
+	script, err := specializedProvision()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defAnswer := strings.ReplaceAll(unattendXML(edition, "PASSWORD"), "\r", "")
+	specAnswer := specializedDryRunAnswer(edition, script)
+	winArgs := []string{cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run"}
+	kvmArgs := []string{"image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run"}
+	for _, c := range []struct {
+		args []string
+		want string
+	}{{winArgs, defAnswer}, {append(append([]string{}, winArgs...), "--specialized"), specAnswer}} {
+		got, err := run(c.args...)
+		if err != nil || got != c.want {
+			t.Fatalf("%v: dry run differs from the expected answer (err %v)", c.args, err)
+		}
+	}
+	for _, c := range []struct {
+		args []string
+		want string
+	}{{kvmArgs, defAnswer}, {append(append([]string{}, kvmArgs...), "--specialized"), specAnswer}} {
+		got, err := run(c.args...)
+		if err != nil || !strings.HasPrefix(got, c.want+"qemu-system-x86_64 ") {
+			t.Fatalf("%v: dry run does not start with the expected answer then the qemu line (err %v)", c.args, err)
+		}
+		if rest := strings.TrimPrefix(got, c.want); strings.Count(rest, "\n") != 1 || !strings.HasSuffix(rest, "\n") {
+			t.Fatalf("%v: the qemu line is not exactly one line: %q", c.args, rest)
+		}
+	}
+}
+
 // bootTree7z is a shell stand-in for 7z that "extracts" the boot files.
 func bootTree7z(t *testing.T) string {
 	t.Helper()
