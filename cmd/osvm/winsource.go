@@ -42,6 +42,21 @@ func hashFile(path string) (string, int64, error) {
 	return hashReader(f)
 }
 
+// openAndHash opens path and hashes it, returning the file still open so the
+// caller can upload exactly what was hashed. The caller closes it on success.
+func openAndHash(path string) (*os.File, string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	sum, n, err := hashReader(f)
+	if err != nil {
+		f.Close()
+		return nil, "", 0, err
+	}
+	return f, sum, n, nil
+}
+
 func hashReader(r io.Reader) (string, int64, error) {
 	h := sha256.New()
 	n, err := io.Copy(h, r)
@@ -76,15 +91,11 @@ func ensureSourceImage(ctx context.Context, c *clients, s sourceImage, wantSHA s
 	// One open file serves both the hash and the upload: re-opening the path
 	// would let the file be swapped between the two (CWE-367, time-of-check to
 	// time-of-use), and the bytes sent would not be the bytes approved.
-	f, err := os.Open(s.Path)
+	f, sum, size, err := openAndHash(s.Path)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", s.Path, err)
 	}
 	defer f.Close()
-	sum, size, err := hashReader(f)
-	if err != nil {
-		return "", fmt.Errorf("%s: %w", s.Path, err)
-	}
 	fmt.Fprintf(w, "%s: sha256 %s, %d bytes\n", s.Path, sum, size)
 	if wantSHA != "" && sum != wantSHA {
 		return "", fmt.Errorf("%s: sha256 %s is not the expected %s", s.Path, sum, wantSHA)
