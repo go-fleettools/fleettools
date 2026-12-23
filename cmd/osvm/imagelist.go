@@ -97,10 +97,6 @@ func listImages(ctx context.Context, cloud string, private, asJSON bool, w io.Wr
 	for _, r := range rows {
 		r.line(w)
 	}
-	if len(rows) == 0 {
-		fmt.Fprintln(w, "0 images")
-		return nil
-	}
 	fmt.Fprintf(w, "%d images\n", len(rows))
 	return nil
 }

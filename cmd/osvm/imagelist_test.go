@@ -38,6 +38,11 @@ func TestImageListEmptyAndUnread(t *testing.T) {
 	if err == nil || !strings.HasPrefix(err.Error(), "UNREAD: ") || exitCodeOf(err) != 4 {
 		t.Errorf("unread: %v (%d)", err, exitCodeOf(err))
 	}
+	f = newFake(t)
+	f.denyAuth = true
+	if out, err := run(cloudArg, "image", "list"); err == nil || !strings.HasPrefix(err.Error(), "UNREAD: ") || !strings.Contains(err.Error(), "images of") || exitCodeOf(err) != 4 || out != "" {
+		t.Errorf("denied auth: %q %v", out, err)
+	}
 	if _, err := run("image", "list"); err == nil || !strings.Contains(err.Error(), "--cloud is required") {
 		t.Errorf("no cloud: %v", err)
 	}
