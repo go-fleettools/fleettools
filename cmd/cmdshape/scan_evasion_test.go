@@ -46,6 +46,12 @@ func TestHyphenatedNameShapesThatEvadedTheGate(t *testing.T) {
 		"Use set after construction": {
 			"a.go": head + "func f() *cobra.Command { x := &cobra.Command{Use: \"ok\"}; x.Use = \"do-it\"; return x }\n",
 		},
+		"elided-type literal in a slice": {
+			"a.go": head + "var cmds = []*cobra.Command{{Use: \"server-create\"}}\n",
+		},
+		"elided-type literal in a map": {
+			"a.go": head + "var cmds = map[string]cobra.Command{\"k\": {Use: \"server-create\"}}\n",
+		},
 		"hyphenated alias": {
 			"a.go": head + "func f() *cobra.Command { return &cobra.Command{Use: \"ok\", Aliases: []string{\"do-it\"}} }\n",
 		},

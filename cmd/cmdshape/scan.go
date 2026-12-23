@@ -478,6 +478,45 @@ func commandAtNames(n ast.Node, names importNames) ast.Node {
 	return c
 }
 
+// elidedCommands answers the literals whose type is left out because the
+// enclosing slice, array or map says it: []*cobra.Command{{Use: "x"}}.
+func elidedCommands(f *ast.File, names importNames) map[ast.Node]bool {
+	out := map[ast.Node]bool{}
+	isCmdType := func(e ast.Expr) bool {
+		if s, ok := e.(*ast.StarExpr); ok {
+			e = s.X
+		}
+		sel, ok := e.(*ast.SelectorExpr)
+		return ok && sel.Sel.Name == "Command" && inSet(sel.X, names.cobra)
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		cl, ok := n.(*ast.CompositeLit)
+		if !ok {
+			return true
+		}
+		var elem ast.Expr
+		switch t := cl.Type.(type) {
+		case *ast.ArrayType:
+			elem = t.Elt
+		case *ast.MapType:
+			elem = t.Value
+		}
+		if elem == nil || !isCmdType(elem) {
+			return true
+		}
+		for _, el := range cl.Elts {
+			if kv, isKV := el.(*ast.KeyValueExpr); isKV {
+				el = kv.Value
+			}
+			if lit, isLit := el.(*ast.CompositeLit); isLit && lit.Type == nil {
+				out[lit] = true
+			}
+		}
+		return true
+	})
+	return out
+}
+
 func scanFile(fset *token.FileSet, f *ast.File, rel string) []Command {
 	return scanFileWith(fset, f, rel, collectPkg([]*ast.File{f}))
 }
@@ -500,8 +539,13 @@ func scanFileWith(fset *token.FileSet, f *ast.File, rel string, p *pkgInfo) []Co
 			Dynamic: !ok,
 		})
 	}
+	elided := elidedCommands(f, names)
 	ast.Inspect(f, func(n ast.Node) bool {
-		if c := commandAtNames(n, names); c != nil {
+		c := commandAtNames(n, names)
+		if c == nil && elided[n] {
+			c = n
+		}
+		if c != nil {
 			use, ok := useOfWith(c, p.consts)
 			if !p.ctorLits[c] {
 				add(c.Pos(), use, ok, roots[c])
