@@ -28,6 +28,12 @@ func fake(t *testing.T, routes map[string]route) *httptest.Server {
 			return
 		}
 		key := r.URL.Path
+		// A contents request without the default branch as ref would read the
+		// wrong tree: the fake refuses it, as the real API would answer another file.
+		if strings.Contains(key, "/contents/") && r.URL.Query().Get("ref") != "main" {
+			w.WriteHeader(400)
+			return
+		}
 		if p := r.URL.Query().Get("page"); p != "" {
 			key += "?page=" + p
 		}

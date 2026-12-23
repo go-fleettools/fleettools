@@ -18,18 +18,18 @@ func TestParseGitmodules(t *testing.T) {
 	txt := "[submodule \"a\"]\n\tpath = themes/hextra\n\turl = https://github.com/tannevaled/hextra.git\n" +
 		"[submodule \"b\"]\n\tpath = brand\n\turl = https://github.com/claimward/brand.git\n" +
 		"[submodule \"c\"]\n\tpath = t2\n\turl = git@github.com:Tannevaled/hextra\n"
-	got := parseGitmodules(txt, "tannevaled/hextra")
-	if len(got) != 2 || got[0].path != "themes/hextra" || got[1].path != "t2" {
-		t.Fatalf("%+v", got)
+	got, err := parseGitmodules(txt, "tannevaled/hextra", "")
+	if err != nil || len(got) != 2 || got[0].path != "themes/hextra" || got[1].path != "t2" {
+		t.Fatalf("%+v %v", got, err)
 	}
 }
 
 func TestParseGoMod(t *testing.T) {
-	v, ok := parseGoMod("module x\nrequire (\n\tgithub.com/tannevaled/hextra v0.25.0 // indirect\n)\n", "tannevaled/hextra")
-	if !ok || v != "v0.25.0" {
-		t.Fatal(v, ok)
+	g, err := parseGoMod("module x\nrequire (\n\tgithub.com/tannevaled/hextra v0.25.0 // indirect\n)\n", "tannevaled/hextra")
+	if err != nil || len(g) != 1 || g[0].ver != "v0.25.0" || g[0].local || g[0].note != "" {
+		t.Fatal(g, err)
 	}
-	if _, ok := parseGoMod("module x\nrequire github.com/tannevaled/hextra-other v1.0.0\n", "tannevaled/hextra"); ok {
+	if g, _ := parseGoMod("module x\nrequire github.com/tannevaled/hextra-other v1.0.0\n", "tannevaled/hextra"); len(g) != 0 {
 		t.Fatal("a longer module path must not match")
 	}
 }

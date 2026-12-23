@@ -24,10 +24,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/go-fleettools/fleettools/internal/cli"
@@ -35,6 +38,7 @@ import (
 	"github.com/go-fleettools/fleettools/internal/ghclient"
 	"github.com/go-fleettools/fleettools/internal/ghtoken"
 	"github.com/spf13/cobra"
+	"golang.org/x/mod/modfile"
 )
 
 const longHelp = `Lists the distinct repositories that pin an upstream repository, as a git
@@ -83,7 +87,56 @@ func RootCmd() *cobra.Command {
 var upstreamRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$`)
 
 var originRe = regexp.MustCompile(`(?m)^\[remote "origin"\]\s*\n(?:\s+[^\[\n]*\n)*?\s+url\s*=\s*(\S+)`)
-var slugRe = regexp.MustCompile(`github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?$`)
+
+// repoOf resolves a git URL to the owner/name of the GitHub repository it
+// names. A relative URL (./x, ../x) is resolved against origin, the slug of
+// the repository holding the file, as git resolves it against the remote.
+// ok is false for a URL that is not a GitHub repository (another host, a
+// local path, a lookalike host); an error means the URL could not be resolved,
+// which the caller must report and never treat as "not the upstream".
+func repoOf(u, origin string) (slug string, ok bool, err error) {
+	u = strings.TrimSpace(u)
+	var p string
+	switch {
+	case strings.HasPrefix(u, "./") || strings.HasPrefix(u, "../"):
+		if origin == "" {
+			return "", false, fmt.Errorf("relative url %q cannot be resolved: no origin", u)
+		}
+		p = path.Join(origin, u)
+		if p == ".." || strings.HasPrefix(p, "../") {
+			return "", false, fmt.Errorf("relative url %q escapes its origin %s", u, origin)
+		}
+	case strings.Contains(u, "://"):
+		pu, perr := url.Parse(u)
+		if perr != nil {
+			return "", false, fmt.Errorf("url %q: %v", u, perr)
+		}
+		if h := strings.ToLower(pu.Hostname()); h != "github.com" && h != "www.github.com" {
+			return "", false, nil
+		}
+		p = pu.Path
+	default: // scp-like: [user@]host:path
+		i := strings.Index(u, ":")
+		if i < 0 {
+			return "", false, nil
+		}
+		host := u[:i]
+		if j := strings.LastIndex(host, "@"); j >= 0 {
+			host = host[j+1:]
+		}
+		if h := strings.ToLower(host); h != "github.com" && h != "www.github.com" {
+			return "", false, nil
+		}
+		p = u[i+1:]
+	}
+	p = strings.Trim(p, "/")
+	p = strings.TrimSuffix(p, ".git")
+	p = strings.Trim(p, "/")
+	if segs := strings.Split(p, "/"); len(segs) != 2 || segs[0] == "" || segs[1] == "" {
+		return "", false, nil
+	}
+	return p, true, nil
+}
 
 // configDir is the directory holding a clone's config: its .git directory, or
 // for a worktree (whose .git is a file) the common dir of its gitdir.
@@ -101,6 +154,9 @@ func configDir(dir string) (string, error) {
 		return "", err
 	}
 	gd := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(b)), "gitdir:"))
+	if !filepath.IsAbs(gd) { // worktree.useRelativePaths: relative to the .git file's directory
+		gd = filepath.Join(dir, gd)
+	}
 	cd, err := os.ReadFile(filepath.Join(gd, "commondir"))
 	if err != nil {
 		return "", err
@@ -123,23 +179,33 @@ func originSlug(dir string) (string, error) {
 	if m == nil {
 		return "", fmt.Errorf("no origin remote")
 	}
-	s := slugRe.FindStringSubmatch(string(m[1]))
-	if s == nil {
+	s, ok, _ := repoOf(string(m[1]), "")
+	if !ok {
 		return "", fmt.Errorf("origin %q is not GitHub", m[1])
 	}
-	return s[1] + "/" + s[2], nil
+	return s, nil
 }
 
-// mentions reports whether a file under dir names the upstream.
-func mentions(dir, upstream string) bool {
-	for _, f := range []string{".gitmodules", "go.mod"} {
-		b, err := os.ReadFile(filepath.Join(dir, f))
-		if err == nil && strings.Contains(strings.ToLower(string(b)), "github.com/"+strings.ToLower(upstream)) ||
-			err == nil && strings.Contains(strings.ToLower(string(b)), "github.com:"+strings.ToLower(upstream)) {
-			return true
-		}
+// mentions reports whether a file under dir names the upstream: a go.mod that
+// contains its module path (a require, or a replace on either side), or a
+// .gitmodules url that resolves to it, a relative one against the clone's own
+// origin. An error means a url could not be resolved: the caller lists the
+// directory as UNREAD, never as "does not mention".
+func mentions(dir, upstream string) (bool, error) {
+	if b, err := os.ReadFile(filepath.Join(dir, "go.mod")); err == nil &&
+		strings.Contains(strings.ToLower(string(b)), "github.com/"+strings.ToLower(upstream)) {
+		return true, nil
 	}
-	return false
+	b, err := os.ReadFile(filepath.Join(dir, ".gitmodules"))
+	if err != nil {
+		return false, nil
+	}
+	origin, _ := originSlug(dir) // "" when unreadable: only a relative url then fails
+	subs, rerr := parseGitmodules(string(b), upstream, origin)
+	if len(subs) > 0 {
+		return true, nil
+	}
+	return false, rerr
 }
 
 // candidates walks the direct children of each root.
@@ -152,7 +218,15 @@ func candidates(roots []string, upstream string) (slugs, unresolved []string, er
 		}
 		for _, e := range ents {
 			d := filepath.Join(root, e.Name())
-			if !e.IsDir() || !mentions(d, upstream) {
+			if !e.IsDir() {
+				continue
+			}
+			named, merr := mentions(d, upstream)
+			if merr != nil {
+				unresolved = append(unresolved, e.Name()+": "+merr.Error())
+				continue
+			}
+			if !named {
 				continue
 			}
 			s, err := originSlug(d)
@@ -173,26 +247,41 @@ func candidates(roots []string, upstream string) (slugs, unresolved []string, er
 
 type submodule struct{ path, url string }
 
-func upstreamURL(u, upstream string) bool {
-	u = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u), ".git"))
-	up := strings.ToLower(upstream)
-	return strings.HasSuffix(u, "github.com/"+up) || strings.HasSuffix(u, "github.com:"+up)
+// unquote strips the double quotes git config allows around a value.
+func unquote(v string) string {
+	if strings.HasPrefix(v, `"`) {
+		if s, err := strconv.Unquote(v); err == nil {
+			return s
+		}
+	}
+	return v
 }
 
-// parseGitmodules returns the entries whose url is the upstream.
-func parseGitmodules(text, upstream string) []submodule {
+// parseGitmodules returns the entries whose url is the upstream. Keys are
+// matched case-insensitively and values may be quoted, as in git config. A
+// relative url is resolved against origin (the slug of the repository that
+// holds the file). A url that cannot be resolved is returned as an error, with
+// the entries that did match: it is an unknown, not an absence.
+func parseGitmodules(text, upstream, origin string) ([]submodule, error) {
 	var out []submodule
 	var cur submodule
+	var errs []string
 	flush := func() {
-		if cur.path != "" && upstreamURL(cur.url, upstream) {
-			out = append(out, cur)
+		if cur.url != "" {
+			slug, ok, err := repoOf(cur.url, origin)
+			switch {
+			case err != nil:
+				errs = append(errs, err.Error())
+			case ok && strings.EqualFold(slug, upstream) && cur.path != "":
+				out = append(out, cur)
+			}
 		}
 		cur = submodule{}
 	}
 	for _, l := range strings.Split(text, "\n") {
 		l = strings.TrimSpace(l)
 		k, v, ok := strings.Cut(l, "=")
-		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+		k, v = strings.ToLower(strings.TrimSpace(k)), unquote(strings.TrimSpace(v))
 		switch {
 		case strings.HasPrefix(l, "["):
 			flush()
@@ -203,31 +292,104 @@ func parseGitmodules(text, upstream string) []submodule {
 		}
 	}
 	flush()
-	return out
+	if len(errs) > 0 {
+		return out, errors.New(".gitmodules: " + strings.Join(errs, "; "))
+	}
+	return out, nil
 }
 
-// parseGoMod returns the version the go.mod requires the upstream at.
-func parseGoMod(text, upstream string) (string, bool) {
-	for _, l := range strings.Split(text, "\n") {
-		if i := strings.Index(l, "//"); i >= 0 {
-			l = l[:i]
-		}
-		f := strings.Fields(strings.TrimPrefix(strings.TrimSpace(l), "require"))
-		if len(f) >= 2 && strings.EqualFold(f[0], "github.com/"+upstream) {
-			return f[1], true
+// modMatches reports whether a module path is the upstream, at any major
+// version (github.com/o/n, github.com/o/n/v2, ...).
+func modMatches(modPath, upstream string) bool {
+	p, m := strings.ToLower(modPath), "github.com/"+strings.ToLower(upstream)
+	if p == m {
+		return true
+	}
+	rest, ok := strings.CutPrefix(p, m+"/v")
+	if !ok || rest == "" {
+		return false
+	}
+	for _, c := range rest {
+		if c < '0' || c > '9' {
+			return false
 		}
 	}
-	return "", false
+	return true
 }
 
-type pin struct{ slug, kind, ver, tag, branch string }
+// gomodPin is the effective pin of the upstream in one go.mod. local is set
+// when the build does not use a version of the upstream at all (replaced by a
+// directory or by another module): it is reported, never counted as a version.
+type gomodPin struct {
+	ver, note string
+	local     bool
+}
+
+func short(p string) string { return strings.TrimPrefix(p, "github.com/") }
+
+// parseGoMod returns the effective pins of the upstream: each require is
+// resolved through the replace directives (whatever their order, in block or
+// single-line form), so a fork pinned as
+// `require imfing/hextra v0.13.0` + `replace imfing/hextra => tannevaled/hextra
+// v0.26.0` reports v0.26.0 with the note naming both.
+func parseGoMod(text, upstream string) ([]gomodPin, error) {
+	// Parse, not ParseLax: ParseLax drops replace directives (they are
+	// "main-module-only"), and the pinned repository is the main module.
+	f, err := modfile.Parse("go.mod", []byte(text), nil)
+	if err != nil {
+		return nil, err
+	}
+	var out []gomodPin
+	for _, rq := range f.Require {
+		var rep *modfile.Replace
+		for _, r := range f.Replace {
+			if r.Old.Path != rq.Mod.Path {
+				continue
+			}
+			if r.Old.Version == rq.Mod.Version {
+				rep = r // a version-specific replace wins over a path-wide one
+				break
+			}
+			if r.Old.Version == "" && rep == nil {
+				rep = r
+			}
+		}
+		switch {
+		case rep == nil:
+			if modMatches(rq.Mod.Path, upstream) {
+				out = append(out, gomodPin{ver: rq.Mod.Version})
+			}
+		case rep.New.Version == "": // a directory
+			if modMatches(rq.Mod.Path, upstream) {
+				out = append(out, gomodPin{ver: "local:" + rep.New.Path, local: true,
+					note: "replace " + short(rq.Mod.Path) + " => " + rep.New.Path})
+			}
+		case modMatches(rep.New.Path, upstream):
+			g := gomodPin{ver: rep.New.Version}
+			if rq.Mod.Path != rep.New.Path || rq.Mod.Version != rep.New.Version {
+				g.note = short(rq.Mod.Path) + " " + rq.Mod.Version + " => " + short(rep.New.Path) + " " + rep.New.Version
+			}
+			out = append(out, g)
+		case modMatches(rq.Mod.Path, upstream): // replaced by another module
+			out = append(out, gomodPin{ver: "replaced:" + rep.New.Path + "@" + rep.New.Version, local: true,
+				note: short(rq.Mod.Path) + " " + rq.Mod.Version + " => " + rep.New.Path + " " + rep.New.Version})
+		}
+	}
+	return out, nil
+}
+
+type pin struct{ slug, kind, ver, tag, branch, note string }
 
 func (p pin) line() string {
 	tag := p.tag
 	if tag == "" {
 		tag = "-"
 	}
-	return strings.Join([]string{p.slug, p.kind, p.ver, tag, p.branch}, " ")
+	l := strings.Join([]string{p.slug, p.kind, p.ver, tag, p.branch}, " ")
+	if p.note != "" {
+		l += " # " + p.note
+	}
+	return l
 }
 
 type reader struct {
@@ -242,9 +404,27 @@ type contentsFile struct {
 	Enc     string `json:"encoding"`
 }
 
+// contentsURL builds the contents request. The path comes from an untrusted
+// .gitmodules and the ref from a branch name: each path segment is escaped,
+// the ref is query-escaped, and an empty, "." or ".." segment is refused.
+func contentsURL(slug, p, ref string) (string, error) {
+	segs := strings.Split(slug+"/contents/"+p, "/")
+	for i, s := range segs {
+		if s == "" || s == "." || s == ".." {
+			return "", fmt.Errorf("refusing path %q: %q segment", p, s)
+		}
+		segs[i] = url.PathEscape(s)
+	}
+	return "repos/" + strings.Join(segs, "/") + "?ref=" + url.QueryEscape(ref), nil
+}
+
 // file reads one path at a ref; status 404 is an answer, not an error.
-func (r *reader) file(slug, path, ref string) (contentsFile, int, error) {
-	resp, err := r.c.Do("GET", "repos/"+slug+"/contents/"+path+"?ref="+ref, nil)
+func (r *reader) file(slug, p, ref string) (contentsFile, int, error) {
+	u, err := contentsURL(slug, p, ref)
+	if err != nil {
+		return contentsFile{}, 0, err
+	}
+	resp, err := r.c.Do("GET", u, nil)
 	if err != nil {
 		return contentsFile{}, 0, err
 	}
@@ -266,6 +446,7 @@ func (r *reader) file(slug, path, ref string) (contentsFile, int, error) {
 }
 
 func (r *reader) goModTag(v string) string {
+	v = strings.TrimSuffix(v, "+incompatible")
 	if strings.HasPrefix(v, "v") {
 		for _, t := range r.tags {
 			if t == v {
@@ -307,7 +488,11 @@ func (r *reader) inspect(slug, upstream string) ([]pin, string, error) {
 	}
 	switch st {
 	case 200:
-		for _, s := range parseGitmodules(gm.Content, upstream) {
+		subs, perr := parseGitmodules(gm.Content, upstream, slug)
+		if perr != nil {
+			return nil, perr.Error(), nil
+		}
+		for _, s := range subs {
 			l, st2, err := r.file(slug, s.path, meta.Branch)
 			if err != nil {
 				return nil, "", err
@@ -315,7 +500,7 @@ func (r *reader) inspect(slug, upstream string) ([]pin, string, error) {
 			if st2 != 200 || l.Type != "submodule" {
 				return nil, fmt.Sprintf(".gitmodules names %s but its gitlink is unreadable (HTTP %d, type %q)", s.path, st2, l.Type), nil
 			}
-			pins = append(pins, pin{slug, "submodule", l.SHA, r.tags[l.SHA], meta.Branch})
+			pins = append(pins, pin{slug, "submodule", l.SHA, r.tags[l.SHA], meta.Branch, ""})
 		}
 	case 404:
 	default:
@@ -327,8 +512,18 @@ func (r *reader) inspect(slug, upstream string) ([]pin, string, error) {
 	}
 	switch st {
 	case 200:
-		if v, ok := parseGoMod(gom.Content, upstream); ok {
-			pins = append(pins, pin{slug, "gomod", v, r.goModTag(v), meta.Branch})
+		gps, perr := parseGoMod(gom.Content, upstream)
+		if perr != nil {
+			return nil, "go.mod unparsable: " + perr.Error(), nil
+		}
+		for _, g := range gps {
+			p := pin{slug, "gomod", g.ver, "", meta.Branch, g.note}
+			if g.local {
+				p.kind = "gomod-replaced"
+			} else {
+				p.tag = r.goModTag(g.ver)
+			}
+			pins = append(pins, p)
 		}
 	case 404:
 	default:
@@ -463,6 +658,9 @@ func summarize(w io.Writer, pins []pin, candidates int, unread []string) {
 			v = p.ver
 		}
 		for m, k := range map[*map[string]map[string]bool]string{&byOrg: org, &byVer: v} {
+			if m == &byVer && p.kind == "gomod-replaced" {
+				continue // the build uses no version of the upstream
+			}
 			if (*m)[k] == nil {
 				(*m)[k] = map[string]bool{}
 			}
@@ -470,6 +668,7 @@ func summarize(w io.Writer, pins []pin, candidates int, unread []string) {
 		}
 	}
 	fmt.Fprintf(w, "candidates %d, distinct pinning repositories %d, UNREAD %d\n", candidates, len(repos), len(unread))
+	fmt.Fprintln(w, "scope: the clones found on this disk under the given roots; a repository with no clone here is not counted")
 	for _, g := range []struct {
 		name string
 		m    map[string]map[string]bool
