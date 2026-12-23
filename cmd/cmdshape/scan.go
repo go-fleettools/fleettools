@@ -549,16 +549,15 @@ func typedCommands(fset *token.FileSet, files []*ast.File) map[ast.Node]bool {
 		want := im.command.Underlying()
 		for _, f := range group {
 			ast.Inspect(f, func(n ast.Node) bool {
-				lit, ok := n.(*ast.CompositeLit)
-				if !ok {
-					return true
-				}
-				t := types.Unalias(info.Types[lit].Type)
-				if p, isPtr := t.(*types.Pointer); isPtr {
-					t = types.Unalias(p.Elem())
-				}
-				if t != nil && t.Underlying() == want {
-					out[lit] = true
+				switch lit := n.(type) {
+				case *ast.CompositeLit:
+					t := types.Unalias(info.Types[lit].Type)
+					if p, isPtr := t.(*types.Pointer); isPtr {
+						t = types.Unalias(p.Elem())
+					}
+					if t != nil && t.Underlying() == want {
+						out[lit] = true
+					}
 				}
 				return true
 			})
