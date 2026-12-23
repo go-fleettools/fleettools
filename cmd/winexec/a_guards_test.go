@@ -14,19 +14,6 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
-// A host that refuses the session channel fails the run with its own error,
-// at once: neither a hang nor a timeout.
-func TestSessionRefusedByHostFailsTheRun(t *testing.T) {
-	e := newEnv(t, behaviour{rejectChans: true})
-
-	code, err, _, _ := runEnv(t, e)
-	wantFail(t, code, err, ExIOErr, "")
-
-	if strings.Contains(err.Error(), "timeout") {
-		t.Fatalf("a refusal reported as a timeout: %v", err)
-	}
-}
-
 // A host's session step that answers with a session AND an error is a
 // failure: the error is returned and the command never runs.
 func TestStartSessionErrorWithSessionIsAFailure(t *testing.T) {
@@ -75,6 +62,20 @@ func TestOpenWithSessionAndErrorIsAFailure(t *testing.T) {
 	code, err := execOnce(context.Background(), c, "echo hi", nil, &out, &out)
 	if !errors.Is(err, boom) || code != 0 {
 		t.Fatalf("code %d err %v", code, err)
+	}
+}
+
+// A host that refuses the session channel fails the run with its own error,
+// at once: neither a hang nor a timeout. (After the seam tests above: with the
+// guards removed this one crashes, and -failfast must stop at an assertion.)
+func TestSessionRefusedByHostFailsTheRun(t *testing.T) {
+	e := newEnv(t, behaviour{rejectChans: true})
+
+	code, err, _, _ := runEnv(t, e)
+	wantFail(t, code, err, ExIOErr, "")
+
+	if strings.Contains(err.Error(), "timeout") {
+		t.Fatalf("a refusal reported as a timeout: %v", err)
 	}
 }
 
