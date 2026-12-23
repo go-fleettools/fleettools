@@ -1,7 +1,7 @@
 # osvm image-build-windows --specialized, second phase (RunOnce after the reboot).
 $ErrorActionPreference = 'Stop'
 function Say($m) {
-    Add-Content -Path C:\osvm-provision.log -Value $m
+    if (-not $script:nolog) { Add-Content -Path C:\osvm-provision.log -Value $m }
     Write-Host $m
     $c = $m -replace '[&|<>^%"]', ' ' -replace '[\r\n]', ' '
     try { cmd.exe /c ">\\.\COM1 echo OSVM: $c" | Out-Null } catch { }
@@ -32,9 +32,43 @@ try {
     }
     Say 'HKLM SYSTEM Setup keys are 0'
 
+    # No generalize pass runs, so nothing else disarms the build login: disable the
+    # build account and remove the AutoLogon the answer file armed (the
+    # plaintext DefaultPassword is the Administrator password). Each step is
+    # ASSERTED; any failure throws before the marker, so no image is published.
+    net user osvmbuild /active:no | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "net user osvmbuild /active:no exited $LASTEXITCODE" }
+    if ((Get-LocalUser -Name osvmbuild).Enabled) { throw 'the osvmbuild account is still enabled' }
+    Say 'osvmbuild account disabled'
+    $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    Set-ItemProperty -Path $wl -Name AutoAdminLogon -Value '0'
+    foreach ($v in 'DefaultPassword', 'AutoLogonCount') {
+        Remove-ItemProperty -Path $wl -Name $v -ErrorAction SilentlyContinue
+    }
+    if ((Get-ItemProperty -Path $wl -Name DefaultUserName -ErrorAction SilentlyContinue).DefaultUserName -eq 'osvmbuild') {
+        Remove-ItemProperty -Path $wl -Name DefaultUserName
+    }
+    $wlp = Get-ItemProperty -Path $wl
+    if ($wlp.AutoAdminLogon -ne '0') { throw "Winlogon AutoAdminLogon is $($wlp.AutoAdminLogon), want 0" }
+    foreach ($v in 'DefaultPassword', 'AutoLogonCount') {
+        if ($null -ne $wlp.$v) { throw "Winlogon $v is still present" }
+    }
+    if ($wlp.DefaultUserName -eq 'osvmbuild') { throw 'Winlogon DefaultUserName still names osvmbuild' }
+    Say 'AutoLogon disarmed (AutoAdminLogon 0, no DefaultPassword, no AutoLogonCount)'
+
+    # Build leftovers: the log of this build, the msi logs and this very script
+    # must not ship in every clone. Say stops writing the log first.
+    $script:nolog = $true
+    Remove-Item -Force -ErrorAction SilentlyContinue C:\osvm-provision.log, C:\osvm-verify.ps1
+    Get-ChildItem -Path C:\ -Filter 'osvm-msi-*.log' -Force | Remove-Item -Force -ErrorAction SilentlyContinue
+    foreach ($p in 'C:\osvm-provision.log', 'C:\osvm-verify.ps1') {
+        if (Test-Path $p) { throw "$p is still present" }
+    }
+    if (@(Get-ChildItem -Path C:\ -Filter 'osvm-msi-*.log' -Force).Count -ne 0) { throw 'an osvm-msi log is still present' }
+    Say 'build leftovers removed'
+
     Say 'OSVM-IMAGE-BUILD-OK'
     Start-Sleep 20
-    net user osvmbuild /active:no | Out-Null
     shutdown /s /t 0
     Start-Sleep 600
     throw 'the machine did not shut down'

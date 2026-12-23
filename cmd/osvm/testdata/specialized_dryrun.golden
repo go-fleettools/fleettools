@@ -174,10 +174,13 @@ try {
     # pass: asking for them from here is what AMSI blocked the script for)
 
     Say 'git'
-    $rel = Rest 'https://api.github.com/repos/git-for-windows/git/releases/latest' @{ 'User-Agent' = 'osvm' }
-    $asset = $rel.assets | Where-Object { $_.name -match '^Git-[0-9.]+-64-bit\.exe$' } | Select-Object -First 1
-    if (-not $asset) { throw 'no Git for Windows 64-bit installer in the latest release' }
-    Fetch $asset.browser_download_url "$work\git.exe"
+    # pinned: Git for Windows v2.56.1.windows.2, SHA-256 from the release's asset
+    # digest (github.com/git-for-windows/git/releases/tag/v2.56.1.windows.2); a
+    # new release is adopted by changing this version and hash
+    $gitSha = '4666c08263a3d9e2b2631cc27a4b4b4fac67ce9815470b8fe10219dc09bd8b1f'
+    Fetch 'https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/Git-2.56.1.2-64-bit.exe' "$work\git.exe"
+    $got = (Get-FileHash -Algorithm SHA256 "$work\git.exe").Hash.ToLower()
+    if ($got -ne $gitSha) { throw "git sha256 $got is not the pinned $gitSha" }
     Install-Exe "$work\git.exe" '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES /NOCANCEL /SP-'
 
     Say 'go'
@@ -311,7 +314,7 @@ try {
 # osvm image-build-windows --specialized, second phase (RunOnce after the reboot).
 $ErrorActionPreference = 'Stop'
 function Say($m) {
-    Add-Content -Path C:\osvm-provision.log -Value $m
+    if (-not $script:nolog) { Add-Content -Path C:\osvm-provision.log -Value $m }
     Write-Host $m
     $c = $m -replace '[&|<>^%"]', ' ' -replace '[\r\n]', ' '
     try { cmd.exe /c ">\\.\COM1 echo OSVM: $c" | Out-Null } catch { }
@@ -342,9 +345,43 @@ try {
     }
     Say 'HKLM SYSTEM Setup keys are 0'
 
+    # No generalize pass runs, so nothing else disarms the build login: disable the
+    # build account and remove the AutoLogon the answer file armed (the
+    # plaintext DefaultPassword is the Administrator password). Each step is
+    # ASSERTED; any failure throws before the marker, so no image is published.
+    net user osvmbuild /active:no | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "net user osvmbuild /active:no exited $LASTEXITCODE" }
+    if ((Get-LocalUser -Name osvmbuild).Enabled) { throw 'the osvmbuild account is still enabled' }
+    Say 'osvmbuild account disabled'
+    $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    Set-ItemProperty -Path $wl -Name AutoAdminLogon -Value '0'
+    foreach ($v in 'DefaultPassword', 'AutoLogonCount') {
+        Remove-ItemProperty -Path $wl -Name $v -ErrorAction SilentlyContinue
+    }
+    if ((Get-ItemProperty -Path $wl -Name DefaultUserName -ErrorAction SilentlyContinue).DefaultUserName -eq 'osvmbuild') {
+        Remove-ItemProperty -Path $wl -Name DefaultUserName
+    }
+    $wlp = Get-ItemProperty -Path $wl
+    if ($wlp.AutoAdminLogon -ne '0') { throw "Winlogon AutoAdminLogon is $($wlp.AutoAdminLogon), want 0" }
+    foreach ($v in 'DefaultPassword', 'AutoLogonCount') {
+        if ($null -ne $wlp.$v) { throw "Winlogon $v is still present" }
+    }
+    if ($wlp.DefaultUserName -eq 'osvmbuild') { throw 'Winlogon DefaultUserName still names osvmbuild' }
+    Say 'AutoLogon disarmed (AutoAdminLogon 0, no DefaultPassword, no AutoLogonCount)'
+
+    # Build leftovers: the log of this build, the msi logs and this very script
+    # must not ship in every clone. Say stops writing the log first.
+    $script:nolog = $true
+    Remove-Item -Force -ErrorAction SilentlyContinue C:\osvm-provision.log, C:\osvm-verify.ps1
+    Get-ChildItem -Path C:\ -Filter 'osvm-msi-*.log' -Force | Remove-Item -Force -ErrorAction SilentlyContinue
+    foreach ($p in 'C:\osvm-provision.log', 'C:\osvm-verify.ps1') {
+        if (Test-Path $p) { throw "$p is still present" }
+    }
+    if (@(Get-ChildItem -Path C:\ -Filter 'osvm-msi-*.log' -Force).Count -ne 0) { throw 'an osvm-msi log is still present' }
+    Say 'build leftovers removed'
+
     Say 'OSVM-IMAGE-BUILD-OK'
     Start-Sleep 20
-    net user osvmbuild /active:no | Out-Null
     shutdown /s /t 0
     Start-Sleep 600
     throw 'the machine did not shut down'

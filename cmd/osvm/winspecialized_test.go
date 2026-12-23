@@ -150,7 +150,6 @@ func TestSpecializedScriptSteps(t *testing.T) {
 		"OOBEInProgress",
 		"SetupType",
 		"Say 'OSVM-IMAGE-BUILD-OK'",
-		"net user "+buildUser+" /active:no",
 		"shutdown /s /t 0",
 	)
 }
@@ -285,6 +284,74 @@ func TestSpecializedDryRunGolden(t *testing.T) {
 	}
 	if got != string(want) {
 		t.Fatal("the specialized dry run differs from testdata/specialized_dryrun.golden (rerun with -update-specialized after a deliberate change)")
+	}
+}
+
+// The golden through the COMMANDS: the specialized branches of both verbs
+// (winbuild.go and winkvm.go) print the golden, not just the helper.
+func TestSpecializedDryRunGoldenThroughTheCommands(t *testing.T) {
+	curT = t
+	want, err := os.ReadFile(filepath.Join("testdata", "specialized_dryrun.golden"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const edition = "--edition=Windows Server 2025 SERVERSTANDARD"
+	got, err := run(cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run", "--specialized", edition)
+	if err != nil || got != string(want) {
+		t.Fatalf("image-build-windows --dry-run --specialized differs from the golden (err %v)", err)
+	}
+	got, err = run("image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--specialized", edition)
+	if err != nil || !strings.HasPrefix(got, string(want)+"qemu-system-x86_64 ") {
+		t.Fatalf("image-build-windows-kvm --dry-run --specialized does not start with the golden (err %v)", err)
+	}
+}
+
+// Nothing may disarm the build login except the verification script: no
+// sysprep runs, so the account, the AutoLogon and the build files are removed
+// and ASSERTED there, each BEFORE the success marker.
+func TestSpecializedVerifyDisarmsTheBuildLoginBeforeTheMarker(t *testing.T) {
+	s := mustSpecialized(t)
+	v := s[strings.LastIndex(s, "verify start"):]
+	ordered(t, "verify", v,
+		"net user "+buildUser+" /active:no",
+		"if ($LASTEXITCODE -ne 0)",
+		"(Get-LocalUser -Name "+buildUser+").Enabled",
+		"Set-ItemProperty -Path $wl -Name AutoAdminLogon -Value '0'",
+		"'DefaultPassword', 'AutoLogonCount'",
+		"Remove-ItemProperty",
+		"if ($wlp.AutoAdminLogon -ne '0') { throw",
+		"if ($null -ne $wlp.$v) { throw",
+		"$script:nolog = $true",
+		"Remove-Item -Force -ErrorAction SilentlyContinue C:\\osvm-provision.log, C:\\osvm-verify.ps1",
+		"'osvm-msi-*.log'",
+		"is still present",
+		"Say 'OSVM-IMAGE-BUILD-OK'",
+		"shutdown /s /t 0",
+	)
+	if strings.Count(v, "net user "+buildUser+" /active:no |") != 1 {
+		t.Fatal("the build account must be disabled once, before the marker")
+	}
+	if strings.Contains(v[strings.Index(v, "Say 'OSVM-IMAGE-BUILD-OK'"):], "net user") {
+		t.Fatal("something still runs after the marker")
+	}
+}
+
+// The installers are pinned: Git for Windows by version and hash in BOTH
+// scripts, never "latest" without a check.
+func TestGitInstallerIsPinnedInBothScripts(t *testing.T) {
+	const sha = "4666c08263a3d9e2b2631cc27a4b4b4fac67ce9815470b8fe10219dc09bd8b1f"
+	for name, s := range map[string]string{"default": provisionScript, "specialized": specializedProvisionScript} {
+		curT = t
+		ordered(t, name, s,
+			"$gitSha = '"+sha+"'",
+			"download/v2.56.1.windows.2/Git-2.56.1.2-64-bit.exe",
+			"(Get-FileHash -Algorithm SHA256 \"$work\\git.exe\")",
+			"if ($got -ne $gitSha) { throw",
+			"Install-Exe \"$work\\git.exe\"",
+		)
+		if strings.Contains(s, "releases/latest") {
+			t.Fatalf("%s script still asks for the latest Git release", name)
+		}
 	}
 }
 
