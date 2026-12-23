@@ -129,6 +129,23 @@ type Result struct {
 	Dynamic int // commands whose Use is not a literal
 }
 
+// gitHooks are the hyphenated hook names of githooks(5). Git runs a hook by its
+// file name, so a command that a hook script calls by that name (budgetgate
+// pre-push) cannot be renamed without breaking every installed hook: the name
+// is a protocol, not a spelling choice. Exact names only, the list is closed,
+// and it is not an allowlist: nothing else is ever exempt.
+var gitHooks = map[string]bool{
+	"applypatch-msg": true, "pre-applypatch": true, "post-applypatch": true,
+	"pre-commit": true, "pre-merge-commit": true, "prepare-commit-msg": true,
+	"commit-msg": true, "post-commit": true, "pre-rebase": true,
+	"post-checkout": true, "post-merge": true, "pre-push": true,
+	"pre-receive": true, "post-receive": true, "post-update": true,
+	"reference-transaction": true, "push-to-checkout": true, "pre-auto-gc": true,
+	"post-rewrite": true, "sendemail-validate": true, "fsmonitor-watchman": true,
+	"p4-changelist": true, "p4-prepare-changelist": true, "p4-post-changelist": true,
+	"p4-pre-submit": true, "post-index-change": true,
+}
+
 // Check judges the commands against the allowlist.
 func Check(cmds []Command, allow []Entry) Result {
 	var r Result
@@ -139,7 +156,7 @@ func Check(cmds []Command, allow []Entry) Result {
 			r.Dynamic++
 			continue
 		}
-		if c.Root || !strings.Contains(c.Word, "-") {
+		if c.Root || !strings.Contains(c.Word, "-") || gitHooks[c.Word] {
 			continue
 		}
 		listed := false

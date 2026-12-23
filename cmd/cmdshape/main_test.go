@@ -87,6 +87,37 @@ func TestHyphenatedSubcommandIsRefused(t *testing.T) {
 	}
 }
 
+// TestGitHookNameIsExemptButNothingNear pins the one built-in exemption: git
+// runs a hook by its exact file name (githooks(5)), so budgetgate pre-push
+// stays; a look-alike is still refused.
+func TestGitHookNameIsExemptButNothingNear(t *testing.T) {
+	src := func(use string) string {
+		return "package main\n\nimport \"github.com/spf13/cobra\"\n\nfunc RootCmd() *cobra.Command {\n\troot := &cobra.Command{Use: \"tool\"}\n\troot.AddCommand(&cobra.Command{Use: \"" + use + "\"})\n\treturn root\n}\n"
+	}
+	if code, out := exec(t, tree(t, map[string]string{"main.go": src("pre-push")})); code != 0 {
+		t.Fatalf("pre-push: status %d, want 0\n%s", code, out)
+	}
+	for _, use := range []string{"pre-pushes", "pre-push-all", "post-push", "prepush-x"} {
+		if code, out := exec(t, tree(t, map[string]string{"main.go": src(use)})); code != 1 {
+			t.Errorf("%s: status %d, want 1\n%s", use, code, out)
+		}
+	}
+}
+
+// TestShippedAllowlistIsEmpty: the committed allowlist holds no entry, and the
+// repository tree is clean against it.
+func TestShippedAllowlistIsEmpty(t *testing.T) {
+	fh, err := os.Open("allowlist.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fh.Close()
+	got, err := ParseAllowlist(fh)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("allowlist: %d entries, err %v; it must stay empty", len(got), err)
+	}
+}
+
 func TestNestedNounVerbPasses(t *testing.T) {
 	if code, out := exec(t, tree(t, map[string]string{"main.go": nested})); code != 0 {
 		t.Fatalf("status %d, want 0\n%s", code, out)

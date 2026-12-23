@@ -86,9 +86,9 @@ jobs:
       - name: vet
         run: go vet ./...
       # cmdshape: fleet CLIs name subcommands NOUN VERB as nested cobra commands,
-      # never a hyphenated image-upload. Run on this very tree; the shipped
-      # offenders are grandfathered in cmd/cmdshape/allowlist.txt, which may only
-      # shrink (a stale entry is refused). Exit 2 = a file was unreadable.
+      # never a hyphenated image-upload. Run on this very tree with an EMPTY
+      # allowlist (cmd/cmdshape/allowlist.txt; a stale entry is refused, git hook
+      # names are exempt in the tool). Exit 2 = a file was unreadable.
       - name: cmdshape (no hyphenated subcommand)
         run: go run ./cmd/cmdshape --allowlist cmd/cmdshape/allowlist.txt .
       - name: test

@@ -1,23 +1,8 @@
-# Hyphenated subcommands that shipped before cmdshape (fleettools, 2026-12-22).
+# Hyphenated subcommands grandfathered by cmdshape. EMPTY, and it stays empty:
+# the 8 osvm verbs that shipped hyphenated were migrated to nested noun verb
+# (osvm image upload, ...) with no deprecated alias, in the PR that landed this
+# gate. The one other hyphenated word in the tree, budgetgate's `pre-push`, is a
+# git hook name (githooks(5)) and is exempt by name in cmdshape itself, not here.
 #
-# Each entry is "<file> <use word> # <reason>". Entries are grandfathered, not
-# approved: the fleet rule is NOUN VERB as nested cobra commands. cmdshape
-# refuses an entry that matches nothing any more, so this list only shrinks;
-# delete a line in the PR that moves the command (fleettools#615 is the model).
-#
-# Generated from the tree by `cmdshape .` and reviewed by hand: 8 osvm verbs
-# and one git hook name.
-
-cmd/osvm/build.go image-build # deprecated alias, to move under image (osvm image build)
-cmd/osvm/cleanup.go image-delete # deprecated alias, to move under image (osvm image delete)
-cmd/osvm/image.go image-upload # deprecated alias, to move under image (osvm image upload)
-cmd/osvm/imagefetch.go image-download # deprecated alias, to move under image (osvm image download)
-cmd/osvm/screentimeline.go screen-timeline # deprecated alias, to move under screen (osvm screen timeline)
-cmd/osvm/servervolumes.go server-volumes # deprecated alias, to move under server (osvm server volumes)
-cmd/osvm/winbuild.go image-build-windows # deprecated alias, to move under image (osvm image build windows)
-cmd/osvm/winkvm.go image-build-windows-kvm # deprecated alias, to move under image (osvm image build windows kvm)
-
-# Not a noun-verb pair: git runs a hook by its file name, and `pre-push` is what
-# the installed hook script calls. To move under a noun, `budgetgate hook
-# pre-push`, together with the script that invokes it.
-cmd/budgetgate/prepush.go pre-push # git hook name, to move under hook (budgetgate hook pre-push)
+# Each entry would be "<file> <use word> # <reason>". cmdshape refuses an entry
+# that matches nothing, so a line can only be deleted, never kept by accident.
