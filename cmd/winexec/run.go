@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -281,10 +282,45 @@ func connect(ctx context.Context, o Options, signer ssh.Signer) (*ssh.Client, er
 
 func ctxFailure(ctx context.Context) error {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return fail(ExTempFail, "timeout: the remote process was killed and its directory removed")
+		return fail(ExTempFail, "timeout")
 	}
 
-	return fail(ExTempFail, "interrupted: the remote process was killed and its directory removed")
+	return fail(ExTempFail, "interrupted")
+}
+
+// cleanupBound is the bound of the remote cleanup, the run's own being spent.
+// A variable so that a test can shorten it.
+var cleanupBound = 60 * time.Second
+
+// gatedWriter stops forwarding once closed, so an abandoned session cannot
+// write into the caller's writers after execOnce has returned.
+type gatedWriter struct {
+	mu     sync.Mutex
+	w      io.Writer
+	closed bool
+}
+
+func (g *gatedWriter) Write(p []byte) (int, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if g.closed {
+		return len(p), nil
+	}
+
+	return g.w.Write(p)
+}
+
+func (g *gatedWriter) close() {
+	g.mu.Lock()
+	g.closed = true
+	g.mu.Unlock()
+}
+
+// open is a started session, or the reason it did not start.
+type open struct {
+	s   *ssh.Session
+	err error
 }
 
 var errNoStatus = errors.New("the remote command ended without an exit status")
@@ -296,17 +332,55 @@ func execOnce(ctx context.Context, c *ssh.Client, script string, stdin io.Reader
 		return 0, err
 	}
 
-	s, err := c.NewSession()
-	if err != nil {
-		return 0, err
+	gout, gerr := &gatedWriter{w: stdout}, &gatedWriter{w: stderr}
+
+	defer gout.close()
+	defer gerr.close()
+
+	// NewSession and Start wait for the host: a host that froze after the
+	// handshake answers neither, so they run beside the context.
+	started := make(chan open, 1)
+
+	go func() {
+		s, err := c.NewSession()
+		if err != nil {
+			started <- open{err: err}
+
+			return
+		}
+
+		s.Stdin, s.Stdout, s.Stderr = stdin, gout, gerr
+
+		if err := s.Start(cmd); err != nil {
+			_ = s.Close()
+			started <- open{err: err}
+
+			return
+		}
+
+		started <- open{s: s}
+	}()
+
+	var s *ssh.Session
+
+	select {
+	case <-ctx.Done():
+		go func() {
+			if o := <-started; o.s != nil {
+				_ = o.s.Close()
+			}
+		}()
+
+		return 0, ctx.Err()
+	case o := <-started:
+		if o.err != nil {
+			return 0, o.err
+		}
+
+		s = o.s
 	}
+
 	defer s.Close()
-
-	s.Stdin, s.Stdout, s.Stderr = stdin, stdout, stderr
-
-	if err := s.Start(cmd); err != nil {
-		return 0, err
-	}
 
 	done := make(chan error, 1)
 
@@ -419,7 +493,7 @@ func failCode(err error) int {
 // directory name fail, which the real one does not do.
 var randRead = rand.Read
 
-func session(ctx context.Context, c *ssh.Client, o Options, files []entry, args []string, stdout, stderr io.Writer) (int, error) {
+func session(ctx context.Context, c *ssh.Client, o Options, files []entry, args []string, stdout, stderr io.Writer) (code int, rerr error) {
 	var rnd [16]byte
 	if _, err := randRead(rnd[:]); err != nil {
 		return 0, fail(ExIOErr, "random directory name: %v", err)
@@ -430,11 +504,27 @@ func session(ctx context.Context, c *ssh.Client, o Options, files []entry, args 
 	// The directory is removed after every outcome: a failure, a timeout, an
 	// interrupt. The cleanup has its own bound, the run's is spent.
 	defer func() {
-		cctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		cctx, cancel := context.WithTimeout(context.Background(), cleanupBound)
 		defer cancel()
 
-		if st, err := execOnce(cctx, c, cleanupScript(name), nil, io.Discard, io.Discard); err != nil || st != 0 {
+		st, err := execOnce(cctx, c, cleanupScript(name), nil, io.Discard, io.Discard)
+		clean := err == nil && st == 0
+
+		if !clean {
 			fmt.Fprintf(stderr, "winexec: warning: remote directory %s may remain (status %d, %v)\n", name, st, err)
+		}
+
+		// Say only what happened: an interrupted run reports the cleanup's
+		// outcome, which it could not know when the interruption was noticed.
+		var f *Failure
+		if errors.As(rerr, &f) && f.Code == ExTempFail {
+			if clean {
+				rerr = fail(ExTempFail, "%s: the remote process was killed and its directory removed", f.Reason)
+			} else {
+				rerr = fail(ExTempFail, "%s: the remote cleanup did not finish, the remote process and directory %s may remain", f.Reason, name)
+			}
+
+			code = ExTempFail
 		}
 	}()
 

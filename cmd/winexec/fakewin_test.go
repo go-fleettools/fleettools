@@ -38,6 +38,8 @@ type behaviour struct {
 	failArgs    bool // the put of the arguments file answers status 74
 	dropArgs    bool // the connection dies during the put of the arguments file
 	dropStatus  bool // the connection dies when the status is read
+	freeze      bool // after the handshake no channel is ever opened
+	noExecReply bool // an exec request is never answered
 }
 
 // fakeHost is an in-process SSH server speaking just enough of what the
@@ -211,6 +213,12 @@ func (h *fakeHost) conn(c net.Conn) {
 		}
 	}()
 
+	if h.b.freeze {
+		_ = sc.Wait()
+
+		return
+	}
+
 	for nc := range chans {
 		if nc.ChannelType() != "session" {
 			_ = nc.Reject(ssh.UnknownChannelType, "no")
@@ -240,6 +248,12 @@ func (h *fakeHost) session(sc ssh.Conn, ch ssh.Channel, reqs <-chan *ssh.Request
 
 		if h.b.rejectExec {
 			_ = r.Reply(false, nil)
+
+			return
+		}
+
+		if h.b.noExecReply {
+			_ = sc.Wait()
 
 			return
 		}
