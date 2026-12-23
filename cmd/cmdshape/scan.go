@@ -66,10 +66,17 @@ func skipDir(name string) bool {
 	return strings.HasPrefix(name, ".") && name != "."
 }
 
+type parsedFile struct {
+	fset *token.FileSet
+	f    *ast.File
+	rel  string
+}
+
 // Scan parses every non-test Go file under dir (no build, no type check) and
 // returns the cobra commands it declares. Whatever could not be read is
 // returned in unread: a file that does not parse is never counted as clean.
 func Scan(dir string) (cmds []Command, unread []string) {
+	var parsed []parsedFile
 	werr := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			unread = append(unread, p+": "+err.Error())
@@ -99,11 +106,19 @@ func Scan(dir string) (cmds []Command, unread []string) {
 			unread = append(unread, filepath.ToSlash(rel)+": "+perr.Error())
 			return nil
 		}
-		cmds = append(cmds, scanFile(fset, f, filepath.ToSlash(rel))...)
+		parsed = append(parsed, parsedFile{fset, f, filepath.ToSlash(rel)})
 		return nil
 	})
 	if werr != nil {
 		unread = append(unread, dir+": "+werr.Error())
+	}
+	asts := make([]*ast.File, len(parsed))
+	for i, pf := range parsed {
+		asts[i] = pf.f
+	}
+	pkg := collectPkg(asts)
+	for _, pf := range parsed {
+		cmds = append(cmds, scanFileWith(pf.fset, pf.f, pf.rel, pkg)...)
 	}
 	sort.Slice(cmds, func(i, j int) bool {
 		if cmds[i].File != cmds[j].File {
@@ -117,25 +132,63 @@ func Scan(dir string) (cmds []Command, unread []string) {
 // cmdExpr returns the node that constructs a command when e is one: a
 // cobra.Command composite literal (with or without &), or a call of
 // cli.New / hcli.New, the fleet constructor whose first argument is Use.
-func cmdExpr(e ast.Expr) ast.Node {
+func cmdExpr(e ast.Expr) ast.Node { return cmdExprNames(e, defaultNames) }
+
+// importNames are the local names a file binds the cobra package and the fleet
+// constructor package to: the default spellings, plus whatever the file's
+// import declarations rename them to.
+type importNames struct {
+	cobra, cli map[string]bool
+}
+
+var defaultNames = importNames{
+	cobra: map[string]bool{"cobra": true},
+	cli:   map[string]bool{"cli": true, "hcli": true},
+}
+
+// namesOf reads the file's imports: a renamed cobra import ("c" for
+// github.com/spf13/cobra or the hamadryad copy) must not hide its commands.
+func namesOf(f *ast.File) importNames {
+	n := importNames{cobra: map[string]bool{"cobra": true}, cli: map[string]bool{"cli": true, "hcli": true}}
+	for _, im := range f.Imports {
+		path, err := strconv.Unquote(im.Path.Value)
+		if err != nil || im.Name == nil || im.Name.Name == "_" || im.Name.Name == "." {
+			continue
+		}
+		switch {
+		case path == "github.com/spf13/cobra" || path == "github.com/go-hamadryad/hamadryad/cobra":
+			n.cobra[im.Name.Name] = true
+		case strings.HasSuffix(path, "/cli"):
+			n.cli[im.Name.Name] = true
+		}
+	}
+	return n
+}
+
+func cmdExprNames(e ast.Expr, names importNames) ast.Node {
 	switch x := e.(type) {
 	case *ast.ParenExpr:
-		return cmdExpr(x.X)
+		return cmdExprNames(x.X, names)
 	case *ast.UnaryExpr:
 		if x.Op == token.AND {
-			return cmdExpr(x.X)
+			return cmdExprNames(x.X, names)
 		}
 	case *ast.CompositeLit:
-		if sel, ok := x.Type.(*ast.SelectorExpr); ok && sel.Sel.Name == "Command" && isIdent(sel.X, "cobra") {
+		if sel, ok := x.Type.(*ast.SelectorExpr); ok && sel.Sel.Name == "Command" && inSet(sel.X, names.cobra) {
 			return x
 		}
 	case *ast.CallExpr:
 		if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "New" &&
-			(isIdent(sel.X, "cli") || isIdent(sel.X, "hcli")) && len(x.Args) > 0 {
+			inSet(sel.X, names.cli) && len(x.Args) > 0 {
 			return x
 		}
 	}
 	return nil
+}
+
+func inSet(e ast.Expr, set map[string]bool) bool {
+	id, ok := e.(*ast.Ident)
+	return ok && set[id.Name]
 }
 
 func isIdent(e ast.Expr, name string) bool {
@@ -151,6 +204,7 @@ func isIdent(e ast.Expr, name string) bool {
 //   - a package-level variable named rootCmd.
 func markRoots(f *ast.File) map[ast.Node]bool {
 	root := map[ast.Node]bool{}
+	names := namesOf(f)
 	for _, d := range f.Decls {
 		switch d := d.(type) {
 		case *ast.GenDecl:
@@ -161,7 +215,7 @@ func markRoots(f *ast.File) map[ast.Node]bool {
 				}
 				for i, n := range vs.Names {
 					if i < len(vs.Values) && rootVars[strings.ToLower(n.Name)] {
-						if c := cmdExpr(vs.Values[i]); c != nil {
+						if c := cmdExprNames(vs.Values[i], names); c != nil {
 							root[c] = true
 						}
 					}
@@ -173,11 +227,14 @@ func markRoots(f *ast.File) map[ast.Node]bool {
 			}
 			returned := map[string]bool{}
 			ast.Inspect(d.Body, func(n ast.Node) bool {
+				if _, lit := n.(*ast.FuncLit); lit {
+					return false // a closure's return is not the function's
+				}
 				if r, ok := n.(*ast.ReturnStmt); ok {
 					for _, e := range r.Results {
 						if id, ok := e.(*ast.Ident); ok {
 							returned[id.Name] = true
-						} else if c := cmdExpr(e); c != nil {
+						} else if c := cmdExprNames(e, names); c != nil {
 							root[c] = true
 						}
 					}
@@ -186,10 +243,12 @@ func markRoots(f *ast.File) map[ast.Node]bool {
 			})
 			ast.Inspect(d.Body, func(n ast.Node) bool {
 				switch s := n.(type) {
+				case *ast.FuncLit:
+					return false
 				case *ast.AssignStmt:
 					for i, l := range s.Lhs {
 						if id, ok := l.(*ast.Ident); ok && i < len(s.Rhs) && returned[id.Name] {
-							if c := cmdExpr(s.Rhs[i]); c != nil {
+							if c := cmdExprNames(s.Rhs[i], names); c != nil {
 								root[c] = true
 							}
 						}
@@ -197,7 +256,7 @@ func markRoots(f *ast.File) map[ast.Node]bool {
 				case *ast.ValueSpec:
 					for i, id := range s.Names {
 						if i < len(s.Values) && returned[id.Name] {
-							if c := cmdExpr(s.Values[i]); c != nil {
+							if c := cmdExprNames(s.Values[i], names); c != nil {
 								root[c] = true
 							}
 						}
@@ -213,6 +272,32 @@ func markRoots(f *ast.File) map[ast.Node]bool {
 // useOf reads the Use string of a command node. ok is false when Use is not a
 // plain string literal (a variable, a concatenation): it was not read.
 func useOf(n ast.Node) (use string, ok bool) {
+	lit, isLit := useExpr(n).(*ast.BasicLit)
+	if !isLit || lit.Kind != token.STRING {
+		return "", false
+	}
+	s, err := strconv.Unquote(lit.Value)
+	if err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+// useOfWith is useOf that also reads a Use given as the name of a string
+// constant of the package.
+func useOfWith(n ast.Node, consts map[string]string) (use string, ok bool) {
+	if s, ok := useOf(n); ok {
+		return s, true
+	}
+	if id, isID := useExpr(n).(*ast.Ident); isID {
+		s, ok := consts[id.Name]
+		return s, ok
+	}
+	return "", false
+}
+
+// useExpr is the expression a command node gives as its Use.
+func useExpr(n ast.Node) ast.Expr {
 	var e ast.Expr
 	switch x := n.(type) {
 	case *ast.CompositeLit:
@@ -225,15 +310,97 @@ func useOf(n ast.Node) (use string, ok bool) {
 	case *ast.CallExpr:
 		e = x.Args[0]
 	}
-	lit, isLit := e.(*ast.BasicLit)
-	if !isLit || lit.Kind != token.STRING {
-		return "", false
+	return e
+}
+
+// stringOf reads e as a string: a literal, or an identifier that names a
+// package-level string constant.
+func stringOf(e ast.Expr, consts map[string]string) (string, bool) {
+	switch x := e.(type) {
+	case *ast.BasicLit:
+		if x.Kind != token.STRING {
+			return "", false
+		}
+		s, err := strconv.Unquote(x.Value)
+		if err != nil {
+			return "", false
+		}
+		return s, true
+	case *ast.Ident:
+		s, ok := consts[x.Name]
+		return s, ok
 	}
-	s, err := strconv.Unquote(lit.Value)
-	if err != nil {
-		return "", false
+	return "", false
+}
+
+// pkgInfo is what one pass over every file of the scanned tree learns before
+// any file is judged: the string constants, and the helper functions that build
+// a command from a name they are given (resourceGroup(use string) ...).
+type pkgInfo struct {
+	consts map[string]string
+	ctors  map[string]int // function name -> index of the parameter that is Use
+}
+
+func collectPkg(files []*ast.File) *pkgInfo {
+	p := &pkgInfo{consts: map[string]string{}, ctors: map[string]int{}}
+	for _, f := range files {
+		names := namesOf(f)
+		for _, d := range f.Decls {
+			switch d := d.(type) {
+			case *ast.GenDecl:
+				if d.Tok != token.CONST {
+					continue
+				}
+				for _, s := range d.Specs {
+					vs, ok := s.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for i, n := range vs.Names {
+						if i < len(vs.Values) {
+							if s, ok := stringOf(vs.Values[i], nil); ok {
+								p.consts[n.Name] = s
+							}
+						}
+					}
+				}
+			case *ast.FuncDecl:
+				if d.Body == nil || d.Recv != nil {
+					continue
+				}
+				params := map[string]int{}
+				i := 0
+				for _, fld := range d.Type.Params.List {
+					if len(fld.Names) == 0 {
+						i++
+					}
+					for _, n := range fld.Names {
+						params[n.Name] = i
+						i++
+					}
+				}
+				ast.Inspect(d.Body, func(n ast.Node) bool {
+					cl, ok := n.(*ast.CompositeLit)
+					if !ok || cmdExprNames(cl, names) == nil {
+						return true
+					}
+					for _, el := range cl.Elts {
+						kv, isKV := el.(*ast.KeyValueExpr)
+						if !isKV || !isIdent(kv.Key, "Use") {
+							continue
+						}
+						if id, ok := kv.Value.(*ast.Ident); ok {
+							if idx, isParam := params[id.Name]; isParam {
+								p.ctors[d.Name.Name] = idx
+							}
+						}
+					}
+					return true
+				})
+			}
+		}
 	}
-	return s, true
+	return p
 }
 
 // commandAt answers the command node n is, or nil. A node that only wraps a
@@ -242,9 +409,11 @@ func useOf(n ast.Node) (use string, ok bool) {
 // expression and cmdExpr(nil) is nil; cmdExpr never answers a unary with
 // itself. TestScanFileFilterIsEquivalentToTheGuardedOne holds this filter
 // equal to the one with explicit "not an expression" and "unary" guards.
-func commandAt(n ast.Node) ast.Node {
+func commandAt(n ast.Node) ast.Node { return commandAtNames(n, defaultNames) }
+
+func commandAtNames(n ast.Node, names importNames) ast.Node {
 	e, _ := n.(ast.Expr)
-	c := cmdExpr(e)
+	c := cmdExprNames(e, names)
 	if c == nil || c != n {
 		return nil
 	}
@@ -252,22 +421,65 @@ func commandAt(n ast.Node) ast.Node {
 }
 
 func scanFile(fset *token.FileSet, f *ast.File, rel string) []Command {
+	return scanFileWith(fset, f, rel, collectPkg([]*ast.File{f}))
+}
+
+// scanFileWith judges one file with what the whole tree taught: its constants
+// and its command-building helpers. Besides the command literals themselves it
+// reads every other place a command's name is given: a call of such a helper,
+// an assignment to a .Use field, and each string of an Aliases list.
+func scanFileWith(fset *token.FileSet, f *ast.File, rel string, p *pkgInfo) []Command {
+	names := namesOf(f)
 	roots := markRoots(f)
 	var out []Command
-	ast.Inspect(f, func(n ast.Node) bool {
-		c := commandAt(n)
-		if c == nil {
-			return true
-		}
-		use, ok := useOf(c)
+	add := func(pos token.Pos, use string, ok bool, root bool) {
 		out = append(out, Command{
 			File:    rel,
-			Line:    fset.Position(c.Pos()).Line,
+			Line:    fset.Position(pos).Line,
 			Use:     use,
 			Word:    UseWord(use),
-			Root:    roots[c],
+			Root:    root,
 			Dynamic: !ok,
 		})
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		if c := commandAtNames(n, names); c != nil {
+			use, ok := useOfWith(c, p.consts)
+			add(c.Pos(), use, ok, roots[c])
+			if cl, isLit := c.(*ast.CompositeLit); isLit {
+				for _, el := range cl.Elts {
+					kv, isKV := el.(*ast.KeyValueExpr)
+					if !isKV || !isIdent(kv.Key, "Aliases") {
+						continue
+					}
+					if al, isList := kv.Value.(*ast.CompositeLit); isList {
+						for _, a := range al.Elts {
+							s, ok := stringOf(a, p.consts)
+							add(a.Pos(), s, ok, false)
+						}
+					} else {
+						add(kv.Value.Pos(), "", false, false)
+					}
+				}
+			}
+			return true
+		}
+		switch x := n.(type) {
+		case *ast.AssignStmt:
+			for i, l := range x.Lhs {
+				if sel, ok := l.(*ast.SelectorExpr); ok && sel.Sel.Name == "Use" && i < len(x.Rhs) {
+					use, ok := stringOf(x.Rhs[i], p.consts)
+					add(x.Rhs[i].Pos(), use, ok, false)
+				}
+			}
+		case *ast.CallExpr:
+			if id, ok := x.Fun.(*ast.Ident); ok {
+				if idx, isCtor := p.ctors[id.Name]; isCtor && idx < len(x.Args) {
+					use, ok := stringOf(x.Args[idx], p.consts)
+					add(x.Args[idx].Pos(), use, ok, false)
+				}
+			}
+		}
 		return true
 	})
 	return out

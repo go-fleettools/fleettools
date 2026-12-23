@@ -26,7 +26,7 @@ type floatingOpts struct {
 }
 
 // validate: the server is one exact id AND its exact name, as for delete and
-// reboot; --delete only goes with --release.
+// reboot; --delete only goes with the release verb.
 func (o floatingOpts) validate() error {
 	if o.ServerID == "" || o.ServerName == "" {
 		return errors.New("--server-id and --server-name are required: a server is named by its id AND its name")
@@ -35,7 +35,7 @@ func (o floatingOpts) validate() error {
 		return errors.New("--server-id and --server-name are exact: no wildcard")
 	}
 	if o.Delete && !o.Release {
-		return errors.New("--delete only goes with --release")
+		return errors.New("--delete only goes with release")
 	}
 	if o.Timeout <= 0 {
 		return errors.New("--timeout must be positive")

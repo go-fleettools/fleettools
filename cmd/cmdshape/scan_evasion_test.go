@@ -1,0 +1,86 @@
+// Copyright (c) the go-fleettools authors.
+// SPDX-License-Identifier: BSD-3-Clause
+
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// scanSources writes the files into a fresh directory, scans it and returns
+// the refusals of an empty allowlist.
+func scanSources(t *testing.T, files map[string]string) Result {
+	t.Helper()
+	dir := t.TempDir()
+	for name, src := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmds, unread := Scan(dir)
+	if len(unread) != 0 {
+		t.Fatalf("unread: %v", unread)
+	}
+	return Check(cmds, nil)
+}
+
+// Every shape below used to pass the gate with exit 0: a hyphenated command
+// name that the scanner did not read as a Use literal. Each one must now be
+// refused, and the clean twin of each must stay clean.
+func TestHyphenatedNameShapesThatEvadedTheGate(t *testing.T) {
+	const head = "package main\nimport \"github.com/spf13/cobra\"\nvar _ = cobra.Command{}\n"
+	cases := map[string]map[string]string{
+		"helper-passed name (resourceGroup shape), helper in another file": {
+			"a.go": head + "func group(use string) *cobra.Command { return &cobra.Command{Use: use} }\n",
+			"b.go": "package main\nimport \"github.com/spf13/cobra\"\nfunc RootCmd() *cobra.Command { r := &cobra.Command{Use: \"tool\"}; r.AddCommand(group(\"image-tools\")); return r }\n",
+		},
+		"constant Use": {
+			"a.go": head + "const name = \"do-it\"\nfunc f() *cobra.Command { return &cobra.Command{Use: name} }\n",
+		},
+		"renamed cobra import": {
+			"a.go": "package main\nimport c \"github.com/spf13/cobra\"\nfunc f() *c.Command { return &c.Command{Use: \"do-it\"} }\n",
+		},
+		"Use set after construction": {
+			"a.go": head + "func f() *cobra.Command { x := &cobra.Command{Use: \"ok\"}; x.Use = \"do-it\"; return x }\n",
+		},
+		"hyphenated alias": {
+			"a.go": head + "func f() *cobra.Command { return &cobra.Command{Use: \"ok\", Aliases: []string{\"do-it\"}} }\n",
+		},
+		"a closure inside RootCmd is not the root": {
+			"a.go": head + "func RootCmd() *cobra.Command { r := &cobra.Command{Use: \"tool\"}; g := func() *cobra.Command { return &cobra.Command{Use: \"do-it\"} }; r.AddCommand(g()); return r }\n",
+		},
+	}
+	for name, files := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := scanSources(t, files)
+			if len(r.Refused) != 1 || !strings.Contains(r.Refused[0], "hyphenated") {
+				t.Errorf("want exactly one refusal, got %v", r.Refused)
+			}
+		})
+	}
+}
+
+func TestCleanTwinsOfTheEvasionShapesStayClean(t *testing.T) {
+	files := map[string]string{
+		"a.go": "package main\nimport c \"github.com/spf13/cobra\"\nconst name = \"doit\"\n" +
+			"func group(use string) *c.Command { return &c.Command{Use: use, Aliases: []string{\"d\"}} }\n" +
+			"func RootCmd() *c.Command { r := &c.Command{Use: \"tool-x\"}; r.AddCommand(group(\"images\"), group(name)); x := group(\"v\"); x.Use = \"w\"; return r }\n",
+	}
+	if r := scanSources(t, files); len(r.Refused) != 0 {
+		t.Errorf("refused: %v", r.Refused)
+	}
+}
+
+// A helper that takes the name in a later parameter is read at that index.
+func TestHelperNameInALaterParameter(t *testing.T) {
+	files := map[string]string{
+		"a.go": "package main\nimport \"github.com/spf13/cobra\"\nfunc mk(short, use string) *cobra.Command { return &cobra.Command{Use: use, Short: short} }\nfunc f() { _ = mk(\"a-b\", \"fine\"); _ = mk(\"x\", \"do-it\") }\n",
+	}
+	r := scanSources(t, files)
+	if len(r.Refused) != 1 || !strings.Contains(r.Refused[0], `"do-it"`) {
+		t.Errorf("refused = %v", r.Refused)
+	}
+}
