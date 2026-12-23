@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/pem"
@@ -22,24 +24,25 @@ import (
 
 // behaviour scripts what the fake Windows host does.
 type behaviour struct {
-	runStatus   int
-	stdout      string
-	stderr      string
-	hang        bool // the run never ends by itself
-	dropOnRun   bool // the connection dies during the run
-	noExit      bool // the run closes without an exit status
-	noMarker    bool // the run leaves no status file
-	marker      string
-	failPut     bool // a put answers status 74
-	dropOnPut   bool
-	prepareBusy bool // the directory already exists
-	refuseAll   bool // every request is refused
-	rejectExec  bool // the exec request itself is refused
-	failArgs    bool // the put of the arguments file answers status 74
-	dropArgs    bool // the connection dies during the put of the arguments file
-	dropStatus  bool // the connection dies when the status is read
-	freeze      bool // after the handshake no channel is ever opened
-	noExecReply bool // an exec request is never answered
+	runStatus    int
+	stdout       string
+	stderr       string
+	hang         bool // the run never ends by itself
+	dropOnRun    bool // the connection dies during the run
+	noExit       bool // the run closes without an exit status
+	noMarker     bool // the run leaves no status file
+	marker       string
+	failPut      bool // a put answers status 74
+	dropOnPut    bool
+	prepareBusy  bool // the directory already exists
+	refuseAll    bool // every request is refused
+	rejectExec   bool // the exec request itself is refused
+	failArgs     bool // the put of the arguments file answers status 74
+	dropArgs     bool // the connection dies during the put of the arguments file
+	dropStatus   bool // the connection dies when the status is read
+	freeze       bool // after the handshake no channel is ever opened
+	noExecReply  bool // an exec request is never answered
+	extraHostKey bool // the host also holds an ECDSA key, absent from known_hosts
 }
 
 // fakeHost is an in-process SSH server speaking just enough of what the
@@ -138,6 +141,13 @@ func newEnv(t *testing.T, b behaviour) *env {
 		},
 	}
 	h.conf.AddHostKey(hostSigner)
+
+	if b.extraHostKey {
+		// a second host key the client would rather use, that known_hosts lacks
+		ek, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		es, _ := ssh.NewSignerFromKey(ek)
+		h.conf.AddHostKey(es)
+	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

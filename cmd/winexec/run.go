@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -31,6 +32,7 @@ const (
 	ExDataErr     = 65 // a testdata file that cannot be copied faithfully, or too much of it
 	ExNoInput     = 66 // the test binary cannot be read
 	ExUnavailable = 69 // host unreachable
+	ExSoftware    = 70 // the run script failed on the host before the test reported a status
 	ExIOErr       = 74 // copy failed, connection lost
 	ExTempFail    = 75 // timeout, interrupt
 	ExProtocol    = 76 // the remote end did not report a status, or contradicted itself
@@ -264,9 +266,10 @@ func connect(ctx context.Context, o Options, signer ssh.Signer) (*ssh.Client, er
 	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
 
 	cfg := &ssh.ClientConfig{
-		User:            o.User,
-		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
-		HostKeyCallback: cb,
+		User:              o.User,
+		Auth:              []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		HostKeyCallback:   cb,
+		HostKeyAlgorithms: hostKeyAlgorithms(cb, addr, conn.RemoteAddr()),
 	}
 
 	c, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
@@ -290,6 +293,52 @@ func connect(ctx context.Context, o Options, signer ssh.Signer) (*ssh.Client, er
 	_ = conn.SetDeadline(time.Time{})
 
 	return ssh.NewClient(c, chans, reqs), nil
+}
+
+// hostKeyAlgorithms lists the signature algorithms of the keys known_hosts
+// holds for the host, so the client asks the server for one it can verify:
+// by default it prefers an algorithm the file may not hold a key for, and the
+// handshake then fails on a host that is in known_hosts. nil (the library's
+// default) when the host has no key there, so an unknown host is still refused
+// by the callback with its own message.
+func hostKeyAlgorithms(cb ssh.HostKeyCallback, addr string, remote net.Addr) []string {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil
+	}
+
+	probe, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		return nil
+	}
+
+	// The probe is never in the file: the callback answers with what it holds.
+	var ke *knownhosts.KeyError
+	if !errors.As(cb(addr, remote, probe.PublicKey()), &ke) {
+		return nil
+	}
+
+	var algs []string
+
+	seen := map[string]bool{}
+	add := func(a string) {
+		if !seen[a] {
+			seen[a] = true
+			algs = append(algs, a)
+		}
+	}
+
+	for _, w := range ke.Want {
+		switch t := w.Key.Type(); t {
+		case ssh.KeyAlgoRSA:
+			add(ssh.KeyAlgoRSASHA512)
+			add(ssh.KeyAlgoRSASHA256)
+		default:
+			add(t)
+		}
+	}
+
+	return algs
 }
 
 func ctxFailure(ctx context.Context) error {
@@ -601,6 +650,12 @@ func session(ctx context.Context, c *ssh.Client, o Options, files []entry, args 
 
 	m := statusLine.FindStringSubmatch(strings.TrimSpace(out.String()))
 	if m == nil || m[1] == "none" {
+		// The run script's own catch exits 70 before the test started or
+		// finished: a failure of this program's script on the host.
+		if st == ExSoftware {
+			return 0, fail(ExSoftware, "the run script failed on the host before the test reported a status (see its message above)")
+		}
+
 		return 0, fail(ExProtocol, "the host reported status %d but the test left no status record: it did not run to the end", st)
 	}
 
