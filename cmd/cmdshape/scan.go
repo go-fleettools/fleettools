@@ -578,7 +578,8 @@ func typedCommandsUnbounded(fset *token.FileSet, files []*ast.File) (map[ast.Nod
 		byPkg[f.Name.Name] = append(byPkg[f.Name.Name], f)
 	}
 	var redeclared error
-	check := func(name string, group []*ast.File) {
+	var unknown []*ast.CompositeLit // judged after every check: a per-file check may type one
+	check := func(name string, group []*ast.File, whole bool) {
 		im := newStubImporter()
 		info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}}
 		conf := types.Config{Importer: im, FakeImportC: true, Error: func(e error) {
@@ -601,20 +602,44 @@ func typedCommandsUnbounded(fset *token.FileSet, files []*ast.File) (map[ast.Nod
 						out[lit] = true
 					}
 					fillElided(lit, lit.Type, names, out)
+					if whole && !out[lit] && hasUseKey(lit) && (t == nil || t == types.Typ[types.Invalid]) {
+						unknown = append(unknown, lit)
+					}
 				}
 				return true
 			})
 		}
 	}
 	for name, group := range byPkg {
-		check(name, group)
+		check(name, group, true)
 		if len(group) > 1 {
 			for _, f := range group {
-				check(name, []*ast.File{f})
+				check(name, []*ast.File{f}, false)
 			}
 		}
 	}
-	return out, redeclared
+	if redeclared != nil {
+		return out, redeclared
+	}
+	for _, lit := range unknown {
+		if !out[lit] {
+			return out, errors.New(fset.Position(lit.Pos()).String() + ": composite literal with a Use field whose type is unknown (a type of another package?): its command was not read")
+		}
+	}
+	return out, nil
+}
+
+// hasUseKey reports whether lit has a keyed element whose key is the bare
+// identifier Use, the mark of a command literal.
+func hasUseKey(lit *ast.CompositeLit) bool {
+	for _, el := range lit.Elts {
+		if kv, ok := el.(*ast.KeyValueExpr); ok {
+			if id, ok := kv.Key.(*ast.Ident); ok && id.Name == "Use" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // fillElided reads the elided elements of lit from its written type t: an

@@ -216,6 +216,38 @@ func TestContainersOfForeignTypesAreStillRead(t *testing.T) {
 	}
 }
 
+// A NAMED or aliased container whose definition mentions a foreign type has no
+// type here and no written element type at the literal: a Use literal of
+// unknown type is refused as unread, never read as clean.
+func TestUnknownTypeUseLiteralIsUnread(t *testing.T) {
+	const head = "package main\nimport (\n\"example.com/kit\"\n\"github.com/spf13/cobra\"\n)\nvar _ = kit.K\nvar _ cobra.Command\n"
+	cases := map[string]string{
+		"named map, foreign key":   "type m map[kit.Key]*cobra.Command\nvar a = m{kit.K: {Use: \"x\"}}\n",
+		"named array, foreign len": "type m [kit.N]*cobra.Command\nvar a = m{{Use: \"x\"}}\n",
+		"alias map, foreign key":   "type m = map[kit.Key]*cobra.Command\nvar a = m{kit.K: {Use: \"x\"}}\n",
+		"named nested":             "type m map[kit.Key][]*cobra.Command\nvar a = m{kit.K: {{Use: \"x\"}}}\n",
+		"foreign struct literal":   "var a = kit.Spec{Use: \"x\"}\n",
+	}
+	for name, body := range cases {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte(head+body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, unread := Scan(dir); len(unread) != 1 || !strings.Contains(unread[0], "type is unknown") {
+			t.Errorf("%s: unread = %v, want one unknown-type entry", name, unread)
+		}
+	}
+	// A typed struct that merely has a Use field stays clean.
+	dir := t.TempDir()
+	src := "package main\ntype s struct{ Use string }\nvar a = s{Use: \"x\"}\n"
+	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cmds, unread := Scan(dir); len(unread) != 0 || len(cmds) != 0 {
+		t.Errorf("typed non-command struct: commands %v unread %v, want none", cmds, unread)
+	}
+}
+
 // A name declared twice in ONE file does not compile: its commands cannot be
 // read by type, so the directory is refused as unread.
 func TestRedeclaredNameInOneFileIsUnread(t *testing.T) {
