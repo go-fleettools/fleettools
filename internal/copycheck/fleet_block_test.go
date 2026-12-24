@@ -35,12 +35,13 @@ func TestShapeBlockCuts(t *testing.T) {
 func TestSortPairs(t *testing.T) {
 	a, b, c := DupLocation{File: "a"}, DupLocation{File: "b"}, DupLocation{File: "c"}
 	pairs := []DupBlock{
-		{Tokens: 1, Locations: []DupLocation{a, c}},
+		{Tokens: 3, Locations: []DupLocation{a, c}},
+		{Tokens: 1, Locations: []DupLocation{a, b}},
 		{Tokens: 2, Locations: []DupLocation{a, b}},
-		{Tokens: 3, Locations: []DupLocation{a, b}},
 	}
+	// Places first, the longer block first only for the same places.
 	sortPairs(pairs)
-	if pairs[0].Tokens != 3 || pairs[1].Tokens != 2 || pairs[2].Tokens != 1 {
+	if pairs[0].Tokens != 2 || pairs[1].Tokens != 1 || pairs[2].Tokens != 3 {
 		t.Fatalf("%+v", pairs)
 	}
 }
