@@ -390,24 +390,31 @@ func imageBuildWindows(ctx context.Context, cloud string, o winOpts, w io.Writer
 	}
 	attached = true
 	fmt.Fprintln(w, "builder created:", srv.ID)
+	return followNewBuilder(ctx, bctx, c, srv.ID, o, w)
+}
+
+// followNewBuilder finishes a builder this run created: on any failure it is
+// deleted (ctx, without its cancellation, bounds that delete) unless
+// --keep-builder, and the failure is returned.
+func followNewBuilder(ctx, bctx context.Context, c *clients, id string, o winOpts, w io.Writer) error {
 	deleted := false
 	defer func() {
 		if deleted || o.KeepBuilder {
 			if o.KeepBuilder && !deleted {
-				fmt.Fprintf(w, "builder %s kept (--keep-builder)\n", srv.ID)
+				fmt.Fprintf(w, "builder %s kept (--keep-builder)\n", id)
 			}
 			return
 		}
 		dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		defer dcancel()
-		if err := servers.Delete(dctx, c.compute, srv.ID).ExtractErr(); err != nil {
-			fmt.Fprintf(w, "WARNING: builder %s was NOT deleted: %v\n", srv.ID, err)
+		if err := servers.Delete(dctx, c.compute, id).ExtractErr(); err != nil {
+			fmt.Fprintf(w, "WARNING: builder %s was NOT deleted: %v\n", id, err)
 			return
 		}
-		fmt.Fprintln(w, "builder deleted:", srv.ID)
+		fmt.Fprintln(w, "builder deleted:", id)
 	}()
 
-	if err := finishBuild(bctx, c, srv.ID, o.Name, o.Specialized, w); err != nil {
+	if err := finishBuild(bctx, c, id, o.Name, o.Specialized, w); err != nil {
 		return err
 	}
 	deleted = true

@@ -124,6 +124,61 @@ func TestResumeReadsTheBuilderKind(t *testing.T) {
 	}
 }
 
+// A builder whose metadata cannot be read is not snapshotted: the read error
+// is returned, never taken for a kind.
+func TestResumeRefusesAnUnreadBuilder(t *testing.T) {
+	fastPolls(t)
+	f := newFake(t)
+	curT = t
+	f.srvStatus = "SHUTOFF"
+	f.console = "OSVM: " + buildMarker + "\n"
+	f.srvMeta = `{"osvm_windows_image":"specialized"}`
+	f.failNth["GET /compute/v2.1/servers/s1"] = 1
+	_, err := run(cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--resume-builder=s1")
+	if err == nil || !strings.Contains(err.Error(), "builder s1:") {
+		t.Fatalf("err = %v", err)
+	}
+	for _, s := range f.created {
+		if strings.Contains(s, "createImage") {
+			t.Fatalf("snapshot sent after an unread builder: %q", s)
+		}
+	}
+}
+
+// A builder this run created is deleted when its build fails, and the failure
+// is returned; --keep-builder keeps it; a finished build deletes it once.
+func TestFollowNewBuilderDeletesOnFailure(t *testing.T) {
+	for _, c := range []struct {
+		status string
+		keep   bool
+		fails  bool
+		del    int
+		say    string
+	}{
+		{"ERROR", false, true, 1, "builder deleted: s1"},
+		{"ERROR", true, true, 0, "builder s1 kept (--keep-builder)"},
+		{"SHUTOFF", false, false, 1, "builder deleted: s1"},
+	} {
+		fastPolls(t)
+		f := newFake(t)
+		curT = t
+		f.srvStatus = c.status
+		f.console = "OSVM: " + buildMarker + "\n"
+		cl, err := connect(t.Context(), "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b strings.Builder
+		err = followNewBuilder(t.Context(), t.Context(), cl, "s1", winOpts{Name: "n", KeepBuilder: c.keep}, &b)
+		if (err != nil) != c.fails {
+			t.Errorf("%s keep=%v: err = %v\n%s", c.status, c.keep, err, b.String())
+		}
+		if n := f.calls["DELETE /compute/v2.1/servers/s1"]; n != c.del || !strings.Contains(b.String(), c.say) {
+			t.Errorf("%s keep=%v: %d deletes\n%s", c.status, c.keep, n, b.String())
+		}
+	}
+}
+
 func TestKVMDryRunNamesTheImageKind(t *testing.T) {
 	for _, c := range []struct {
 		args []string
