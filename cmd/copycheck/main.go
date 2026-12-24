@@ -106,7 +106,7 @@ func RootCmd() *cobra.Command {
 	f.IntVar(&th.ShapeW, "shape-w", th.ShapeW, "shape winnowing window")
 	f.IntVar(&th.TableK, "table-k", th.TableK, "table fingerprint window, in numbers (at least 8)")
 	f.IntVar(&th.TableW, "table-w", th.TableW, "table winnowing window")
-	c.AddCommand(pinCmd())
+	c.AddCommand(pinCmd(), fleetCmd())
 	return c
 }
 
