@@ -285,19 +285,22 @@ func TestFleetUnreadIsNeverSilent(t *testing.T) {
 func TestFleetBounds(t *testing.T) {
 	a := mkRepo(t, "a", map[string]string{"mix.go": dupA})
 	b := mkRepo(t, "b", map[string]string{"mix.go": dupA, "w.go": otherGo})
-	for name, lim := range map[string]FleetLimits{
-		"files":      {Files: 1, FileBytes: 1 << 20, RepoBytes: 1 << 20},
-		"file bytes": {Files: 10, FileBytes: int64(len(dupA)), RepoBytes: 1 << 20},
-		"repo bytes": {Files: 10, FileBytes: 1 << 20, RepoBytes: int64(len(dupA))},
+	// Each limit is told apart by what it says: another refusal in the same
+	// run must not answer for it.
+	for _, c := range []struct {
+		want string
+		set  func(*FleetLimits)
+	}{
+		{"over 1 Go files", func(l *FleetLimits) { l.Files = 1 }},
+		{"limit", func(l *FleetLimits) { l.FileBytes = int64(len(dupA)) - 1 }},
+		{"bytes of Go source", func(l *FleetLimits) { l.RepoBytes = int64(len(dupA)) }},
 	} {
-		if name == "file bytes" {
-			lim.FileBytes--
-		}
 		o := DefaultFleetOptions()
-		o.Repos, o.Limits = []FleetRepo{a, b}, lim
+		c.set(&o.Limits)
+		o.Repos = []FleetRepo{a, b}
 		rep, err := CompareFleet(o)
-		if err != nil || len(rep.Unread) == 0 {
-			t.Errorf("%s: %v %+v", name, err, rep)
+		if err != nil || len(rep.Unread) == 0 || !strings.Contains(rep.Unread[len(rep.Unread)-1].Reason, c.want) {
+			t.Errorf("%s: %v %+v", c.want, err, rep)
 		}
 	}
 }
