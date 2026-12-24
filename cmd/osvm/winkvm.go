@@ -165,10 +165,17 @@ func pressAnyKey(ctx context.Context, sock string, keyFor time.Duration) {
 	}
 }
 
-// stallTicks is how many 10 s ticks the Windows disk may stay the same size
-// before the build fails: run 45969309942 sat 100 minutes in the UEFI shell with
-// a 92 MiB disk. Setup copies GBs within minutes; the later phases (sysprep,
-// updates off) grow it too, so 25 minutes of nothing is a dead guest.
+// stallTicks is how many 10 s ticks the Windows disk may go without a write
+// before the build fails, while the guest has not said anything yet: run
+// 45969309942 sat 100 minutes in the UEFI shell with a 92 MiB disk. A write is a
+// change of the qcow2 file's size OR modification time: Setup's "Installing %"
+// phase can write into clusters that are already allocated, so the size alone
+// stands still while the guest works (it froze at 18144 MiB for 18.5 minutes
+// before the first line of green run 49144716154, and run 51578709031 was still
+// showing "Installing 42%" 25 minutes after it froze at 18163 MiB). POSIX
+// write() marks the modification time for update, and the drive's
+// cache=writeback (qemuArgs) hands guest writes to the host file as they are
+// made.
 const stallTicks = 150
 
 // Console silence bounds, in 10 s ticks. Run 46031301930 sat 40 minutes at a
@@ -179,10 +186,12 @@ const stallTicks = 150
 // provisionTicks (60 min: run 46121232483 was still working 25 min after
 // specialize; the build's --timeout, 300m in the workflow, stays the outer bound);
 // with no line at all the guest has no working console by
-// noConsoleTicks (80 min, Setup took 55 in the longest run).
+// noConsoleTicks (150 min: green run 49144716154 said its first line about 60
+// minutes after the start; run 51578709031 had said none after 80 minutes and
+// was still installing).
 const (
 	provisionTicks = 360
-	noConsoleTicks = 480
+	noConsoleTicks = 900
 	provisionLine  = "provision start"
 	// quietTicks (20 min): once the guest has said anything, a console that
 	// gets no NEW line for this long fails the build with the last line. Run
@@ -192,8 +201,8 @@ const (
 	quietTicks = 120
 )
 
-// diskStalled reports whether the Windows disk has stopped growing for
-// stallTicks. It guards the Setup copy only: once the guest has said anything
+// diskStalled reports whether the Windows disk has not been written for
+// stallTicks (lastTick = tick of the last write diskWatch saw). It guards the Setup copy only: once the guest has said anything
 // (firstLine != 0) specialize, OOBE and first logon write little, and
 // guestQuiet watches the console instead (run 46237295757 was killed here at
 // 08:38, 18 min into specialize).
@@ -262,13 +271,40 @@ func shotDue(n int) bool {
 	return n%30 == 0
 }
 
+// diskState is what the host sees of the Windows disk file.
+type diskState struct {
+	size  int64
+	mtime time.Time
+}
+
 // diskBytes is the size of the Windows disk file.
 func diskBytes(path string) (int64, bool) {
+	st, ok := statDisk(path)
+	return st.size, ok
+}
+
+// statDisk reads the size and modification time of the Windows disk file.
+func statDisk(path string) (diskState, bool) {
 	fi, err := os.Stat(path)
 	if err != nil {
-		return 0, false
+		return diskState{}, false
 	}
-	return fi.Size(), true
+	return diskState{size: fi.Size(), mtime: fi.ModTime()}, true
+}
+
+// diskWatch remembers the tick at which the disk was last seen written.
+type diskWatch struct {
+	state    diskState
+	lastTick int
+}
+
+// observe records the state s seen at tick and returns the tick of the last
+// change of size or modification time.
+func (d *diskWatch) observe(tick int, s diskState) int {
+	if s.size != d.state.size || !s.mtime.Equal(d.state.mtime) {
+		d.state, d.lastTick = s, tick
+	}
+	return d.lastTick
 }
 
 // kvmMinRAMMB is Windows 11's 4 GB minimum, recorded as Glance min_ram.
@@ -356,7 +392,9 @@ func qemuArgs(o kvmOpts, p kvmPaths) []string {
 		"-drive", "if=pflash,format=raw,readonly=on,file=" + p.code,
 		"-drive", "if=pflash,format=raw,file=" + p.vars,
 		"-device", "ich9-ahci,id=ahci",
-		"-drive", "if=none,id=root,format=qcow2,file=" + p.root,
+		// writeback is QEMU's default; said here because the stall check reads
+		// the file's modification time (see stallTicks)
+		"-drive", "if=none,id=root,format=qcow2,cache=writeback,file=" + p.root,
 		"-device", "ide-hd,drive=root,bus=ahci.0,bootindex=1",
 		"-drive", "if=none,id=iso,format=raw,media=cdrom,readonly=on,file=" + p.iso,
 		"-device", "ide-cd,drive=iso,bus=ahci.1,bootindex=2",
@@ -544,8 +582,8 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 		return fail
 	}
 	ticks, shots := 0, 0
-	var lastSize int64
-	lastTick, firstLine, lastNew, lastCount := 0, 0, 0, 0
+	var disk diskWatch
+	firstLine, lastNew, lastCount := 0, 0, 0
 	lastReset, resets := 0, 0
 	for {
 		select {
@@ -572,7 +610,8 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 				shots++
 				snapshot(p, shots, w)
 			}
-			if size, ok := diskBytes(p.root); ok {
+			if st, ok := statDisk(p.root); ok {
+				size := st.size
 				if p.monitor != "" && bootRetryDue(ticks-lastReset, size, resets) {
 					resets++
 					lastReset = ticks
@@ -580,14 +619,12 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 					_ = monitorCommand(p.monitor, "system_reset", 300*time.Millisecond)
 					go pressAnyKey(ctx, p.monitor, keyFor)
 				}
-				if size != lastSize {
-					lastSize, lastTick = size, ticks
-				} else if diskStalled(ticks, lastTick, firstLine) {
+				if diskStalled(ticks, disk.observe(ticks, st), firstLine) {
 					snapshot(p, 997, w)
 					_ = cmd.Process.Kill()
 					<-done
 					read()
-					return fmt.Errorf("the Windows disk did not grow for %d minutes (stuck at %d MiB): Setup is not installing", stallTicks/6, size>>20)
+					return fmt.Errorf("the Windows disk was not written for %d minutes (%d MiB): Setup is not installing", stallTicks/6, size>>20)
 				}
 			}
 			if fail := read(); fail != "" {
