@@ -386,7 +386,13 @@ func copyPass(o FleetOptions, files []*fleetFile) ([]DupBlock, []Unread) {
 				Locations: []DupLocation{loc(our, m.OurStart, m.OurEnd), loc(ref, m.RefStart, m.RefEnd)}})
 		}
 	}
-	// The chains come out of maps: order the pairs before they are merged.
+	sortPairs(pairs)
+	return mergeBlocks(pairs), skipped
+}
+
+// sortPairs orders the pairs before they are merged: the chains they come from
+// are taken out of maps.
+func sortPairs(pairs []DupBlock) {
 	sort.Slice(pairs, func(a, b int) bool {
 		x, y := pairs[a], pairs[b]
 		for i := range x.Locations {
@@ -396,7 +402,6 @@ func copyPass(o FleetOptions, files []*fleetFile) ([]DupBlock, []Unread) {
 		}
 		return x.Tokens > y.Tokens
 	})
-	return mergeBlocks(pairs), skipped
 }
 
 // sameBlock: the same file, and at least half of the shorter range in common.
