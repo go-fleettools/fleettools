@@ -215,7 +215,7 @@ func TestVisibilityEncodeFailureSendsNothing(t *testing.T) {
 	encodeVisibility = func(any) ([]byte, error) { return nil, errors.New("boom") }
 	s := newVisServer(t, "private")
 	out, err := s.run(t, "public", "--confirm", "o/r")
-	if err == nil || !strings.Contains(err.Error(), "encoding the request: boom") || len(s.writes) != 0 {
+	if err == nil || !strings.Contains(err.Error(), "boom") || len(s.writes) != 0 {
 		t.Fatalf("%v %q\n%s", err, s.writes, out)
 	}
 }

@@ -116,7 +116,7 @@ func doVisibility(out io.Writer, c *http.Client, repoURL, tok string, r repoInfo
 	}
 	payload, err := encodeVisibility(map[string]string{"visibility": action})
 	if err != nil {
-		return fmt.Errorf("visibility: encoding the request: %w", err)
+		return err
 	}
 	if st, _, err := do(c, http.MethodPatch, repoURL, tok, payload, http.StatusOK); err != nil {
 		if h := visibilityHint(st); h != "" {
