@@ -290,6 +290,71 @@ func TestDiskBytes(t *testing.T) {
 	}
 }
 
+func TestStatDisk(t *testing.T) {
+	if st, ok := statDisk(filepath.Join(t.TempDir(), "nope")); ok || st != (diskState{}) {
+		t.Errorf("a missing disk reported %+v, %v", st, ok)
+	}
+	f := filepath.Join(t.TempDir(), "d")
+	if err := os.WriteFile(f, make([]byte, 10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := os.Chtimes(f, before, before); err != nil {
+		t.Fatal(err)
+	}
+	s, ok := statDisk(f)
+	if !ok || s.size != 10 || !s.mtime.Equal(before) {
+		t.Fatalf("statDisk = %+v, %v", s, ok)
+	}
+	// a write inside what is already allocated: same size, new time
+	h, err := os.OpenFile(f, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, werr := h.WriteAt([]byte{1}, 3)
+	if cerr := h.Close(); werr != nil || cerr != nil {
+		t.Fatal(werr, cerr)
+	}
+	after, _ := statDisk(f)
+	if after.size != s.size || after.mtime.Equal(s.mtime) {
+		t.Errorf("an in-place write: %+v then %+v", s, after)
+	}
+}
+
+func TestDiskWatch(t *testing.T) {
+	t0 := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	base := diskState{size: 100, mtime: t0}
+	for _, c := range []struct {
+		name  string
+		next  diskState
+		tick  int
+		last  int
+		stall bool
+	}{
+		{"nothing changes, one tick early", base, 10 + stallTicks - 1, 10, false},
+		{"nothing changes for stallTicks", base, 10 + stallTicks, 10, true},
+		{"same instant in another zone", diskState{100, t0.In(time.FixedZone("x", 3600))}, 10 + stallTicks, 10, true},
+		{"the size grows", diskState{101, t0}, 10 + stallTicks, 10 + stallTicks, false},
+		{"the size shrinks", diskState{99, t0}, 10 + stallTicks, 10 + stallTicks, false},
+		{"only the time moves", diskState{100, t0.Add(time.Nanosecond)}, 10 + stallTicks, 10 + stallTicks, false},
+	} {
+		var d diskWatch
+		d.observe(10, base)
+		last := d.observe(c.tick, c.next)
+		if last != c.last || diskStalled(c.tick, last, 0) != c.stall {
+			t.Errorf("%s: last write at %d, stalled = %t", c.name, last, diskStalled(c.tick, last, 0))
+		}
+	}
+	// the clock restarts from the latest write, not from the first observation
+	var d diskWatch
+	d.observe(10, base)
+	moved := diskState{100, t0.Add(time.Second)}
+	d.observe(20, moved)
+	if got := d.observe(19+stallTicks, moved); got != 20 || diskStalled(19+stallTicks, got, 0) || !diskStalled(20+stallTicks, got, 0) {
+		t.Errorf("after a write at tick 20: last = %d", got)
+	}
+}
+
 func TestDiskStalled(t *testing.T) {
 	for _, c := range []struct {
 		name                  string
@@ -333,7 +398,9 @@ func TestConsoleSilence(t *testing.T) {
 		started, fails bool
 	}{
 		{"fresh", 10, 0, false, false},
-		{"no console at all for 80 minutes", noConsoleTicks, 0, false, true},
+		{"no console at all, one tick before 150 minutes", 150*6 - 1, 0, false, false},
+		{"no console at all for 150 minutes", 150 * 6, 0, false, true},
+		{"no console at all, one tick after", 150*6 + 1, 0, false, true},
 		{"script started", noConsoleTicks * 2, 0, true, false},
 		{"line seen, script not yet due", 100 + provisionTicks - 1, 100, false, false},
 		{"line seen, no script 60 minutes later", 100 + provisionTicks, 100, false, true},
