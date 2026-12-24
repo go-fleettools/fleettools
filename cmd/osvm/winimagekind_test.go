@@ -158,11 +158,17 @@ func TestFollowNewBuilderDeletesOnFailure(t *testing.T) {
 		{"ERROR", false, true, 1, "builder deleted: s1"},
 		{"ERROR", true, true, 0, "builder s1 kept (--keep-builder)"},
 		{"SHUTOFF", false, false, 1, "builder deleted: s1"},
+		// The delete itself fails: said, never reported as done.
+		{"ERROR-undeletable", false, true, 1, "WARNING: builder s1 was NOT deleted"},
 	} {
 		fastPolls(t)
 		f := newFake(t)
 		curT = t
 		f.srvStatus = c.status
+		if c.status == "ERROR-undeletable" {
+			f.srvStatus = "ERROR"
+			f.failNth["DELETE /compute/v2.1/servers/s1"] = 1
+		}
 		f.console = "OSVM: " + buildMarker + "\n"
 		cl, err := connect(t.Context(), "test")
 		if err != nil {
@@ -173,7 +179,8 @@ func TestFollowNewBuilderDeletesOnFailure(t *testing.T) {
 		if (err != nil) != c.fails {
 			t.Errorf("%s keep=%v: err = %v\n%s", c.status, c.keep, err, b.String())
 		}
-		if n := f.calls["DELETE /compute/v2.1/servers/s1"]; n != c.del || !strings.Contains(b.String(), c.say) {
+		if n := f.calls["DELETE /compute/v2.1/servers/s1"]; n != c.del || !strings.Contains(b.String(), c.say) ||
+			c.status == "ERROR-undeletable" && strings.Contains(b.String(), "builder deleted") {
 			t.Errorf("%s keep=%v: %d deletes\n%s", c.status, c.keep, n, b.String())
 		}
 	}
