@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -55,6 +57,21 @@ func TestRepeatedFieldRefusedWithOutput(t *testing.T) {
 	code, _, errs := do(t, "--base", s.URL, "--token-file", tokFile(t, 0o600), "--output", "-", "--field", "a", "--field", "b", "x")
 	if code != 2 || !strings.Contains(errs, "cannot be combined") {
 		t.Fatalf("code %d err %q", code, errs)
+	}
+}
+
+type fullDisk struct{}
+
+func (fullDisk) Write([]byte) (int, error) { return 0, errors.New("no space left") }
+
+func TestAnswerWriteError(t *testing.T) {
+	s, _ := server(t, func(w http.ResponseWriter, q *http.Request) { fmt.Fprint(w, `{"a":1}`) })
+	cmd := RootCmd()
+	cmd.SetArgs([]string{"--base", s.URL, "--token-file", tokFile(t, 0o600), "x"})
+	cmd.SetOut(fullDisk{})
+	cmd.SetErr(io.Discard)
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "no space left") {
+		t.Fatalf("a failed write was not reported: %v", err)
 	}
 }
 

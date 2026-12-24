@@ -314,8 +314,11 @@ func run(cmd *cobra.Command, path string, o opts) error {
 			fmt.Fprintf(errw, "ghget: --field %s: 0 results (the path was not checked against any element)\n", f)
 		}
 	}
+	// A truncated answer must not exit 0.
 	for _, s := range lines {
-		fmt.Fprintln(out, rd.s(s))
+		if _, err := fmt.Fprintln(out, rd.s(s)); err != nil {
+			return cli.Unanswerable("writing the answer: %v", err)
+		}
 	}
 	return nil
 }

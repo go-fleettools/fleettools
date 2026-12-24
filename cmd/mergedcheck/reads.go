@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -437,11 +438,25 @@ func ghgetRead(args []string, out string) []read {
 	// The latest read wins and a merged pull request is also "closed", so the
 	// lines of one answer make ONE read: MERGED before NOT MERGED before the
 	// state.
-	states := map[string]bool{}
+	// The output must be that one answer and nothing else: a line that is no
+	// label of this call, or a state said twice, may belong to another pull
+	// request, and then nothing is read.
+	states, said := map[string]bool{}, map[string]bool{}
 	for _, l := range kept {
-		if f, v, ok := strings.Cut(l, "\t"); ok {
-			states[fieldState(f, v)] = true
+		if l == "" || strings.HasPrefix(l, "ghget: --field ") {
+			continue
 		}
+		f, v, ok := strings.Cut(l, "\t")
+		if !ok || !slices.Contains(fields, f) {
+			return nil
+		}
+		if f == "merged" || f == "merged_at" || f == "state" {
+			if said[f] {
+				return nil
+			}
+			said[f] = true
+		}
+		states[fieldState(f, v)] = true
 	}
 	for _, s := range []string{"MERGED", "NOT MERGED", "OPEN", "CLOSED"} {
 		if states[s] {
