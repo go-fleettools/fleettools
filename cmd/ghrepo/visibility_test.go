@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -204,6 +205,18 @@ func TestVisibilityReadBack(t *testing.T) {
 	out, err = s.run(t, "public", "--confirm", "o/r")
 	if err == nil || !strings.Contains(err.Error(), "could not be read back") {
 		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+// A request body that cannot be encoded is reported and nothing is written.
+func TestVisibilityEncodeFailureSendsNothing(t *testing.T) {
+	old := encodeVisibility
+	t.Cleanup(func() { encodeVisibility = old })
+	encodeVisibility = func(any) ([]byte, error) { return nil, errors.New("boom") }
+	s := newVisServer(t, "private")
+	out, err := s.run(t, "public", "--confirm", "o/r")
+	if err == nil || !strings.Contains(err.Error(), "encoding the request: boom") || len(s.writes) != 0 {
+		t.Fatalf("%v %q\n%s", err, s.writes, out)
 	}
 }
 

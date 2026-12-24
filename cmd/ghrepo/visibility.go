@@ -41,6 +41,9 @@ const toPrivateNotice = `going from public to private, GitHub loses, per its doc
   the repository leaves the GitHub Archive Program
 `
 
+// encodeVisibility builds the PATCH body; a variable so a test can make it fail.
+var encodeVisibility = json.Marshal
+
 // listBranches reads every branch name, or refuses: a partial list would
 // understate what a change exposes.
 func listBranches(c *http.Client, repoURL, tok string) ([]string, error) {
@@ -111,7 +114,10 @@ func doVisibility(out io.Writer, c *http.Client, repoURL, tok string, r repoInfo
 		fmt.Fprintf(out, "would make it %s\n", action)
 		return nil
 	}
-	payload, _ := json.Marshal(map[string]string{"visibility": action}) // cannot fail
+	payload, err := encodeVisibility(map[string]string{"visibility": action})
+	if err != nil {
+		return fmt.Errorf("visibility: encoding the request: %w", err)
+	}
 	if st, _, err := do(c, http.MethodPatch, repoURL, tok, payload, http.StatusOK); err != nil {
 		if h := visibilityHint(st); h != "" {
 			return fmt.Errorf("visibility: %s: %w", h, err)
