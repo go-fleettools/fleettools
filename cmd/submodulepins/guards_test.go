@@ -1,6 +1,8 @@
 package main
 
 import (
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,8 +33,78 @@ func TestReadCappedRefusesADirectory(t *testing.T) {
 func TestConfigDirReportsAnUnreadableGitFile(t *testing.T) {
 	d := t.TempDir()
 	os.WriteFile(filepath.Join(d, ".git"), make([]byte, maxLocal+1), 0o644)
+	// The error is not printed: without the guard it would quote 4 MiB of NULs,
+	// and a failure buried in that output is one a reader cannot see.
 	if _, err := configDir(d); err == nil || !strings.Contains(err.Error(), ".git is over") {
-		t.Errorf("configDir with an oversized .git file: %v, want the size refusal", err)
+		t.Error("configDir with an oversized .git file did not give the size refusal")
+	}
+}
+
+func TestReadCappedRefusesAnOversizedFile(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "big")
+	os.WriteFile(f, make([]byte, maxLocal+1), 0o644)
+	b, err := readCapped(f)
+	if err == nil || !strings.Contains(err.Error(), "big is over") {
+		t.Errorf("a file of maxLocal+1 bytes was read (%d bytes), not refused", len(b))
+	}
+}
+
+func TestRedirectHopsAreBounded(t *testing.T) {
+	// The chain ends after maxHops+2 hops, so without the bound the hop count
+	// shows up as a wrong answer, not as a hang.
+	var hits int
+	rd := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/loop":
+			if hits++; hits > maxHops+2 {
+				fmt.Fprint(w, `{"full_name":"o/loop","default_branch":"main"}`)
+				return
+			}
+			w.Header().Set("Location", "http://"+r.Host+"/repos/o/loop")
+			w.WriteHeader(301)
+		default:
+			w.WriteHeader(404)
+		}
+	})
+	if _, why, err := rd.inspect("o/loop", "tannevaled/hextra"); err != nil || !strings.Contains(why, "redirects more than") || hits > maxHops+1 {
+		t.Errorf("%d hits, why %q, err %v; want the bound after %d hops", hits, why, err, maxHops)
+	}
+}
+
+func TestRedirectTargetDenied(t *testing.T) {
+	rd := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/old":
+			w.Header().Set("Location", "http://"+r.Host+"/repos/o/denied")
+			w.WriteHeader(301)
+		case "/repos/o/denied":
+			w.WriteHeader(401)
+		default:
+			w.WriteHeader(404)
+		}
+	})
+	if ps, why, err := rd.inspect("o/old", "tannevaled/hextra"); err == nil {
+		t.Errorf("a denied redirect target must be an error (the run stops), got %+v %q", ps, why)
+	}
+}
+
+func TestUnusableGitlinkSha(t *testing.T) {
+	for name, sha := range map[string]string{"empty": "", "spaced": "abc def"} {
+		rd := readerFor(t, map[string]route{
+			"/repos/o/r":                      {200, metaJSON},
+			"/repos/o/r/contents/.gitmodules": {200, fileBody(subText)},
+			"/repos/o/r/contents/th":          {200, fmt.Sprintf(`{"type":"submodule","sha":%q}`, sha)},
+		})
+		if ps, why, err := rd.inspect("o/r", "tannevaled/hextra"); err != nil || len(ps) != 0 || !strings.Contains(why, "not usable") {
+			t.Errorf("%s gitlink sha: %+v %q %v, want \"not usable\"", name, ps, why, err)
+		}
+	}
+}
+
+func TestReleaseBeatsAHigherPrerelease(t *testing.T) {
+	// semver.Compare alone would rank v1.1.0-rc1 above v1.0.0.
+	if !betterTag("v1.0.0", "v1.1.0-rc1") || betterTag("v1.1.0-rc1", "v1.0.0") {
+		t.Error("a release must beat a prerelease of a higher version on the same commit")
 	}
 }
 
