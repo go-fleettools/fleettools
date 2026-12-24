@@ -173,8 +173,15 @@ func TestCyclicTypeNamesDoNotLoop(t *testing.T) {
 	files := map[string]string{
 		"a.go": head + "type A B\ntype B A\nvar x = A{{{Use: \"do-it\"}}}\nvar y = []A{{{Use: \"do-it\"}}}\n",
 	}
-	if r := scanSources(t, files); len(r.Refused) != 0 {
-		t.Errorf("a cycle of names was read as commands: %v", r.Refused)
+	// The code does not compile, so the literal has no type: it is UNREAD, never
+	// read as a command and never passed as clean.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte(files["a.go"]), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmds, unread := Scan(dir)
+	if len(cmds) != 0 || len(unread) != 1 || !strings.Contains(unread[0], "type is unknown") {
+		t.Errorf("a cycle of names: commands %v unread %v, want no command and one unknown-type entry", cmds, unread)
 	}
 }
 
@@ -187,9 +194,12 @@ func TestRepeatedRecursiveTypeNamesEndQuickly(t *testing.T) {
 	for i := 0; i < 64; i++ {
 		lit = "{" + lit + "}"
 	}
-	files := map[string]string{"a.go": head + body + "var x = [][]cobra.Command" + lit + "\n"}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte(head+body+"var x = [][]cobra.Command"+lit+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	start := time.Now()
-	scanSources(t, files)
+	Scan(dir)
 	if d := time.Since(start); d > 5*time.Second {
 		t.Errorf("a deeply nested literal took %v", d)
 	}
