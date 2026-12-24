@@ -126,6 +126,10 @@ func isGenerated(src []byte) bool {
 	return generatedRe.Match(head)
 }
 
+// statRoot is a variable so that a test can fail it: nothing on disk makes it
+// fail once EvalSymlinks has succeeded, short of a race.
+var statRoot = os.Stat
+
 func readFleetRepo(i int, r FleetRepo, lim FleetLimits) ([]*fleetFile, ReadRepo, error) {
 	st := ReadRepo{Repo: r.Name}
 	var out []*fleetFile
@@ -134,7 +138,7 @@ func readFleetRepo(i int, r FleetRepo, lim FleetLimits) ([]*fleetFile, ReadRepo,
 	if err != nil {
 		return nil, st, err
 	}
-	info, err := os.Stat(root)
+	info, err := statRoot(root)
 	if err != nil {
 		return nil, st, err
 	}

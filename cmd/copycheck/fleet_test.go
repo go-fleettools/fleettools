@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,6 +71,29 @@ func TestFleetCompareStatuses(t *testing.T) {
 
 	if code, _, _ := fleetRun(t, a); code != 2 {
 		t.Fatalf("one tree: status %d", code)
+	}
+}
+
+type refusingWriter struct{}
+
+func (refusingWriter) Write([]byte) (int, error) { return 0, errors.New("write refused") }
+
+// Every failure exits 2 and says which it was.
+func TestFleetCompareFailures(t *testing.T) {
+	a := goDir(t, "package c\n\nvar x = 1\n")
+	if code, _, errOut := fleetRun(t, a); code != 2 || !strings.Contains(errOut, "need two trees") {
+		t.Errorf("one tree: %d %q", code, errOut)
+	}
+	var e bytes.Buffer
+	code := cli.Drive(RootCmd(), []string{"fleet", "compare", "--json", "a=" + a, "b=" + a}, refusingWriter{}, &e)
+	if code != 2 || !strings.Contains(e.String(), "write refused") {
+		t.Errorf("unwritable report: %d %q", code, e.String())
+	}
+	// Without the go command there is no standard library to compare with: the
+	// two trees given must not then be reported clean.
+	t.Setenv("PATH", t.TempDir())
+	if code, _, errOut := fleetRun(t, "--std", "a="+a, "b="+a); code != 2 || !strings.Contains(errOut, "go env GOROOT") {
+		t.Errorf("no go command: %d %q", code, errOut)
 	}
 }
 
