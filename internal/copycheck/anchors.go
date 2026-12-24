@@ -313,8 +313,8 @@ func (p *pkgFacts) facts(rel string, src []byte) error {
 }
 
 // extractFacts groups the non-test files of one repository by directory. A file
-// that does not parse is an error, unless lenient.
-func extractFacts(repo int, files []*fleetFile, lenient bool) ([]*pkgFacts, error) {
+// that does not parse is an error, in a reference tree too.
+func extractFacts(repo int, files []*fleetFile) ([]*pkgFacts, error) {
 	by := map[string]*pkgFacts{}
 	var out []*pkgFacts
 	for _, f := range files {
@@ -328,7 +328,7 @@ func extractFacts(repo int, files []*fleetFile, lenient bool) ([]*pkgFacts, erro
 			by[d] = p
 			out = append(out, p)
 		}
-		if err := p.facts(f.rel, f.src); err != nil && !lenient {
+		if err := p.facts(f.rel, f.src); err != nil {
 			return nil, err
 		}
 	}
@@ -337,7 +337,9 @@ func extractFacts(repo int, files []*fleetFile, lenient bool) ([]*pkgFacts, erro
 
 // functionalPass groups anchors by the exact set of packages that hold them, so
 // that nothing chains unrelated packages into one heap.
-func functionalPass(o FleetOptions, facts []*pkgFacts) []Cluster {
+// It also returns the anchors too widely shared to be clustered.
+func functionalPass(o FleetOptions, facts []*pkgFacts) ([]Cluster, []string) {
+	omitted := []string{}
 	holders := map[Anchor][]int{}
 	for i, p := range facts {
 		for a := range p.seen {
@@ -358,7 +360,11 @@ func functionalPass(o FleetOptions, facts []*pkgFacts) []Cluster {
 				ours++
 			}
 		}
-		if len(repos) < 2 || ours == 0 || ours > o.MaxSpread || len(hs) > 2*o.MaxSpread {
+		if len(repos) < 2 || ours == 0 {
+			continue
+		}
+		if ours > o.MaxSpread || len(hs) > 2*o.MaxSpread {
+			omitted = append(omitted, fmt.Sprintf("%s %s (%d packages)", a.Kind, a.Value, len(hs)))
 			continue
 		}
 		sort.Ints(hs)
@@ -400,15 +406,19 @@ func functionalPass(o FleetOptions, facts []*pkgFacts) []Cluster {
 			}
 			return c.Members[i].Package < c.Members[j].Package
 		})
+		strongest := 0.0
 		for _, a := range as {
 			if a.Kind == "api" && sets[key+"shadow"] != nil {
 				a.Kind = "shadow"
 			}
 			c.Anchors = append(c.Anchors, a)
 			c.Score += anchorWeight[a.Kind]
+			strongest = max(strongest, anchorWeight[a.Kind])
 		}
 		c.Score /= float64(len(hs) - 1)
-		if c.Score >= o.MinScore {
+		// Wide sharing lowers the rank, but never hides strong evidence
+		// (an identifier, a magic number, a table, an API).
+		if c.Score >= o.MinScore || strongest >= 3*o.MinScore {
 			out = append(out, c)
 		}
 	}
@@ -418,5 +428,6 @@ func functionalPass(o FleetOptions, facts []*pkgFacts) []Cluster {
 		}
 		return fmt.Sprint(out[i].Members, out[i].Anchors) < fmt.Sprint(out[j].Members, out[j].Anchors)
 	})
-	return out
+	sort.Strings(omitted)
+	return out, omitted
 }

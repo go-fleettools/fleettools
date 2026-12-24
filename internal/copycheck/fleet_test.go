@@ -155,7 +155,8 @@ func TestFleetTableAndShadows(t *testing.T) {
 	s1, s2 := mkRepo(t, "s1", map[string]string{"mix.go": dupA}), mkRepo(t, "s2", map[string]string{"mix.go": dupB, "bad.go": "not go"})
 	s1.Shadow, s2.Shadow = true, true
 	rep = compare(t, mkRepo(t, "c", map[string]string{"w.go": otherGo}), s1, s2)
-	if len(rep.Copies) != 0 || len(rep.Candidates) != 0 || len(rep.Unread) != 0 {
+	// A reference file that does not parse is said, not ignored.
+	if len(rep.Copies) != 0 || len(rep.Candidates) != 0 || len(rep.Unread) != 1 || rep.Unread[0].Repo != "s2" {
 		t.Fatalf("shadow/shadow: %+v", rep)
 	}
 }
@@ -237,7 +238,8 @@ func TestFleetSpreadIsBoilerplate(t *testing.T) {
 		o.Repos = append(o.Repos, mkRepo(t, n, map[string]string{"m.go": dupA, "d.go": derOne}))
 	}
 	rep, err := CompareFleet(o)
-	if err != nil || len(rep.Copies) != 0 || len(rep.Candidates) != 0 {
+	// The copy stays; the anchors make no cluster, and each is listed.
+	if err != nil || len(rep.Copies) != 1 || len(rep.Candidates) != 0 || len(rep.Omitted) != 4 {
 		t.Fatalf("%v %+v", err, rep)
 	}
 }

@@ -155,6 +155,63 @@ type ShapeMatch struct {
 
 type hit struct{ our, ref int } // token positions
 
+// block judges one chain of hits, sorted by position in our file.
+func (ix *ShapeIndex) block(our, ref *ShapeFile, blk []hit, minTokens int, minSim float64) (ShapeMatch, bool) {
+	var none ShapeMatch
+	if len(blk) == 0 {
+		return none, false
+	}
+	first, last := blk[0].our, blk[len(blk)-1].our
+	span := last - first + ix.k
+	if span < minTokens {
+		return none, false
+	}
+	// our fingerprints inside [first, last]
+	lo := sort.Search(len(our.FPs), func(i int) bool { return our.FPs[i].Pos >= first })
+	hi := sort.Search(len(our.FPs), func(i int) bool { return our.FPs[i].Pos > last })
+	if hi <= lo {
+		return none, false
+	}
+	seen := map[int]bool{}
+	rmin, rmax := blk[0].ref, blk[0].ref
+	for _, h := range blk {
+		seen[h.our] = true
+		if h.ref < rmin {
+			rmin = h.ref
+		}
+		if h.ref > rmax {
+			rmax = h.ref
+		}
+	}
+	// The reference side must be as big as ours, within half: one dense line of
+	// a reference (an inline-asm blob, a long table row) cannot be the source of
+	// a 339-token function, whatever its hashes say (measured against ffmpeg's
+	// arm/aac.h).
+	if rmax-rmin+ix.k < span/2 {
+		return none, false
+	}
+	sim := float64(len(seen)) / float64(hi-lo)
+	if sim > 1 {
+		sim = 1
+	}
+	if sim < minSim {
+		return none, false
+	}
+	re := rmax + ix.k - 1
+	if re >= len(ref.Toks) {
+		re = len(ref.Toks) - 1
+	}
+	ol := last + ix.k - 1
+	if ol >= len(our.Toks) {
+		ol = len(our.Toks) - 1
+	}
+	return ShapeMatch{
+		OurFile: our.Path, OurStart: our.Toks[first].Line, OurEnd: our.Toks[ol].Line,
+		RefFile: ref.Path, RefStart: ref.Toks[rmin].Line, RefEnd: ref.Toks[re].Line,
+		Tokens: span, Similarity: sim,
+	}, true
+}
+
 // Match streams one reference file past the index.
 //
 // A block is a chain of hits sorted by position in OUR file, cut where the gap
@@ -179,59 +236,9 @@ func (ix *ShapeIndex) Match(ref *ShapeFile, minTokens int, minSim float64, maxGa
 		})
 		start := 0
 		flush := func(end int) {
-			blk := hits[start:end]
-			if len(blk) == 0 {
-				return
+			if m, ok := ix.block(our, ref, hits[start:end], minTokens, minSim); ok {
+				out = append(out, m)
 			}
-			first, last := blk[0].our, blk[len(blk)-1].our
-			span := last - first + ix.k
-			if span < minTokens {
-				return
-			}
-			// our fingerprints inside [first, last]
-			lo := sort.Search(len(our.FPs), func(i int) bool { return our.FPs[i].Pos >= first })
-			hi := sort.Search(len(our.FPs), func(i int) bool { return our.FPs[i].Pos > last })
-			if hi <= lo {
-				return
-			}
-			seen := map[int]bool{}
-			rmin, rmax := blk[0].ref, blk[0].ref
-			for _, h := range blk {
-				seen[h.our] = true
-				if h.ref < rmin {
-					rmin = h.ref
-				}
-				if h.ref > rmax {
-					rmax = h.ref
-				}
-			}
-			// The reference side must be as big as ours, within half: one dense
-			// line of a reference (an inline-asm blob, a long table row) cannot
-			// be the source of a 339-token function, whatever its hashes say
-			// (measured against ffmpeg's arm/aac.h).
-			if rmax-rmin+ix.k < span/2 {
-				return
-			}
-			sim := float64(len(seen)) / float64(hi-lo)
-			if sim > 1 {
-				sim = 1
-			}
-			if sim < minSim {
-				return
-			}
-			re := rmax + ix.k - 1
-			if re >= len(ref.Toks) {
-				re = len(ref.Toks) - 1
-			}
-			ol := last + ix.k - 1
-			if ol >= len(our.Toks) {
-				ol = len(our.Toks) - 1
-			}
-			out = append(out, ShapeMatch{
-				OurFile: our.Path, OurStart: our.Toks[first].Line, OurEnd: our.Toks[ol].Line,
-				RefFile: ref.Path, RefStart: ref.Toks[rmin].Line, RefEnd: ref.Toks[re].Line,
-				Tokens: span, Similarity: sim,
-			})
 		}
 		for i := 1; i < len(hits); i++ {
 			gap := hits[i].our - hits[i-1].our

@@ -115,7 +115,7 @@ func fleetCompareCmd() *cobra.Command {
 	f.Float64Var(&o.MinSim, "min-sim", o.MinSim, "similarity (0..1) a block needs")
 	f.IntVar(&o.ShapeK, "shape-k", o.ShapeK, "shape fingerprint window, in tokens")
 	f.IntVar(&o.ShapeW, "shape-w", o.ShapeW, "shape winnowing window")
-	f.IntVar(&o.MaxSpread, "max-spread", o.MaxSpread, "ignore what more files or packages than this share")
+	f.IntVar(&o.MaxSpread, "max-spread", o.MaxSpread, "above this many files, match against the first one only; above this many packages, list an anchor as omitted")
 	f.Float64Var(&o.MinScore, "min-score", o.MinScore, "evidence weight a candidate cluster needs")
 	return c
 }
@@ -157,6 +157,9 @@ func printFleet(w io.Writer, rep *copycheck.FleetReport) {
 			}
 			fmt.Fprintf(w, "    %s %s (%s)\n", m.Repo, m.Package, strings.Join(ev, " "))
 		}
+	}
+	for _, a := range rep.Omitted {
+		fmt.Fprintln(w, "OMITTED, too widely shared to cluster: "+a)
 	}
 	for _, r := range rep.Read {
 		fmt.Fprintf(w, "read: %s, %d files (%d tests), %d generated skipped\n", r.Repo, r.Files, r.TestFiles, r.Generated)

@@ -11,14 +11,14 @@ package copycheck
 //     different code, and only ever proposes a CANDIDATE.
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
 	"go/token"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,11 +38,14 @@ type FleetLimits struct {
 	Files     int
 	FileBytes int64
 	RepoBytes int64
+	// PairHits bounds the fingerprint pairs one file may raise against the
+	// others: repetitive text raises them by the square of its size.
+	PairHits int
 }
 
 // DefaultFleetLimits are far above any repository of ours.
 func DefaultFleetLimits() FleetLimits {
-	return FleetLimits{Files: 20000, FileBytes: 4 << 20, RepoBytes: 256 << 20}
+	return FleetLimits{Files: 20000, FileBytes: 4 << 20, RepoBytes: 256 << 20, PairHits: 2 << 20}
 }
 
 // FleetOptions are what CompareFleet needs.
@@ -52,8 +55,9 @@ type FleetOptions struct {
 
 	ShapeK, ShapeW, MinTokens int
 	MinSim                    float64
-	// MaxSpread: a fingerprint found in more files than this is boilerplate;
-	// an anchor shared by more packages than this says nothing.
+	// MaxSpread: a fingerprint found in more files than this is matched against
+	// its first holder only, not pair by pair; an anchor shared by more
+	// packages than this makes no cluster and is listed as omitted.
 	MaxSpread int
 	// MinScore is the weight a candidate cluster needs to be reported.
 	MinScore float64
@@ -103,6 +107,8 @@ type FleetReport struct {
 	Unread     []Unread   `json:"unread"`
 	Copies     []DupBlock `json:"copies"`
 	Candidates []Cluster  `json:"functional_candidates"`
+	// Omitted: anchors too widely shared to be clustered.
+	Omitted []string `json:"omitted_anchors"`
 }
 
 // CandidateNote is printed with every functional result.
@@ -115,15 +121,11 @@ type fleetFile struct {
 	test bool
 }
 
-var generatedRe = regexp.MustCompile(`(?m)^// Code generated .* DO NOT EDIT\.\r?$`)
-
-// isGenerated applies the Go convention: the header line before the package clause.
+// isGenerated applies the Go convention (ast.IsGenerated): the header comment
+// before the package clause. A header that only appears in a string is not one.
 func isGenerated(src []byte) bool {
-	head := src
-	if i := bytes.Index(src, []byte("\npackage ")); i >= 0 {
-		head = src[:i]
-	}
-	return generatedRe.Match(head)
+	f, err := parser.ParseFile(token.NewFileSet(), "", src, parser.PackageClauseOnly|parser.ParseComments)
+	return err == nil && ast.IsGenerated(f)
 }
 
 // statRoot is a variable so that a test can fail it: nothing on disk makes it
@@ -156,8 +158,11 @@ func readFleetRepo(i int, r FleetRepo, lim FleetLimits) ([]*fleetFile, ReadRepo,
 			}
 			return nil
 		}
-		if !d.Type().IsRegular() || !strings.HasSuffix(name, ".go") {
+		if !strings.HasSuffix(name, ".go") {
 			return nil
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("%s is a link or a special file, not read", p[len(root)+1:])
 		}
 		fi, err := d.Info()
 		if err != nil {
@@ -280,8 +285,7 @@ func CompareFleet(o FleetOptions) (*FleetReport, error) {
 		fsr, st, err := readFleetRepo(i, r, o.Limits)
 		var pf []*pkgFacts
 		if err == nil {
-			// A reference tree may hold files meant not to parse.
-			pf, err = extractFacts(i, fsr, r.Shadow)
+			pf, err = extractFacts(i, fsr)
 		}
 		if err != nil {
 			rep.Unread = append(rep.Unread, Unread{r.Name, err.Error()})
@@ -291,16 +295,20 @@ func CompareFleet(o FleetOptions) (*FleetReport, error) {
 		files = append(files, fsr...)
 		facts = append(facts, pf...)
 	}
-	rep.Copies = copyPass(o, files)
-	rep.Candidates = functionalPass(o, facts)
+	var skipped []Unread
+	rep.Copies, skipped = copyPass(o, files)
+	rep.Unread = append(rep.Unread, skipped...)
+	rep.Candidates, rep.Omitted = functionalPass(o, facts)
 	return rep, nil
 }
 
-func copyPass(o FleetOptions, files []*fleetFile) []DupBlock {
+// copyPass returns the blocks, and the files it could not compare.
+func copyPass(o FleetOptions, files []*fleetFile) ([]DupBlock, []Unread) {
 	const tableK = 8 // as in the gate
 	sf := make([]*ShapeFile, len(files))
 	tf := make([]*TableFile, len(files))
-	spread := map[uint64]int{}
+	// spread counts the files holding a fingerprint; hub is the first of ours.
+	spread, hub := map[uint64]int{}, map[uint64]int{}
 	for i, f := range files {
 		id := strconv.Itoa(i)
 		sf[i] = fleetShape(id, f.src, o.ShapeK, o.ShapeW)
@@ -310,17 +318,11 @@ func copyPass(o FleetOptions, files []*fleetFile) []DupBlock {
 			if !seen[fp.Hash] {
 				seen[fp.Hash] = true
 				spread[fp.Hash]++
+				if _, ok := hub[fp.Hash]; !ok && !o.Repos[f.repo].Shadow {
+					hub[fp.Hash] = i
+				}
 			}
 		}
-	}
-	for _, s := range sf {
-		kept := s.FPs[:0]
-		for _, fp := range s.FPs {
-			if spread[fp.Hash] <= o.MaxSpread {
-				kept = append(kept, fp)
-			}
-		}
-		s.FPs = kept
 	}
 	six, tix := NewShapeIndex(sf, o.ShapeK), NewTableIndex(tf, tableK)
 	byID := func(id string) int {
@@ -335,14 +337,45 @@ func copyPass(o FleetOptions, files []*fleetFile) []DupBlock {
 		return DupLocation{o.Repos[f.repo].Name, f.rel, s, e}
 	}
 	var pairs []DupBlock
+	var skipped []Unread
 	for i, ref := range files {
-		for _, m := range six.Match(sf[i], o.MinTokens, o.MinSim, 40, 24) {
-			our := files[byID(m.OurFile)]
-			if !wanted(our, ref) {
-				continue
+		per, n := map[int][]hit{}, 0
+		for _, fp := range sf[i].FPs {
+			if n > o.Limits.PairHits {
+				break
 			}
-			pairs = append(pairs, DupBlock{Kind: "code", Test: our.test || ref.test, Tokens: m.Tokens, Similarity: m.Similarity,
-				Locations: []DupLocation{loc(our, m.OurStart, m.OurEnd), loc(ref, m.RefStart, m.RefEnd)}})
+			wide := spread[fp.Hash] > o.MaxSpread
+			for _, l := range six.by[fp.Hash] {
+				if !wanted(files[l.file], ref) {
+					continue
+				}
+				if h, ok := hub[fp.Hash]; wide && (!ok || h != l.file) {
+					continue
+				}
+				per[l.file] = append(per[l.file], hit{sf[l.file].FPs[l.idx].Pos, fp.Pos})
+				n++
+			}
+		}
+		tables := 0
+		for _, fps := range tf[i].fps {
+			for _, fp := range fps {
+				tables += len(tix.by[fp.Hash])
+			}
+		}
+		if n > o.Limits.PairHits || tables > o.Limits.PairHits {
+			skipped = append(skipped, Unread{o.Repos[ref.repo].Name, fmt.Sprintf("%s is too repetitive to compare: over %d fingerprint pairs", ref.rel, o.Limits.PairHits)})
+			continue
+		}
+		for j, hits := range per {
+			for _, ch := range chains(hits, 40, 24) {
+				m, ok := six.block(sf[j], sf[i], ch, o.MinTokens, o.MinSim)
+				if !ok {
+					continue
+				}
+				our := files[j]
+				pairs = append(pairs, DupBlock{Kind: "code", Test: our.test || ref.test, Tokens: m.Tokens, Similarity: m.Similarity,
+					Locations: []DupLocation{loc(our, m.OurStart, m.OurEnd), loc(ref, m.RefStart, m.RefEnd)}})
+			}
 		}
 		for _, m := range tix.Match(tf[i], 16, 4) {
 			our := files[byID(m.OurFile)]
@@ -353,7 +386,17 @@ func copyPass(o FleetOptions, files []*fleetFile) []DupBlock {
 				Locations: []DupLocation{loc(our, m.OurStart, m.OurEnd), loc(ref, m.RefStart, m.RefEnd)}})
 		}
 	}
-	return mergeBlocks(pairs)
+	// The chains come out of maps: order the pairs before they are merged.
+	sort.Slice(pairs, func(a, b int) bool {
+		x, y := pairs[a], pairs[b]
+		for i := range x.Locations {
+			if x.Locations[i] != y.Locations[i] {
+				return lessLoc(x.Locations[i], y.Locations[i])
+			}
+		}
+		return x.Tokens > y.Tokens
+	})
+	return mergeBlocks(pairs), skipped
 }
 
 // sameBlock: the same file, and at least half of the shorter range in common.
