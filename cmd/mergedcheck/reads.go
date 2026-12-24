@@ -388,27 +388,27 @@ func apiRead(args []string, out string) []read {
 	return nil
 }
 
-// ghgetRead reads `ghget repos/o/r/pulls/N [--field state|merged]`: gh is
-// retired, so this is how a pull request's state is read. With --field the
-// output is one bare value ("closed", "true"); without it, the whole object.
-// Only `merged` true says MERGED: `state` closed does not (a closed pull
-// request may be unmerged), and `merged` false says NOT MERGED.
+// ghgetRead reads `ghget repos/o/r/pulls/N [--field state|merged]...`: gh is
+// retired, so this is how a pull request's state is read. With one --field the
+// output is one bare value ("closed", "true"), with several each line is
+// "<field>\t<value>", without any it is the whole object. Only `merged` true
+// says MERGED: `state` closed does not (a closed pull request may be
+// unmerged), and `merged` false says NOT MERGED.
 func ghgetRead(args []string, out string) []read {
-	var field string
-	var rest []string
+	var fields, rest []string
 	for i := 0; i < len(args); i++ {
 		a := trimQuotes(args[i])
 		switch {
 		case a == "--field" && i+1 < len(args):
-			field = trimQuotes(args[i+1])
+			fields = append(fields, trimQuotes(args[i+1]))
 			i++
 		case strings.HasPrefix(a, "--field="):
-			field = strings.TrimPrefix(a, "--field=")
+			fields = append(fields, strings.TrimPrefix(a, "--field="))
 		default:
 			rest = append(rest, a)
 		}
 	}
-	if field == "" {
+	if len(fields) == 0 || (len(fields) == 1 && fields[0] == "") {
 		return apiRead(rest, out)
 	}
 	var r ref
@@ -428,18 +428,43 @@ func ghgetRead(args []string, out string) []read {
 			kept = append(kept, l)
 		}
 	}
-	v := strings.ToLower(strings.TrimSpace(strings.Join(kept, "\n")))
-	switch {
-	case field == "merged_at" && v != "" && v != "null" && !strings.ContainsAny(v, " \n"):
-		return []read{{r, "MERGED", "ghget"}}
-	case field == "merged" && v == "true":
-		return []read{{r, "MERGED", "ghget"}}
-	case field == "merged" && v == "false":
-		return []read{{r, "NOT MERGED", "ghget"}}
-	case field == "state" && (v == "open" || v == "closed"):
-		return []read{{r, strings.ToUpper(v), "ghget"}}
+	if len(fields) == 1 {
+		if s := fieldState(fields[0], strings.Join(kept, "\n")); s != "" {
+			return []read{{r, s, "ghget"}}
+		}
+		return nil
+	}
+	// The latest read wins and a merged pull request is also "closed", so the
+	// lines of one answer make ONE read: MERGED before NOT MERGED before the
+	// state.
+	states := map[string]bool{}
+	for _, l := range kept {
+		if f, v, ok := strings.Cut(l, "\t"); ok {
+			states[fieldState(f, v)] = true
+		}
+	}
+	for _, s := range []string{"MERGED", "NOT MERGED", "OPEN", "CLOSED"} {
+		if states[s] {
+			return []read{{r, s, "ghget"}}
+		}
 	}
 	return nil
+}
+
+// fieldState is the state one field of a pull request says, or "".
+func fieldState(field, value string) string {
+	v := strings.ToLower(strings.TrimSpace(value))
+	switch {
+	case field == "merged_at" && v != "" && v != "null" && !strings.ContainsAny(v, " \n"):
+		return "MERGED"
+	case field == "merged" && v == "true":
+		return "MERGED"
+	case field == "merged" && v == "false":
+		return "NOT MERGED"
+	case field == "state" && (v == "open" || v == "closed"):
+		return strings.ToUpper(v)
+	}
+	return ""
 }
 
 var (

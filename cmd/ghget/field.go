@@ -28,14 +28,9 @@ const (
 // body it comes from. empty reports that the path crossed an array with no
 // element, so that zero lines is not mistaken for an answer.
 func pick(res []byte, field string) (lines []string, empty bool, err error) {
-	dec := json.NewDecoder(bytes.NewReader(res))
-	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
-		return nil, false, fmt.Errorf("--field: answer is not JSON: %w", err)
-	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, false, fmt.Errorf("--field: answer is not JSON: trailing data")
+	v, err := decode(res)
+	if err != nil {
+		return nil, false, err
 	}
 	w := walker{field: field}
 	if err := w.walk(v, strings.Split(field, "."), ""); err != nil {
@@ -44,11 +39,70 @@ func pick(res []byte, field string) (lines []string, empty bool, err error) {
 	return w.lines, w.empty, nil
 }
 
+// pickAll is pick for several paths of one answer (a repeated --field). Each
+// line is "<path>\t<value>", grouped by path in the order given. A value never
+// holds a tab (such a string is quoted and escaped) and checkFields keeps one
+// out of the path, so the first tab of a line ends the path. The bound of pick
+// holds for the total. It is all or nothing: one path that fails leaves no
+// line. empty lists the paths that gave no line because they crossed an empty
+// array.
+func pickAll(res []byte, fields []string) (lines, empty []string, err error) {
+	v, err := decode(res)
+	if err != nil {
+		return nil, nil, err
+	}
+	size := 0
+	for _, field := range fields {
+		w := walker{field: field, prefix: field + "\t", size: size}
+		if err := w.walk(v, strings.Split(field, "."), ""); err != nil {
+			return nil, nil, err
+		}
+		if w.empty && len(w.lines) == 0 {
+			empty = append(empty, field)
+		}
+		size = w.size
+		lines = append(lines, w.lines...)
+	}
+	return lines, empty, nil
+}
+
+// checkFields refuses, before any request, a repeated --field whose path cannot
+// label its lines: an empty one, or one holding a tab or a line break.
+func checkFields(fields []string) error {
+	if len(fields) < 2 {
+		return nil
+	}
+	for _, f := range fields {
+		bad := f == "" || !utf8.ValidString(f)
+		for _, r := range f {
+			bad = bad || unicode.IsControl(r) || r == lineSep || r == paraSep
+		}
+		if bad {
+			return fmt.Errorf("--field %q: with several --field, each must be a non-empty path without control characters", f)
+		}
+	}
+	return nil
+}
+
+func decode(res []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(res))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, fmt.Errorf("--field: answer is not JSON: %w", err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("--field: answer is not JSON: trailing data")
+	}
+	return v, nil
+}
+
 type walker struct {
-	field string
-	lines []string
-	size  int
-	empty bool
+	field  string
+	prefix string // put before every line, and counted in size
+	lines  []string
+	size   int
+	empty  bool
 }
 
 // index classifies a segment: numeric when it looks like an integer (an
@@ -129,15 +183,15 @@ func (w *walker) emit(v any) error {
 	if !raw {
 		n = escapedLen(b)
 	}
-	if w.size+n+1 > maxResponse {
+	if w.size+len(w.prefix)+n+1 > maxResponse {
 		return over
 	}
 	s := string(b)
 	if !raw {
 		s = escapeControls(b, n)
 	}
-	w.size += n + 1
-	w.lines = append(w.lines, s)
+	w.size += len(w.prefix) + n + 1
+	w.lines = append(w.lines, w.prefix+s)
 	return nil
 }
 
