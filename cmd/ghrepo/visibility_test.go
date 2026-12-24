@@ -181,6 +181,17 @@ func TestVisibilityUnreadSendsNothing(t *testing.T) {
 	}
 }
 
+// A refused branch listing is reported as the server's answer, not as whatever
+// its empty body fails to decode into.
+func TestVisibilityBranchRefusalNamesTheStatus(t *testing.T) {
+	s := newVisServer(t, "private")
+	s.branchCode = http.StatusForbidden
+	out, err := s.run(t, "public", "--confirm", "o/r")
+	if err == nil || !strings.Contains(err.Error(), "403 Forbidden") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
 func TestVisibilityReadBack(t *testing.T) {
 	s := newVisServer(t, "private")
 	s.stuck = true

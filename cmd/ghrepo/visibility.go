@@ -111,10 +111,7 @@ func doVisibility(out io.Writer, c *http.Client, repoURL, tok string, r repoInfo
 		fmt.Fprintf(out, "would make it %s\n", action)
 		return nil
 	}
-	payload, err := json.Marshal(map[string]string{"visibility": action})
-	if err != nil {
-		return err
-	}
+	payload, _ := json.Marshal(map[string]string{"visibility": action}) // cannot fail
 	if st, _, err := do(c, http.MethodPatch, repoURL, tok, payload, http.StatusOK); err != nil {
 		if h := visibilityHint(st); h != "" {
 			return fmt.Errorf("visibility: %s: %w", h, err)
