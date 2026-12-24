@@ -19,8 +19,10 @@ type run struct {
 	hits        []hit
 }
 
-// near: the gap between a and b is at most maxGap, in both files, so that the
-// answer does not depend on which file is ours.
+// near: the gap between a and b is at most maxGap, in both files. This test is
+// symmetric; the judgment of a chain (ShapeIndex.block) measures span and
+// similarity on our side, so an EDITED copy can still be found in one argument
+// order and not the other. An exact copy is found in both.
 func near(a, b run, maxGap int) bool {
 	our := max(a.first, b.first) - min(a.last, b.last)
 	ref := max(a.first+a.diag, b.first+b.diag) - min(a.last+a.diag, b.last+b.diag)
