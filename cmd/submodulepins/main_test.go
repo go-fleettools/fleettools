@@ -64,8 +64,9 @@ func TestEndToEnd(t *testing.T) {
 			fmt.Fprint(w, `{"resources":{"core":{"remaining":4000},"graphql":{"remaining":4000}}}`)
 		case "/repos/tannevaled/hextra/tags":
 			fmt.Fprintf(w, `[{"name":"v0.26.0","commit":{"sha":%q}}]`, sha)
-		case "/repos/o/old-name": // renamed: answers under its new name
-			fmt.Fprint(w, `{"full_name":"o/sub","default_branch":"main"}`)
+		case "/repos/o/old-name": // renamed: GitHub answers 301 to the new name
+			w.Header().Set("Location", "http://"+r.Host+"/repos/o/sub")
+			w.WriteHeader(301)
 		case "/repos/o/sub":
 			fmt.Fprint(w, `{"full_name":"o/sub","default_branch":"main"}`)
 		case "/repos/o/sub/contents/.gitmodules":

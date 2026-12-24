@@ -79,7 +79,7 @@ func TestInspectOutcomes(t *testing.T) {
 		{"repo access denied", map[string]route{"/repos/o/r": {401, ""}}, true, "", 0},
 		{".gitmodules access denied", map[string]route{"/repos/o/r": {200, metaJSON}, "/repos/o/r/contents/.gitmodules": {401, ""}}, true, "", 0},
 		{".gitmodules not JSON", map[string]route{"/repos/o/r": {200, metaJSON}, "/repos/o/r/contents/.gitmodules": {200, "{"}}, true, "", 0},
-		{".gitmodules bad base64", map[string]route{"/repos/o/r": {200, metaJSON}, "/repos/o/r/contents/.gitmodules": {200, `{"encoding":"base64","content":"!!!"}`}}, true, "", 0},
+		{".gitmodules bad base64", map[string]route{"/repos/o/r": {200, metaJSON}, "/repos/o/r/contents/.gitmodules": {200, `{"type":"file","encoding":"base64","content":"!!!"}`}}, true, "", 0},
 		{".gitmodules server error", map[string]route{"/repos/o/r": {200, metaJSON}, "/repos/o/r/contents/.gitmodules": {500, ""}}, false, ".gitmodules HTTP 500", 0},
 		{"gitlink access denied", map[string]route{"/repos/o/r": {200, metaJSON}, "/repos/o/r/contents/.gitmodules": gm, "/repos/o/r/contents/th": {401, ""}}, true, "", 0},
 		{"gitlink missing", map[string]route{"/repos/o/r": {200, metaJSON}, "/repos/o/r/contents/.gitmodules": gm}, false, "gitlink is unreadable (HTTP 404", 0},

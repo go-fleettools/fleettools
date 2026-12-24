@@ -210,7 +210,7 @@ func TestRequestsAreEscaped(t *testing.T) {
 			fmt.Fprint(w, `{"full_name":"o/r","default_branch":"feat#1"}`)
 		case "/repos/o/r/contents/.gitmodules":
 			fmt.Fprintf(w, `{"type":"file","encoding":"base64","content":%q}`,
-				enc("[submodule \"x\"]\n\tpath = a?b#c\n\turl = https://github.com/tannevaled/hextra\n"))
+				enc("[submodule \"x\"]\n\tpath = \"a?b#c\"\n\turl = https://github.com/tannevaled/hextra\n"))
 		case "/repos/o/r/contents/a?b#c":
 			fmt.Fprint(w, `{"type":"submodule","sha":"abc"}`)
 		default:

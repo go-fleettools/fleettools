@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"path"
@@ -32,6 +33,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/go-fleettools/fleettools/internal/cli"
 	"github.com/go-fleettools/fleettools/internal/fleet"
@@ -39,6 +41,7 @@ import (
 	"github.com/go-fleettools/fleettools/internal/ghtoken"
 	"github.com/spf13/cobra"
 	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/semver"
 )
 
 const longHelp = `Lists the distinct repositories that pin an upstream repository, as a git
@@ -111,7 +114,7 @@ func repoOf(u, origin string) (slug string, ok bool, err error) {
 		if perr != nil {
 			return "", false, fmt.Errorf("url %q: %v", u, perr)
 		}
-		if h := strings.ToLower(pu.Hostname()); h != "github.com" && h != "www.github.com" {
+		if !githubHost(pu.Hostname()) {
 			return "", false, nil
 		}
 		p = pu.Path
@@ -124,7 +127,7 @@ func repoOf(u, origin string) (slug string, ok bool, err error) {
 		if j := strings.LastIndex(host, "@"); j >= 0 {
 			host = host[j+1:]
 		}
-		if h := strings.ToLower(host); h != "github.com" && h != "www.github.com" {
+		if !githubHost(host) {
 			return "", false, nil
 		}
 		p = u[i+1:]
@@ -135,8 +138,48 @@ func repoOf(u, origin string) (slug string, ok bool, err error) {
 	if segs := strings.Split(p, "/"); len(segs) != 2 || segs[0] == "" || segs[1] == "" {
 		return "", false, nil
 	}
+	if !validSlug(p) {
+		return "", false, fmt.Errorf("url %q: %q is not a valid GitHub owner/name", u, p)
+	}
 	return p, true, nil
 }
+
+// githubHost accepts github.com, www.github.com and the SSH-over-443 host.
+func githubHost(h string) bool {
+	switch strings.ToLower(h) {
+	case "github.com", "www.github.com", "ssh.github.com":
+		return true
+	}
+	return false
+}
+
+// validSlug applies GitHub's character rules to owner/name, so a value read
+// from a local config is never sent to the API as a path of its own making.
+func validSlug(s string) bool {
+	o, n, ok := strings.Cut(s, "/")
+	return ok && len(o) <= 39 && len(n) <= 100 && upstreamRe.MatchString(s) &&
+		!strings.HasSuffix(o, "-") && n != "." && n != ".."
+}
+
+// readCapped reads a local file, refusing one over maxLocal bytes: a clone is
+// another session's data, not trusted to be small.
+func readCapped(name string) ([]byte, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxLocal+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxLocal {
+		return nil, fmt.Errorf("%s is over %d bytes", filepath.Base(name), maxLocal)
+	}
+	return b, nil
+}
+
+const maxLocal = 4 << 20
 
 // configDir is the directory holding a clone's config: its .git directory, or
 // for a worktree (whose .git is a file) the common dir of its gitdir.
@@ -149,7 +192,7 @@ func configDir(dir string) (string, error) {
 	if fi.IsDir() {
 		return g, nil
 	}
-	b, err := os.ReadFile(g)
+	b, err := readCapped(g)
 	if err != nil {
 		return "", err
 	}
@@ -157,7 +200,7 @@ func configDir(dir string) (string, error) {
 	if !filepath.IsAbs(gd) { // worktree.useRelativePaths: relative to the .git file's directory
 		gd = filepath.Join(dir, gd)
 	}
-	cd, err := os.ReadFile(filepath.Join(gd, "commondir"))
+	cd, err := readCapped(filepath.Join(gd, "commondir"))
 	if err != nil {
 		return "", err
 	}
@@ -171,7 +214,7 @@ func originSlug(dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	cfg, err := os.ReadFile(filepath.Join(cfgDir, "config"))
+	cfg, err := readCapped(filepath.Join(cfgDir, "config"))
 	if err != nil {
 		return "", err
 	}
@@ -179,7 +222,10 @@ func originSlug(dir string) (string, error) {
 	if m == nil {
 		return "", fmt.Errorf("no origin remote")
 	}
-	s, ok, _ := repoOf(string(m[1]), "")
+	s, ok, rerr := repoOf(string(m[1]), "")
+	if rerr != nil {
+		return "", fmt.Errorf("origin %q: %v", m[1], rerr)
+	}
 	if !ok {
 		return "", fmt.Errorf("origin %q is not GitHub", m[1])
 	}
@@ -192,13 +238,21 @@ func originSlug(dir string) (string, error) {
 // origin. An error means a url could not be resolved: the caller lists the
 // directory as UNREAD, never as "does not mention".
 func mentions(dir, upstream string) (bool, error) {
-	if b, err := os.ReadFile(filepath.Join(dir, "go.mod")); err == nil &&
-		strings.Contains(strings.ToLower(string(b)), "github.com/"+strings.ToLower(upstream)) {
-		return true, nil
+	b, err := readCapped(filepath.Join(dir, "go.mod"))
+	switch {
+	case err == nil:
+		if strings.Contains(strings.ToLower(string(b)), "github.com/"+strings.ToLower(upstream)) {
+			return true, nil
+		}
+	case !errors.Is(err, fs.ErrNotExist):
+		return false, err
 	}
-	b, err := os.ReadFile(filepath.Join(dir, ".gitmodules"))
-	if err != nil {
+	b, err = readCapped(filepath.Join(dir, ".gitmodules"))
+	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
+	}
+	if err != nil {
+		return false, err
 	}
 	origin, _ := originSlug(dir) // "" when unreadable: only a relative url then fails
 	subs, rerr := parseGitmodules(string(b), upstream, origin)
@@ -247,14 +301,42 @@ func candidates(roots []string, upstream string) (slugs, unresolved []string, er
 
 type submodule struct{ path, url string }
 
-// unquote strips the double quotes git config allows around a value.
-func unquote(v string) string {
-	if strings.HasPrefix(v, `"`) {
-		if s, err := strconv.Unquote(v); err == nil {
-			return s
+// cfgValue reads a git config value as git does: double quotes group text
+// (with the escapes \n \t \b \\ \"), and an unquoted # or ; starts a comment.
+// Trailing unquoted whitespace is dropped.
+func cfgValue(v string) string {
+	var b strings.Builder
+	inQ := false
+	keep := 0 // length of b without trailing unquoted spaces
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		switch {
+		case c == '\\' && i+1 < len(v):
+			i++
+			switch v[i] {
+			case 'n':
+				b.WriteByte('\n')
+			case 't':
+				b.WriteByte('\t')
+			case 'b':
+				b.WriteByte('\b')
+			default:
+				b.WriteByte(v[i])
+			}
+			keep = b.Len()
+		case c == '"':
+			inQ = !inQ
+			keep = b.Len()
+		case !inQ && (c == '#' || c == ';'):
+			return b.String()[:keep]
+		case !inQ && (c == ' ' || c == '\t'):
+			b.WriteByte(c)
+		default:
+			b.WriteByte(c)
+			keep = b.Len()
 		}
 	}
-	return v
+	return b.String()[:keep]
 }
 
 // parseGitmodules returns the entries whose url is the upstream. Keys are
@@ -272,6 +354,10 @@ func parseGitmodules(text, upstream, origin string) ([]submodule, error) {
 			switch {
 			case err != nil:
 				errs = append(errs, err.Error())
+			case ok && strings.EqualFold(slug, upstream) && unsafeText(cur.path):
+				// The path is printed and requested: a newline in it could forge
+				// a line of output, so the entry is unread, never reported.
+				errs = append(errs, fmt.Sprintf("path %q of a submodule on %s holds a control character", cur.path, upstream))
 			case ok && strings.EqualFold(slug, upstream) && cur.path != "":
 				out = append(out, cur)
 			}
@@ -281,7 +367,7 @@ func parseGitmodules(text, upstream, origin string) ([]submodule, error) {
 	for _, l := range strings.Split(text, "\n") {
 		l = strings.TrimSpace(l)
 		k, v, ok := strings.Cut(l, "=")
-		k, v = strings.ToLower(strings.TrimSpace(k)), unquote(strings.TrimSpace(v))
+		k, v = strings.ToLower(strings.TrimSpace(k)), cfgValue(strings.TrimSpace(v))
 		switch {
 		case strings.HasPrefix(l, "["):
 			flush()
@@ -375,7 +461,35 @@ func parseGoMod(text, upstream string) ([]gomodPin, error) {
 				note: short(rq.Mod.Path) + " " + rq.Mod.Version + " => " + rep.New.Path + " " + rep.New.Version})
 		}
 	}
+	// Directories and module paths come from an untrusted go.mod and are printed
+	// on a line of their own format: a control character or a space could forge
+	// another pin, so the entry is refused (UNREAD), never printed raw.
+	for _, g := range out {
+		if unsafeField(g.ver) || unsafeText(g.note) {
+			return nil, fmt.Errorf("go.mod holds a control character or space in a replace target: %q", g.note+" "+g.ver)
+		}
+	}
 	return out, nil
+}
+
+// unsafeText reports a control character (a newline above all).
+func unsafeText(s string) bool {
+	return strings.IndexFunc(s, unicode.IsControl) >= 0
+}
+
+// unsafeField reports a control character or any space: the field would break
+// the one-line, space-separated output format.
+func unsafeField(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0
+}
+
+// safeLine makes an UNREAD line printable: a line holding a control character
+// is shown quoted, so no input can start a line of its own.
+func safeLine(s string) string {
+	if unsafeText(s) {
+		return strconv.Quote(s)
+	}
+	return s
 }
 
 type pin struct{ slug, kind, ver, tag, branch, note string }
@@ -402,6 +516,7 @@ type contentsFile struct {
 	SHA     string `json:"sha"`
 	Content string `json:"content"`
 	Enc     string `json:"encoding"`
+	why     string // set by file: why a 200 answer holds no readable content
 }
 
 // contentsURL builds the contents request. The path comes from an untrusted
@@ -435,14 +550,60 @@ func (r *reader) file(slug, p, ref string) (contentsFile, int, error) {
 	if err := json.Unmarshal(resp.Body, &cf); err != nil {
 		return cf, resp.Status, err
 	}
-	if cf.Enc == "base64" {
+	switch cf.Type {
+	case "submodule":
+		return cf, 200, nil // a gitlink: the sha is the answer, there is no content
+	case "file":
+		// A file over 1 MB comes with encoding "none" and no content; a symlink
+		// or a directory has none either. Reading that as "empty" would drop the
+		// pin silently, so anything but base64 is UNREAD. (The raw media type
+		// could read it, but a pin file that large is not a real one.)
+		// The reason is kept, not returned as an error: a caller that wants a
+		// gitlink at this path reports the type, one that wants text the reason.
+		if cf.Enc != "base64" {
+			cf.why = fmt.Sprintf("%s: encoding %q is not readable (file over 1 MB?)", strconv.Quote(p), cf.Enc)
+			return cf, 200, nil
+		}
 		b, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(cf.Content, "\n", ""))
 		if err != nil {
 			return cf, resp.Status, err
 		}
 		cf.Content = string(b)
+		return cf, 200, nil
 	}
+	cf.why = fmt.Sprintf("%s is a %q, not a file or a gitlink", strconv.Quote(p), cf.Type)
 	return cf, 200, nil
+}
+
+// text is the reason a file answered 200 cannot be read as text, or "".
+func (cf contentsFile) text() string {
+	switch {
+	case cf.why != "":
+		return cf.why
+	case cf.Type != "file":
+		return fmt.Sprintf("a %q, not a file", cf.Type)
+	}
+	return ""
+}
+
+// maxHops bounds the redirects followed for one repository.
+const maxHops = 3
+
+// sameHostPath turns a Location into an API path, if it is on the API host.
+func (r *reader) sameHostPath(loc string) (string, bool) {
+	b, err := url.Parse(r.c.Base)
+	if err != nil {
+		return "", false
+	}
+	u, err := url.Parse(loc)
+	if err != nil || u.Host != b.Host || (u.Scheme != "" && u.Scheme != b.Scheme) {
+		return "", false
+	}
+	p := strings.TrimPrefix(strings.TrimPrefix(u.EscapedPath(), strings.TrimRight(b.EscapedPath(), "/")), "/")
+	if !strings.HasPrefix(p, "repos/") && !strings.HasPrefix(p, "repositories/") {
+		return "", false
+	}
+	return p, true
 }
 
 func (r *reader) goModTag(v string) string {
@@ -466,9 +627,28 @@ func (r *reader) goModTag(v string) string {
 
 // inspect reads one candidate: its pins, or the reason it is UNREAD.
 func (r *reader) inspect(slug, upstream string) ([]pin, string, error) {
+	if !validSlug(slug) {
+		return nil, fmt.Sprintf("%q is not a valid GitHub owner/name", slug), nil
+	}
 	resp, err := r.c.Do("GET", "repos/"+slug, nil)
 	if err != nil {
 		return nil, "", err
+	}
+	// A renamed or transferred repository answers 301. The client refuses
+	// redirects (the token must not leave the API host), so the hop is taken
+	// here: same host as the base, an API repository path, at most maxHops.
+	for hops := 0; resp.Status == 301 || resp.Status == 302 || resp.Status == 307 || resp.Status == 308; hops++ {
+		loc := resp.Header.Get("Location")
+		next, ok := r.sameHostPath(loc)
+		if !ok {
+			return nil, fmt.Sprintf("repository moved to %q, which is not on the API host; not followed", loc), nil
+		}
+		if hops >= maxHops {
+			return nil, fmt.Sprintf("repository redirects more than %d times", maxHops), nil
+		}
+		if resp, err = r.c.Do("GET", next, nil); err != nil {
+			return nil, "", err
+		}
 	}
 	if resp.Status != 200 {
 		return nil, fmt.Sprintf("repository HTTP %d", resp.Status), nil
@@ -481,6 +661,9 @@ func (r *reader) inspect(slug, upstream string) ([]pin, string, error) {
 		return nil, "repository metadata unreadable", nil
 	}
 	slug = meta.FullName // a renamed repository answers under its new name
+	if !validSlug(slug) || unsafeField(meta.Branch) {
+		return nil, fmt.Sprintf("repository metadata not usable (name %q, branch %q)", slug, meta.Branch), nil
+	}
 	var pins []pin
 	gm, st, err := r.file(slug, ".gitmodules", meta.Branch)
 	if err != nil {
@@ -488,6 +671,9 @@ func (r *reader) inspect(slug, upstream string) ([]pin, string, error) {
 	}
 	switch st {
 	case 200:
+		if why := gm.text(); why != "" {
+			return nil, ".gitmodules unreadable: " + why, nil
+		}
 		subs, perr := parseGitmodules(gm.Content, upstream, slug)
 		if perr != nil {
 			return nil, perr.Error(), nil
@@ -498,7 +684,10 @@ func (r *reader) inspect(slug, upstream string) ([]pin, string, error) {
 				return nil, "", err
 			}
 			if st2 != 200 || l.Type != "submodule" {
-				return nil, fmt.Sprintf(".gitmodules names %s but its gitlink is unreadable (HTTP %d, type %q)", s.path, st2, l.Type), nil
+				return nil, fmt.Sprintf(".gitmodules names %s but its gitlink is unreadable (HTTP %d, type %q)", strconv.Quote(s.path), st2, l.Type), nil
+			}
+			if unsafeField(l.SHA) || l.SHA == "" {
+				return nil, fmt.Sprintf("gitlink sha %q is not usable", l.SHA), nil
 			}
 			pins = append(pins, pin{slug, "submodule", l.SHA, r.tags[l.SHA], meta.Branch, ""})
 		}
@@ -512,9 +701,12 @@ func (r *reader) inspect(slug, upstream string) ([]pin, string, error) {
 	}
 	switch st {
 	case 200:
+		if why := gom.text(); why != "" {
+			return nil, "go.mod unreadable: " + why, nil
+		}
 		gps, perr := parseGoMod(gom.Content, upstream)
 		if perr != nil {
-			return nil, "go.mod unparsable: " + perr.Error(), nil
+			return nil, "go.mod unparsable: " + strconv.Quote(perr.Error()), nil
 		}
 		for _, g := range gps {
 			p := pin{slug, "gomod", g.ver, "", meta.Branch, g.note}
@@ -535,9 +727,35 @@ func (r *reader) inspect(slug, upstream string) ([]pin, string, error) {
 	return pins, "", nil
 }
 
+// maxTagPages bounds tag pagination: 100 pages of 100 tags.
+const maxTagPages = 100
+
+// betterTag orders two tags on one commit, independently of the API's page
+// order: a release beats a prerelease, a higher semver beats a lower one, a
+// semver tag beats any other, and otherwise the smaller name wins.
+func betterTag(a, b string) bool {
+	va, vb := semver.IsValid(a), semver.IsValid(b)
+	switch {
+	case va && vb:
+		pa, pb := semver.Prerelease(a) != "", semver.Prerelease(b) != ""
+		if pa != pb {
+			return pb
+		}
+		if c := semver.Compare(a, b); c != 0 {
+			return c > 0
+		}
+	case va != vb:
+		return va
+	}
+	return a < b
+}
+
 func (r *reader) tagMap(upstream string) error {
 	r.tags = map[string]string{}
 	for p := 1; ; p++ {
+		if p > maxTagPages {
+			return fmt.Errorf("tags of %s: more than %d pages; refusing a partial tag map", upstream, maxTagPages)
+		}
 		resp, err := r.c.Do("GET", fmt.Sprintf("repos/%s/tags?per_page=100&page=%d", upstream, p), nil)
 		if err != nil {
 			return err
@@ -555,7 +773,9 @@ func (r *reader) tagMap(upstream string) error {
 			return err
 		}
 		for _, t := range ts {
-			r.tags[t.Commit.SHA] = t.Name
+			if old, ok := r.tags[t.Commit.SHA]; !ok || betterTag(t.Name, old) {
+				r.tags[t.Commit.SHA] = t.Name
+			}
 		}
 		if len(ts) < 100 {
 			return nil
@@ -595,7 +815,7 @@ func run(stdout, stderr io.Writer, o options, roots []string) int {
 	var lines, unread []string
 	var pins []pin
 	for _, d := range unresolved {
-		unread = append(unread, "UNREAD(local) "+d)
+		unread = append(unread, "UNREAD(local) "+safeLine(d))
 	}
 	for i, s := range slugs {
 		ps, why, err := rd.inspect(s, o.upstream)
@@ -607,11 +827,11 @@ func run(stdout, stderr io.Writer, o options, roots []string) int {
 				}
 				break
 			}
-			unread = append(unread, "UNREAD "+s+": "+err.Error())
+			unread = append(unread, safeLine("UNREAD "+s+": "+err.Error()))
 			continue
 		}
 		if why != "" {
-			unread = append(unread, "UNREAD "+s+": "+why)
+			unread = append(unread, safeLine("UNREAD "+s+": "+why))
 			continue
 		}
 		for _, p := range ps {
