@@ -122,6 +122,8 @@ jobs:
         run: go test -run '^$' -fuzz FuzzLex -fuzztime 30s ./internal/copycheck
       - name: fuzz the copycheck number normaliser
         run: go test -run '^$' -fuzz FuzzCanon -fuzztime 15s ./internal/copycheck
+      - name: fuzz the copycheck fleet anchor readers
+        run: go test -run '^$' -fuzz FuzzFacts -fuzztime 30s ./internal/copycheck
 
       # paritycheck's text scanner reads whatever an issue or a pull request
       # says, and it is the gate behind ghissue and ghpr: any bytes must give
