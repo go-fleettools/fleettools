@@ -44,6 +44,8 @@ type fakeCloud struct {
 	imgOwner               string // instance_uuid GET of img1 reports (default s1)
 	// srvStatus replaces the status GET of server s1 answers (default ACTIVE).
 	srvStatus string
+	// srvMeta is the JSON "metadata" object GET of s1 carries ("" = none).
+	srvMeta string
 	// rebooting is how many more GETs of s1 answer REBOOT; rebootStuck never
 	// stops answering it (a reboot that does not come back).
 	rebooting   int
@@ -315,6 +317,9 @@ func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		if task != "" {
 			body = strings.Replace(body, `"key_name"`, `"OS-EXT-STS:task_state":`+strconv.Quote(task)+`,"key_name"`, 1)
+		}
+		if f.srvMeta != "" {
+			body = strings.Replace(body, `"key_name"`, `"metadata":`+f.srvMeta+`,"key_name"`, 1)
 		}
 		reply(200, body)
 	case "GET /compute/v2.1/servers/s1/os-instance-actions/req-reboot1":
