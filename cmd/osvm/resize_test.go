@@ -12,7 +12,7 @@ func srvWith(status, flavor string) string {
 
 func init() { resizeWait = 3 * time.Second }
 
-var resizeArgs = []string{cloudArg, "resize", "--server=vm", "--flavor=os.6"}
+var resizeArgs = []string{cloudArg, "server", "resize", "--server=vm", "--flavor=os.6"}
 
 func actions(f *fakeCloud) []string {
 	var a []string
@@ -99,11 +99,11 @@ func TestResizeRefusals(t *testing.T) {
 		mod  func(*fakeCloud)
 		want string
 	}{
-		{"no cloud", []string{"resize", "--server=vm", "--flavor=os.6"}, nil, "--cloud is required"},
-		{"no server", []string{cloudArg, "resize", "--flavor=os.6"}, nil, "--server and --flavor"},
-		{"no flavor", []string{cloudArg, "resize", "--server=vm"}, nil, "--server and --flavor"},
-		{"unknown server", []string{cloudArg, "resize", "--server=nope", "--flavor=os.6"}, nil, "want exactly one, got 0"},
-		{"unknown flavor", []string{cloudArg, "resize", "--server=vm", "--flavor=zz"}, nil, `flavor "zz" not found`},
+		{"no cloud", []string{"server", "resize", "--server=vm", "--flavor=os.6"}, nil, "--cloud is required"},
+		{"no server", []string{cloudArg, "server", "resize", "--flavor=os.6"}, nil, "--server and --flavor"},
+		{"no flavor", []string{cloudArg, "server", "resize", "--server=vm"}, nil, "--server and --flavor"},
+		{"unknown server", []string{cloudArg, "server", "resize", "--server=nope", "--flavor=os.6"}, nil, "want exactly one, got 0"},
+		{"unknown flavor", []string{cloudArg, "server", "resize", "--server=vm", "--flavor=zz"}, nil, `flavor "zz" not found`},
 		{"building", resizeArgs, func(f *fakeCloud) { f.serversBody = srvWith("BUILD", "f1") }, "only an ACTIVE or SHUTOFF"},
 		{"list failure", resizeArgs, func(f *fakeCloud) { f.fail["GET /compute/v2.1/servers/detail"] = 0 }, "500"},
 		{"flavor list failure", resizeArgs, func(f *fakeCloud) { f.fail["GET /compute/v2.1/flavors/detail"] = 0 }, "500"},

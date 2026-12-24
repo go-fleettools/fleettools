@@ -59,10 +59,10 @@ func TestImageNameRefusesTheOtherKindsPrefix(t *testing.T) {
 		t.Error(err)
 	}
 	for _, args := range [][]string{
-		{"image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--specialized", "--name=garm-runner-windows-x"},
-		{"image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--name=garm-specialized-windows-x"},
-		{cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run", "--specialized", "--name=garm-runner-windows-x"},
-		{cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run", "--name=garm-specialized-windows-x"},
+		{"image", "build", "windows", "kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--specialized", "--name=garm-runner-windows-x"},
+		{"image", "build", "windows", "kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--name=garm-specialized-windows-x"},
+		{cloudArg, "image", "build", "windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run", "--specialized", "--name=garm-runner-windows-x"},
+		{cloudArg, "image", "build", "windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run", "--name=garm-specialized-windows-x"},
 	} {
 		_, err := run(args...)
 		if err == nil || !strings.Contains(err.Error(), "the prefix of a") {
@@ -75,7 +75,7 @@ func TestImageNameRefusesTheOtherKindsPrefix(t *testing.T) {
 // the Nova snapshot, in its default name and as imageKindProp; a builder
 // without that metadata, or a --name of the other kind, is not snapshotted.
 func TestResumeReadsTheBuilderKind(t *testing.T) {
-	resume := []string{cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--resume-builder=s1"}
+	resume := []string{cloudArg, "image", "build", "windows", "--network=n", "--security-group=g", "--iso=w.iso", "--resume-builder=s1"}
 	for _, c := range []struct {
 		meta, name string
 		want       []string // in the createImage body; nil = refused
@@ -134,7 +134,7 @@ func TestResumeRefusesAnUnreadBuilder(t *testing.T) {
 	f.console = "OSVM: " + buildMarker + "\n"
 	f.srvMeta = `{"osvm_windows_image":"specialized"}`
 	f.failNth["GET /compute/v2.1/servers/s1"] = 1
-	_, err := run(cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--resume-builder=s1")
+	_, err := run(cloudArg, "image", "build", "windows", "--network=n", "--security-group=g", "--iso=w.iso", "--resume-builder=s1")
 	if err == nil || !strings.Contains(err.Error(), "builder s1:") {
 		t.Fatalf("err = %v", err)
 	}
@@ -197,7 +197,7 @@ func TestKVMDryRunNamesTheImageKind(t *testing.T) {
 		{[]string{"--specialized"}, "(osvm_windows_image=specialized)"},
 		{[]string{"--specialized", "--name=pick"}, "would upload as: pick (osvm_windows_image=specialized)"},
 	} {
-		args := append([]string{"--cloud=test", "image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--upload"}, c.args...)
+		args := append([]string{"--cloud=test", "image", "build", "windows", "kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--upload"}, c.args...)
 		out, err := run(args...)
 		if err != nil {
 			t.Fatalf("%v: %v", c.args, err)
@@ -206,7 +206,7 @@ func TestKVMDryRunNamesTheImageKind(t *testing.T) {
 			t.Errorf("%v: dry run lacks %q:\n%s", c.args, c.want, out)
 		}
 	}
-	out, err := run("image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run")
+	out, err := run("image", "build", "windows", "kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run")
 	if err != nil {
 		t.Fatal(err)
 	}

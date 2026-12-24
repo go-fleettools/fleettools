@@ -17,7 +17,7 @@ import (
 func groupCmd(cloud *string) *cobra.Command {
 	var name, desc string
 	c := &cobra.Command{
-		Use:   "group",
+		Use:   "create",
 		Short: "create an egress-only security group (no ingress rule); a repeat changes nothing",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -31,7 +31,7 @@ func groupCmd(cloud *string) *cobra.Command {
 		},
 	}
 	c.Flags().StringVar(&name, "name", "", "security group name")
-	c.Flags().StringVar(&desc, "description", "egress only (osvm group)", "description")
+	c.Flags().StringVar(&desc, "description", "egress only (osvm secgroup create)", "description")
 	return c
 }
 

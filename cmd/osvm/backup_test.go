@@ -308,7 +308,7 @@ func imageBody(id, name, status, owner string) string {
 }
 
 func (b *bkCloud) bkArgs(dir string, extra ...string) []string {
-	return with([]string{cloudArg, "backup", "--server-id=s1", "--server-name=vm", "--manifest=" + filepath.Join(dir, "vm.json"), "--timeout=5s"}, extra...)
+	return with([]string{cloudArg, "server", "backup", "--server-id=s1", "--server-name=vm", "--manifest=" + filepath.Join(dir, "vm.json"), "--timeout=5s"}, extra...)
 }
 
 // nothingDeleted asserts that no delete reached the cloud, by the cloud's own
@@ -380,7 +380,7 @@ func TestBackupSnapshotsWritesManifestThenDeletes(t *testing.T) {
 		t.Fatal(err, out)
 	}
 	for _, want := range []string{"quota before: project cores in use 10, ram in use 8192 MB", "snapshot started: image vm-backup-", "manifest written: " + path,
-		"delete sent: vm id=s1", "server deleted: vm id=s1", "quota after: project cores in use 4, ram in use 8192 MB", "restore with: osvm restore --manifest " + path} {
+		"delete sent: vm id=s1", "server deleted: vm id=s1", "quota after: project cores in use 4, ram in use 8192 MB", "restore with: osvm server restore --manifest " + path} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in\n%s", want, out)
 		}
@@ -919,7 +919,7 @@ func TestBackupManifestPathGuards(t *testing.T) {
 	}
 	// through the verb: refused before the cloud is asked anything
 	before := len(b.f.calls)
-	out, err := run(cloudArg, "backup", "--server-id=s1", "--server-name=vm", "--manifest="+filepath.Join(fakeTmp, "osvm-x.json"), "--confirm")
+	out, err := run(cloudArg, "server", "backup", "--server-id=s1", "--server-name=vm", "--manifest="+filepath.Join(fakeTmp, "osvm-x.json"), "--confirm")
 	if err == nil || !strings.Contains(err.Error(), "does not survive") {
 		t.Fatalf("err = %v\n%s", err, out)
 	}
@@ -1317,13 +1317,13 @@ func TestBackupCloudAndApiFailures(t *testing.T) {
 
 func TestBackupFlagsRequired(t *testing.T) {
 	newBk(t)
-	if _, err := run("backup", "--server-id=s1", "--server-name=vm", "--manifest=/x"); err == nil || !strings.Contains(err.Error(), "--cloud is required") {
+	if _, err := run("server", "backup", "--server-id=s1", "--server-name=vm", "--manifest=/x"); err == nil || !strings.Contains(err.Error(), "--cloud is required") {
 		t.Errorf("err = %v", err)
 	}
 	for _, args := range [][]string{
-		{cloudArg, "backup", "--server-name=vm", "--manifest=/x"},
-		{cloudArg, "backup", "--server-id=s1", "--manifest=/x"},
-		{cloudArg, "backup", "--server-id=s1", "--server-name=vm"},
+		{cloudArg, "server", "backup", "--server-name=vm", "--manifest=/x"},
+		{cloudArg, "server", "backup", "--server-id=s1", "--manifest=/x"},
+		{cloudArg, "server", "backup", "--server-id=s1", "--server-name=vm"},
 	} {
 		if _, err := run(args...); err == nil {
 			t.Errorf("%v: no refusal", args)
@@ -1333,7 +1333,7 @@ func TestBackupFlagsRequired(t *testing.T) {
 
 // The --help names every directory the guard refuses, and the task check.
 func TestBackupHelpListsTheVolatileRoots(t *testing.T) {
-	out, err := run("backup", "--help")
+	out, err := run("server", "backup", "--help")
 	if err != nil {
 		t.Fatal(err, out)
 	}

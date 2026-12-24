@@ -16,14 +16,14 @@ func TestImageDownloadVerifiesAgainstTheRecordedSum(t *testing.T) {
 	f := newFake(t)
 	f.images = recordedImg
 	out := filepath.Join(t.TempDir(), "x.iso")
-	got, err := run(cloudArg, "image-download", "--name=debian-13-genericcloud", "--out="+out)
+	got, err := run(cloudArg, "image", "download", "--name=debian-13-genericcloud", "--out="+out)
 	if err != nil || !strings.Contains(got, "sha256 verified") {
 		t.Fatalf("%v\n%s", err, got)
 	}
 	if b, _ := os.ReadFile(out); string(b) != "hello" {
 		t.Fatalf("file holds %q", b)
 	}
-	if _, err := run(cloudArg, "image-download", "--name=debian-13-genericcloud", "--out="+out); err == nil {
+	if _, err := run(cloudArg, "image", "download", "--name=debian-13-genericcloud", "--out="+out); err == nil {
 		t.Fatal("an existing output was overwritten")
 	}
 }
@@ -35,12 +35,12 @@ func TestImageDownloadRefusals(t *testing.T) {
 		args   []string
 		want   string
 	}{
-		"no cloud":      {recordedImg, []string{"image-download", "--name=n", "--out=" + dir + "/a"}, "--cloud is required"},
-		"no out":        {recordedImg, []string{cloudArg, "image-download", "--name=n"}, "--name and --out are required"},
-		"wildcard":      {recordedImg, []string{cloudArg, "image-download", "--name=*", "--out=" + dir + "/b"}, "no wildcard"},
-		"no such image": {recordedImg, []string{cloudArg, "image-download", "--name=nope", "--out=" + dir + "/c"}, "found 0"},
-		"no sum":        {imagesOK, []string{cloudArg, "image-download", "--name=debian-13-genericcloud", "--out=" + dir + "/d"}, "records no osvm_sha256"},
-		"wrong sum":     {recordedImg, []string{cloudArg, "image-download", "--name=debian-13-genericcloud", "--sha256=00", "--out=" + dir + "/e"}, "is not the expected 00"},
+		"no cloud":      {recordedImg, []string{"image", "download", "--name=n", "--out=" + dir + "/a"}, "--cloud is required"},
+		"no out":        {recordedImg, []string{cloudArg, "image", "download", "--name=n"}, "--name and --out are required"},
+		"wildcard":      {recordedImg, []string{cloudArg, "image", "download", "--name=*", "--out=" + dir + "/b"}, "no wildcard"},
+		"no such image": {recordedImg, []string{cloudArg, "image", "download", "--name=nope", "--out=" + dir + "/c"}, "found 0"},
+		"no sum":        {imagesOK, []string{cloudArg, "image", "download", "--name=debian-13-genericcloud", "--out=" + dir + "/d"}, "records no osvm_sha256"},
+		"wrong sum":     {recordedImg, []string{cloudArg, "image", "download", "--name=debian-13-genericcloud", "--sha256=00", "--out=" + dir + "/e"}, "is not the expected 00"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {

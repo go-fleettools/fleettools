@@ -16,7 +16,7 @@ func TestWorldServiceOpensEachPortFromTheWorld(t *testing.T) {
 		port  string
 	}{{"tcp", "443"}, {"udp", "51820"}} {
 		f := worldFake(t)
-		out, err := run(cloudArg, "allow", "--group=web", "--world-service", "--proto="+c.proto, "--port="+c.port)
+		out, err := run(cloudArg, "secgroup", "allow", "--group=web", "--world-service", "--proto="+c.proto, "--port="+c.port)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -39,7 +39,7 @@ func TestWorldServiceOpensEachPortFromTheWorld(t *testing.T) {
 
 func TestWorldServiceOpensSeveralPorts(t *testing.T) {
 	f := worldFake(t)
-	if _, err := run(cloudArg, "allow", "--group=web", "--world-service", "--proto=udp", "--port=443", "--port=1194"); err != nil {
+	if _, err := run(cloudArg, "secgroup", "allow", "--group=web", "--world-service", "--proto=udp", "--port=443", "--port=1194"); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(ruleBodies(f)); n != 4 {
@@ -52,7 +52,7 @@ func TestWorldServiceIsIdempotent(t *testing.T) {
 	f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[` +
 		`{"id":"w4","direction":"ingress","protocol":"udp","remote_ip_prefix":"0.0.0.0/0","port_range_min":51820,"port_range_max":51820},` +
 		`{"id":"w6","direction":"ingress","protocol":"udp","remote_ip_prefix":"::/0","port_range_min":51820,"port_range_max":51820}]}]}`
-	out, err := run(cloudArg, "allow", "--group=web", "--world-service", "--proto=udp", "--port=51820")
+	out, err := run(cloudArg, "secgroup", "allow", "--group=web", "--world-service", "--proto=udp", "--port=51820")
 	if err != nil || len(ruleBodies(f)) != 0 || strings.Count(out, "rule exists: udp/51820") != 2 {
 		t.Fatalf("%v %v\n%s", err, ruleBodies(f), out)
 	}
@@ -84,7 +84,7 @@ func TestWorldServiceRefusals(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.want+strings.Join(c.args, " "), func(t *testing.T) {
 			f := worldFake(t)
-			_, err := run(append([]string{cloudArg, "allow"}, c.args...)...)
+			_, err := run(append([]string{cloudArg, "secgroup", "allow"}, c.args...)...)
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("err = %v, want %q", err, c.want)
 			}
@@ -104,7 +104,7 @@ func TestWorldServiceOpensOnlyTheAllowedSet(t *testing.T) {
 	for pair := range allowed {
 		proto, port, _ := strings.Cut(pair, "/")
 		f := worldFake(t)
-		if _, err := run(cloudArg, "allow", "--group=web", "--world-service", "--proto="+proto, "--port="+port); err != nil {
+		if _, err := run(cloudArg, "secgroup", "allow", "--group=web", "--world-service", "--proto="+proto, "--port="+port); err != nil {
 			t.Errorf("%s: %v", pair, err)
 		}
 		if n := len(ruleBodies(f)); n != 2 {
@@ -127,7 +127,7 @@ func TestWorldServiceRefusesEverythingOutsideTheAllowedSet(t *testing.T) {
 				continue // tcp/443 style pairs are covered by the allowed-set test
 			}
 			f := worldFake(t)
-			_, err := run(cloudArg, "allow", "--group=web", "--world-service", "--proto="+proto, "--port="+strconv.Itoa(port))
+			_, err := run(cloudArg, "secgroup", "allow", "--group=web", "--world-service", "--proto="+proto, "--port="+strconv.Itoa(port))
 			msg := fmt.Sprintf("%s/%d is not opened to the world; the allowed set is tcp/443", proto, port)
 			if err == nil || !strings.Contains(err.Error(), msg) {
 				t.Errorf("%s/%d: err = %v, want %q", proto, port, err, msg)
@@ -143,7 +143,7 @@ func TestWorldServiceRefusesEverythingOutsideTheAllowedSet(t *testing.T) {
 func TestWorldServiceDenyListGapsOfTheSecondReviewAreRefused(t *testing.T) {
 	for _, c := range [][2]string{{"udp", "11211"}, {"tcp", "2379"}, {"tcp", "10250"}, {"udp", "161"}, {"tcp", "111"}, {"tcp", "1433"}} {
 		f := worldFake(t)
-		_, err := run(cloudArg, "allow", "--group=web", "--world-service", "--proto="+c[0], "--port="+c[1])
+		_, err := run(cloudArg, "secgroup", "allow", "--group=web", "--world-service", "--proto="+c[0], "--port="+c[1])
 		if err == nil {
 			t.Errorf("%s/%s opened to the world: %d rules", c[0], c[1], len(ruleBodies(f)))
 		}
@@ -197,7 +197,7 @@ func TestAttachRefusesWorldOpenGroupInAnySpelling(t *testing.T) {
 		f := newFake(t)
 		f.serversBody = `{"servers":[{"id":"s1","name":"vpn","security_groups":[{"name":"web"}]},{"id":"s2","name":"other","security_groups":[{"name":"x"}]}]}`
 		f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[` + rule + `]}]}`
-		_, err := run(cloudArg, "attach", "--group=web", "--server=other")
+		_, err := run(cloudArg, "secgroup", "attach", "--group=web", "--server=other")
 		if err == nil || !strings.Contains(err.Error(), "world-open") {
 			t.Errorf("%s: attach accepted a world-open group on a second server: err=%v wrote=%v", name, err, f.created)
 		}
@@ -218,7 +218,7 @@ func TestWorldServiceRevokeReportsAWorldRangeRuleItLeaves(t *testing.T) {
 	} {
 		f := worldFake(t)
 		f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[` + rule + `]}]}`
-		out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=22")
+		out, err := run(cloudArg, "secgroup", "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=22")
 		if err == nil || !strings.Contains(err.Error(), "still cover the requested ports") {
 			t.Errorf("%s: err = %v", name, err)
 		}
@@ -242,7 +242,7 @@ func TestWorldServiceRevokeLeavesNoFalseReport(t *testing.T) {
 		`{"id":"p2","direction":"ingress","protocol":"tcp","remote_ip_prefix":"198.51.100.0/24","port_range_min":1,"port_range_max":65535},` +
 		`{"id":"p3","direction":"ingress","protocol":"tcp","remote_group_id":"other","port_range_min":1,"port_range_max":65535},` +
 		`{"id":"p4","direction":"egress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/0","port_range_min":1,"port_range_max":65535}]}]}`
-	out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=22")
+	out, err := run(cloudArg, "secgroup", "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=22")
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -265,7 +265,7 @@ func TestWorldServiceRevokeRefusals(t *testing.T) {
 		{[]string{"--world-service", "--proto=tcp", "--port=443"}, "--group is required"},
 	} {
 		f := worldFake(t)
-		_, err := run(append([]string{cloudArg, "revoke"}, c.args...)...)
+		_, err := run(append([]string{cloudArg, "secgroup", "revoke"}, c.args...)...)
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%v: err = %v, want %q", c.args, err, c.want)
 		}
@@ -280,7 +280,7 @@ func TestWorldServiceRevokeClosesAnyWorldRuleEvenOneAllowRefuses(t *testing.T) {
 	f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[` +
 		`{"id":"w4","direction":"ingress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/0","port_range_min":22,"port_range_max":22},` +
 		`{"id":"w6","direction":"ingress","protocol":"tcp","remote_ip_prefix":"::/0","port_range_min":22,"port_range_max":22}]}]}`
-	out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=22")
+	out, err := run(cloudArg, "secgroup", "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=22")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +298,7 @@ func TestWorldServiceRevokeSaysWhenNothingMatched(t *testing.T) {
 	f := worldFake(t)
 	f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[` +
 		`{"id":"w4","direction":"ingress","protocol":"udp","remote_ip_prefix":"0.0.0.0/0","port_range_min":51820,"port_range_max":51820}]}]}`
-	out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=51820")
+	out, err := run(cloudArg, "secgroup", "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=51820")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +323,7 @@ func TestAttachRefusesAWorldOpenGroupAlreadyCarriedByAnotherServer(t *testing.T)
 		f := newFake(t)
 		f.serversBody = `{"servers":[{"id":"s1","name":"vpn","security_groups":[{"name":"web"}]},{"id":"s2","name":"other","security_groups":[{"name":"x"}]}]}`
 		f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[` + rule + `]}]}`
-		_, err := run(cloudArg, "attach", "--group=web", "--server=other")
+		_, err := run(cloudArg, "secgroup", "attach", "--group=web", "--server=other")
 		if err == nil || !strings.Contains(err.Error(), "world-open ingress rule") || !strings.Contains(err.Error(), `server "vpn" already carries it`) {
 			t.Errorf("%s: err = %v", name, err)
 		}
@@ -338,7 +338,7 @@ func TestAttachAllowsWorldOpenGroupOnItsOnlyServerAndPlainGroupsAnywhere(t *test
 	f := newFake(t)
 	f.serversBody = `{"servers":[{"id":"s1","name":"vpn","security_groups":[{"name":"web"}]},{"id":"s2","name":"other","security_groups":[{"name":"x"}]}]}`
 	f.groups = worldGroupBody
-	if _, err := run(cloudArg, "attach", "--group=web", "--server=vpn"); err != nil {
+	if _, err := run(cloudArg, "secgroup", "attach", "--group=web", "--server=vpn"); err != nil {
 		t.Errorf("own server: %v", err)
 	}
 	// a group with only the default egress 0.0.0.0/0 rule is not world-open
@@ -346,7 +346,7 @@ func TestAttachAllowsWorldOpenGroupOnItsOnlyServerAndPlainGroupsAnywhere(t *test
 	f.serversBody = `{"servers":[{"id":"s1","name":"vpn","security_groups":[{"name":"web"}]},{"id":"s2","name":"other","security_groups":[{"name":"x"}]}]}`
 	f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[` +
 		`{"id":"e","direction":"egress","protocol":"","remote_ip_prefix":"0.0.0.0/0"}]}]}`
-	if _, err := run(cloudArg, "attach", "--group=web", "--server=other"); err != nil {
+	if _, err := run(cloudArg, "secgroup", "attach", "--group=web", "--server=other"); err != nil {
 		t.Errorf("egress only: %v", err)
 	}
 }
@@ -358,7 +358,7 @@ func TestWorldServiceRefusesAGroupNotCarriedByExactlyOneServer(t *testing.T) {
 	} {
 		f := worldFake(t)
 		f.serversBody = servers
-		_, err := run(cloudArg, "allow", "--group=web", "--world-service", "--proto=tcp", "--port=443")
+		_, err := run(cloudArg, "secgroup", "allow", "--group=web", "--world-service", "--proto=tcp", "--port=443")
 		if err == nil || !strings.Contains(err.Error(), "--world-service: security group") || !strings.Contains(err.Error(), "exactly one server") {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -376,7 +376,7 @@ func TestWorldServiceRevokeClosesOnlyTheNamedProtoAndPort(t *testing.T) {
 		`{"id":"t4","direction":"ingress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/0","port_range_min":51820,"port_range_max":51820},` +
 		`{"id":"c4","direction":"ingress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/0","port_range_min":443,"port_range_max":443},` +
 		`{"id":"r22","direction":"ingress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/0","port_range_min":22,"port_range_max":22}]}]}`
-	out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto=udp", "--port=51820")
+	out, err := run(cloudArg, "secgroup", "revoke", "--group=web", "--world-service", "--proto=udp", "--port=51820")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,7 +405,7 @@ func TestWorldServiceRevokeReportsWorldRulesInEveryProtocolSpelling(t *testing.T
 	} {
 		f := worldFake(t)
 		f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[` + rule + `]}]}`
-		out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=443")
+		out, err := run(cloudArg, "secgroup", "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=443")
 		if err == nil || !strings.Contains(out, "world rule LEFT: tcp/443") {
 			t.Errorf("%s: err=%v output:\n%s", name, err, out)
 		}
@@ -423,7 +423,7 @@ func TestWorldServiceRevokeIgnoresOtherProtocolSpellingsAndPorts(t *testing.T) {
 		`{"id":"b","direction":"ingress","protocol":"UDP","remote_ip_prefix":"0.0.0.0/0","port_range_min":1,"port_range_max":65535},` +
 		`{"id":"c","direction":"ingress","protocol":"icmp","remote_ip_prefix":"0.0.0.0/0"},` +
 		`{"id":"d","direction":"ingress","protocol":"6","remote_ip_prefix":"0.0.0.0/0","port_range_min":80,"port_range_max":442}]}]}`
-	out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=443")
+	out, err := run(cloudArg, "secgroup", "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=443")
 	if err != nil || strings.Contains(out, "LEFT") {
 		t.Errorf("err=%v output:\n%s", err, out)
 	}
@@ -465,7 +465,7 @@ func TestWorldServiceRevokeReadsNonCanonicalProtocolNumbers(t *testing.T) {
 	for proto, want := range map[string]string{"06": "tcp", "006": "tcp", "+6": "tcp", " 6": "tcp", "6 ": "tcp", "00": "tcp", "017": "udp", "+17": "udp", "1_7": "udp", "6x": "udp", "٦": "tcp"} {
 		f := worldFake(t)
 		f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[{"id":"r","direction":"ingress","protocol":"` + proto + `","remote_ip_prefix":"0.0.0.0/0","port_range_min":443,"port_range_max":443}]}]}`
-		out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto="+want, "--port=443")
+		out, err := run(cloudArg, "secgroup", "revoke", "--group=web", "--world-service", "--proto="+want, "--port=443")
 		if err == nil || !strings.Contains(out, "world rule LEFT") {
 			t.Errorf("proto %q: err=%v, %s/443 stays world-open; output:\n%s", proto, err, want, out)
 		}
@@ -473,7 +473,7 @@ func TestWorldServiceRevokeReadsNonCanonicalProtocolNumbers(t *testing.T) {
 	// a number that is another protocol is not ours to report
 	f := worldFake(t)
 	f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[{"id":"r","direction":"ingress","protocol":"017","remote_ip_prefix":"0.0.0.0/0","port_range_min":443,"port_range_max":443}]}]}`
-	if out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=443"); err != nil && strings.Contains(out, "world rule LEFT") {
+	if out, err := run(cloudArg, "secgroup", "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=443"); err != nil && strings.Contains(out, "world rule LEFT") {
 		t.Errorf("udp rule reported against tcp: %v\n%s", err, out)
 	}
 }
@@ -484,7 +484,7 @@ func TestWorldServiceRevokeIgnoresProtocolNamesWithADigit(t *testing.T) {
 	for _, proto := range []string{"ipv6-icmp", "icmpv6", "ipv6-frag", "ipv6-route", "ipv6-nonxt", "ipv6-opts", "ipv6-encap", "IPv6-ICMP"} {
 		f := worldFake(t)
 		f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[{"id":"r","direction":"ingress","protocol":"` + proto + `","remote_ip_prefix":"::/0"}]}]}`
-		out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=443")
+		out, err := run(cloudArg, "secgroup", "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=443")
 		if err != nil || strings.Contains(out, "world rule LEFT") {
 			t.Errorf("proto %q reported LEFT against tcp/443: err=%v\n%s", proto, err, out)
 		}
@@ -508,20 +508,20 @@ func TestCloudTextNeverForgesALineInRulesAttachAndAdd(t *testing.T) {
 	forgedJSON := `x\nrule added: forged`
 	f := worldFake(t)
 	f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[{"id":"` + forgedJSON + `","direction":"ingress","protocol":"tcp","remote_ip_prefix":"10.0.0.1/32","ethertype":"IPv4"}]}]}`
-	out, err := run(cloudArg, "rules", "--group=web")
+	out, err := run(cloudArg, "secgroup", "rules", "--group=web")
 	if err != nil || strings.Contains(out, "\nrule added: forged") {
 		t.Errorf("rules err=%v\n%s", err, out)
 	}
 	f = worldFake(t)
 	f.serversBody = `{"servers":[{"id":"s1","name":"vpn","security_groups":[{"name":"` + forgedJSON + `"}]}]}`
 	f.groups = `{"security_groups":[{"id":"g1","name":"` + forgedJSON + `","security_group_rules":[]}]}`
-	out, err = run(cloudArg, "allow", "--group="+forged, "--world-service", "--proto=tcp", "--port=443")
+	out, err = run(cloudArg, "secgroup", "allow", "--group="+forged, "--world-service", "--proto=tcp", "--port=443")
 	if err != nil || strings.Contains(out, "\nrule added: forged") || !strings.Contains(out, "rule added:") {
 		t.Errorf("allow err=%v\n%s", err, out)
 	}
 	f = worldFake(t)
 	f.groups = `{"security_groups":[{"id":"g1","name":"` + forgedJSON + `","security_group_rules":[]}]}`
-	out, _ = run(cloudArg, "attach", "--group="+forged, "--server=other")
+	out, _ = run(cloudArg, "secgroup", "attach", "--group="+forged, "--server=other")
 	if strings.Contains(out, "\nrule added: forged") {
 		t.Errorf("attach\n%s", out)
 	}
@@ -544,7 +544,7 @@ func TestWorldServiceGroupNameNeverForgesALine(t *testing.T) {
 	name := "web\nrule deleted: tcp/443 from 0.0.0.0/0 in web id=x"
 	f := worldFake(t)
 	f.groups = `{"security_groups":[{"id":"g1","name":"web\nrule deleted: tcp/443 from 0.0.0.0/0 in web id=x","security_group_rules":[]}]}`
-	out, _ := run(cloudArg, "revoke", "--group="+name, "--world-service", "--proto=tcp", "--port=443")
+	out, _ := run(cloudArg, "secgroup", "revoke", "--group="+name, "--world-service", "--proto=tcp", "--port=443")
 	if strings.Contains(out, "\nrule deleted:") || !strings.Contains(out, "no rule matched") {
 		t.Errorf("revoke output:\n%s", out)
 	}
@@ -553,7 +553,7 @@ func TestWorldServiceGroupNameNeverForgesALine(t *testing.T) {
 	f.groups = `{"security_groups":[{"id":"g1","name":"web\nrule added: x","security_group_rules":[` +
 		`{"id":"x","direction":"ingress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/0","port_range_min":443,"port_range_max":443},` +
 		`{"id":"y","direction":"ingress","protocol":"tcp","remote_ip_prefix":"::/0","port_range_min":443,"port_range_max":443}]}]}`
-	out, err := run(cloudArg, "allow", "--group=web\nrule added: x", "--world-service", "--proto=tcp", "--port=443")
+	out, err := run(cloudArg, "secgroup", "allow", "--group=web\nrule added: x", "--world-service", "--proto=tcp", "--port=443")
 	if err != nil || strings.Contains(out, "\nrule added:") || !strings.Contains(out, "rule exists:") {
 		t.Errorf("allow err=%v output:\n%s", err, out)
 	}
@@ -563,7 +563,7 @@ func TestWorldServiceGroupNameNeverForgesALine(t *testing.T) {
 func TestWorldServiceOutputNeverCarriesAServerNewline(t *testing.T) {
 	f := worldFake(t)
 	f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[{"id":"r\nrule deleted: tcp/443 from 0.0.0.0/0","direction":"ingress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/0","port_range_min":1,"port_range_max":65535}]}]}`
-	out, err := run(cloudArg, "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=443")
+	out, err := run(cloudArg, "secgroup", "revoke", "--group=web", "--world-service", "--proto=tcp", "--port=443")
 	if err == nil || strings.Contains(out, "\nrule deleted: tcp/443 from 0.0.0.0/0") || !strings.Contains(out, "world rule LEFT") {
 		t.Errorf("err=%v output:\n%s", err, out)
 	}
@@ -572,7 +572,7 @@ func TestWorldServiceOutputNeverCarriesAServerNewline(t *testing.T) {
 	f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[` +
 		`{"id":"x\nrule added: tcp/443 from 0.0.0.0/0","direction":"ingress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/0","port_range_min":443,"port_range_max":443},` +
 		`{"id":"y","direction":"ingress","protocol":"tcp","remote_ip_prefix":"::/0","port_range_min":443,"port_range_max":443}]}]}`
-	out, err = run(cloudArg, "allow", "--group=web", "--world-service", "--proto=tcp", "--port=443")
+	out, err = run(cloudArg, "secgroup", "allow", "--group=web", "--world-service", "--proto=tcp", "--port=443")
 	if err != nil || strings.Contains(out, "\nrule added:") || !strings.Contains(out, "rule exists: tcp/443 from 0.0.0.0/0") {
 		t.Errorf("err=%v output:\n%s", err, out)
 	}

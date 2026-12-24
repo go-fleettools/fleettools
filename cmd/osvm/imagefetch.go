@@ -32,7 +32,7 @@ func (o fetchOpts) validate() error {
 func imageDownloadCmd(cloud *string) *cobra.Command {
 	var o fetchOpts
 	c := &cobra.Command{
-		Use:   "image-download",
+		Use:   "download",
 		Short: "download the one image of this project with an exact name to a new file and check its SHA-256",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {

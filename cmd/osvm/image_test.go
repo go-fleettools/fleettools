@@ -41,7 +41,7 @@ func publisher(t *testing.T, sums string, imgCode int) string {
 }
 
 func imgArgs(base, dir string, extra ...string) []string {
-	return append([]string{cloudArg, "image-upload", "--url=" + base + "/img.qcow2", "--sums-url=" + base + "/SHA512SUMS",
+	return append([]string{cloudArg, "image", "upload", "--url=" + base + "/img.qcow2", "--sums-url=" + base + "/SHA512SUMS",
 		"--name=debian-13-test", "--dir=" + dir, "--min-disk=3"}, extra...)
 }
 
@@ -231,14 +231,14 @@ func TestImageUploadLocalFailures(t *testing.T) {
 	if _, err := run(imgArgs(bad, filepath.Join(blocker, "sub"))...); err == nil || !strings.Contains(err.Error(), "not a directory") {
 		t.Errorf("a directory under a file, image absent: %v", err)
 	}
-	if _, err := run(cloudArg, "image-upload", "--url=https://x/%zz", "--sums-url=https://x/s", "--name=n", "--dir="+dir); err == nil || !strings.Contains(err.Error(), "escape") {
+	if _, err := run(cloudArg, "image", "upload", "--url=https://x/%zz", "--sums-url=https://x/s", "--name=n", "--dir="+dir); err == nil || !strings.Contains(err.Error(), "escape") {
 		t.Errorf("a malformed URL: %v", err)
 	}
-	if _, err := run(cloudArg, "image-upload", "--url=https://x y/i", "--sums-url=https://x/s", "--name=n", "--dir="+dir); err == nil || !strings.Contains(err.Error(), "invalid character") {
+	if _, err := run(cloudArg, "image", "upload", "--url=https://x y/i", "--sums-url=https://x/s", "--name=n", "--dir="+dir); err == nil || !strings.Contains(err.Error(), "invalid character") {
 		t.Errorf("a URL with a space: %v", err)
 	}
 	// a sums URL the HTTP library refuses to turn into a request
-	if _, err := run(cloudArg, "image-upload", "--url=https://x/i", "--sums-url=https://x/s\x7f", "--name=n", "--dir="+dir); err == nil || !strings.Contains(err.Error(), "control character") {
+	if _, err := run(cloudArg, "image", "upload", "--url=https://x/i", "--sums-url=https://x/s\x7f", "--name=n", "--dir="+dir); err == nil || !strings.Contains(err.Error(), "control character") {
 		t.Errorf("a control character in the sums URL: %v", err)
 	}
 }
@@ -276,21 +276,21 @@ func TestImageUploadLosesTheVerifiedFile(t *testing.T) {
 
 func TestImageUploadValidation(t *testing.T) {
 	newFake(t)
-	ok := []string{cloudArg, "image-upload", "--url=https://h/i.qcow2", "--sums-url=https://h/SHA512SUMS", "--name=n", "--dir=" + t.TempDir()}
+	ok := []string{cloudArg, "image", "upload", "--url=https://h/i.qcow2", "--sums-url=https://h/SHA512SUMS", "--name=n", "--dir=" + t.TempDir()}
 	cases := []struct {
 		args []string
 		want string
 	}{
-		{[]string{cloudArg, "image-upload"}, "are required"},
-		{[]string{cloudArg, "image-upload", "--sums-url=https://h/s", "--name=n", "--dir=d"}, "are required"},
-		{[]string{cloudArg, "image-upload", "--url=https://h/i", "--name=n", "--dir=d"}, "are required"},
-		{[]string{cloudArg, "image-upload", "--url=https://h/i", "--sums-url=https://h/s", "--dir=d"}, "are required"},
-		{[]string{cloudArg, "image-upload", "--url=https://h/i", "--sums-url=https://h/s", "--name=n"}, "are required"},
-		{[]string{"image-upload", "--url=https://h/i", "--sums-url=https://h/s", "--name=n", "--dir=d"}, "--cloud is required"},
+		{[]string{cloudArg, "image", "upload"}, "are required"},
+		{[]string{cloudArg, "image", "upload", "--sums-url=https://h/s", "--name=n", "--dir=d"}, "are required"},
+		{[]string{cloudArg, "image", "upload", "--url=https://h/i", "--name=n", "--dir=d"}, "are required"},
+		{[]string{cloudArg, "image", "upload", "--url=https://h/i", "--sums-url=https://h/s", "--dir=d"}, "are required"},
+		{[]string{cloudArg, "image", "upload", "--url=https://h/i", "--sums-url=https://h/s", "--name=n"}, "are required"},
+		{[]string{"image", "upload", "--url=https://h/i", "--sums-url=https://h/s", "--name=n", "--dir=d"}, "--cloud is required"},
 		{append(append([]string{}, ok...), "--disk-format=vmdk"), "qcow2 or raw"},
 		{append(append([]string{}, ok...), "--min-disk=-1"), "must not be negative"},
-		{[]string{cloudArg, "image-upload", "--url=http://h/i.qcow2", "--sums-url=https://h/s", "--name=n", "--dir=d"}, "https only"},
-		{[]string{cloudArg, "image-upload", "--url=https://h/i.qcow2", "--sums-url=http://h/s", "--name=n", "--dir=d"}, "https only"},
+		{[]string{cloudArg, "image", "upload", "--url=http://h/i.qcow2", "--sums-url=https://h/s", "--name=n", "--dir=d"}, "https only"},
+		{[]string{cloudArg, "image", "upload", "--url=https://h/i.qcow2", "--sums-url=http://h/s", "--name=n", "--dir=d"}, "https only"},
 	}
 	for _, c := range cases {
 		if _, err := run(c.args...); err == nil || !strings.Contains(err.Error(), c.want) {

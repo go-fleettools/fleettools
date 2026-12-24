@@ -16,7 +16,7 @@ func worldFake(t *testing.T) *fakeCloud {
 
 func TestWorldACMEOpensPort80FromTheWorldOnly(t *testing.T) {
 	f := worldFake(t)
-	out, err := run(cloudArg, "allow", "--group=web", "--world-acme", "--port=80")
+	out, err := run(cloudArg, "secgroup", "allow", "--group=web", "--world-acme", "--port=80")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +41,7 @@ func TestWorldACMEIsIdempotent(t *testing.T) {
 	f.groups = `{"security_groups":[{"id":"g1","name":"web","security_group_rules":[` +
 		`{"id":"w4","direction":"ingress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/0","port_range_min":80,"port_range_max":80},` +
 		`{"id":"w6","direction":"ingress","protocol":"tcp","remote_ip_prefix":"::/0","port_range_min":80,"port_range_max":80}]}]}`
-	out, err := run(cloudArg, "allow", "--group=web", "--world-acme", "--port=80")
+	out, err := run(cloudArg, "secgroup", "allow", "--group=web", "--world-acme", "--port=80")
 	if err != nil || len(ruleBodies(f)) != 0 || strings.Count(out, "rule exists: tcp/80") != 2 {
 		t.Fatalf("%v %v\n%s", err, ruleBodies(f), out)
 	}
@@ -65,7 +65,7 @@ func TestWorldACMERefusals(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.want+strings.Join(c.args, " "), func(t *testing.T) {
 			f := worldFake(t)
-			_, err := run(append([]string{cloudArg, "allow"}, c.args...)...)
+			_, err := run(append([]string{cloudArg, "secgroup", "allow"}, c.args...)...)
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("err = %v, want %q", err, c.want)
 			}
@@ -83,7 +83,7 @@ func TestWorldACMERefusesAGroupNotCarriedByExactlyOneServer(t *testing.T) {
 	} {
 		f := worldFake(t)
 		f.serversBody = servers
-		_, err := run(cloudArg, "allow", "--group=web", "--world-acme", "--port=80")
+		_, err := run(cloudArg, "secgroup", "allow", "--group=web", "--world-acme", "--port=80")
 		if err == nil || !strings.Contains(err.Error(), "exactly one server") {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -99,7 +99,7 @@ func TestWorldACMERevokeClosesBothRules(t *testing.T) {
 		`{"id":"w4","direction":"ingress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/0","port_range_min":80,"port_range_max":80},` +
 		`{"id":"w6","direction":"ingress","protocol":"tcp","remote_ip_prefix":"::/0","port_range_min":80,"port_range_max":80},` +
 		`{"id":"r22","direction":"ingress","protocol":"tcp","remote_ip_prefix":"0.0.0.0/0","port_range_min":22,"port_range_max":22}]}]}`
-	out, err := run(cloudArg, "revoke", "--group=web", "--world-acme", "--port=80")
+	out, err := run(cloudArg, "secgroup", "revoke", "--group=web", "--world-acme", "--port=80")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -70,7 +70,7 @@ func firstExisting(given string, candidates []string) (string, error) {
 func imageBuildWindowsKVMCmd(cloud *string) *cobra.Command {
 	o := kvmOpts{}
 	c := &cobra.Command{
-		Use:   "image-build-windows-kvm",
+		Use:   "kvm",
 		Short: "install Windows unattended under QEMU/KVM on this machine, install the CI tools and cloudbase-init, sysprep, leave a qcow2 (and upload it to Glance with --upload)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {

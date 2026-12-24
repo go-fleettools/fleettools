@@ -17,7 +17,7 @@ const (
 	oneFIP    = `{"floatingips":[{"id":"fip1","floating_ip_address":"203.0.113.9"}]}`
 )
 
-var deleteArgs = []string{cloudArg, "delete", "--id=s1", "--name=vm"}
+var deleteArgs = []string{cloudArg, "server", "delete", "--id=s1", "--name=vm"}
 
 // withArgs bounds every wait to one second, so a guard whose removal lets a run
 // reach a wait that cannot end fails in a second, not in ten minutes; a later
@@ -79,15 +79,15 @@ func TestDeleteRefusals(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"no cloud", []string{"delete", "--id=s1", "--name=vm", "--confirm"}, "--cloud is required"},
-		{"no id", []string{cloudArg, "delete", "--name=vm", "--confirm"}, "--id and --name are required"},
-		{"no name", []string{cloudArg, "delete", "--id=s1", "--confirm"}, "--id and --name are required"},
-		{"wildcard name", []string{cloudArg, "delete", "--id=s1", "--name=*", "--confirm"}, "no wildcard"},
-		{"wildcard id", []string{cloudArg, "delete", "--id=s*", "--name=vm", "--confirm"}, "no wildcard"},
-		{"name mismatch", []string{cloudArg, "delete", "--id=s1", "--name=other", "--confirm"}, `is named "vm", not "other"`},
-		{"unknown id", []string{cloudArg, "delete", "--id=nope", "--name=vm", "--confirm"}, `no server has id "nope"`},
-		{"bad timeout", []string{cloudArg, "delete", "--id=s1", "--name=vm", "--timeout=0s", "--confirm"}, "--timeout must be positive"},
-		{"positional", []string{cloudArg, "delete", "all"}, "unknown command"},
+		{"no cloud", []string{"server", "delete", "--id=s1", "--name=vm", "--confirm"}, "--cloud is required"},
+		{"no id", []string{cloudArg, "server", "delete", "--name=vm", "--confirm"}, "--id and --name are required"},
+		{"no name", []string{cloudArg, "server", "delete", "--id=s1", "--confirm"}, "--id and --name are required"},
+		{"wildcard name", []string{cloudArg, "server", "delete", "--id=s1", "--name=*", "--confirm"}, "no wildcard"},
+		{"wildcard id", []string{cloudArg, "server", "delete", "--id=s*", "--name=vm", "--confirm"}, "no wildcard"},
+		{"name mismatch", []string{cloudArg, "server", "delete", "--id=s1", "--name=other", "--confirm"}, `is named "vm", not "other"`},
+		{"unknown id", []string{cloudArg, "server", "delete", "--id=nope", "--name=vm", "--confirm"}, `no server has id "nope"`},
+		{"bad timeout", []string{cloudArg, "server", "delete", "--id=s1", "--name=vm", "--timeout=0s", "--confirm"}, "--timeout must be positive"},
+		{"positional", []string{cloudArg, "server", "delete", "all"}, "unknown command"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

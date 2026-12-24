@@ -532,7 +532,7 @@ func run(args ...string) (string, error) {
 
 const cloudArg = "--cloud=test"
 
-var createArgs = []string{cloudArg, "create", "--name=vm", "--network=private-network", "--keypair=k", "--ssh-from=192.168.1.0/24"}
+var createArgs = []string{cloudArg, "server", "create", "--name=vm", "--network=private-network", "--keypair=k", "--ssh-from=192.168.1.0/24"}
 
 func TestInventoryHappy(t *testing.T) {
 	newFake(t)
@@ -651,7 +651,7 @@ func TestCreatePubkeyRegistersKey(t *testing.T) {
 	if err := os.WriteFile(pub, []byte("ssh-ed25519 AAAAC3 test\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	args := []string{cloudArg, "create", "--name=vm", "--network=private-network", "--pubkey-file=" + pub, "--ssh-from=192.168.1.0/24"}
+	args := []string{cloudArg, "server", "create", "--name=vm", "--network=private-network", "--pubkey-file=" + pub, "--ssh-from=192.168.1.0/24"}
 	out, err := run(args...)
 	if err != nil {
 		t.Fatal(err)
@@ -662,7 +662,7 @@ func TestCreatePubkeyRegistersKey(t *testing.T) {
 	if !strings.Contains(strings.Join(f.created, "\n"), `"public_key":"ssh-ed25519 AAAAC3 test"`) {
 		t.Errorf("key not sent: %v", f.created)
 	}
-	if _, err := run(cloudArg, "create", "--name=vm", "--network=private-network", "--pubkey-file="+pub+".missing", "--ssh-from=192.168.1.0/24"); err == nil {
+	if _, err := run(cloudArg, "server", "create", "--name=vm", "--network=private-network", "--pubkey-file="+pub+".missing", "--ssh-from=192.168.1.0/24"); err == nil {
 		t.Error("missing pubkey file accepted")
 	}
 }
@@ -687,7 +687,7 @@ func TestCreateEachCallFails(t *testing.T) {
 		t.Run(fmt.Sprintf("%s after %d", c.key, c.limit), func(t *testing.T) {
 			f := newFake(t)
 			f.fail[c.key] = c.limit
-			args := []string{cloudArg, "create", "--name=vm", "--network=private-network", "--pubkey-file=" + pub, "--ssh-from=192.168.1.0/24"}
+			args := []string{cloudArg, "server", "create", "--name=vm", "--network=private-network", "--pubkey-file=" + pub, "--ssh-from=192.168.1.0/24"}
 			out, err := run(args...)
 			if err == nil {
 				t.Fatal("error swallowed")
@@ -711,7 +711,7 @@ func TestWaitFailureIsRefusedEvenIfTheNextReadWorks(t *testing.T) {
 	}
 }
 
-var allowArgs = []string{cloudArg, "allow", "--group=default", "--from=192.168.1.94/32", "--port=88", "--port=445"}
+var allowArgs = []string{cloudArg, "secgroup", "allow", "--group=default", "--from=192.168.1.94/32", "--port=88", "--port=445"}
 
 func ruleBodies(f *fakeCloud) []string {
 	var r []string
@@ -750,7 +750,7 @@ func TestAllowUDPAddsAUDPRuleAndSeesOnlyUDPAsExisting(t *testing.T) {
 	// A TCP rule on the same port and host is not the UDP one.
 	f.groups = `{"security_groups":[{"id":"g1","name":"default","security_group_rules":[` +
 		`{"id":"t1","direction":"ingress","protocol":"tcp","remote_ip_prefix":"192.168.1.94/32","port_range_min":51820,"port_range_max":51820}]}]}`
-	out, err := run(cloudArg, "allow", "--group=default", "--from=192.168.1.94/32", "--port=51820", "--proto=udp")
+	out, err := run(cloudArg, "secgroup", "allow", "--group=default", "--from=192.168.1.94/32", "--port=51820", "--proto=udp")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -764,12 +764,12 @@ func TestAllowUDPAddsAUDPRuleAndSeesOnlyUDPAsExisting(t *testing.T) {
 	f = newFake(t)
 	f.groups = `{"security_groups":[{"id":"g1","name":"default","security_group_rules":[` +
 		`{"id":"u1","direction":"ingress","protocol":"udp","remote_ip_prefix":"192.168.1.94/32","port_range_min":51820,"port_range_max":51820}]}]}`
-	out, err = run(cloudArg, "allow", "--group=default", "--from=192.168.1.94/32", "--port=51820", "--proto=udp")
+	out, err = run(cloudArg, "secgroup", "allow", "--group=default", "--from=192.168.1.94/32", "--port=51820", "--proto=udp")
 	if err != nil || len(ruleBodies(f)) != 0 || !strings.Contains(out, "rule exists: udp/51820") {
 		t.Errorf("not idempotent: %v %v\n%s", err, ruleBodies(f), out)
 	}
 	f = newFake(t)
-	if _, err := run(cloudArg, "allow", "--group=default", "--from=192.168.1.94/32", "--port=1", "--proto=sctp"); err == nil || !strings.Contains(err.Error(), "tcp or udp") || len(f.calls) != 0 {
+	if _, err := run(cloudArg, "secgroup", "allow", "--group=default", "--from=192.168.1.94/32", "--port=1", "--proto=sctp"); err == nil || !strings.Contains(err.Error(), "tcp or udp") || len(f.calls) != 0 {
 		t.Errorf("a bad --proto: %v %v", err, f.calls)
 	}
 }
@@ -779,7 +779,7 @@ func TestRevokeUDPDeletesOnlyTheUDPRule(t *testing.T) {
 	f.groups = `{"security_groups":[{"id":"g1","name":"mine","security_group_rules":[` +
 		`{"id":"t1","direction":"ingress","protocol":"tcp","remote_ip_prefix":"192.168.1.94/32","port_range_min":51820,"port_range_max":51820},` +
 		`{"id":"u1","direction":"ingress","protocol":"udp","remote_ip_prefix":"192.168.1.94/32","port_range_min":51820,"port_range_max":51820}]}]}`
-	out, err := run(cloudArg, "revoke", "--group=mine", "--from=192.168.1.94/32", "--port=51820", "--proto=udp")
+	out, err := run(cloudArg, "secgroup", "revoke", "--group=mine", "--from=192.168.1.94/32", "--port=51820", "--proto=udp")
 	if err != nil || !strings.Contains(out, "rule deleted: udp/51820 from 192.168.1.94/32 in mine id=u1") || len(f.created) != 1 || strings.Contains(f.created[0], "t1") {
 		t.Fatalf("%v %v\n%s", err, f.created, out)
 	}
@@ -822,7 +822,7 @@ func TestAllowRefusals(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.want+strings.Join(c.args, " "), func(t *testing.T) {
 			f := newFake(t)
-			_, err := run(append([]string{cloudArg, "allow"}, c.args...)...)
+			_, err := run(append([]string{cloudArg, "secgroup", "allow"}, c.args...)...)
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("err = %v, want %q", err, c.want)
 			}
@@ -832,7 +832,7 @@ func TestAllowRefusals(t *testing.T) {
 		})
 	}
 	newFake(t)
-	if _, err := run("allow", "--group=default", "--from=192.168.1.94/32", "--port=88"); err == nil || !strings.Contains(err.Error(), "--cloud") {
+	if _, err := run("secgroup", "allow", "--group=default", "--from=192.168.1.94/32", "--port=88"); err == nil || !strings.Contains(err.Error(), "--cloud") {
 		t.Errorf("allow without --cloud: %v", err)
 	}
 }
@@ -883,7 +883,7 @@ func TestAllowRefusesAGroupMoreThanOneServerCarries(t *testing.T) {
 	f := newFake(t)
 	f.serversBody = sharedServers
 	f.groups = `{"security_groups":[{"id":"g1","name":"shared"}]}`
-	args := []string{cloudArg, "allow", "--group=shared", "--from=192.168.1.94/32", "--port=88"}
+	args := []string{cloudArg, "secgroup", "allow", "--group=shared", "--from=192.168.1.94/32", "--port=88"}
 	_, err := run(args...)
 	if err == nil || !strings.Contains(err.Error(), "attached to 2 servers (staging, prod)") || !strings.Contains(err.Error(), "--allow-shared") {
 		t.Fatalf("shared group accepted: %v", err)
@@ -898,7 +898,7 @@ func TestAllowRefusesAGroupMoreThanOneServerCarries(t *testing.T) {
 	f = newFake(t)
 	f.serversBody = sharedServers
 	f.groups = `{"security_groups":[{"id":"g1","name":"other"}]}`
-	if out, err := run(cloudArg, "allow", "--group=other", "--from=192.168.1.94/32", "--port=88"); err != nil {
+	if out, err := run(cloudArg, "secgroup", "allow", "--group=other", "--from=192.168.1.94/32", "--port=88"); err != nil {
 		t.Fatalf("group of one server refused: %v\n%s", err, out)
 	}
 	f = newFake(t)
@@ -911,7 +911,7 @@ func TestAllowRefusesAGroupMoreThanOneServerCarries(t *testing.T) {
 func TestAllowCreatesTheGroupOnlyWhenAsked(t *testing.T) {
 	f := newFake(t)
 	f.groups = `{"security_groups":[]}`
-	args := []string{cloudArg, "allow", "--group=mine", "--from=192.168.1.94/32", "--port=88"}
+	args := []string{cloudArg, "secgroup", "allow", "--group=mine", "--from=192.168.1.94/32", "--port=88"}
 	if _, err := run(args...); err == nil || !strings.Contains(err.Error(), "want exactly one, got 0") {
 		t.Fatalf("created without being asked: %v", err)
 	}
@@ -937,7 +937,7 @@ func TestAttachKeepsTheOtherGroups(t *testing.T) {
 	f := newFake(t)
 	f.serversBody = sharedServers
 	f.groups = `{"security_groups":[{"id":"g1","name":"mine"}]}`
-	out, err := run(cloudArg, "attach", "--group=mine", "--server=staging")
+	out, err := run(cloudArg, "secgroup", "attach", "--group=mine", "--server=staging")
 	if err != nil || !strings.Contains(out, "attached: mine to staging port=p1 groups=2") {
 		t.Fatalf("attach: %v\n%s", err, out)
 	}
@@ -947,7 +947,7 @@ func TestAttachKeepsTheOtherGroups(t *testing.T) {
 	f = newFake(t)
 	f.serversBody = sharedServers
 	f.groups = `{"security_groups":[{"id":"g0","name":"mine"}]}`
-	out, err = run(cloudArg, "attach", "--group=mine", "--server=staging")
+	out, err = run(cloudArg, "secgroup", "attach", "--group=mine", "--server=staging")
 	if err != nil || len(f.created) != 0 || !strings.Contains(out, "groups=1") {
 		t.Errorf("already attached: %v %v\n%s", err, f.created, out)
 	}
@@ -959,14 +959,14 @@ func TestAttachRefusalsAndFailures(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"attach", "--server=staging"}, "--group and --server"},
-		{[]string{"attach", "--group=mine"}, "--group and --server"},
+		{[]string{"secgroup", "attach", "--server=staging"}, "--group and --server"},
+		{[]string{"secgroup", "attach", "--group=mine"}, "--group and --server"},
 	} {
 		if _, err := run(append([]string{cloudArg}, c.args...)...); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%v: %v", c.args, err)
 		}
 	}
-	if _, err := run("attach", "--group=mine", "--server=staging"); err == nil || !strings.Contains(err.Error(), "--cloud") {
+	if _, err := run("secgroup", "attach", "--group=mine", "--server=staging"); err == nil || !strings.Contains(err.Error(), "--cloud") {
 		t.Errorf("no cloud: %v", err)
 	}
 	mk := func() *fakeCloud {
@@ -975,14 +975,14 @@ func TestAttachRefusalsAndFailures(t *testing.T) {
 		f.groups = `{"security_groups":[{"id":"g1","name":"mine"}]}`
 		return f
 	}
-	at := []string{cloudArg, "attach", "--group=mine", "--server=staging"}
+	at := []string{cloudArg, "secgroup", "attach", "--group=mine", "--server=staging"}
 	f := mk()
 	f.groups = `{"security_groups":[]}`
 	if _, err := run(at...); err == nil || !strings.Contains(err.Error(), "want exactly one") {
 		t.Errorf("no group: %v", err)
 	}
 	mk()
-	if _, err := run(cloudArg, "attach", "--group=mine", "--server=nobody"); err == nil || !strings.Contains(err.Error(), `server "nobody"`) {
+	if _, err := run(cloudArg, "secgroup", "attach", "--group=mine", "--server=nobody"); err == nil || !strings.Contains(err.Error(), `server "nobody"`) {
 		t.Errorf("no server: %v", err)
 	}
 	f = mk()
@@ -1021,7 +1021,7 @@ const ruledGroup = `{"security_groups":[{"id":"g1","name":"mine","security_group
 func TestRevokeDeletesOnlyTheMatchingRules(t *testing.T) {
 	f := newFake(t)
 	f.groups = ruledGroup
-	out, err := run(cloudArg, "revoke", "--group=mine", "--from=192.168.1.94/32", "--port=88", "--port=445")
+	out, err := run(cloudArg, "secgroup", "revoke", "--group=mine", "--from=192.168.1.94/32", "--port=88", "--port=445")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1047,23 +1047,23 @@ func TestRevokeDeletesOnlyTheMatchingRules(t *testing.T) {
 		}
 	}
 	newFake(t)
-	if _, err := run("revoke", "--group=mine", "--from=192.168.1.94/32", "--port=88"); err == nil || !strings.Contains(err.Error(), "--cloud") {
+	if _, err := run("secgroup", "revoke", "--group=mine", "--from=192.168.1.94/32", "--port=88"); err == nil || !strings.Contains(err.Error(), "--cloud") {
 		t.Errorf("no cloud: %v", err)
 	}
 	f = newFake(t)
 	f.groups = ruledGroup
 	f.fail["DELETE /network/v2.0/security-group-rules/r88"] = 0
-	if _, err := run(cloudArg, "revoke", "--group=mine", "--from=192.168.1.94/32", "--port=88"); err == nil || !strings.Contains(err.Error(), "delete rule r88") {
+	if _, err := run(cloudArg, "secgroup", "revoke", "--group=mine", "--from=192.168.1.94/32", "--port=88"); err == nil || !strings.Contains(err.Error(), "delete rule r88") {
 		t.Errorf("delete failure: %v", err)
 	}
 	f = newFake(t)
 	f.groups = `{"security_groups":[]}`
-	if _, err := run(cloudArg, "revoke", "--group=mine", "--from=192.168.1.94/32", "--port=88"); err == nil || !strings.Contains(err.Error(), "want exactly one") {
+	if _, err := run(cloudArg, "secgroup", "revoke", "--group=mine", "--from=192.168.1.94/32", "--port=88"); err == nil || !strings.Contains(err.Error(), "want exactly one") {
 		t.Errorf("no group: %v", err)
 	}
 	f = newFake(t)
 	f.denyAuth = true
-	if _, err := run(cloudArg, "revoke", "--group=mine", "--from=192.168.1.94/32", "--port=88"); err == nil || !strings.Contains(err.Error(), "authenticate") {
+	if _, err := run(cloudArg, "secgroup", "revoke", "--group=mine", "--from=192.168.1.94/32", "--port=88"); err == nil || !strings.Contains(err.Error(), "authenticate") {
 		t.Errorf("auth: %v", err)
 	}
 }
@@ -1076,7 +1076,7 @@ func TestGroupListingFailureIsReportedAsSuch(t *testing.T) {
 	} {
 		f := newFake(t)
 		f.fail["GET /network/v2.0/security-groups"] = 0
-		if _, err := run(append([]string{cloudArg}, args...)...); err == nil || !strings.Contains(err.Error(), "500") {
+		if _, err := run(append([]string{cloudArg, "secgroup"}, args...)...); err == nil || !strings.Contains(err.Error(), "500") {
 			t.Errorf("%v: %v", args, err)
 		}
 	}
@@ -1086,7 +1086,7 @@ func TestRulesListsRulesAndServers(t *testing.T) {
 	f := newFake(t)
 	f.groups = ruledGroup
 	f.serversBody = sharedServers
-	out, err := run(cloudArg, "rules", "--group=mine")
+	out, err := run(cloudArg, "secgroup", "rules", "--group=mine")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1098,26 +1098,26 @@ func TestRulesListsRulesAndServers(t *testing.T) {
 	if len(f.created) != 0 {
 		t.Errorf("a read wrote: %v", f.created)
 	}
-	if _, err := run(cloudArg, "rules"); err == nil || !strings.Contains(err.Error(), "--group") {
+	if _, err := run(cloudArg, "secgroup", "rules"); err == nil || !strings.Contains(err.Error(), "--group") {
 		t.Errorf("no group flag: %v", err)
 	}
-	if _, err := run("rules", "--group=mine"); err == nil || !strings.Contains(err.Error(), "--cloud") {
+	if _, err := run("secgroup", "rules", "--group=mine"); err == nil || !strings.Contains(err.Error(), "--cloud") {
 		t.Errorf("no cloud: %v", err)
 	}
 	f = newFake(t)
 	f.groups = `{"security_groups":[]}`
-	if _, err := run(cloudArg, "rules", "--group=mine"); err == nil {
+	if _, err := run(cloudArg, "secgroup", "rules", "--group=mine"); err == nil {
 		t.Error("missing group accepted")
 	}
 	f = newFake(t)
 	f.groups = ruledGroup
 	f.fail["GET /compute/v2.1/servers/detail"] = 0
-	if _, err := run(cloudArg, "rules", "--group=mine"); err == nil {
+	if _, err := run(cloudArg, "secgroup", "rules", "--group=mine"); err == nil {
 		t.Error("server listing failure accepted")
 	}
 	f = newFake(t)
 	f.denyAuth = true
-	if _, err := run(cloudArg, "rules", "--group=mine"); err == nil || !strings.Contains(err.Error(), "authenticate") {
+	if _, err := run(cloudArg, "secgroup", "rules", "--group=mine"); err == nil || !strings.Contains(err.Error(), "authenticate") {
 		t.Errorf("auth: %v", err)
 	}
 }
@@ -1176,7 +1176,7 @@ func TestCreateValidationRefusesBeforeAnyCall(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.want, func(t *testing.T) {
 			f := newFake(t)
-			_, err := run(append([]string{cloudArg, "create"}, c.args...)...)
+			_, err := run(append([]string{cloudArg, "server", "create"}, c.args...)...)
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("err = %v, want %q", err, c.want)
 			}
@@ -1186,7 +1186,7 @@ func TestCreateValidationRefusesBeforeAnyCall(t *testing.T) {
 		})
 	}
 	newFake(t)
-	if _, err := run("create", "--name=a", "--network=n", "--keypair=k", "--ssh-from=10.0.0.0/8"); err == nil || !strings.Contains(err.Error(), "--cloud") {
+	if _, err := run("server", "create", "--name=a", "--network=n", "--keypair=k", "--ssh-from=10.0.0.0/8"); err == nil || !strings.Contains(err.Error(), "--cloud") {
 		t.Errorf("create without --cloud: %v", err)
 	}
 }

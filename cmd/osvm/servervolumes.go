@@ -17,7 +17,7 @@ import (
 func serverVolumesCmd(cloud *string) *cobra.Command {
 	var server string
 	c := &cobra.Command{
-		Use:   "server-volumes",
+		Use:   "volumes",
 		Short: "list the volumes attached to one server: id, size, bootable, snapshot_id, image_id and image_name (read-only)",
 		Long: "Reads the server (GET /servers/{id}, field os-extended-volumes:volumes_attached) and each attached volume\n" +
 			"(GET /volumes/{id}: size, bootable, snapshot_id, volume_image_metadata), and changes nothing.\n" +

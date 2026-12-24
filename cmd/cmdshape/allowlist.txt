@@ -1,0 +1,8 @@
+# Hyphenated subcommands grandfathered by cmdshape. EMPTY, and it stays empty:
+# the 8 osvm verbs that shipped hyphenated were migrated to nested noun verb
+# (osvm image upload, ...) with no deprecated alias, in the PR that landed this
+# gate. The one other hyphenated word in the tree, budgetgate's `pre-push`, is a
+# git hook name (githooks(5)) and is exempt by name in cmdshape itself, not here.
+#
+# Each entry would be "<file> <use word> # <reason>". cmdshape refuses an entry
+# that matches nothing, so a line can only be deleted, never kept by accident.

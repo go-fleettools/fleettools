@@ -294,7 +294,7 @@ func dialWS(ctx context.Context, u *url.URL, origin string) (*wsConn, error) {
 	if origin != "" {
 		req.Header.Set("Origin", origin)
 	}
-	req.Header.Set("User-Agent", "osvm screen-timeline")
+	req.Header.Set("User-Agent", "osvm server screen capture")
 	if err := req.Write(conn); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("websocket: send the upgrade request: %w", err)

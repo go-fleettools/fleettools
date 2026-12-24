@@ -148,7 +148,7 @@ func TestRunQemuVerdicts(t *testing.T) {
 }
 
 func TestKVMDryRunPrintsAndRunsNothing(t *testing.T) {
-	out, err := run("image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--virtio-iso=v.iso")
+	out, err := run("image", "build", "windows", "kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--virtio-iso=v.iso")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ func TestKVMRefusals(t *testing.T) {
 		{[]string{"--iso=w.iso", "--out=" + existing, "--no-kvm"}, "already exists"},
 		{[]string{"--iso=" + existing, "--iso-sha256=00", "--out=" + existing + ".new", "--no-kvm"}, "is not the expected"},
 	} {
-		_, err := run(append([]string{"image-build-windows-kvm"}, c.args...)...)
+		_, err := run(append([]string{"image", "build", "windows", "kvm"}, c.args...)...)
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%v: err = %v, want %q", c.args, err, c.want)
 		}
@@ -277,9 +277,22 @@ func TestShotDue(t *testing.T) {
 	}
 }
 
+// missingDisk calls read on a path that does not exist and reports a panic as
+// a failed assertion: a missing disk file (not yet created, or removed by a
+// cleanup) is a normal state of the watch loop, never a crash.
+func missingDisk[T any](t *testing.T, read func(string) (T, bool)) (got T, ok bool) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("a missing disk file panicked instead of reporting false: %v", r)
+		}
+	}()
+	return read(filepath.Join(t.TempDir(), "nope"))
+}
+
 func TestDiskBytes(t *testing.T) {
-	if _, ok := diskBytes(filepath.Join(t.TempDir(), "nope")); ok {
-		t.Error("a missing disk reported a size")
+	if n, ok := missingDisk(t, diskBytes); ok || n != 0 {
+		t.Errorf("a missing disk reported a size: %d, %v", n, ok)
 	}
 	f := filepath.Join(t.TempDir(), "d")
 	if err := os.WriteFile(f, make([]byte, 10), 0o600); err != nil {
@@ -291,7 +304,7 @@ func TestDiskBytes(t *testing.T) {
 }
 
 func TestStatDisk(t *testing.T) {
-	if st, ok := statDisk(filepath.Join(t.TempDir(), "nope")); ok || st != (diskState{}) {
+	if st, ok := missingDisk(t, statDisk); ok || st != (diskState{}) {
 		t.Errorf("a missing disk reported %+v, %v", st, ok)
 	}
 	f := filepath.Join(t.TempDir(), "d")

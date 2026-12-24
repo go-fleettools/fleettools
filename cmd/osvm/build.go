@@ -71,14 +71,14 @@ func buildUserData(pkgs []string) string {
 		fmt.Fprintf(&b, "dpkg -s %s >/dev/null; ", p)
 	}
 	b.WriteString("test -f /etc/udev/rules.d/99-kvm-open.rules; apt-get clean; echo " + buildMarker + " >/dev/console\"]\n")
-	b.WriteString("power_state:\n  mode: poweroff\n  message: osvm image-build done\n  delay: \"+1\"\n  timeout: 30\n  condition: true\n")
+	b.WriteString("power_state:\n  mode: poweroff\n  message: osvm image build done\n  delay: \"+1\"\n  timeout: 30\n  condition: true\n")
 	return b.String()
 }
 
 func imageBuildCmd(cloud *string) *cobra.Command {
 	o := buildOpts{Packages: defaultPackages}
 	c := &cobra.Command{
-		Use:   "image-build",
+		Use:   "build",
 		Short: "boot a builder VM from a base image, install the runner packages by cloud-init, snapshot it to a private image, delete the builder",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {

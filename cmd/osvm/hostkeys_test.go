@@ -48,7 +48,7 @@ func TestParseHostKeysRefusals(t *testing.T) {
 func TestHostKeysCommand(t *testing.T) {
 	f := newFake(t)
 	f.console = goodConsole
-	out, err := run(cloudArg, "hostkeys", "--server=vm", "--host=203.0.113.9")
+	out, err := run(cloudArg, "server", "hostkeys", "--server=vm", "--host=203.0.113.9")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,14 +65,14 @@ func TestHostKeysCommandRefusals(t *testing.T) {
 		args []string
 		want string
 	}{
-		"no cloud":     {[]string{"hostkeys", "--server=vm", "--host=h"}, "--cloud is required"},
-		"no server":    {[]string{cloudArg, "hostkeys", "--host=h"}, "--server and --host are required"},
-		"no host":      {[]string{cloudArg, "hostkeys", "--server=vm"}, "--server and --host are required"},
-		"bad host":     {[]string{cloudArg, "hostkeys", "--server=vm", "--host=a b"}, "one address or name"},
-		"comma host":   {[]string{cloudArg, "hostkeys", "--server=vm", "--host=a,b"}, "one address or name"},
-		"hash host":    {[]string{cloudArg, "hostkeys", "--server=vm", "--host=a#b"}, "one address or name"},
-		"unknown vm":   {[]string{cloudArg, "hostkeys", "--server=nope", "--host=h"}, "want exactly one, got 0"},
-		"no key block": {[]string{cloudArg, "hostkeys", "--server=vm", "--host=h"}, "no SSH HOST KEY KEYS block"},
+		"no cloud":     {[]string{"server", "hostkeys", "--server=vm", "--host=h"}, "--cloud is required"},
+		"no server":    {[]string{cloudArg, "server", "hostkeys", "--host=h"}, "--server and --host are required"},
+		"no host":      {[]string{cloudArg, "server", "hostkeys", "--server=vm"}, "--server and --host are required"},
+		"bad host":     {[]string{cloudArg, "server", "hostkeys", "--server=vm", "--host=a b"}, "one address or name"},
+		"comma host":   {[]string{cloudArg, "server", "hostkeys", "--server=vm", "--host=a,b"}, "one address or name"},
+		"hash host":    {[]string{cloudArg, "server", "hostkeys", "--server=vm", "--host=a#b"}, "one address or name"},
+		"unknown vm":   {[]string{cloudArg, "server", "hostkeys", "--server=nope", "--host=h"}, "want exactly one, got 0"},
+		"no key block": {[]string{cloudArg, "server", "hostkeys", "--server=vm", "--host=h"}, "no SSH HOST KEY KEYS block"},
 	} {
 		_, err := run(c.args...)
 		if err == nil || !strings.Contains(err.Error(), c.want) {
@@ -80,12 +80,12 @@ func TestHostKeysCommandRefusals(t *testing.T) {
 		}
 	}
 	f.fail["GET /compute/v2.1/servers/detail"] = 0
-	if _, err := run(cloudArg, "hostkeys", "--server=vm", "--host=h"); err == nil || !strings.Contains(err.Error(), "boom") {
+	if _, err := run(cloudArg, "server", "hostkeys", "--server=vm", "--host=h"); err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Errorf("server list failure: err = %v", err)
 	}
 	delete(f.fail, "GET /compute/v2.1/servers/detail")
 	f.fail["POST /compute/v2.1/servers/s1/action"] = 0
-	if _, err := run(cloudArg, "hostkeys", "--server=vm", "--host=h"); err == nil || !strings.Contains(err.Error(), "console log of vm") {
+	if _, err := run(cloudArg, "server", "hostkeys", "--server=vm", "--host=h"); err == nil || !strings.Contains(err.Error(), "console log of vm") {
 		t.Errorf("api failure: err = %v", err)
 	}
 }
@@ -93,7 +93,7 @@ func TestHostKeysCommandRefusals(t *testing.T) {
 func TestHostKeysRefusedAuth(t *testing.T) {
 	f := newFake(t)
 	f.denyAuth = true
-	if _, err := run(cloudArg, "hostkeys", "--server=vm", "--host=h"); err == nil {
+	if _, err := run(cloudArg, "server", "hostkeys", "--server=vm", "--host=h"); err == nil {
 		t.Fatal("a denied login must fail the command")
 	}
 }

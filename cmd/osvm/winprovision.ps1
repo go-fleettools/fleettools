@@ -1,4 +1,4 @@
-# osvm image-build-windows: first-logon provisioning, run once by autounattend.xml.
+# osvm image build windows: first-logon provisioning, run once by autounattend.xml.
 # Progress goes to COM1 so `osvm` can read it from the Nova console log; the
 # last step prints the marker and generalizes the image. On any failure the
 # machine stays up (no marker, no sysprep) so the build times out, never

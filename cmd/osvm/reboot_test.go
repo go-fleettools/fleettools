@@ -14,7 +14,7 @@ func init() { rebootPoll = 10 * time.Millisecond }
 
 // The short --timeout makes a mutant that waits without --wait fail fast
 // instead of waiting the default ten minutes.
-var rebootArgs = []string{cloudArg, "reboot", "--id=s1", "--server=vm", "--timeout=300ms"}
+var rebootArgs = []string{cloudArg, "server", "reboot", "--id=s1", "--server=vm", "--timeout=300ms"}
 
 func TestRebootDryRunSendsNothing(t *testing.T) {
 	f := newFake(t)
@@ -88,13 +88,13 @@ func TestRebootRefusals(t *testing.T) {
 		mod  func(*fakeCloud)
 		want string
 	}{
-		{"no cloud", []string{"reboot", "--id=s1", "--server=vm"}, nil, "--cloud is required"},
-		{"no id", []string{cloudArg, "reboot", "--server=vm"}, nil, "--id and --server are required"},
-		{"no server", []string{cloudArg, "reboot", "--id=s1"}, nil, "--id and --server are required"},
-		{"wildcard", []string{cloudArg, "reboot", "--id=s*", "--server=vm"}, nil, "no wildcard"},
+		{"no cloud", []string{"server", "reboot", "--id=s1", "--server=vm"}, nil, "--cloud is required"},
+		{"no id", []string{cloudArg, "server", "reboot", "--server=vm"}, nil, "--id and --server are required"},
+		{"no server", []string{cloudArg, "server", "reboot", "--id=s1"}, nil, "--id and --server are required"},
+		{"wildcard", []string{cloudArg, "server", "reboot", "--id=s*", "--server=vm"}, nil, "no wildcard"},
 		{"bad timeout", append(append([]string{}, rebootArgs...), "--timeout=0s"), nil, "--timeout must be positive"},
-		{"unknown id", []string{cloudArg, "reboot", "--id=zz", "--server=vm", "--confirm"}, nil, `no server has id "zz"`},
-		{"name mismatch", []string{cloudArg, "reboot", "--id=s1", "--server=other", "--confirm"}, nil, `is named "vm", not "other": refusing`},
+		{"unknown id", []string{cloudArg, "server", "reboot", "--id=zz", "--server=vm", "--confirm"}, nil, `no server has id "zz"`},
+		{"name mismatch", []string{cloudArg, "server", "reboot", "--id=s1", "--server=other", "--confirm"}, nil, `is named "vm", not "other": refusing`},
 		{"list failure", rebootArgs, func(f *fakeCloud) { f.fail["GET /compute/v2.1/servers/detail"] = 0 }, "500"},
 		{"reboot failure", append(append([]string{}, rebootArgs...), "--confirm"), func(f *fakeCloud) { f.fail["POST /compute/v2.1/servers/s1/action"] = 0 }, "reboot vm"},
 		{"wait failure", append(append([]string{}, rebootArgs...), "--confirm", "--wait", "--timeout=300ms"), func(f *fakeCloud) { f.fail["GET /compute/v2.1/servers/s1"] = 0 }, "last read error"},

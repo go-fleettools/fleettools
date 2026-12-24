@@ -16,7 +16,7 @@ func TestReviewServerVolumesRefusesPathCharsInID(t *testing.T) {
 	for _, id := range []string{"sv1?x=1", "sv1#frag", "../servers/sv1"} {
 		t.Run(id, func(t *testing.T) {
 			_, seen := svFake(t, `[{"id":"root"}]`)
-			out, err := run(cloudArg, "server-volumes", "--server="+id)
+			out, err := run(cloudArg, "server", "volumes", "--server="+id)
 			if err == nil {
 				t.Fatalf("--server %q accepted; requests %v\n%s", id, *seen, out)
 			}
@@ -38,7 +38,7 @@ func TestReviewServerVolumesOutputInjection(t *testing.T) {
 		}
 		inner.ServeHTTP(w, r)
 	})
-	out, err := run(cloudArg, "server-volumes", "--server=sv1")
+	out, err := run(cloudArg, "server", "volumes", "--server=sv1")
 	if err != nil {
 		t.Fatal(err, out)
 	}

@@ -16,8 +16,8 @@ const (
 
 // The short --timeout makes a mutant that waits without --wait fail fast.
 var (
-	shelveArgs   = []string{cloudArg, "shelve", "--server-id=s1", "--server-name=vm", "--timeout=300ms"}
-	unshelveArgs = []string{cloudArg, "unshelve", "--server-id=s1", "--server-name=vm", "--timeout=300ms"}
+	shelveArgs   = []string{cloudArg, "server", "shelve", "--server-id=s1", "--server-name=vm", "--timeout=300ms"}
+	unshelveArgs = []string{cloudArg, "server", "unshelve", "--server-id=s1", "--server-name=vm", "--timeout=300ms"}
 )
 
 func with(base []string, extra ...string) []string {
@@ -333,22 +333,22 @@ func TestShelveRefusals(t *testing.T) {
 			okState, badState = "SHELVED", "ACTIVE"
 			badWant = "only a SHELVED or SHELVED_OFFLOADED server is unshelved"
 		}
-		base := []string{cloudArg, verb, "--server-id=s1", "--server-name=vm", "--timeout=300ms"}
+		base := []string{cloudArg, "server", verb, "--server-id=s1", "--server-name=vm", "--timeout=300ms"}
 		cases := []struct {
 			name string
 			args []string
 			mod  func(*fakeCloud)
 			want string
 		}{
-			{"no cloud", []string{verb, "--server-id=s1", "--server-name=vm"}, nil, "--cloud is required"},
-			{"no id", []string{cloudArg, verb, "--server-name=vm"}, nil, "--server-id and --server-name are required"},
-			{"no name", []string{cloudArg, verb, "--server-id=s1"}, nil, "--server-id and --server-name are required"},
-			{"wildcard id", []string{cloudArg, verb, "--server-id=s*", "--server-name=vm"}, nil, "no wildcard"},
-			{"path id", []string{cloudArg, verb, "--server-id=s1/action", "--server-name=vm", "--confirm"}, nil, "only letters, digits"},
-			{"wildcard name", []string{cloudArg, verb, "--server-id=s1", "--server-name=v?", "--confirm"}, nil, "no wildcard"},
+			{"no cloud", []string{"server", verb, "--server-id=s1", "--server-name=vm"}, nil, "--cloud is required"},
+			{"no id", []string{cloudArg, "server", verb, "--server-name=vm"}, nil, "--server-id and --server-name are required"},
+			{"no name", []string{cloudArg, "server", verb, "--server-id=s1"}, nil, "--server-id and --server-name are required"},
+			{"wildcard id", []string{cloudArg, "server", verb, "--server-id=s*", "--server-name=vm"}, nil, "no wildcard"},
+			{"path id", []string{cloudArg, "server", verb, "--server-id=s1/action", "--server-name=vm", "--confirm"}, nil, "only letters, digits"},
+			{"wildcard name", []string{cloudArg, "server", verb, "--server-id=s1", "--server-name=v?", "--confirm"}, nil, "no wildcard"},
 			{"bad timeout", with(base, "--timeout=0s"), nil, "--timeout must be positive"},
-			{"unknown id", []string{cloudArg, verb, "--server-id=zz", "--server-name=vm", "--confirm"}, nil, `no server has id "zz"`},
-			{"name mismatch", []string{cloudArg, verb, "--server-id=s1", "--server-name=other", "--confirm"}, nil, `is named "vm", not "other": refusing`},
+			{"unknown id", []string{cloudArg, "server", verb, "--server-id=zz", "--server-name=vm", "--confirm"}, nil, `no server has id "zz"`},
+			{"name mismatch", []string{cloudArg, "server", verb, "--server-id=s1", "--server-name=other", "--confirm"}, nil, `is named "vm", not "other": refusing`},
 			{"wrong state", with(base, "--confirm"), func(f *fakeCloud) { f.srvStatus = badState }, "server vm is " + badState + ": " + badWant},
 			{"read failure", base, func(f *fakeCloud) { f.fail[getServer] = 0 }, "500"},
 			{"action failure", with(base, "--confirm"), func(f *fakeCloud) { f.fail["POST /compute/v2.1/servers/s1/action"] = 0 }, verb + " vm"},
