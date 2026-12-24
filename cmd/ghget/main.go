@@ -82,6 +82,14 @@ double quote, or one that reads as a JSON value (null, true, 12, [1]) is
 printed as a JSON string literal, so it cannot be taken for another result or
 for a number. Other values are compact JSON (null prints null, a string "null"
 prints "null" with its quotes). A key containing a dot cannot be addressed.
+--field is repeatable. With two or more, every line is <path><TAB><value>,
+grouped by path in the order given (a path mapped over an array gives one line
+per element, each labelled; the groups are not joined into rows), so
+  ghget repos/o/r/pulls/1 --field merged --field title
+prints "merged<TAB>true" then "title<TAB>...". A value never holds a tab. If one
+path fails, nothing is printed (exit 2); a path that gives no line is named on
+stderr. With several --field, an empty path or one with a control character is
+refused (exit 2).
 
 Exit status: 0 answer read; 3 404 absent; 4 401/403 UNREAD (the missing scope
 is printed); 5 rate limited (the reset is printed); 2 usage or other failure.
@@ -137,19 +145,18 @@ func main() {
 }
 
 type opts struct {
-	base, tokFile, field string
-	output               string
-	paginate, force      bool
-	maxBytes             int64
-	maxHops              int
-	allowHosts           []string
+	base, tokFile, output string
+	paginate, force       bool
+	maxBytes              int64
+	maxHops               int
+	fields, allowHosts    []string
 }
 
 // RootCmd builds the command; tests drive it with SetArgs/SetOut/SetErr.
 func RootCmd() *cobra.Command {
 	var o opts
 	cmd := &cobra.Command{
-		Use:          "ghget <path> [--paginate] [--field a.b]",
+		Use:          "ghget <path> [--paginate] [--field a.b]...",
 		Short:        "Read-only GitHub REST client (GET only) using the fleet token",
 		Long:         longHelp,
 		Args:         cobra.ExactArgs(1),
@@ -163,7 +170,7 @@ func RootCmd() *cobra.Command {
 	f.StringArrayVar(&o.allowHosts, "allow-host", nil, "a GitHub Enterprise Server host the token may be sent to (repeatable)")
 	f.StringVar(&o.tokFile, "token-file", "", "file holding the token (default ~/.github-token)")
 	f.BoolVar(&o.paginate, "paginate", false, "follow Link rel=next and concatenate arrays")
-	f.StringVar(&o.field, "field", "", "print only this dotted member of the answer")
+	f.StringArrayVar(&o.fields, "field", nil, "print only this dotted member of the answer (repeatable: each line is then <path><TAB><value>)")
 	f.StringVar(&o.output, "output", "", "download mode: follow redirects (token dropped on them) and write the body to this file (\"-\" is stdout)")
 	f.BoolVar(&o.force, "force", false, "with --output: overwrite an existing file")
 	f.Int64Var(&o.maxBytes, "max-bytes", defaultMaxBytes, "with --output: refuse a body larger than this (9223372036854775807 = no cap; 0 and negative values exit 2)")
@@ -234,6 +241,13 @@ func run(cmd *cobra.Command, path string, o opts) error {
 	if err != nil {
 		return cli.Unanswerable("%v", err)
 	}
+	if err := checkFields(o.fields); err != nil {
+		return cli.Unanswerable("%v", err)
+	}
+	// One empty --field is no --field: the whole body is printed.
+	if len(o.fields) == 1 && o.fields[0] == "" {
+		o.fields = nil
+	}
 	warnIgnoredEnv(errw)
 	tok, err := readToken(o.tokFile)
 	if err != nil {
@@ -244,7 +258,7 @@ func run(cmd *cobra.Command, path string, o opts) error {
 		return err
 	}
 	if o.output != "" {
-		if o.paginate || o.field != "" {
+		if o.paginate || len(o.fields) > 0 {
 			return cli.Unanswerable("--output cannot be combined with --paginate or --field")
 		}
 		return download(cmd, u, tok, o, rd)
@@ -279,20 +293,33 @@ func run(cmd *cobra.Command, path string, o opts) error {
 	if err != nil {
 		return cli.Unanswerable("%s", rd.s(err.Error()))
 	}
-	if o.field != "" {
-		lines, empty, err := pick(res, o.field)
-		if err != nil {
+	var lines []string
+	switch len(o.fields) {
+	case 0:
+		lines = []string{string(res)}
+	case 1:
+		var empty bool
+		if lines, empty, err = pick(res, o.fields[0]); err != nil {
 			return cli.Unanswerable("%v", err)
 		}
 		if empty && len(lines) == 0 {
 			fmt.Fprintln(errw, "ghget: 0 results (the path was not checked against any element)")
 		}
-		for _, s := range lines {
-			fmt.Fprintln(out, rd.s(s))
+	default:
+		var empty []string
+		if lines, empty, err = pickAll(res, o.fields); err != nil {
+			return cli.Unanswerable("%v", err)
 		}
-		return nil
+		for _, f := range empty {
+			fmt.Fprintf(errw, "ghget: --field %s: 0 results (the path was not checked against any element)\n", f)
+		}
 	}
-	fmt.Fprintln(out, rd.s(string(res)))
+	// A truncated answer must not exit 0.
+	for _, s := range lines {
+		if _, err := fmt.Fprintln(out, rd.s(s)); err != nil {
+			return cli.Unanswerable("writing the answer: %v", err)
+		}
+	}
 	return nil
 }
 
