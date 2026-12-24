@@ -27,6 +27,41 @@ var windowsImageProps = map[string]string{
 	"hw_disk_bus": "sata", "hw_cdrom_bus": "sata", "hw_vif_model": "e1000e",
 }
 
+// A specialized image (no sysprep) must never be mistaken for a generalized
+// one: a generalized pool booting it gets the placeholder hostname and no
+// rename. Its default name therefore does not share the generalized prefix
+// (a "newest garm-runner-windows-*" search cannot return it), and the
+// uploaded image says which kind it is in its own properties.
+const (
+	generalizedImagePrefix = "garm-runner-windows-"
+	specializedImagePrefix = "garm-specialized-windows-"
+	imageKindProp          = "osvm_windows_image"
+)
+
+// defaultWindowsImageName is the --name used when none is given.
+func defaultWindowsImageName(specialized bool, t time.Time) string {
+	p := generalizedImagePrefix
+	if specialized {
+		p = specializedImagePrefix
+	}
+	return p + t.UTC().Format("20060102-1504")
+}
+
+// finishedImageProps are the Glance properties of a finished runner image:
+// windowsImageProps plus imageKindProp = "specialized" or "generalized".
+// windowsImageProps itself is never modified.
+func finishedImageProps(specialized bool) map[string]string {
+	m := make(map[string]string, len(windowsImageProps)+1)
+	for k, v := range windowsImageProps {
+		m[k] = v
+	}
+	m[imageKindProp] = "generalized"
+	if specialized {
+		m[imageKindProp] = "specialized"
+	}
+	return m
+}
+
 // The source images keep one stable name each; the recorded SHA-256 decides
 // whether a rerun may reuse them.
 const (
@@ -78,7 +113,7 @@ func imageBuildWindowsCmd(cloud *string) *cobra.Command {
 				return errors.New("--cloud is required")
 			}
 			if o.Name == "" {
-				o.Name = "garm-runner-windows-" + now().UTC().Format("20060102-1504")
+				o.Name = defaultWindowsImageName(o.Specialized, now())
 			}
 			if err := o.validate(); err != nil {
 				return err
@@ -90,7 +125,7 @@ func imageBuildWindowsCmd(cloud *string) *cobra.Command {
 		},
 	}
 	f := c.Flags()
-	f.StringVar(&o.Name, "name", "", "name of the image to create (default garm-runner-windows-<UTC date-time>)")
+	f.StringVar(&o.Name, "name", "", "name of the image to create (default garm-runner-windows-<UTC date-time>, garm-specialized-windows-<UTC date-time> with --specialized)")
 	f.StringVar(&o.ISO, "iso", "", "local Windows 11 x64 installer ISO (a licence you hold; the system stays unactivated)")
 	f.StringVar(&o.ISOSHA, "iso-sha256", "", "expected SHA-256 of --iso (refuse to build from a different file)")
 	f.StringVar(&o.SevenZip, "seven-zip", "7zz", "7-Zip binary that reads the ISO's UDF file system")
