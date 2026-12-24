@@ -27,6 +27,79 @@ var windowsImageProps = map[string]string{
 	"hw_disk_bus": "sata", "hw_cdrom_bus": "sata", "hw_vif_model": "e1000e",
 }
 
+// A specialized image (no sysprep) must never be mistaken for a generalized
+// one: a generalized pool booting it gets the placeholder hostname and no
+// rename. Its default name therefore does not share the generalized prefix
+// (a "newest garm-runner-windows-*" search cannot return it), and the
+// uploaded image says which kind it is in its own properties.
+const (
+	generalizedImagePrefix = "garm-runner-windows-"
+	specializedImagePrefix = "garm-specialized-windows-"
+	imageKindProp          = "osvm_windows_image"
+)
+
+// defaultWindowsImageName is the --name used when none is given.
+func defaultWindowsImageName(specialized bool, t time.Time) string {
+	p := generalizedImagePrefix
+	if specialized {
+		p = specializedImagePrefix
+	}
+	return p + t.UTC().Format("20060102-1504")
+}
+
+// finishedImageProps are the Glance properties of a finished runner image:
+// windowsImageProps plus imageKindProp = "specialized" or "generalized".
+// windowsImageProps itself is never modified.
+func finishedImageProps(specialized bool) map[string]string {
+	m := make(map[string]string, len(windowsImageProps)+1)
+	for k, v := range windowsImageProps {
+		m[k] = v
+	}
+	m[imageKindProp] = imageKind(specialized)
+	return m
+}
+
+// imageKind is the imageKindProp value of a build.
+func imageKind(specialized bool) string {
+	if specialized {
+		return "specialized"
+	}
+	return "generalized"
+}
+
+// checkImageName refuses a --name that carries the prefix of the other kind,
+// so a search by the generalized prefix never returns a specialized image
+// osvm built, and the reverse.
+func checkImageName(specialized bool, name string) error {
+	other := specializedImagePrefix
+	if specialized {
+		other = generalizedImagePrefix
+	}
+	if strings.HasPrefix(name, other) {
+		return fmt.Errorf("--name %q starts with %q, the prefix of a %s image, but this image is %s", name, other, imageKind(!specialized), imageKind(specialized))
+	}
+	return nil
+}
+
+// builderKind reads the kind a builder was created for from its Nova
+// metadata (imageKindProp), which the create writes. A builder without it,
+// or with another value, is refused: its script is unknown, and a guess
+// would name and mark the snapshot wrongly.
+func builderKind(ctx context.Context, c *clients, id string) (bool, error) {
+	srv, err := servers.Get(ctx, c.compute, id).Extract()
+	if err != nil {
+		return false, fmt.Errorf("builder %s: %w", id, err)
+	}
+	switch v := srv.Metadata[imageKindProp]; v {
+	case "specialized":
+		return true, nil
+	case "generalized":
+		return false, nil
+	default:
+		return false, fmt.Errorf("builder %s has metadata %s=%q, not specialized or generalized: the script it runs is unknown, so it is not snapshotted", id, imageKindProp, v)
+	}
+}
+
 // The source images keep one stable name each; the recorded SHA-256 decides
 // whether a rerun may reuse them.
 const (
@@ -62,7 +135,7 @@ func (o winOpts) validate() error {
 		return errors.New("--timeout must be positive")
 	}
 	if o.Specialized && o.Resume != "" {
-		return errors.New("--specialized chooses the script of a new build: it cannot be combined with --resume-builder")
+		return errors.New("--specialized chooses the script of a new build: it cannot be combined with --resume-builder, which reads the kind from the builder's metadata")
 	}
 	return nil
 }
@@ -77,8 +150,15 @@ func imageBuildWindowsCmd(cloud *string) *cobra.Command {
 			if *cloud == "" && o.BootDiskOut == "" {
 				return errors.New("--cloud is required")
 			}
-			if o.Name == "" {
-				o.Name = "garm-runner-windows-" + now().UTC().Format("20060102-1504")
+			// A resumed builder's kind is read from its metadata, so its
+			// default name and the name check wait until then.
+			if o.Resume == "" {
+				if o.Name == "" {
+					o.Name = defaultWindowsImageName(o.Specialized, now())
+				}
+				if err := checkImageName(o.Specialized, o.Name); err != nil {
+					return err
+				}
 			}
 			if err := o.validate(); err != nil {
 				return err
@@ -90,7 +170,7 @@ func imageBuildWindowsCmd(cloud *string) *cobra.Command {
 		},
 	}
 	f := c.Flags()
-	f.StringVar(&o.Name, "name", "", "name of the image to create (default garm-runner-windows-<UTC date-time>)")
+	f.StringVar(&o.Name, "name", "", "name of the image to create (default garm-runner-windows-<UTC date-time>, garm-specialized-windows-<UTC date-time> with --specialized)")
 	f.StringVar(&o.ISO, "iso", "", "local Windows 11 x64 installer ISO (a licence you hold; the system stays unactivated)")
 	f.StringVar(&o.ISOSHA, "iso-sha256", "", "expected SHA-256 of --iso (refuse to build from a different file)")
 	f.StringVar(&o.SevenZip, "seven-zip", "7zz", "7-Zip binary that reads the ISO's UDF file system")
@@ -185,7 +265,18 @@ func imageBuildWindows(ctx context.Context, cloud string, o winOpts, w io.Writer
 	defer cancel()
 	if o.Resume != "" {
 		fmt.Fprintln(w, "resuming builder:", o.Resume)
-		return finishBuild(bctx, c, o.Resume, o.Name, w)
+		spec, err := builderKind(bctx, c, o.Resume)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(w, "builder kind:", imageKind(spec))
+		if o.Name == "" {
+			o.Name = defaultWindowsImageName(spec, now())
+		}
+		if err := checkImageName(spec, o.Name); err != nil {
+			return err
+		}
+		return finishBuild(bctx, c, o.Resume, o.Name, spec, w)
 	}
 	isoID, err := ensureSourceImage(bctx, c, sourceImage{Name: windowsISOName, Path: o.ISO, Format: "iso", Props: windowsImageProps}, o.ISOSHA, w)
 	if err != nil {
@@ -291,6 +382,7 @@ func imageBuildWindows(ctx context.Context, cloud string, o winOpts, w io.Writer
 		Name: o.Name + "-builder", FlavorRef: flavor.ID,
 		Networks:       []servers.Network{{UUID: ns[0].ID}},
 		SecurityGroups: []string{sg.Name},
+		Metadata:       map[string]string{imageKindProp: imageKind(o.Specialized)},
 		BlockDevice:    builderBlockDevices(ids["root"], ids["boot"], ids["iso"], ids["answer"]),
 	}, nil).Extract()
 	if err != nil {
@@ -298,24 +390,31 @@ func imageBuildWindows(ctx context.Context, cloud string, o winOpts, w io.Writer
 	}
 	attached = true
 	fmt.Fprintln(w, "builder created:", srv.ID)
+	return followNewBuilder(ctx, bctx, c, srv.ID, o, w)
+}
+
+// followNewBuilder finishes a builder this run created: on any failure it is
+// deleted (ctx, without its cancellation, bounds that delete) unless
+// --keep-builder, and the failure is returned.
+func followNewBuilder(ctx, bctx context.Context, c *clients, id string, o winOpts, w io.Writer) error {
 	deleted := false
 	defer func() {
 		if deleted || o.KeepBuilder {
 			if o.KeepBuilder && !deleted {
-				fmt.Fprintf(w, "builder %s kept (--keep-builder)\n", srv.ID)
+				fmt.Fprintf(w, "builder %s kept (--keep-builder)\n", id)
 			}
 			return
 		}
 		dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		defer dcancel()
-		if err := servers.Delete(dctx, c.compute, srv.ID).ExtractErr(); err != nil {
-			fmt.Fprintf(w, "WARNING: builder %s was NOT deleted: %v\n", srv.ID, err)
+		if err := servers.Delete(dctx, c.compute, id).ExtractErr(); err != nil {
+			fmt.Fprintf(w, "WARNING: builder %s was NOT deleted: %v\n", id, err)
 			return
 		}
-		fmt.Fprintln(w, "builder deleted:", srv.ID)
+		fmt.Fprintln(w, "builder deleted:", id)
 	}()
 
-	if err := finishBuild(bctx, c, srv.ID, o.Name, w); err != nil {
+	if err := finishBuild(bctx, c, id, o.Name, o.Specialized, w); err != nil {
 		return err
 	}
 	deleted = true
@@ -324,12 +423,15 @@ func imageBuildWindows(ctx context.Context, cloud string, o winOpts, w io.Writer
 
 // finishBuild follows a running builder to its power-off, snapshots it to the
 // image name and deletes it. --resume-builder enters here for a builder whose
-// watching client died (a keystone token lapsed, a laptop slept).
-func finishBuild(ctx context.Context, c *clients, serverID, name string, w io.Writer) error {
+// watching client died (a keystone token lapsed, a laptop slept). The
+// snapshot carries imageKindProp, as the KVM upload does.
+func finishBuild(ctx context.Context, c *clients, serverID, name string, specialized bool, w io.Writer) error {
 	if err := watchWindowsBuild(ctx, c, serverID, w); err != nil {
 		return err
 	}
-	id, err := servers.CreateImage(ctx, c.compute, serverID, servers.CreateImageOpts{Name: name}).ExtractImageID()
+	id, err := servers.CreateImage(ctx, c.compute, serverID, servers.CreateImageOpts{
+		Name: name, Metadata: map[string]string{imageKindProp: imageKind(specialized)},
+	}).ExtractImageID()
 	if err != nil {
 		return fmt.Errorf("snapshot: %w", err)
 	}

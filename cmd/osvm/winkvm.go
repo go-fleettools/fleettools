@@ -75,7 +75,10 @@ func imageBuildWindowsKVMCmd(cloud *string) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if o.Name == "" {
-				o.Name = "garm-runner-windows-" + now().UTC().Format("20060102-1504")
+				o.Name = defaultWindowsImageName(o.Specialized, now())
+			}
+			if err := checkImageName(o.Specialized, o.Name); err != nil {
+				return err
 			}
 			if err := o.validate(); err != nil {
 				return err
@@ -90,7 +93,7 @@ func imageBuildWindowsKVMCmd(cloud *string) *cobra.Command {
 		},
 	}
 	f := c.Flags()
-	f.StringVar(&o.Name, "name", "", "name of the Glance image with --upload (default garm-runner-windows-<UTC date-time>)")
+	f.StringVar(&o.Name, "name", "", "name of the Glance image with --upload (default garm-runner-windows-<UTC date-time>, garm-specialized-windows-<UTC date-time> with --specialized)")
 	f.StringVar(&o.ISO, "iso", "", "local Windows 11 x64 installer ISO (a licence you hold; the system stays unactivated)")
 	f.StringVar(&o.ISOSHA, "iso-sha256", "", "expected SHA-256 of --iso (refuse to build from a different file)")
 	f.StringVar(&o.VirtioISO, "virtio-iso", "", "virtio-win driver ISO attached as a CD; its Windows 11 amd64 drivers are staged in the driver store (optional)")
@@ -398,6 +401,9 @@ func consoleProgress(out string, seen map[string]bool, w io.Writer) (marker bool
 }
 
 func imageBuildWindowsKVM(ctx context.Context, cloud string, o kvmOpts, w io.Writer) error {
+	if o.DryRun && o.Upload {
+		fmt.Fprintf(w, "would upload as: %s (%s=%s)\n", o.Name, imageKindProp, finishedImageProps(o.Specialized)[imageKindProp])
+	}
 	if o.DryRun && o.Specialized {
 		fmt.Fprint(w, specializedDryRunAnswer(o.Edition, o.script))
 		fmt.Fprintln(w, o.Qemu, strings.Join(qemuArgs(o, dryRunPaths(o)), " "))
@@ -505,7 +511,7 @@ func imageBuildWindowsKVM(ctx context.Context, cloud string, o kvmOpts, w io.Wri
 		return err
 	}
 	fmt.Fprintln(w, "project:", projectName(c.provider))
-	id, err := ensureSourceImage(bctx, c, sourceImage{Name: o.Name, Path: o.Out, Format: "qcow2", Props: windowsImageProps, MinDisk: o.DiskGB, MinRAM: kvmMinRAMMB}, "", w)
+	id, err := ensureSourceImage(bctx, c, sourceImage{Name: o.Name, Path: o.Out, Format: "qcow2", Props: finishedImageProps(o.Specialized), MinDisk: o.DiskGB, MinRAM: kvmMinRAMMB}, "", w)
 	if err != nil {
 		return err
 	}
