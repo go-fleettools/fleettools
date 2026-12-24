@@ -27,8 +27,9 @@ copy pass only and reported apart. --std adds the standard library's crypto,
 encoding/asn1 and encoding/pem as reference trees; --shadow adds others (a
 golang.org/x/crypto checkout, say).
 
-Exit status: 0 nothing found, 1 something found, 2 at least one tree could not
-be read (never "clean").`
+Exit status: 0 no copy, no candidate cluster and no omitted anchor, 1 one of
+those, 2 at least one tree could not be read or compared (never "clean"). The
+report also counts the groups of shared anchors under --min-score.`
 
 func stdTrees() ([]copycheck.FleetRepo, error) {
 	b, err := exec.Command("go", "env", "GOROOT").Output()
@@ -102,7 +103,7 @@ func fleetCompareCmd() *cobra.Command {
 		switch {
 		case len(rep.Unread) > 0:
 			return cli.Unanswerable("%d tree(s) could not be read, first %s: %s", len(rep.Unread), rep.Unread[0].Repo, rep.Unread[0].Reason)
-		case len(rep.Copies)+len(rep.Candidates) > 0:
+		case len(rep.Copies)+len(rep.Candidates)+len(rep.Omitted) > 0:
 			return &cli.Exit{Code: 1}
 		}
 		return nil
@@ -115,7 +116,7 @@ func fleetCompareCmd() *cobra.Command {
 	f.Float64Var(&o.MinSim, "min-sim", o.MinSim, "similarity (0..1) a block needs")
 	f.IntVar(&o.ShapeK, "shape-k", o.ShapeK, "shape fingerprint window, in tokens")
 	f.IntVar(&o.ShapeW, "shape-w", o.ShapeW, "shape winnowing window")
-	f.IntVar(&o.MaxSpread, "max-spread", o.MaxSpread, "above this many files, match against the first one only; above this many packages, list an anchor as omitted")
+	f.IntVar(&o.MaxSpread, "max-spread", o.MaxSpread, "above this many packages, list a shared anchor as omitted instead of clustering it")
 	f.Float64Var(&o.MinScore, "min-score", o.MinScore, "evidence weight a candidate cluster needs")
 	return c
 }
@@ -161,6 +162,7 @@ func printFleet(w io.Writer, rep *copycheck.FleetReport) {
 	for _, a := range rep.Omitted {
 		fmt.Fprintln(w, "OMITTED, too widely shared to cluster: "+a)
 	}
+	fmt.Fprintf(w, "%d group(s) of shared anchors under the score, not listed\n", rep.Weak)
 	for _, r := range rep.Read {
 		fmt.Fprintf(w, "read: %s, %d files (%d tests), %d generated skipped\n", r.Repo, r.Files, r.TestFiles, r.Generated)
 	}

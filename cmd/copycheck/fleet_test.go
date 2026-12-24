@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -101,5 +102,24 @@ func TestFleetCompareStd(t *testing.T) {
 	code, out, errOut := fleetRun(t, "--std", goDir(t, "package c\n\nvar x = 1\n"))
 	if code != 0 || !strings.Contains(out, "read: std:crypto") {
 		t.Fatalf("status %d\n%s\n%s", code, out, errOut)
+	}
+}
+
+// An anchor too widely shared to cluster is not clean, and weak groups are said.
+func TestFleetCompareOmittedAndWeak(t *testing.T) {
+	var args []string
+	for range 17 {
+		args = append(args, goDir(t, "// Package p, RFC 1952.\npackage p\n"))
+	}
+	for i := range args {
+		args[i] = fmt.Sprintf("r%d=%s", i, args[i])
+	}
+	code, out, _ := fleetRun(t, args...)
+	if code != 1 || !strings.Contains(out, "OMITTED") || !strings.Contains(out, "0 copied block(s), 0 candidate") {
+		t.Fatalf("status %d\n%s", code, out)
+	}
+	code, out, _ = fleetRun(t, "--min-score", "1000", args[0], args[1])
+	if code != 0 || !strings.Contains(out, "1 group(s) of shared anchors under the score") {
+		t.Fatalf("status %d\n%s", code, out)
 	}
 }

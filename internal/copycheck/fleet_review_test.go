@@ -4,8 +4,10 @@ package copycheck
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -109,5 +111,119 @@ func TestFleetLinkedSourceIsUnread(t *testing.T) {
 	rep := compare(t, a, mkRepo(t, "b", map[string]string{"walk.go": otherGo}))
 	if len(rep.Unread) != 1 || !strings.Contains(rep.Unread[0].Reason, "link.go is a link") {
 		t.Fatalf("unread: %+v", rep.Unread)
+	}
+}
+
+// Statements repeated by another tree do not hide a copy between two others.
+func TestFleetRepeatedStatementsDoNotHideACopy(t *testing.T) {
+	body := dupA[strings.Index(dupA, "func "):]
+	many := map[string]string{}
+	for i := range 40 {
+		many[fmt.Sprintf("a%02d.go", i)] = "package a\n\n" + strings.Replace(body, "Mix", fmt.Sprintf("Mix%d", i), 1)
+	}
+	rep := compare(t, mkRepo(t, "a", many), mkRepo(t, "b", map[string]string{"x.go": dupA}), mkRepo(t, "c", map[string]string{"y.go": dupB}))
+	if len(rep.Copies) != 1 || len(rep.Copies[0].Locations) != 42 {
+		t.Fatalf("copies: %+v", rep.Copies)
+	}
+}
+
+// An exact copy of repetitive code is found, whichever tree comes first.
+func TestFleetRepetitiveCopy(t *testing.T) {
+	stmts := func(r *rand.Rand, n int) string {
+		var b strings.Builder
+		for range n {
+			switch r.IntN(6) {
+			case 0:
+				fmt.Fprintf(&b, "\tif a%d > b[%d] { c += d * %d }\n", r.IntN(9), r.IntN(9), r.IntN(9))
+			case 1:
+				fmt.Fprintf(&b, "\tx.Call%d(a, b, c)\n", r.IntN(50))
+			case 2:
+				b.WriteString("\tfor i := range q { z[i] ^= z[i+1] << 3 }\n")
+			case 3:
+				fmt.Fprintf(&b, "\ts, err := p.Read%d(k[1:4], \"x\")\n", r.IntN(50))
+			case 4:
+				fmt.Fprintf(&b, "\tswitch m { case 1: return n - 1, nil; default: h.W%d = 7 }\n", r.IntN(50))
+			case 5:
+				fmt.Fprintf(&b, "\tgo func() { w <- u.F%d(o) | 5 }()\n", r.IntN(50))
+			}
+		}
+		return b.String()
+	}
+	o := DefaultFleetOptions()
+	o.Repos = []FleetRepo{{Name: "a"}, {Name: "b"}}
+	total := 0
+	for seed := range uint64(600) {
+		r := rand.New(rand.NewPCG(seed, 1))
+		unit, body := stmts(r, 1+r.IntN(5)), stmts(r, r.IntN(4))
+		for k := 2 + r.IntN(12); k > 0; k-- {
+			body += unit
+			if r.IntN(4) == 0 {
+				body += stmts(r, 1)
+			}
+		}
+		x := []byte("package a\n\nfunc X() {\n" + body + stmts(r, r.IntN(4)) + "}\n")
+		if len(fleetShape("0", x, o.ShapeK, o.ShapeW).Toks) < 150 {
+			continue
+		}
+		total++
+		y := []byte(strings.Replace(string(x), "func X() {\n", "func Y() {\n"+stmts(r, 5), 1))
+		for i, fs := range [][2][]byte{{x, y}, {y, x}} {
+			got, unread := copyPass(o, []*fleetFile{{repo: 0, rel: "x.go", src: fs[0]}, {repo: 1, rel: "y.go", src: fs[1]}})
+			if len(got) == 0 || len(unread) != 0 {
+				t.Fatalf("seed %d order %d: %v %v\n%s", seed, i, got, unread, x)
+			}
+		}
+	}
+	if total < 100 {
+		t.Fatalf("only %d cases", total)
+	}
+}
+
+func TestFleetLinkedDirectoryIsUnread(t *testing.T) {
+	other := mkRepo(t, "other", map[string]string{"mix.go": dupA})
+	for _, target := range []string{other.Dir, filepath.Join(other.Dir, "absent")} {
+		a := mkRepo(t, "a", map[string]string{"walk.go": otherGo})
+		if err := os.Symlink(target, filepath.Join(a.Dir, "sub")); err != nil {
+			t.Skip(err)
+		}
+		rep := compare(t, a, mkRepo(t, "b", map[string]string{"mix.go": dupA}))
+		if len(rep.Unread) != 1 || !strings.Contains(rep.Unread[0].Reason, "sub is a linked or broken directory") {
+			t.Fatalf("%s: unread %+v", target, rep.Unread)
+		}
+	}
+}
+
+// Groups under the score are counted, not silently dropped.
+func TestFleetWeakGroupsCounted(t *testing.T) {
+	o := DefaultFleetOptions()
+	o.MinScore = 1000
+	src := "// Package p, RFC 1952.\npackage p\n"
+	o.Repos = []FleetRepo{mkRepo(t, "a", map[string]string{"p.go": src}), mkRepo(t, "b", map[string]string{"p.go": src})}
+	rep, err := CompareFleet(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Candidates) != 0 || rep.Weak != 1 {
+		t.Fatalf("candidates %+v weak %d", rep.Candidates, rep.Weak)
+	}
+}
+
+// Runs close in both files are also judged together; a run of two or more
+// inside such a union is judged alone as well.
+func TestChainsUnion(t *testing.T) {
+	sizes := func(hits []hit) string {
+		var s []string
+		for _, c := range chains(hits, 40, 24) {
+			s = append(s, fmt.Sprintf("%d:%d", c[0].our, len(c)))
+		}
+		sort.Strings(s)
+		return strings.Join(s, " ")
+	}
+	if got := sizes([]hit{{0, 0}, {10, 10}, {20, 25}}); got != "0:2 0:3" {
+		t.Fatalf("near runs: %s", got)
+	}
+	// Close diagonals, but far apart in our file.
+	if got := sizes([]hit{{0, 0}, {100, 105}}); got != "0:1 100:1" {
+		t.Fatalf("far runs: %s", got)
 	}
 }

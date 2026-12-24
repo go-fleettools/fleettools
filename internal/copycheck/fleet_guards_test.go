@@ -232,7 +232,7 @@ func TestFunctionalOrder(t *testing.T) {
 		facts = append(facts, p)
 	}
 	for range 64 {
-		got, _ := functionalPass(o, facts)
+		got, _, _ := functionalPass(o, facts)
 		if len(got) != 2 || got[0].Members[0].Repo != "c" || got[1].Members[0].Repo != "a" || got[0].Score <= got[1].Score {
 			t.Fatalf("%+v", got)
 		}

@@ -338,8 +338,8 @@ func extractFacts(repo int, files []*fleetFile) ([]*pkgFacts, error) {
 // functionalPass groups anchors by the exact set of packages that hold them, so
 // that nothing chains unrelated packages into one heap.
 // It also returns the anchors too widely shared to be clustered.
-func functionalPass(o FleetOptions, facts []*pkgFacts) ([]Cluster, []string) {
-	omitted := []string{}
+func functionalPass(o FleetOptions, facts []*pkgFacts) ([]Cluster, []string, int) {
+	omitted, weak := []string{}, 0
 	holders := map[Anchor][]int{}
 	for i, p := range facts {
 		for a := range p.seen {
@@ -420,6 +420,8 @@ func functionalPass(o FleetOptions, facts []*pkgFacts) ([]Cluster, []string) {
 		// (an identifier, a magic number, a table, an API).
 		if c.Score >= o.MinScore || strongest >= 3*o.MinScore {
 			out = append(out, c)
+		} else {
+			weak++
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -429,5 +431,5 @@ func functionalPass(o FleetOptions, facts []*pkgFacts) ([]Cluster, []string) {
 		return fmt.Sprint(out[i].Members, out[i].Anchors) < fmt.Sprint(out[j].Members, out[j].Anchors)
 	})
 	sort.Strings(omitted)
-	return out, omitted
+	return out, omitted, weak
 }

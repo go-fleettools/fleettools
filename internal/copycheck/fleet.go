@@ -55,9 +55,8 @@ type FleetOptions struct {
 
 	ShapeK, ShapeW, MinTokens int
 	MinSim                    float64
-	// MaxSpread: a fingerprint found in more files than this is matched against
-	// its first holder only, not pair by pair; an anchor shared by more
-	// packages than this makes no cluster and is listed as omitted.
+	// MaxSpread: an anchor shared by more packages than this makes no cluster
+	// and is listed as omitted.
 	MaxSpread int
 	// MinScore is the weight a candidate cluster needs to be reported.
 	MinScore float64
@@ -109,6 +108,9 @@ type FleetReport struct {
 	Candidates []Cluster  `json:"functional_candidates"`
 	// Omitted: anchors too widely shared to be clustered.
 	Omitted []string `json:"omitted_anchors"`
+	// Weak counts the groups of shared anchors under the score a candidate
+	// needs.
+	Weak int `json:"groups_below_min_score"`
 }
 
 // CandidateNote is printed with every functional result.
@@ -157,6 +159,13 @@ func readFleetRepo(i int, r FleetRepo, lim FleetLimits) ([]*fleetFile, ReadRepo,
 				return filepath.SkipDir
 			}
 			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			// WalkDir does not follow it: what is behind a linked directory
+			// would be missing without a word.
+			if to, err := os.Stat(p); err != nil || to.IsDir() {
+				return fmt.Errorf("%s is a linked or broken directory, not read", p[len(root)+1:])
+			}
 		}
 		if !strings.HasSuffix(name, ".go") {
 			return nil
@@ -298,7 +307,7 @@ func CompareFleet(o FleetOptions) (*FleetReport, error) {
 	var skipped []Unread
 	rep.Copies, skipped = copyPass(o, files)
 	rep.Unread = append(rep.Unread, skipped...)
-	rep.Candidates, rep.Omitted = functionalPass(o, facts)
+	rep.Candidates, rep.Omitted, rep.Weak = functionalPass(o, facts)
 	return rep, nil
 }
 
@@ -307,22 +316,10 @@ func copyPass(o FleetOptions, files []*fleetFile) ([]DupBlock, []Unread) {
 	const tableK = 8 // as in the gate
 	sf := make([]*ShapeFile, len(files))
 	tf := make([]*TableFile, len(files))
-	// spread counts the files holding a fingerprint; hub is the first of ours.
-	spread, hub := map[uint64]int{}, map[uint64]int{}
 	for i, f := range files {
 		id := strconv.Itoa(i)
 		sf[i] = fleetShape(id, f.src, o.ShapeK, o.ShapeW)
 		tf[i] = NewTableFile(id, f.src, tableK, 4)
-		seen := map[uint64]bool{}
-		for _, fp := range sf[i].FPs {
-			if !seen[fp.Hash] {
-				seen[fp.Hash] = true
-				spread[fp.Hash]++
-				if _, ok := hub[fp.Hash]; !ok && !o.Repos[f.repo].Shadow {
-					hub[fp.Hash] = i
-				}
-			}
-		}
 	}
 	six, tix := NewShapeIndex(sf, o.ShapeK), NewTableIndex(tf, tableK)
 	byID := func(id string) int {
@@ -344,12 +341,10 @@ func copyPass(o FleetOptions, files []*fleetFile) ([]DupBlock, []Unread) {
 			if n > o.Limits.PairHits {
 				break
 			}
-			wide := spread[fp.Hash] > o.MaxSpread
+			// Every holder is compared, however many there are: what that
+			// costs is bounded by PairHits, which is said, never skipped.
 			for _, l := range six.by[fp.Hash] {
 				if !wanted(files[l.file], ref) {
-					continue
-				}
-				if h, ok := hub[fp.Hash]; wide && (!ok || h != l.file) {
 					continue
 				}
 				per[l.file] = append(per[l.file], hit{sf[l.file].FPs[l.idx].Pos, fp.Pos})
@@ -448,12 +443,18 @@ func mergeBlocks(pairs []DupBlock) []DupBlock {
 	for i, p := range pairs {
 		for _, l := range p.Locations {
 			key := p.Kind + "\x00" + l.Repo + "\x00" + l.File
+			known := false
 			for _, e := range byFile[key] {
 				if sameBlock(e.l, l) {
 					parent[find(i)] = find(e.p)
+					known = known || e.l == l
 				}
 			}
-			byFile[key] = append(byFile[key], end{l, i})
+			// One end per place: a block held by many files has as many
+			// pairs ending at the same lines.
+			if !known {
+				byFile[key] = append(byFile[key], end{l, i})
+			}
 		}
 	}
 	groups := map[int]*DupBlock{}
