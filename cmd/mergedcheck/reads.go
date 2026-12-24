@@ -45,7 +45,7 @@ func readsOf(c call) []read {
 				out = append(out, apiRead(segment(f[i+2:]), c.output)...)
 			}
 		case "ghget":
-			out = append(out, ghgetRead(segment(f[i+1:]), c.output)...)
+			out = append(out, ghgetRead(segment(f[i+1:]), c.output, len(ghgetCallRe.FindAllString(c.command, -1)) == 1)...)
 		case "ghmerge", "ghrelease":
 			out = append(out, mergeToolRead(path.Base(trimQuotes(w)), segment(f[i+1:]), c.output)...)
 		}
@@ -389,13 +389,18 @@ func apiRead(args []string, out string) []read {
 	return nil
 }
 
+// ghgetCallRe matches one call of ghget with an argument, anywhere in the raw
+// command: glued to `;`, `&&`, `$(` or `<(` as well as after a blank or a newline.
+// The words of the command cannot say this, the split on blanks loses the ends.
+var ghgetCallRe = regexp.MustCompile(`\bghget['"]?[ \t]+[^ \t\n;&|)<>]`)
+
 // ghgetRead reads `ghget repos/o/r/pulls/N [--field state|merged]...`: gh is
 // retired, so this is how a pull request's state is read. With one --field the
 // output is one bare value ("closed", "true"), with several each line is
 // "<field>\t<value>", without any it is the whole object. Only `merged` true
 // says MERGED: `state` closed does not (a closed pull request may be
 // unmerged), and `merged` false says NOT MERGED.
-func ghgetRead(args []string, out string) []read {
+func ghgetRead(args []string, out string, alone bool) []read {
 	var fields, rest []string
 	for i := 0; i < len(args); i++ {
 		a := trimQuotes(args[i])
@@ -438,12 +443,15 @@ func ghgetRead(args []string, out string) []read {
 	// The latest read wins and a merged pull request is also "closed", so the
 	// lines of one answer make ONE read: MERGED before NOT MERGED before the
 	// state.
-	// The output must be that one answer and nothing else: a line that is no
-	// label of this call, or a state said twice, may belong to another pull
-	// request, and then nothing is read.
+	// The output must be that one answer and nothing else: another ghget in the
+	// command, a line that is no label of this call, or a state said twice, may
+	// belong to another pull request, and then nothing is read.
+	if !alone {
+		return nil
+	}
 	states, said := map[string]bool{}, map[string]bool{}
 	for _, l := range kept {
-		if l == "" || strings.HasPrefix(l, "ghget: --field ") {
+		if l == "" || strings.HasPrefix(l, "ghget: --field ") || strings.HasPrefix(l, "ghget: warning: ") {
 			continue
 		}
 		f, v, ok := strings.Cut(l, "\t")
