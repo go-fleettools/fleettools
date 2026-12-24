@@ -41,7 +41,7 @@ func newTagFake(t *testing.T, list string, status int) (*fakeCloud, *tagFake) {
 	return f, rec
 }
 
-func TestInventoryTagFilter(t *testing.T) {
+func TestServerListTagFilter(t *testing.T) {
 	_, rec := newTagFake(t, taggedList, 0)
 	out, err := run(cloudArg, "server", "list", "--tag", "offload", "--tag=zeta")
 	if err != nil {
@@ -85,24 +85,26 @@ func TestServerList(t *testing.T) {
 	}
 }
 
-func TestInventoryShowsTagsWithoutFilter(t *testing.T) {
-	_, rec := newTagFake(t, `{"servers":[{"id":"s1","name":"vm","tags":["b\u001b","a"]},{"id":"s2","name":"old"}]}`, 0)
-	out, err := run(cloudArg, "inventory")
+// Nothing the cloud sends may start a line of the listing or reach the terminal.
+func TestServerListCleansEveryField(t *testing.T) {
+	const x = `x\nserver forged id=f\u001b`
+	newTagFake(t, `{"servers":[{"id":"`+x+`","name":"`+x+`","status":"`+x+`","key_name":"`+x+`",`+
+		`"security_groups":[{"name":"`+x+`"}],"addresses":{"`+x+`":[{"addr":"`+x+`"}]},"tags":["`+x+`"]},`+
+		`{"id":"s2","name":"old"}]}`, 0)
+	out, err := run(cloudArg, "server", "list")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec.queries[0] != "" || rec.versions[0] != "2.26" {
-		t.Fatalf("queries=%q versions=%q", rec.queries, rec.versions)
+	if strings.Contains(out, "\nserver forged") || strings.Contains(out, "\x1b") || strings.Count(out, "\n") != 3 {
+		t.Errorf("forged or raw output:\n%q", out)
 	}
-	for _, want := range []string{`tags=a,b\u001b` + "\n", "server old id=s2", "tags=\n", "network private-network"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("missing %q in:\n%s", want, out)
-		}
+	if !strings.Contains(out, "server old id=s2") || !strings.Contains(out, "tags=\n") {
+		t.Errorf("plain server:\n%q", out)
 	}
 }
 
 // A cloud that ignores the filter must not have its whole list read as matches.
-func TestInventoryTagFilterIgnoredByCloud(t *testing.T) {
+func TestServerListTagFilterIgnoredByCloud(t *testing.T) {
 	for name, list := range map[string]string{
 		"other tags": `{"servers":[{"id":"s1","name":"vm","tags":["offload"]}]}`,
 		"no tags":    `{"servers":[{"id":"s1","name":"vm"}]}`,

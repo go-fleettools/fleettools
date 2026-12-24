@@ -80,7 +80,7 @@ func listTagged(ctx context.Context, c *clients, want []string) ([]servers.Serve
 		have := serverTags(s)
 		for _, t := range want {
 			if !slices.Contains(have, t) {
-				return nil, fmt.Errorf("server %s (id=%s) was listed without the tag %q: the cloud did not apply the filter, refusing the answer", s.Name, s.ID, t)
+				return nil, fmt.Errorf("server %q (id=%q) was listed without the tag %q, compared exactly (case included): the cloud did not apply the filter, or matches tags more loosely; refusing the answer", s.Name, s.ID, t)
 			}
 		}
 	}
@@ -103,7 +103,9 @@ func printServer(w io.Writer, s servers.Server) {
 	for _, g := range s.SecurityGroups {
 		sgs = append(sgs, fmt.Sprint(g["name"]))
 	}
-	fmt.Fprintf(w, "server %s id=%s status=%s keypair=%s secgroups=%s addrs=%s tags=%s\n", s.Name, s.ID, s.Status, s.KeyName, strings.Join(sgs, ","), strings.Join(addrs, ","), cleanText(strings.Join(serverTags(s), ",")))
+	// Every field is the cloud's: none may carry a line break or an escape
+	// into the listing and forge another server's line.
+	fmt.Fprintf(w, "server %s id=%s status=%s keypair=%s secgroups=%s addrs=%s tags=%s\n", cleanText(s.Name), cleanText(s.ID), cleanText(s.Status), cleanText(s.KeyName), cleanText(strings.Join(sgs, ",")), cleanText(strings.Join(addrs, ",")), cleanText(strings.Join(serverTags(s), ",")))
 }
 
 // serverListCmd is `osvm server list`.
@@ -126,7 +128,7 @@ func serverListCmd(cloud *string) *cobra.Command {
 		},
 	}
 	// StringArray, not StringSlice: "a,b" is refused as one tag, never split.
-	c.Flags().StringArrayVar(&want, "tag", nil, "list only the servers carrying this Nova tag; repeat for servers carrying ALL of the tags (filtered by the cloud, compute microversion 2.26)")
+	c.Flags().StringArrayVar(&want, "tag", nil, "list only the servers carrying this Nova tag; repeat for servers carrying ALL of the tags (filtered by the cloud, compute microversion 2.26; compared case included; Nova refuses a filter tag that is not a valid regular expression)")
 	return c
 }
 
@@ -139,7 +141,7 @@ func listServers(ctx context.Context, cloud string, want []string, w io.Writer) 
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(w, "project:", projectName(c.provider))
+	fmt.Fprintln(w, "project:", cleanText(projectName(c.provider)))
 	for _, s := range ss {
 		printServer(w, s)
 	}
