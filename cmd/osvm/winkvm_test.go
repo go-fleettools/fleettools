@@ -277,9 +277,22 @@ func TestShotDue(t *testing.T) {
 	}
 }
 
+// missingDisk calls read on a path that does not exist and reports a panic as
+// a failed assertion: a missing disk file (not yet created, or removed by a
+// cleanup) is a normal state of the watch loop, never a crash.
+func missingDisk[T any](t *testing.T, read func(string) (T, bool)) (got T, ok bool) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("a missing disk file panicked instead of reporting false: %v", r)
+		}
+	}()
+	return read(filepath.Join(t.TempDir(), "nope"))
+}
+
 func TestDiskBytes(t *testing.T) {
-	if _, ok := diskBytes(filepath.Join(t.TempDir(), "nope")); ok {
-		t.Error("a missing disk reported a size")
+	if n, ok := missingDisk(t, diskBytes); ok || n != 0 {
+		t.Errorf("a missing disk reported a size: %d, %v", n, ok)
 	}
 	f := filepath.Join(t.TempDir(), "d")
 	if err := os.WriteFile(f, make([]byte, 10), 0o600); err != nil {
@@ -291,7 +304,7 @@ func TestDiskBytes(t *testing.T) {
 }
 
 func TestStatDisk(t *testing.T) {
-	if st, ok := statDisk(filepath.Join(t.TempDir(), "nope")); ok || st != (diskState{}) {
+	if st, ok := missingDisk(t, statDisk); ok || st != (diskState{}) {
 		t.Errorf("a missing disk reported %+v, %v", st, ok)
 	}
 	f := filepath.Join(t.TempDir(), "d")
