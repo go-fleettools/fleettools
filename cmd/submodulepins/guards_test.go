@@ -108,6 +108,11 @@ func TestRedirectTargetDenied(t *testing.T) {
 			w.WriteHeader(404)
 		}
 	})
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("a denied redirect target panics instead of returning its error: %v", r)
+		}
+	}()
 	if ps, why, err := rd.inspect("o/old", "tannevaled/hextra"); err == nil {
 		t.Errorf("a denied redirect target must be an error (the run stops), got %+v %q", ps, why)
 	}
