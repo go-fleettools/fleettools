@@ -4,6 +4,8 @@
 // resource names reach the output.
 //
 //	osvm --cloud NAME inventory
+//	osvm --cloud NAME server list [--tag T]...
+//	osvm --cloud NAME server tag add|remove --id ID --server NAME --tag T [--confirm]
 //	osvm --cloud NAME create --name N --network NET --pubkey-file F.pub [--image-match debian-13] [--ssh-from CIDR]
 //
 // create refuses a world-open CIDR and never opens Kerberos (88) or SMB (445):
@@ -288,7 +290,8 @@ func RootCmd() *cobra.Command {
 	f.BoolVar(&o.DryRun, "dry-run", false, "resolve everything, create nothing")
 	serverVerbs = append(serverVerbs, create, hostKeysCmd(&cloud), resizeCmd(&cloud), deleteCmd(&cloud),
 		rebootCmd(&cloud), shelveCmd(&cloud), unshelveCmd(&cloud), backupCmd(&cloud), restoreCmd(&cloud),
-		serverVolumesCmd(&cloud), resourceGroup("screen", "a server's console screen: capture", screenTimelineCmd(&cloud)))
+		serverVolumesCmd(&cloud), resourceGroup("screen", "a server's console screen: capture", screenTimelineCmd(&cloud)),
+		serverListCmd(&cloud), serverTagCmd(&cloud))
 	secgroupVerbs = append([]*cobra.Command{groupCmd(&cloud)}, secgroupVerbs...)
 
 	buildWindows := imageBuildWindowsCmd(&cloud)
@@ -297,7 +300,7 @@ func RootCmd() *cobra.Command {
 	build.AddCommand(buildWindows)
 
 	root.AddCommand(
-		resourceGroup("server", "Nova servers: create, delete, reboot, resize, shelve, unshelve, backup, restore, hostkeys, volumes, screen capture", serverVerbs...),
+		resourceGroup("server", "Nova servers: list, tag, create, delete,reboot, resize, shelve, unshelve, backup, restore, hostkeys, volumes, screen capture", serverVerbs...),
 		resourceGroup("secgroup", "Neutron security groups: create, allow, revoke, rules, attach", secgroupVerbs...),
 		resourceGroup("image", "Glance images: list, build, upload, download, delete", imageListCmd(&cloud), build, imageCmd(&cloud), imageDownloadCmd(&cloud), imageDeleteCmd(&cloud)),
 		floatingGroupCmd(&cloud),
@@ -1117,26 +1120,12 @@ func inventory(ctx context.Context, cloud string, w io.Writer) error {
 	}
 	fmt.Fprintln(w, "project:", projectName(c.provider))
 
-	ss, err := collect(ctx, servers.List(c.compute, servers.ListOpts{}), servers.ExtractServers)
+	ss, err := listTagged(ctx, c, nil)
 	if err != nil {
 		return err
 	}
 	for _, s := range ss {
-		var addrs []string
-		for net, v := range s.Addresses {
-			list, _ := v.([]any)
-			for _, e := range list {
-				if m, ok := e.(map[string]any); ok {
-					addrs = append(addrs, fmt.Sprintf("%s:%v(%v)", net, m["addr"], m["OS-EXT-IPS:type"]))
-				}
-			}
-		}
-		sort.Strings(addrs)
-		var sgs []string
-		for _, g := range s.SecurityGroups {
-			sgs = append(sgs, fmt.Sprint(g["name"]))
-		}
-		fmt.Fprintf(w, "server %s id=%s status=%s keypair=%s secgroups=%s addrs=%s\n", s.Name, s.ID, s.Status, s.KeyName, strings.Join(sgs, ","), strings.Join(addrs, ","))
+		printServer(w, s)
 	}
 
 	ns, err := collect(ctx, networks.List(c.network, networks.ListOpts{}), networks.ExtractNetworks)
