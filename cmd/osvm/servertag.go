@@ -169,32 +169,31 @@ func (o tagOpts) validate() error {
 
 // serverTagCmd is `osvm server tag add|remove`.
 func serverTagCmd(cloud *string) *cobra.Command {
-	verb := func(name, short string, remove bool) *cobra.Command {
-		var o tagOpts
-		c := &cobra.Command{
-			Use:   name,
-			Short: short,
-			Args:  cobra.NoArgs,
-			RunE: func(cmd *cobra.Command, _ []string) error {
-				if *cloud == "" {
-					return errors.New("--cloud is required")
-				}
-				if err := o.validate(); err != nil {
-					return err
-				}
-				return tagServer(cmd.Context(), *cloud, o, remove, cmd.OutOrStdout())
-			},
-		}
-		f := c.Flags()
-		f.StringVar(&o.ID, "id", "", "server id (exact, required)")
-		f.StringVar(&o.Server, "server", "", "server name (exact, required, must match the id's server)")
-		f.StringVar(&o.Tag, "tag", "", "the tag (required; at most 60 characters, no '/' or ',')")
-		f.BoolVar(&o.Confirm, "confirm", false, "act; without it the plan is printed and nothing is sent")
-		return c
-	}
 	return resourceGroup("tag", "the Nova tags of one server: add, remove",
-		verb("add", "add one tag to one server by id and name; dry run unless --confirm", false),
-		verb("remove", "remove one tag from one server by id and name; dry run unless --confirm", true))
+		tagVerb(&cobra.Command{Use: "add", Short: "add one tag to one server by id and name; dry run unless --confirm"}, cloud, false),
+		tagVerb(&cobra.Command{Use: "remove", Short: "remove one tag from one server by id and name; dry run unless --confirm"}, cloud, true))
+}
+
+// tagVerb completes add or remove. Each call site writes its own Use, so that
+// cmdshape can read the verb's name.
+func tagVerb(c *cobra.Command, cloud *string, remove bool) *cobra.Command {
+	var o tagOpts
+	c.Args = cobra.NoArgs
+	c.RunE = func(cmd *cobra.Command, _ []string) error {
+		if *cloud == "" {
+			return errors.New("--cloud is required")
+		}
+		if err := o.validate(); err != nil {
+			return err
+		}
+		return tagServer(cmd.Context(), *cloud, o, remove, cmd.OutOrStdout())
+	}
+	f := c.Flags()
+	f.StringVar(&o.ID, "id", "", "server id (exact, required)")
+	f.StringVar(&o.Server, "server", "", "server name (exact, required, must match the id's server)")
+	f.StringVar(&o.Tag, "tag", "", "the tag (required; at most 60 characters, no '/' or ',')")
+	f.BoolVar(&o.Confirm, "confirm", false, "act; without it the plan is printed and nothing is sent")
+	return c
 }
 
 func tagServer(ctx context.Context, cloud string, o tagOpts, remove bool, w io.Writer) error {
