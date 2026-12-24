@@ -77,6 +77,9 @@ func imageBuildWindowsKVMCmd(cloud *string) *cobra.Command {
 			if o.Name == "" {
 				o.Name = defaultWindowsImageName(o.Specialized, now())
 			}
+			if err := checkImageName(o.Specialized, o.Name); err != nil {
+				return err
+			}
 			if err := o.validate(); err != nil {
 				return err
 			}

@@ -46,6 +46,84 @@ func TestFinishedImageProps(t *testing.T) {
 	}
 }
 
+// A --name carrying the other kind's prefix is refused on both commands, so
+// the prefix stays a true statement of the kind of an image osvm built.
+func TestImageNameRefusesTheOtherKindsPrefix(t *testing.T) {
+	if err := checkImageName(true, "garm-specialized-windows-x"); err != nil {
+		t.Error(err)
+	}
+	if err := checkImageName(false, "garm-runner-windows-x"); err != nil {
+		t.Error(err)
+	}
+	if err := checkImageName(false, "pick"); err != nil {
+		t.Error(err)
+	}
+	for _, args := range [][]string{
+		{"image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--specialized", "--name=garm-runner-windows-x"},
+		{"image-build-windows-kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--name=garm-specialized-windows-x"},
+		{cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run", "--specialized", "--name=garm-runner-windows-x"},
+		{cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--dry-run", "--name=garm-specialized-windows-x"},
+	} {
+		_, err := run(args...)
+		if err == nil || !strings.Contains(err.Error(), "the prefix of a") {
+			t.Errorf("%v: err = %v", args, err)
+		}
+	}
+}
+
+// --resume-builder reads the kind from the builder's metadata and puts it on
+// the Nova snapshot, in its default name and as imageKindProp; a builder
+// without that metadata, or a --name of the other kind, is not snapshotted.
+func TestResumeReadsTheBuilderKind(t *testing.T) {
+	resume := []string{cloudArg, "image-build-windows", "--network=n", "--security-group=g", "--iso=w.iso", "--resume-builder=s1"}
+	for _, c := range []struct {
+		meta, name string
+		want       []string // in the createImage body; nil = refused
+		err        string
+	}{
+		{`{"osvm_windows_image":"specialized"}`, "", []string{`"name":"garm-specialized-windows-`, `"metadata":{"osvm_windows_image":"specialized"}`}, ""},
+		{`{"osvm_windows_image":"generalized"}`, "", []string{`"name":"garm-runner-windows-`, `"metadata":{"osvm_windows_image":"generalized"}`}, ""},
+		{`{"osvm_windows_image":"specialized"}`, "pick", []string{`"name":"pick"`, `"metadata":{"osvm_windows_image":"specialized"}`}, ""},
+		{`{"osvm_windows_image":"specialized"}`, "garm-runner-windows-x", nil, "the prefix of a"},
+		{`{"osvm_windows_image":"generalized"}`, "garm-specialized-windows-x", nil, "the prefix of a"},
+		{"", "", nil, "not specialized or generalized"},
+		{`{"osvm_windows_image":"other"}`, "", nil, "not specialized or generalized"},
+	} {
+		fastPolls(t)
+		f := newFake(t)
+		curT = t
+		f.srvStatus = "SHUTOFF"
+		f.console = "OSVM: " + buildMarker + "\n"
+		f.srvMeta = c.meta
+		args := resume
+		if c.name != "" {
+			args = append(append([]string{}, resume...), "--name="+c.name)
+		}
+		_, err := run(args...)
+		var snap string
+		for _, s := range f.created {
+			if strings.Contains(s, "createImage") {
+				snap = s
+			}
+		}
+		if c.want == nil {
+			if err == nil || !strings.Contains(err.Error(), c.err) || snap != "" {
+				t.Errorf("meta=%s name=%q: err = %v, snapshot = %q", c.meta, c.name, err, snap)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("meta=%s name=%q: %v", c.meta, c.name, err)
+			continue
+		}
+		for _, w := range c.want {
+			if !strings.Contains(snap, w) {
+				t.Errorf("meta=%s name=%q: snapshot lacks %s: %q", c.meta, c.name, w, snap)
+			}
+		}
+	}
+}
+
 func TestKVMDryRunNamesTheImageKind(t *testing.T) {
 	for _, c := range []struct {
 		args []string
