@@ -71,6 +71,31 @@ func TestRedirectHopsAreBounded(t *testing.T) {
 	}
 }
 
+func TestTagPagesEndAtTheBound(t *testing.T) {
+	// The list ends after maxTagPages+2 full pages, so without the bound the
+	// count shows up as a wrong answer (a partial map accepted), not a hang.
+	var pages int
+	rd := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if pages++; pages > maxTagPages+2 {
+			fmt.Fprint(w, "[]")
+			return
+		}
+		var b strings.Builder
+		b.WriteString("[")
+		for i := 0; i < 100; i++ {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			fmt.Fprintf(&b, `{"name":"t%d","commit":{"sha":"%040d"}}`, i, pages*1000+i)
+		}
+		b.WriteString("]")
+		fmt.Fprint(w, b.String())
+	})
+	if err := rd.tagMap("u/s"); err == nil || !strings.Contains(err.Error(), "more than") || pages > maxTagPages {
+		t.Errorf("err %v after %d pages; want the refusal at %d", err, pages, maxTagPages)
+	}
+}
+
 func TestRedirectTargetDenied(t *testing.T) {
 	rd := serve(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
