@@ -131,7 +131,7 @@ func TestSpecializedScriptSteps(t *testing.T) {
 	ordered(t, "script", s,
 		"$plugins = '"+strings.Join(specializedPlugins, ",")+"'",
 		"debug=false`r`nplugins=$plugins",
-		"Set-Service -Name cloudbase-init -StartupType Automatic",
+		"Set-Service -Name cloudbase-init -StartupType Manual",
 		"powercfg /h off",
 		"HiberbootEnabled",
 		"NetBT",
@@ -178,9 +178,52 @@ func TestSpecializedScriptForbidsGeneralizing(t *testing.T) {
 			t.Fatal("specializedPlugins has SetHostNamePlugin")
 		}
 	}
-	if strings.Contains(s, "StartupType Manual") || strings.Contains(s, "StartupType Disabled") {
-		t.Fatal("cloudbase-init must stay Automatic")
+	if strings.Contains(s, "StartupType Disabled") {
+		t.Fatal("cloudbase-init must never be Disabled")
 	}
+}
+
+// TestSpecializedCloudbaseInitFreesCOM1 holds the order that keeps the marker
+// on the serial port: cloudbase-init logs to COM1 and opens it exclusively, so
+// it must not start during the verify boot. Phase one leaves it Manual (before
+// the reboot); the verify phase sets it Automatic, asserts it, and only then
+// writes the marker, so the published image still starts it on every clone.
+func TestSpecializedCloudbaseInitFreesCOM1(t *testing.T) {
+	s := mustSpecialized(t)
+	if !strings.Contains(s, "LOGGINGSERIALPORTNAME=COM1") {
+		t.Fatal("premise changed: cloudbase-init no longer logs to COM1; revisit this order")
+	}
+	reboot := strings.Index(s, "Restart-Computer -Force")
+	manual := strings.Index(s, "Set-Service -Name cloudbase-init -StartupType Manual")
+	if reboot < 0 || manual < 0 || manual > reboot {
+		t.Fatalf("phase one must set cloudbase-init Manual before the reboot (manual at %d, reboot at %d)", manual, reboot)
+	}
+	if strings.Count(s, "StartupType Automatic") != 1 {
+		t.Fatalf("want exactly one Automatic switch, got %d", strings.Count(s, "StartupType Automatic"))
+	}
+	v := specializedVerifyScript
+	ordered(t, "verify", v,
+		"Say 'build leftovers removed'",
+		"Set-Service -Name cloudbase-init -StartupType Automatic",
+		"StartType -ne 'Automatic'",
+		"Say 'OSVM-IMAGE-BUILD-OK'",
+	)
+	if strings.Contains(v, "Start-Service") || strings.Contains(provisionTail(s), "Start-Service") {
+		t.Fatal("nothing may start cloudbase-init during the build")
+	}
+	if strings.Contains(v, "StartupType Manual") {
+		t.Fatal("the verify phase must not set cloudbase-init back to Manual")
+	}
+}
+
+// provisionTail is the part of the rendered script after the cloudbase-init
+// install, where a Start-Service would run it during the build.
+func provisionTail(s string) string {
+	i := strings.Index(s, "LOGGINGSERIALPORTNAME=COM1")
+	if i < 0 {
+		return s
+	}
+	return s[i:]
 }
 
 func TestSpecializedScriptSharesTheDefaultBlocks(t *testing.T) {
