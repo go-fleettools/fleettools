@@ -918,13 +918,13 @@ func TestBackupManifestPathGuards(t *testing.T) {
 		t.Error("under() is wrong")
 	}
 	// through the verb: refused before the cloud is asked anything
-	before := len(b.f.calls)
+	before := len(b.f.callsSnapshot())
 	out, err := run(cloudArg, "server", "backup", "--server-id=s1", "--server-name=vm", "--manifest="+filepath.Join(fakeTmp, "osvm-x.json"), "--confirm")
 	if err == nil || !strings.Contains(err.Error(), "does not survive") {
 		t.Fatalf("err = %v\n%s", err, out)
 	}
-	if len(b.f.calls) != before {
-		t.Fatalf("the cloud was called before the path was refused: %v", b.f.calls)
+	if calls := b.f.callsSnapshot(); len(calls) != before {
+		t.Fatalf("the cloud was called before the path was refused: %v", calls)
 	}
 	b.nothingDeleted(t)
 }

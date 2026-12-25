@@ -195,8 +195,8 @@ func TestRebootTimeoutBelowPollIntervalStillReads(t *testing.T) {
 	f.rebootHidden = true
 	f.actionResult = "Success"
 	out, err := run(waitArgs("--timeout=500ms")...)
-	if err != nil || !strings.Contains(out, "rebooted:") || f.calls["GET /compute/v2.1/servers/s1"] != 1 {
-		t.Fatalf("%v reads=%d\n%s", err, f.calls["GET /compute/v2.1/servers/s1"], out)
+	if n := f.callCount("GET /compute/v2.1/servers/s1"); err != nil || !strings.Contains(out, "rebooted:") || n != 1 {
+		t.Fatalf("%v reads=%d\n%s", err, n, out)
 	}
 }
 
@@ -233,12 +233,7 @@ func TestRebootWaitUnfinishedActionAndMissingRequestID(t *testing.T) {
 	f.actionResult = "Success"
 	f.noRequestID = true
 	out, err = run(waitArgs("--timeout=300ms")...)
-	reads := 0
-	for k, n := range f.calls {
-		if strings.Contains(k, "os-instance-actions") {
-			reads += n
-		}
-	}
+	reads := f.callsMatching("os-instance-actions")
 	if err == nil || reads != 0 || strings.Contains(out, "rebooted:") {
 		t.Fatalf("no request id: %v, %d action reads\n%s", err, reads, out)
 	}

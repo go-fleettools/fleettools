@@ -45,7 +45,7 @@ func TestShelveDryRunSendsNothing(t *testing.T) {
 				t.Errorf("%s: missing %q:\n%s", tc.verb, want, out)
 			}
 		}
-		if f.calls["POST /compute/v2.1/servers/s1/action"] != 0 {
+		if f.callCount("POST /compute/v2.1/servers/s1/action") != 0 {
 			t.Errorf("%s: a POST was made", tc.verb)
 		}
 	}
@@ -63,8 +63,8 @@ func TestShelveSendsOneShelveWithoutWait(t *testing.T) {
 		if strings.Contains(out, "shelved:") || !strings.Contains(out, "cores not measured") {
 			t.Errorf("waited without --wait:\n%s", out)
 		}
-		if f.calls[getServer] != 1 || f.calls[getQuota] != 0 {
-			t.Errorf("polled or read the quota without --wait: %v", f.calls)
+		if f.callCount(getServer) != 1 || f.callCount(getQuota) != 0 {
+			t.Errorf("polled or read the quota without --wait: %v", f.callsSnapshot())
 		}
 	}
 }
@@ -160,8 +160,8 @@ func TestShelveWaitsForTheTaskToEnd(t *testing.T) {
 	f.statusSeq = []string{"ACTIVE", "SHELVED", "SHELVED_OFFLOADED"}
 	f.taskSeq = []string{"", "shelving_offloading", ""}
 	out, err := run(with(shelveArgs, "--confirm", "--wait", "--timeout=2s")...)
-	if err != nil || !strings.Contains(out, "vm is SHELVED_OFFLOADED:") || f.calls[getServer] != 3 {
-		t.Fatalf("%v\n%s %d", err, out, f.calls[getServer])
+	if err != nil || !strings.Contains(out, "vm is SHELVED_OFFLOADED:") || f.callCount(getServer) != 3 {
+		t.Fatalf("%v\n%s %d", err, out, f.callCount(getServer))
 	}
 }
 
@@ -191,8 +191,8 @@ func TestShelveOfAShelvedServerWithoutOffloadIsANoOp(t *testing.T) {
 	if err != nil || len(actions(f)) != 0 || !strings.Contains(out, "vm is already SHELVED") || !strings.Contains(out, "--offload") {
 		t.Fatalf("%v\n%s %v", err, out, actions(f))
 	}
-	if f.calls[getServer] != 1 || f.calls[getQuota] != 0 {
-		t.Errorf("read more than the server: %v", f.calls)
+	if f.callCount(getServer) != 1 || f.callCount(getQuota) != 0 {
+		t.Errorf("read more than the server: %v", f.callsSnapshot())
 	}
 }
 
@@ -204,8 +204,8 @@ func TestShelveOfAnOffloadedServerIsANoOp(t *testing.T) {
 		if err != nil || len(actions(f)) != 0 || !strings.Contains(out, "vm is already SHELVED_OFFLOADED") {
 			t.Fatalf("%v: %v\n%s %v", extra, err, out, actions(f))
 		}
-		if f.calls[getServer] != 1 || f.calls[getQuota] != 0 {
-			t.Errorf("read more than the server: %v", f.calls)
+		if f.callCount(getServer) != 1 || f.callCount(getQuota) != 0 {
+			t.Errorf("read more than the server: %v", f.callsSnapshot())
 		}
 	}
 }
@@ -267,8 +267,8 @@ func TestUnshelveToleratesTheOldStatusWhileTheTaskRuns(t *testing.T) {
 		f.statusSeq = []string{st, st, "ACTIVE"}
 		f.taskSeq = []string{"", "unshelving", ""}
 		out, err := run(with(unshelveArgs, "--confirm", "--wait", "--timeout=2s")...)
-		if err != nil || !strings.Contains(out, "unshelved: vm is ACTIVE") || f.calls[getServer] != 3 {
-			t.Fatalf("%s: %v\n%s %d", st, err, out, f.calls[getServer])
+		if err != nil || !strings.Contains(out, "unshelved: vm is ACTIVE") || f.callCount(getServer) != 3 {
+			t.Fatalf("%s: %v\n%s %d", st, err, out, f.callCount(getServer))
 		}
 	}
 }
@@ -299,7 +299,7 @@ func TestUnshelveWithoutWaitDoesNotPoll(t *testing.T) {
 	f := newFake(t)
 	f.srvStatus = statusShelved
 	out, err := run(with(unshelveArgs, "--confirm")...)
-	if err != nil || len(actions(f)) != 1 || strings.Contains(out, "unshelved:") || f.calls[getServer] != 1 {
+	if err != nil || len(actions(f)) != 1 || strings.Contains(out, "unshelved:") || f.callCount(getServer) != 1 {
 		t.Fatalf("%v\n%s", err, out)
 	}
 }

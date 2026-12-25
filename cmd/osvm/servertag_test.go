@@ -183,7 +183,7 @@ func TestTagRefusals(t *testing.T) {
 				t.Errorf("%q: err=%v", args, err)
 			}
 		}
-		if len(rec.writes)+len(rec.queries)+f.calls["POST /v3/auth/tokens"] != 0 {
+		if len(rec.writes)+len(rec.queries)+f.callCount("POST /v3/auth/tokens") != 0 {
 			t.Errorf("tag %q reached the cloud", tag)
 		}
 	}

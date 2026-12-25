@@ -151,6 +151,39 @@ func (f *fakeCloud) token() string {
 	return `{"token":{"expires_at":"2099-01-01T00:00:00.000000Z","project":{"id":"p1","name":"demo"},"catalog":[` + strings.Join(cat, ",") + `]}}`
 }
 
+// callCount is how many requests key received. A test reads the count through
+// it, never f.calls directly: a client that gave up on a timeout can leave a
+// request in flight, and its handler still writes f.calls under f.mu.
+func (f *fakeCloud) callCount(key string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[key]
+}
+
+// callsSnapshot is a copy of every count, taken under f.mu, for a message.
+func (f *fakeCloud) callsSnapshot() map[string]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]int, len(f.calls))
+	for k, n := range f.calls {
+		out[k] = n
+	}
+	return out
+}
+
+// callsMatching sums the counts of every key containing sub, under f.mu.
+func (f *fakeCloud) callsMatching(sub string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	total := 0
+	for k, n := range f.calls {
+		if strings.Contains(k, sub) {
+			total += n
+		}
+	}
+	return total
+}
+
 func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 	key := r.Method + " " + r.URL.Path
 	if f.override != nil && f.override(w, r) {
