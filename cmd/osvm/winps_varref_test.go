@@ -45,9 +45,11 @@ type psFrame struct {
 // does not exist: ident is not a known scope or drive, or no name character
 // follows the ':'. It follows code, expandable and verbatim strings,
 // here-strings, $( ) subexpressions nested in strings, doubled quotes,
-// backtick escapes and both kinds of comment, across lines.
-func psDriveQualifiedRefs(script string) []int {
-	var bad []int
+// backtick escapes and both kinds of comment, across lines. ended reports
+// whether the scan finished where a well-formed script ends (in code, with
+// every string, comment and parenthesis closed); when it did not, the
+// scanner lost track and its silence is not a pass.
+func psDriveQualifiedRefs(script string) (bad []int, ended bool) {
 	stack := []psFrame{{mode: psCode}}
 	line := 1
 	atLineStart := true
@@ -137,7 +139,7 @@ func psDriveQualifiedRefs(script string) []int {
 			}
 		}
 	}
-	return bad
+	return bad, len(stack) == 1 && stack[0].depth == 0
 }
 
 // psCheckRef judges the reference starting at the '$' at i and returns the
@@ -226,7 +228,11 @@ func windowsScripts(t *testing.T) map[string]string {
 // the specialized build fail at firstlogon after 1 h 35 min.
 func TestWindowsScriptsHaveNoDriveQualifiedTypo(t *testing.T) {
 	for name, s := range windowsScripts(t) {
-		for _, n := range psDriveQualifiedRefs(s) {
+		bad, ended := psDriveQualifiedRefs(s)
+		if !ended {
+			t.Errorf("%s: the scan did not end in code with everything closed: the scanner lost track, so its findings are UNREAD", name)
+		}
+		for _, n := range bad {
 			t.Errorf("%s:%d: \"$ident:\" parses as a drive-qualified variable; write \"${ident}:\"", name, n)
 		}
 	}
@@ -294,8 +300,15 @@ func TestPSDriveQualifiedRefsJudge(t *testing.T) {
 		{`Say "$($vol.DriveLetter):\"`, 0},
 	}
 	for _, c := range cases {
-		if got := len(psDriveQualifiedRefs(c.src)); got != c.want {
-			t.Errorf("%q: %d finding(s), want %d", c.src, got, c.want)
+		bad, ended := psDriveQualifiedRefs(c.src)
+		if len(bad) != c.want || !ended {
+			t.Errorf("%q: %d finding(s), ended %v; want %d, ended true", c.src, len(bad), ended, c.want)
+		}
+	}
+	// A scan that loses track must say so instead of reporting zero.
+	for _, open := range []string{`Say "unclosed $name`, "$t = @\"\nnever closed\n", `<# open`, `Say 'x`, `Say "$(Get-X"`} {
+		if _, ended := psDriveQualifiedRefs(open); ended {
+			t.Errorf("%q: ended true, want false (an unclosed construct)", open)
 		}
 	}
 }
