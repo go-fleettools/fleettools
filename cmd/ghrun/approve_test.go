@@ -158,6 +158,16 @@ func TestApproveOtherRunIDSendsNoPOST(t *testing.T) {
 	}
 }
 
+// A reply with no id is said to have none, not to be about run 0.
+func TestApproveReplyWithoutID(t *testing.T) {
+	s := newHeldRun(t)
+	s.id = "0"
+	out, err := approve(t, s, "--head", reviewed)
+	if err == nil || !strings.Contains(err.Error(), "carried no id") || s.writes() != 0 {
+		t.Fatalf("err=%v writes=%d out=%s", err, s.writes(), out)
+	}
+}
+
 // 201 is the documented success; any other status, 2xx included, is a failure.
 func TestApproveOnly201IsSuccess(t *testing.T) {
 	for _, code := range []int{200, 202} {
