@@ -4,7 +4,7 @@ package main
 // add|remove` writes them.
 //
 // Nova API reference, read 2026-12-24 (https://docs.openstack.org/api-ref/compute/):
-// "List Servers" (`tags`, new in version 2.26, on the non-admin whitelist; "Any
+// "List Servers" (`tags` and `tags-any`, new in version 2.26, on the non-admin whitelist; "Any
 // filter key other than from whitelist will be silently ignored") and "Server
 // tags" (PUT and DELETE /servers/{server_id}/tags/{tag}, available since 2.26).
 
@@ -69,15 +69,26 @@ func serverTags(s servers.Server) []string {
 }
 
 // listTagged lists the servers carrying ALL of want (all servers when empty),
-// filtered by Nova. A filter Nova does not know is ignored, not refused, so a
-// listed server lacking a tag fails the listing instead of passing for a match.
-func listTagged(ctx context.Context, c *clients, want []string) ([]servers.Server, error) {
-	ss, err := collect(ctx, servers.List(taggedCompute(c), servers.ListOpts{Tags: strings.Join(want, ",")}), servers.ExtractServers)
+// or, with anyOf, at least one of them; Nova filters (`tags`, `tags-any`). A
+// filter Nova does not know is ignored, not refused, so a listed server that
+// does not match fails the listing instead of passing for a match.
+func listTagged(ctx context.Context, c *clients, want []string, anyOf bool) ([]servers.Server, error) {
+	opts := servers.ListOpts{Tags: strings.Join(want, ",")}
+	if anyOf {
+		opts = servers.ListOpts{TagsAny: strings.Join(want, ",")}
+	}
+	ss, err := collect(ctx, servers.List(taggedCompute(c), opts), servers.ExtractServers)
 	if err != nil {
 		return nil, err
 	}
 	for _, s := range ss {
 		have := serverTags(s)
+		if anyOf {
+			if !slices.ContainsFunc(want, func(t string) bool { return slices.Contains(have, t) }) {
+				return nil, fmt.Errorf("server %q (id=%q) was listed without any of the tags %q, compared exactly (case included): the cloud did not apply the filter, or matches tags more loosely; refusing the answer", s.Name, s.ID, want)
+			}
+			continue
+		}
 		for _, t := range want {
 			if !slices.Contains(have, t) {
 				return nil, fmt.Errorf("server %q (id=%q) was listed without the tag %q, compared exactly (case included): the cloud did not apply the filter, or matches tags more loosely; refusing the answer", s.Name, s.ID, t)
@@ -111,33 +122,39 @@ func printServer(w io.Writer, s servers.Server) {
 // serverListCmd is `osvm server list`.
 func serverListCmd(cloud *string) *cobra.Command {
 	var want []string
+	var anyOf bool
 	c := &cobra.Command{
-		Use:   "list",
-		Short: "list the project and its servers with their tags (read-only); --tag keeps the servers carrying every tag",
-		Args:  cobra.NoArgs,
+		Use:     "list",
+		Short:   "list the project and its servers with their tags (read-only); --tag keeps the servers carrying every tag, or with --any at least one",
+		Example: "  osvm --cloud NAME server list --tag web --tag db        # both tags\n  osvm --cloud NAME server list --any --tag web --tag db  # either tag",
+		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if *cloud == "" {
 				return errors.New("--cloud is required")
+			}
+			if anyOf && len(want) == 0 {
+				return errors.New("--any needs at least one --tag")
 			}
 			for _, t := range want {
 				if err := validateTag(t); err != nil {
 					return err
 				}
 			}
-			return listServers(cmd.Context(), *cloud, want, cmd.OutOrStdout())
+			return listServers(cmd.Context(), *cloud, want, anyOf, cmd.OutOrStdout())
 		},
 	}
 	// StringArray, not StringSlice: "a,b" is refused as one tag, never split.
-	c.Flags().StringArrayVar(&want, "tag", nil, "list only the servers carrying this Nova tag; repeat for servers carrying ALL of the tags (filtered by the cloud, compute microversion 2.26; compared case included; Nova refuses a filter tag that is not a valid regular expression)")
+	c.Flags().StringArrayVar(&want, "tag", nil, "list only the servers carrying this Nova tag; repeat for servers carrying ALL of the tags, or with --any at least one (filtered by the cloud, compute microversion 2.26; compared case included; Nova refuses a filter tag that is not a valid regular expression)")
+	c.Flags().BoolVar(&anyOf, "any", false, "with --tag, list the servers carrying AT LEAST ONE of the tags (Nova tags-any) instead of all of them")
 	return c
 }
 
-func listServers(ctx context.Context, cloud string, want []string, w io.Writer) error {
+func listServers(ctx context.Context, cloud string, want []string, anyOf bool, w io.Writer) error {
 	c, err := connect(ctx, cloud)
 	if err != nil {
 		return err
 	}
-	ss, err := listTagged(ctx, c, want)
+	ss, err := listTagged(ctx, c, want, anyOf)
 	if err != nil {
 		return err
 	}
@@ -201,7 +218,7 @@ func tagServer(ctx context.Context, cloud string, o tagOpts, remove bool, w io.W
 	if err != nil {
 		return err
 	}
-	ss, err := listTagged(ctx, c, nil)
+	ss, err := listTagged(ctx, c, nil, false)
 	if err != nil {
 		return err
 	}
