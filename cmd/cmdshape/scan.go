@@ -556,8 +556,10 @@ func typedCommands(fset *token.FileSet, files []*ast.File) (map[ast.Node]bool, e
 		err error
 	}
 	done := make(chan result, 1)
+	// Read before the goroutine starts: it can outlive this call.
+	check := typeCheck
 	go func() {
-		out, err := typedCommandsUnbounded(fset, files)
+		out, err := check(fset, files)
 		done <- result{out, err}
 	}()
 	select {
@@ -570,6 +572,11 @@ func typedCommands(fset *token.FileSet, files []*ast.File) (map[ast.Node]bool, e
 
 // checkBudget bounds the type check of one directory.
 var checkBudget = 20 * time.Second
+
+// typeCheck is the check that budget bounds. A test replaces it with one that
+// does not return: against a real check no budget is small enough, since when
+// both cases of the select are ready either one may be taken.
+var typeCheck = typedCommandsUnbounded
 
 func typedCommandsUnbounded(fset *token.FileSet, files []*ast.File) (map[ast.Node]bool, error) {
 	out := map[ast.Node]bool{}
