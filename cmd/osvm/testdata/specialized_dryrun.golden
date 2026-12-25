@@ -226,10 +226,10 @@ try {
         $text = [regex]::Replace($text, '(?m)^\[DEFAULT\][ \t]*\r?\n?', "[DEFAULT]`r`ndebug=false`r`nplugins=$plugins`r`n")
         [IO.File]::WriteAllText($conf, $text)
         $back = [IO.File]::ReadAllText($conf)
-        if ($back -notmatch '(?m)^debug=false\s*$') { throw "$name: debug=false was not written" }
-        if ($back -notmatch '(?m)^plugins=') { throw "$name: plugins= was not written" }
+        if ($back -notmatch '(?m)^debug=false\s*$') { throw "${name}: debug=false was not written" }
+        if ($back -notmatch '(?m)^plugins=') { throw "${name}: plugins= was not written" }
         if ($back -match '(?i)SetHostNamePlugin') { throw "$name still names SetHostNamePlugin" }
-        Say "$name: plugins list set, debug off"
+        Say "${name}: plugins list set, debug off"
     }
     Set-Service -Name cloudbase-init -StartupType Automatic
     if ((Get-Service cloudbase-init).StartType -ne 'Automatic') { throw 'cloudbase-init is not an Automatic service' }
