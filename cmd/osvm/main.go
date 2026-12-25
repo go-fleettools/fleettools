@@ -4,6 +4,8 @@
 // resource names reach the output.
 //
 //	osvm --cloud NAME inventory
+//	osvm --cloud NAME server list [--tag T]...
+//	osvm --cloud NAME server tag add|remove --id ID --server NAME --tag T [--confirm]
 //	osvm --cloud NAME create --name N --network NET --pubkey-file F.pub [--image-match debian-13] [--ssh-from CIDR]
 //
 // create refuses a world-open CIDR and never opens Kerberos (88) or SMB (445):
@@ -288,7 +290,8 @@ func RootCmd() *cobra.Command {
 	f.BoolVar(&o.DryRun, "dry-run", false, "resolve everything, create nothing")
 	serverVerbs = append(serverVerbs, create, hostKeysCmd(&cloud), resizeCmd(&cloud), deleteCmd(&cloud),
 		rebootCmd(&cloud), shelveCmd(&cloud), unshelveCmd(&cloud), backupCmd(&cloud), restoreCmd(&cloud),
-		serverVolumesCmd(&cloud), resourceGroup("screen", "a server's console screen: capture", screenTimelineCmd(&cloud)))
+		serverVolumesCmd(&cloud), resourceGroup("screen", "a server's console screen: capture", screenTimelineCmd(&cloud)),
+		serverListCmd(&cloud), serverTagCmd(&cloud))
 	secgroupVerbs = append([]*cobra.Command{groupCmd(&cloud)}, secgroupVerbs...)
 
 	buildWindows := imageBuildWindowsCmd(&cloud)
@@ -297,7 +300,7 @@ func RootCmd() *cobra.Command {
 	build.AddCommand(buildWindows)
 
 	root.AddCommand(
-		resourceGroup("server", "Nova servers: create, delete, reboot, resize, shelve, unshelve, backup, restore, hostkeys, volumes, screen capture", serverVerbs...),
+		resourceGroup("server", "Nova servers: list, tag, create, delete, reboot, resize, shelve, unshelve, backup, restore, hostkeys, volumes, screen capture", serverVerbs...),
 		resourceGroup("secgroup", "Neutron security groups: create, allow, revoke, rules, attach", secgroupVerbs...),
 		resourceGroup("image", "Glance images: list, build, upload, download, delete", imageListCmd(&cloud), build, imageCmd(&cloud), imageDownloadCmd(&cloud), imageDeleteCmd(&cloud)),
 		floatingGroupCmd(&cloud),
