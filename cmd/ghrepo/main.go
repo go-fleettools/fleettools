@@ -108,8 +108,11 @@ them); workflows disabled by hand are listed, never switched on.
 visibility status reads it. visibility public|private shows the repository, its
 current visibility, every branch (refused if they cannot all be listed) and what
 GitHub's documentation says the change exposes or loses, then writes and reads
-the state back. From public to private, stars and watchers are erased and public
-forks are detached. It needs --confirm owner/repo, also with --dry-run.
+the state back. Publishing shows everyone the code, the git history, tags, issues,
+pull requests and Actions logs. From public to private, stars and watchers are
+erased and public forks are detached. If the reply to the write is lost, the
+state is read back and reported as applied, not seen as applied, or UNKNOWN; the
+write is never sent again. It needs --confirm owner/repo, also with --dry-run.
 
 environment creates or updates a deployment environment restricted to the
 given branch patterns (deployment_branch_policy: custom policies only), makes

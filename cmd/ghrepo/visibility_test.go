@@ -21,6 +21,8 @@ type visServer struct {
 	getFailsAt  int // the repository GET with this number answers 500
 	gets        int
 	writes      []string
+	lose        string // apply the PATCH, then lose the reply this way
+	afterBody   string // what the repository answers after a PATCH, when set
 }
 
 func newVisServer(t *testing.T, visibility string) *visServer {
@@ -42,8 +44,22 @@ func newVisServer(t *testing.T, visibility string) *visServer {
 					s.visibility = "private"
 				}
 			}
+			switch s.lose {
+			case "drop":
+				panic(http.ErrAbortHandler)
+			case "truncate":
+				w.Header().Set("Content-Length", "1000")
+				_, _ = io.WriteString(w, "{")
+				return
+			case "502":
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 		} else if s.gets++; s.gets == s.getFailsAt {
 			w.WriteHeader(http.StatusInternalServerError)
+			return
+		} else if len(s.writes) != 0 && s.afterBody != "" {
+			_, _ = io.WriteString(w, s.afterBody)
 			return
 		}
 		fmt.Fprintf(w, `{"full_name":"o/r","html_url":"https://github.com/o/r","visibility":%q}`, s.visibility)
@@ -119,9 +135,9 @@ func TestVisibilityChanges(t *testing.T) {
 		from, to    string
 		want, never []string
 	}{
-		{"private", "public", []string{"going public", "Actions history"}, []string{"going from public"}},
-		{"public", "private", []string{"going from public to private", "stars and watchers are erased", "detached"}, []string{"going public"}},
-		{"internal", "private", nil, []string{"going public", "going from public"}},
+		{"private", "public", []string{"going public", "Actions history", "published as activity", "whole git history", "every tag", "issues and pull requests"}, []string{"going from public"}},
+		{"public", "private", []string{"going from public to private", "stars and watchers are erased", "detached", "domain takeover"}, []string{"going public"}},
+		{"internal", "private", []string{"going from internal to private", "stars and watchers are erased", "forks remain public"}, []string{"going public", "going from public"}},
 	} {
 		s := newVisServer(t, tc.from)
 		out, err := s.run(t, tc.to, "--confirm", "o/r")
@@ -170,6 +186,7 @@ func TestVisibilityUnreadSendsNothing(t *testing.T) {
 	for name, set := range map[string]func(*visServer){
 		"branches status": func(s *visServer) { s.branchCode = http.StatusForbidden },
 		"branches body":   func(s *visServer) { s.branchBody = "{" },
+		"branches null":   func(s *visServer) { s.branchBody = "null" },
 		"no visibility":   func(s *visServer) { s.visibility = "" },
 		"repository":      func(s *visServer) { s.getFailsAt = 1 },
 	} {
@@ -197,7 +214,7 @@ func TestVisibilityReadBack(t *testing.T) {
 	s := newVisServer(t, "private")
 	s.stuck = true
 	out, err := s.run(t, "public", "--confirm", "o/r")
-	if err == nil || !strings.Contains(err.Error(), `reads back "private"`) || strings.Contains(out, "public on o/r") {
+	if err == nil || !strings.Contains(out, "GitHub accepted the change") || !strings.Contains(err.Error(), `reads back "private"`) || strings.Contains(out, "public on o/r") {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	s = newVisServer(t, "private")
@@ -205,6 +222,69 @@ func TestVisibilityReadBack(t *testing.T) {
 	out, err = s.run(t, "public", "--confirm", "o/r")
 	if err == nil || !strings.Contains(err.Error(), "could not be read back") {
 		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+// An empty list is a list: a repository without a branch can still change.
+func TestVisibilityNoBranches(t *testing.T) {
+	s := newVisServer(t, "private")
+	s.branches = 0
+	out, err := s.run(t, "public", "--confirm", "o/r")
+	if err != nil || !strings.Contains(out, "branches (0):") || len(s.writes) != 1 {
+		t.Fatalf("%v %q\n%s", err, s.writes, out)
+	}
+}
+
+// The server applies the PATCH and the reply is lost: the state is read, the
+// outcome is one of three, and the PATCH is sent once.
+func TestVisibilityReplyLost(t *testing.T) {
+	for _, lose := range []string{"drop", "truncate", "502"} {
+		for _, tc := range []struct {
+			name string
+			set  func(*visServer)
+			want []string // in the output on success, else in the error
+			ok   bool
+		}{
+			{"applied", func(*visServer) {}, []string{"reply to the PATCH was lost", "shows it was applied", "visibility: public on o/r"}, true},
+			{"old value", func(s *visServer) { s.stuck = true }, []string{"not seen as applied", `reads back "private"`, "may be stale"}, false},
+			{"get fails", func(s *visServer) { s.getFailsAt = 2 }, []string{"UNKNOWN", "run visibility status"}, false},
+			{"bad body", func(s *visServer) { s.afterBody = "{" }, []string{"UNKNOWN", "run visibility status"}, false},
+			{"no value", func(s *visServer) { s.afterBody = "{}" }, []string{"UNKNOWN", "run visibility status"}, false},
+		} {
+			s := newVisServer(t, "private")
+			s.lose = lose
+			tc.set(s)
+			out, err := s.run(t, "public", "--confirm", "o/r")
+			got := out
+			if !tc.ok && err != nil {
+				got = err.Error()
+			}
+			gets := 2
+			if tc.ok {
+				gets = 3 // the usual read-back follows
+			}
+			if (err == nil) != tc.ok || len(s.writes) != 1 || s.gets != gets || strings.Contains(out, "GitHub accepted") {
+				t.Errorf("%s/%s: err=%v gets=%d writes=%q\n%s", lose, tc.name, err, s.gets, s.writes, out)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("%s/%s: missing %q in\n%s", lose, tc.name, w, got)
+				}
+			}
+		}
+	}
+}
+
+// An accepted PATCH whose read-back cannot be decoded is not reported as a
+// different value.
+func TestVisibilityReadBackBody(t *testing.T) {
+	for _, body := range []string{"{", "{}"} {
+		s := newVisServer(t, "private")
+		s.afterBody = body
+		out, err := s.run(t, "public", "--confirm", "o/r")
+		if err == nil || !strings.Contains(err.Error(), "the change to public was accepted, but the read-back body is unreadable") {
+			t.Errorf("%q: %v\n%s", body, err, out)
+		}
 	}
 }
 
@@ -225,7 +305,7 @@ func TestVisibilityWriteErrors(t *testing.T) {
 		http.StatusForbidden:           "may not administer",
 		http.StatusNotFound:            "no such repository",
 		http.StatusUnprocessableEntity: "organization policy",
-		http.StatusInternalServerError: "visibility: PATCH",
+		http.StatusInternalServerError: "not seen as applied",
 	} {
 		s := newVisServer(t, "private")
 		s.patchStatus = st
