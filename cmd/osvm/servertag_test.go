@@ -10,8 +10,8 @@ const taggedList = `{"servers":[{"id":"s1","name":"vm","status":"ACTIVE","tags":
 
 // tagFake records what the listing and the tag calls ask of Nova.
 type tagFake struct {
-	queries, versions []string
-	writes            []string // "METHOD escaped-path version"
+	queries, anys, versions []string
+	writes                  []string // "METHOD escaped-path version"
 }
 
 func newTagFake(t *testing.T, list string, status int) (*fakeCloud, *tagFake) {
@@ -25,6 +25,7 @@ func newTagFake(t *testing.T, list string, status int) (*fakeCloud, *tagFake) {
 			f.mu.Lock()
 			rec.queries = append(rec.queries, r.URL.Query().Get("tags"))
 			rec.versions = append(rec.versions, v)
+			rec.anys = append(rec.anys, r.URL.Query().Get("tags-any"))
 			f.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(list))
@@ -47,8 +48,8 @@ func TestServerListTagFilter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rec.queries) != 1 || rec.queries[0] != "offload,zeta" || rec.versions[0] != "2.26" {
-		t.Fatalf("queries=%q versions=%q", rec.queries, rec.versions)
+	if len(rec.queries) != 1 || rec.queries[0] != "offload,zeta" || rec.anys[0] != "" || rec.versions[0] != "2.26" {
+		t.Fatalf("queries=%q anys=%q versions=%q", rec.queries, rec.anys, rec.versions)
 	}
 	for _, want := range []string{"project: demo (p1)", "server vm id=s1", "server vm2 id=s2", "tags=offload,zeta\n"} {
 		if !strings.Contains(out, want) {
@@ -59,6 +60,53 @@ func TestServerListTagFilter(t *testing.T) {
 		if strings.Contains(out, "\n"+not) {
 			t.Errorf("a server listing shows %q:\n%s", not, out)
 		}
+	}
+}
+
+// --any asks Nova for tags-any, never tags, and keeps a server carrying only
+// one of the asked tags.
+func TestServerListTagFilterAny(t *testing.T) {
+	_, rec := newTagFake(t, `{"servers":[{"id":"s1","name":"vm","tags":["offload"]},{"id":"s2","name":"vm2","tags":["other","zeta"]}]}`, 0)
+	out, err := run(cloudArg, "server", "list", "--any", "--tag", "offload", "--tag=zeta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.anys) != 1 || rec.anys[0] != "offload,zeta" || rec.queries[0] != "" || rec.versions[0] != "2.26" {
+		t.Fatalf("anys=%q tags=%q versions=%q", rec.anys, rec.queries, rec.versions)
+	}
+	if !strings.Contains(out, "server vm id=s1") || !strings.Contains(out, "server vm2 id=s2") {
+		t.Errorf("missing a server:\n%s", out)
+	}
+}
+
+func TestServerListAnyNeedsTag(t *testing.T) {
+	_, rec := newTagFake(t, taggedList, 0)
+	out, err := run(cloudArg, "server", "list", "--any")
+	if err == nil || !strings.Contains(err.Error(), "--any needs at least one --tag") {
+		t.Fatalf("err=%v out=%s", err, out)
+	}
+	if len(rec.versions) != 0 {
+		t.Errorf("the cloud was asked: %q", rec.versions)
+	}
+}
+
+// In OR mode a listed server carrying none of the tags still fails the listing,
+// even after one that matches.
+func TestServerListAnyFilterIgnoredByCloud(t *testing.T) {
+	for name, list := range map[string]string{
+		"other tags": `{"servers":[{"id":"s0","name":"vm0","tags":["zeta"]},{"id":"s1","name":"vm","tags":["other","Offload"]}]}`,
+		"no tags":    `{"servers":[{"id":"s1","name":"vm"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			newTagFake(t, list, 0)
+			out, err := run(cloudArg, "server", "list", "--any", "--tag=offload", "--tag=zeta")
+			if err == nil || !strings.Contains(err.Error(), "without any of the tags") {
+				t.Fatalf("err=%v out=%s", err, out)
+			}
+			if strings.Contains(out, "server vm") {
+				t.Fatalf("printed a server: %s", out)
+			}
+		})
 	}
 }
 

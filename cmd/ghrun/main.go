@@ -1,6 +1,6 @@
 // Command ghrun performs the GitHub Actions writes sessions used to type with
 // `gh`: dispatch a workflow, re-run a run (or only its failed jobs), cancel a
-// run. It shows the target first (the workflow or the run) and sends nothing
+// run, approve a first-time fork contributor's held run. It shows the target first (the workflow or the run) and sends nothing
 // else under --dry-run.
 //
 // It exists because the standing rule is that every GitHub write goes through a
@@ -25,6 +25,9 @@
 //	https://docs.github.com/en/rest/actions/workflow-runs  GET /repos/{owner}/{repo}/actions/runs/{run_id}: id, name, head_branch, head_sha, status, conclusion, html_url
 //	                                                       POST .../runs/{run_id}/rerun and .../rerun-failed-jobs: 201
 //	                                                       POST .../runs/{run_id}/cancel: 202, 409 when it cannot be cancelled
+//	                                                       (read 2026-12-24) POST .../runs/{run_id}/approve: "for a pull request
+//	                                                       from a public fork of a first time contributor", 201, 403, 404;
+//	                                                       classic tokens need the repo scope. No response body is relied on.
 package main
 
 import (
@@ -62,6 +65,7 @@ const longHelp = `Writes to GitHub Actions through the REST API, after showing t
   ghrun <owner/repo> dispatch <workflow-file-or-id> --ref <branch> [--input k=v ...] [--inputs-file f.json]
   ghrun <owner/repo> rerun <run-id> [--failed]
   ghrun <owner/repo> cancel <run-id>
+  ghrun <owner/repo> approve <run-id> --head <full 40-character SHA>
 
 The workflow is its file name (ci.yml, not a path) or its numeric id. The target
 (workflow or run: name, branch, head SHA, status, URL) is READ and printed before
@@ -74,7 +78,17 @@ rerun: re-runs every job, or only the failed ones with --failed. A run that has
 not completed cannot be re-run, and --failed on a successful run has nothing to
 re-run; both are refused before sending.
 cancel: refuses a run that has already completed.
-After rerun and cancel the run is READ again and its status printed as the API
+approve: lets GitHub run a first-time fork contributor's run that it holds
+(conclusion action_required). Review the diff first: --head is mandatory, has no
+default, and is the commit you reviewed. Refused before sending: a --head that is
+not 40 hex characters or is not the run's head SHA (a push after the review), a
+conclusion other than action_required, and any event but pull_request (notably
+pull_request_target, which runs with the base repository's secrets). A classic
+token needs the repo scope. A push between the read and the approval cannot swap
+the approved code: the POST names the run id, and a run is bound to its SHA.
+A pull_request run normally executes the merge of the head into the base, not the
+head alone, so review the change against the base as it is now.
+After rerun, cancel and approve the run is READ again and its status printed as the API
 reports it (a re-run may still say completed for a moment).
 
 The token is read only from a file (default ~/.github-token, regular, owner-only)
@@ -100,6 +114,7 @@ func main() {
 
 type opts struct {
 	base, tokFile, ref, inputsFile string
+	head                           string
 	inputs                         []string
 	dryRun, failed                 bool
 }
@@ -108,8 +123,8 @@ type opts struct {
 func RootCmd() *cobra.Command {
 	var o opts
 	cmd := &cobra.Command{
-		Use:          "ghrun <owner/repo> dispatch|rerun|cancel <target> [flags]",
-		Short:        "Dispatch a workflow, re-run a run, or cancel a run",
+		Use:          "ghrun <owner/repo> dispatch|rerun|cancel|approve <target> [flags]",
+		Short:        "Dispatch a workflow, re-run, cancel or approve a run",
 		Long:         longHelp,
 		Args:         cobra.ExactArgs(3),
 		SilenceUsage: true,
@@ -125,9 +140,12 @@ func RootCmd() *cobra.Command {
 	f.StringArrayVar(&o.inputs, "input", nil, "dispatch: workflow input k=v (repeatable)")
 	f.StringVar(&o.inputsFile, "inputs-file", "", "dispatch: JSON object of workflow inputs")
 	f.BoolVar(&o.failed, "failed", false, "rerun: only the failed jobs")
+	f.StringVar(&o.head, "head", "", "approve: full 40-character head SHA of the commit you reviewed (required)")
 	f.BoolVar(&o.dryRun, "dry-run", false, "print the target and send nothing else")
 	return cmd
 }
+
+var fullSHA = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 
 var workflowName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
@@ -139,20 +157,26 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 	verb, target := args[1], args[2]
 	// Flags that belong to another verb are refused, not ignored: a silently
 	// dropped --failed would re-run everything.
+	if verb != "approve" && o.head != "" {
+		return errors.New("--head applies to approve")
+	}
 	switch verb {
 	case "dispatch":
 		if o.failed {
 			return errors.New("--failed applies to rerun")
 		}
-	case "rerun", "cancel":
+	case "rerun", "cancel", "approve":
 		if o.ref != "" || len(o.inputs) > 0 || o.inputsFile != "" {
 			return errors.New("--ref, --input and --inputs-file apply to dispatch")
 		}
-		if verb == "cancel" && o.failed {
+		if verb != "rerun" && o.failed {
 			return errors.New("--failed applies to rerun")
 		}
 	default:
-		return fmt.Errorf("unknown verb %q: want dispatch, rerun or cancel", verb)
+		return fmt.Errorf("unknown verb %q: want dispatch, rerun, cancel or approve", verb)
+	}
+	if verb == "approve" && !fullSHA.MatchString(o.head) {
+		return fmt.Errorf("approve needs --head, the full 40-character SHA of the commit you reviewed; got %q", o.head)
 	}
 	if err := checkBase(o.base); err != nil {
 		return err
@@ -234,14 +258,32 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 	}
 
 	runURL := fmt.Sprintf("%s/runs/%d", root, runID)
-	r, err := getRun(c, runURL, tok)
+	r, err := getRun(c, runURL, tok, runID)
 	if err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "%s/%s run %d %q branch %s sha %s [%s]\n  %s\n", owner, repo, r.ID, r.Name, r.HeadBranch, r.HeadSHA, r.state(), r.HTMLURL)
+	if verb == "approve" {
+		fmt.Fprintf(out, "  head repository %q event %q\n", r.HeadRepository.FullName, r.Event)
+	}
 
 	var path, what string
 	switch {
+	case verb == "approve":
+		// The reviewed commit first: whatever else is true of the run, it is
+		// not the one that was looked at.
+		if !strings.EqualFold(r.HeadSHA, o.head) {
+			return fmt.Errorf("run %d is at head %q, not the reviewed %s: review that commit before approving", r.ID, r.HeadSHA, o.head)
+		}
+		if r.Conclusion != "action_required" {
+			return fmt.Errorf("run %d is %s: only a run whose conclusion is action_required awaits approval", r.ID, r.state())
+		}
+		// An allow-list: pull_request_target runs with the base repository's
+		// secrets, and an event not named here is not one to approve blind.
+		if r.Event != "pull_request" {
+			return fmt.Errorf("run %d has event %q: only pull_request runs are approved here", r.ID, r.Event)
+		}
+		path, what = "/approve", "approve"
 	case verb == "cancel":
 		if r.Status == "completed" {
 			return fmt.Errorf("run %d is already completed (%s): nothing to cancel", r.ID, r.Conclusion)
@@ -270,7 +312,7 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 	}
 	// The status the API reports now, not the one asked for: an accepted request
 	// is not a finished one, and the re-read says where it stands.
-	n, err := getRun(c, runURL, tok)
+	n, err := getRun(c, runURL, tok, runID)
 	if err != nil {
 		return fmt.Errorf("sent (%s run %d), but re-reading it failed: %w", what, r.ID, err)
 	}
@@ -363,6 +405,11 @@ type runInfo struct {
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
 	HTMLURL    string `json:"html_url"`
+	Event      string `json:"event"`
+
+	HeadRepository struct {
+		FullName string `json:"full_name"`
+	} `json:"head_repository"`
 }
 
 func (r runInfo) state() string {
@@ -372,7 +419,8 @@ func (r runInfo) state() string {
 	return r.Status
 }
 
-func getRun(c *http.Client, u, tok string) (runInfo, error) {
+// getRun reads run id at u, and refuses a reply about any other run.
+func getRun(c *http.Client, u, tok string, id int64) (runInfo, error) {
 	var r runInfo
 	b, _, err := do(c, http.MethodGet, u, tok, nil, http.StatusOK)
 	if err != nil {
@@ -383,6 +431,9 @@ func getRun(c *http.Client, u, tok string) (runInfo, error) {
 	}
 	if r.ID == 0 {
 		return r, errors.New("run: the reply carried no id")
+	}
+	if r.ID != id {
+		return r, fmt.Errorf("run: asked for %d, the reply is about run %d", id, r.ID)
 	}
 	return r, nil
 }
