@@ -14,12 +14,14 @@ type heldRun struct {
 	*server
 	head, event, conclusion string
 	readCode, approveCode   int
+	id                      string // the run id the read replies with
+	rereadCode              int    // if set, the read's status after the POST
 }
 
 // newHeldRun serves run 8, held for approval until a POST releases it.
 func newHeldRun(t *testing.T) *heldRun {
 	t.Helper()
-	s := &heldRun{server: &server{}, head: reviewed, event: "pull_request", conclusion: "action_required", readCode: 200, approveCode: 201}
+	s := &heldRun{server: &server{}, head: reviewed, event: "pull_request", conclusion: "action_required", readCode: 200, approveCode: 201, id: "8"}
 	status := "completed"
 	mux := http.NewServeMux()
 	mux.HandleFunc("/repos/o/r/actions/runs/8", func(w http.ResponseWriter, r *http.Request) {
@@ -29,7 +31,7 @@ func newHeldRun(t *testing.T) *heldRun {
 			_, _ = io.WriteString(w, `{"message":"Not Found"}`)
 			return
 		}
-		_, _ = io.WriteString(w, `{"id":8,"name":"CI","head_branch":"patch-1","head_sha":"`+s.head+`","event":"`+s.event+`","status":"`+status+`","conclusion":"`+s.conclusion+`","head_repository":{"full_name":"fork/r"},"html_url":"https://github.com/o/r/actions/runs/8"}`)
+		_, _ = io.WriteString(w, `{"id":`+s.id+`,"name":"CI","head_branch":"patch-1","head_sha":"`+s.head+`","event":"`+s.event+`","status":"`+status+`","conclusion":"`+s.conclusion+`","head_repository":{"full_name":"fork/r"},"html_url":"https://github.com/o/r/actions/runs/8"}`)
 	})
 	mux.HandleFunc("/repos/o/r/actions/runs/8/approve", func(w http.ResponseWriter, r *http.Request) {
 		s.record(r)
@@ -39,6 +41,9 @@ func newHeldRun(t *testing.T) *heldRun {
 			return
 		}
 		status, s.conclusion = "queued", ""
+		if s.rereadCode != 0 {
+			s.readCode = s.rereadCode
+		}
 		w.WriteHeader(201)
 	})
 	s.Server = httptest.NewServer(mux)
@@ -140,6 +145,40 @@ func TestApproveLocalRefusalsSendNothing(t *testing.T) {
 	}
 	if len(s.methods) != 0 {
 		t.Errorf("local refusals reached the server: %v", s.methods)
+	}
+}
+
+// A reply about another run is not the run that was asked for.
+func TestApproveOtherRunIDSendsNoPOST(t *testing.T) {
+	s := newHeldRun(t)
+	s.id = "9"
+	out, err := approve(t, s, "--head", reviewed)
+	if err == nil || !strings.Contains(err.Error(), "asked for 8, the reply is about run 9") || s.writes() != 0 {
+		t.Fatalf("err=%v writes=%d out=%s", err, s.writes(), out)
+	}
+}
+
+// 201 is the documented success; any other status, 2xx included, is a failure.
+func TestApproveOnly201IsSuccess(t *testing.T) {
+	for _, code := range []int{200, 202} {
+		s := newHeldRun(t)
+		s.approveCode = code
+		out, err := approve(t, s, "--head", reviewed)
+		if err == nil || !strings.Contains(err.Error(), http.StatusText(code)) || strings.Contains(out, "sent:") {
+			t.Errorf("POST %d: err=%v out=%s", code, err, out)
+		}
+	}
+}
+
+func TestApproveFailedRereadIsNotSuccess(t *testing.T) {
+	s := newHeldRun(t)
+	s.rereadCode = 404
+	out, err := approve(t, s, "--head", reviewed)
+	if err == nil || !strings.Contains(err.Error(), "sent (approve run 8), but re-reading it failed") || strings.Contains(out, "sent:") {
+		t.Fatalf("err=%v out=%s", err, out)
+	}
+	if got := strings.Join(s.methods, " "); got != "GET POST GET" {
+		t.Errorf("requests %q", got)
 	}
 }
 

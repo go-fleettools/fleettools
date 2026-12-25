@@ -84,7 +84,10 @@ default, and is the commit you reviewed. Refused before sending: a --head that i
 not 40 hex characters or is not the run's head SHA (a push after the review), a
 conclusion other than action_required, and any event but pull_request (notably
 pull_request_target, which runs with the base repository's secrets). A classic
-token needs the repo scope.
+token needs the repo scope. A push between the read and the approval cannot swap
+the approved code: the POST names the run id, and a run is bound to its SHA.
+A pull_request run normally executes the merge of the head into the base, not the
+head alone, so review the change against the base as it is now.
 After rerun, cancel and approve the run is READ again and its status printed as the API
 reports it (a re-run may still say completed for a moment).
 
@@ -255,7 +258,7 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 	}
 
 	runURL := fmt.Sprintf("%s/runs/%d", root, runID)
-	r, err := getRun(c, runURL, tok)
+	r, err := getRun(c, runURL, tok, runID)
 	if err != nil {
 		return err
 	}
@@ -309,7 +312,7 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 	}
 	// The status the API reports now, not the one asked for: an accepted request
 	// is not a finished one, and the re-read says where it stands.
-	n, err := getRun(c, runURL, tok)
+	n, err := getRun(c, runURL, tok, runID)
 	if err != nil {
 		return fmt.Errorf("sent (%s run %d), but re-reading it failed: %w", what, r.ID, err)
 	}
@@ -416,7 +419,8 @@ func (r runInfo) state() string {
 	return r.Status
 }
 
-func getRun(c *http.Client, u, tok string) (runInfo, error) {
+// getRun reads run id at u, and refuses a reply about any other run.
+func getRun(c *http.Client, u, tok string, id int64) (runInfo, error) {
 	var r runInfo
 	b, _, err := do(c, http.MethodGet, u, tok, nil, http.StatusOK)
 	if err != nil {
@@ -427,6 +431,9 @@ func getRun(c *http.Client, u, tok string) (runInfo, error) {
 	}
 	if r.ID == 0 {
 		return r, errors.New("run: the reply carried no id")
+	}
+	if r.ID != id {
+		return r, fmt.Errorf("run: asked for %d, the reply is about run %d", id, r.ID)
 	}
 	return r, nil
 }
