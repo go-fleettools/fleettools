@@ -43,7 +43,14 @@ package main
 // the record of the tree it is about to push, so a pass for an older tree does
 // not count -- editing anything changes the tree, which is the whole property.
 // No record is written when the working tree has uncommitted changes: the vet
-// would have compiled bytes that HEAD does not hold.
+// would have compiled bytes that HEAD does not hold. "Uncommitted" is looked at
+// as the vet starts and as it ends, on the same tree; an edit made and reverted
+// in between is not seen (that would take vetting a private checkout of HEAD).
+//
+// A record's configs are only those that ran as declared. skipped (directory not
+// in the tree, or a step compiling outside the checkout) and substituted (foreign
+// cgo vetted as the host) are listed apart, with why; the gate allows them, since
+// no vet on this host could run them, and says NOT JUDGED.
 //
 // # WHEN IT CANNOT READ
 //
@@ -76,7 +83,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -97,6 +103,10 @@ type passRecord struct {
 	// Unjudged are the pairs nobody could judge on the host that vetted: they are
 	// not among the passed ones, and the push gate says so, loudly, for each.
 	Unjudged []string `json:"unjudged,omitempty"`
+	// Skipped and Substituted are the configurations no vet here ran as declared,
+	// each with why: not among the passed ones either, and said by the gate.
+	Skipped     []string `json:"skipped,omitempty"`
+	Substituted []string `json:"substituted,omitempty"`
 	// Inherited are findings the merge-base tree has too, which the pass does not judge.
 	Inherited []string `json:"inherited,omitempty"`
 	// Base is the merge-base the Inherited findings were compared against: a record
@@ -230,25 +240,38 @@ func recordVet(stderr io.Writer, dir string, f finding) {
 		return
 	}
 	tree = strings.TrimSpace(tree)
+	// A commit made during the vet leaves a clean tree nobody vetted. ⚠ An edit
+	// made AND reverted while the vet ran is not seen: that would take vetting a
+	// private checkout of HEAD.
+	if f.startTree != nil && *f.startTree != tree {
+		fmt.Fprintf(stderr, "buildscan: no record: HEAD or the working tree changed while the vet ran; vet again\n")
+		return
+	}
 	// The pairs nobody judged are filed as such and never listed among the passed.
 	un := append([]string(nil), f.unjudged...)
 	sort.Strings(un)
 	var passed []string
 	for _, c := range f.configs {
-		// A configuration whose vet failed only on findings the base has is not
-		// passed: it is reported as inherited, never as judged.
-		if !slices.Contains(un, c.goos+"/"+c.goarch) && !slices.Contains(f.inheritedCfg, c.key()) {
+		// Only what ran as declared: a configuration skipped, substituted,
+		// unjudged, or failing on findings the base has, is never passed.
+		if f.ranAsDeclared(c) {
 			passed = append(passed, c.key())
 		}
 	}
 	sort.Strings(passed)
-	rec := passRecord{Tree: tree, Dir: abs, Configs: passed, Unjudged: un, Inherited: f.inherited, At: time.Now().UTC()}
+	skipped, substituted := laneNotes(f)
+	rec := passRecord{Tree: tree, Dir: abs, Configs: passed, Unjudged: un, Skipped: skipped, Substituted: substituted,
+		Inherited: f.inherited, At: time.Now().UTC()}
 	if len(f.inherited) > 0 {
 		rec.Base = f.base
 	}
 	if err := storeRecord(rec); err != nil {
 		fmt.Fprintf(stderr, "buildscan: no record: %v\n", oneLine(err))
 		return
+	}
+	if len(skipped)+len(substituted) > 0 {
+		fmt.Fprintf(stderr, "buildscan: recorded a vet pass for tree %s under %d of %d; %s\n",
+			tree[:12], len(passed), len(f.configs), laneSummary(skipped, substituted))
 	}
 	if len(f.inherited) > 0 {
 		fmt.Fprintf(stderr, "buildscan: recorded a vet pass for tree %s under %d of %d; INHERITED, not judged: %s\n",
@@ -258,7 +281,40 @@ func recordVet(stderr io.Writer, dir string, f finding) {
 		fmt.Fprintf(stderr, "buildscan: recorded a vet pass for tree %s under %d of %d; NOT JUDGED: %s (GOOSPKG)\n", tree[:12], len(passed), len(f.configs), strings.Join(un, ", "))
 		return
 	}
-	fmt.Fprintf(stderr, "buildscan: recorded a vet pass for tree %s\n", tree[:12])
+	if len(skipped)+len(substituted) == 0 {
+		fmt.Fprintf(stderr, "buildscan: recorded a vet pass for tree %s\n", tree[:12])
+	}
+}
+
+// laneSummary names the lanes a record does not vouch for, for one line.
+func laneSummary(skipped, substituted []string) string {
+	var parts []string
+	if len(skipped) > 0 {
+		parts = append(parts, "SKIPPED: "+strings.Join(skipped, "; "))
+	}
+	if len(substituted) > 0 {
+		parts = append(parts, "SUBSTITUTED: "+strings.Join(substituted, "; "))
+	}
+	return strings.Join(parts, " | ")
+}
+
+// headTree is gitIn, apart so a test can hand cleanTree a failed answer that
+// still carries output.
+var headTree = gitIn
+
+// cleanTree is the HEAD tree of the repository at dir when its working tree is
+// clean, else "".
+func cleanTree(dir string) string {
+	st, err := gitIn(dir, "status", "--porcelain")
+	if err != nil || strings.TrimSpace(st) != "" {
+		return ""
+	}
+	// Whatever a failed rev-parse printed is not a tree to file a record under.
+	tree, err := headTree(dir, "rev-parse", "HEAD^{tree}")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(tree)
 }
 
 // ---- what is platform-specific ---------------------------------------------
@@ -599,6 +655,12 @@ func judgePush(ps push) (refusal, notice string) {
 	if ok && len(rec.Unjudged) > 0 {
 		said = append(said, "buildscan gate: NOT JUDGED in "+top+" ("+strings.Join(rec.Unjudged, ", ")+
 			": the vet recorded for tree "+tree[:12]+" could not judge them on its host); allowed, not counted as vetted for them")
+	}
+	// Skipped and substituted lanes can never run here, so they do not refuse;
+	// they are said, like the unjudged ones.
+	if ok && len(rec.Skipped)+len(rec.Substituted) > 0 {
+		said = append(said, "buildscan gate: NOT JUDGED in "+top+" (the vet recorded for tree "+tree[:12]+" did not run these as declared; "+
+			laneSummary(rec.Skipped, rec.Substituted)+"); allowed, not counted as vetted for them")
 	}
 	if ok {
 		return "", strings.Join(said, "\n")
