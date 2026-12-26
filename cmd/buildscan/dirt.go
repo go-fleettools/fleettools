@@ -27,17 +27,20 @@ import (
 // new worktree) and every repository whose findings are read from the working
 // tree before committing, so the cases are closed one by one instead.
 
+// dirtGit is how treeDirt asks git; a test makes one question fail.
+var dirtGit = gitIn
+
 // treeDirt says why the bytes under dir may not be HEAD's, "" when nothing says
 // so. An error is "could not look", which is not clean.
 func treeDirt(dir string) (string, error) {
-	st, err := gitIn(dir, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")
+	st, err := dirtGit(dir, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")
 	if err != nil {
 		return "", err
 	}
 	if strings.TrimSpace(st) != "" {
 		return "the working tree has uncommitted changes, so this pass describes bytes HEAD does not hold", nil
 	}
-	flags, err := gitIn(dir, "ls-files", "-z", "-v")
+	flags, err := dirtGit(dir, "ls-files", "-z", "-v")
 	if err != nil {
 		return "", err
 	}
@@ -51,7 +54,7 @@ func treeDirt(dir string) (string, error) {
 			return name + " is marked assume-unchanged or skip-worktree, so git does not see whether it is HEAD's", nil
 		}
 	}
-	ignored, err := gitIn(dir, "ls-files", "-z", "--others", "--ignored", "--exclude-standard")
+	ignored, err := dirtGit(dir, "ls-files", "-z", "--others", "--ignored", "--exclude-standard")
 	if err != nil {
 		return "", err
 	}
@@ -67,7 +70,7 @@ func treeDirt(dir string) (string, error) {
 // submoduleDirt asks each submodule the same questions: what it ignores or has
 // marked is invisible from above.
 func submoduleDirt(dir string) (string, error) {
-	staged, err := gitIn(dir, "ls-files", "-z", "-s")
+	staged, err := dirtGit(dir, "ls-files", "-z", "-s")
 	if err != nil {
 		return "", err
 	}

@@ -1,0 +1,169 @@
+// Copyright (c) the go-fleettools authors.
+// SPDX-License-Identifier: BSD-3-Clause
+
+package main
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// gitlinkClone is a clone holding a committed submodule checkout at sub.
+func gitlinkClone(t *testing.T) (dir, sub string) {
+	t.Helper()
+	dir = newClone(t, true)
+	sub = filepath.Join(dir, "sub")
+	write(t, dir, "sub/s.go", "package s\n")
+	git(t, sub, "init", "-q")
+	git(t, sub, "add", "-A")
+	git(t, sub, "commit", "-q", "-m", "s")
+	git(t, dir, "add", "-A")
+	git(t, dir, "commit", "-q", "-m", "sub")
+	if why, err := treeDirt(dir); why != "" || err != nil {
+		t.Fatalf("control: %q %v", why, err)
+	}
+	return dir, sub
+}
+
+// A question git did not answer is not a clean tree, whichever it was.
+func TestTreeDirtCouldNotLookIsNotClean(t *testing.T) {
+	dir, sub := gitlinkClone(t)
+	old := dirtGit
+	t.Cleanup(func() { dirtGit = old })
+	for name, q := range map[string]struct{ dir, arg string }{
+		"status":               {dir, "status"},
+		"flags":                {dir, "-v"},
+		"ignored":              {dir, "--ignored"},
+		"staged":               {dir, "-s"},
+		"inside the submodule": {sub, "status"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dirtGit = func(d string, args ...string) (string, error) {
+				if d == q.dir && slices.Contains(args, q.arg) {
+					return "", errors.New("git did not answer")
+				}
+				return old(d, args...)
+			}
+			if why, err := treeDirt(dir); err == nil {
+				t.Errorf("why = %q, want an error", why)
+			}
+		})
+	}
+}
+
+// git calls a submodule that is not checked out clean, whatever it holds.
+func TestASubmoduleNotCheckedOutMustBeEmpty(t *testing.T) {
+	dir, sub := gitlinkClone(t)
+	if err := os.RemoveAll(sub); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if why, err := treeDirt(dir); why != "" || err != nil {
+		t.Fatalf("empty: %q %v", why, err)
+	}
+	write(t, dir, "sub/x.go", "package s\n")
+	why, err := treeDirt(dir)
+	if err != nil || !strings.Contains(why, "not checked out but holds files") {
+		t.Errorf("%q %v", why, err)
+	}
+}
+
+// An ignored nested repository is named as "dir/": it is walked.
+func TestTheWalkOfAnIgnoredDirectory(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "main.go", "package a\n\nimport \"embed\"\n\n//go:embed all:vcs\nvar F embed.FS\n")
+	write(t, dir, "vcs/.git/config", "x")
+	write(t, dir, "plain/a.go", "package a\n")
+	write(t, dir, "mod/m/go.mod", "module m\n")
+	write(t, dir, "mod/m/a.go", "package m\n")
+	in := inputs{dir: dir, embeds: map[string][]string{}}
+	for name, want := range map[string]string{
+		"gone/":  "gone/", // cannot be looked at
+		"vcs/":   "",      // git's own files
+		"plain/": "plain/a.go",
+		"mod/":   "", // a module of its own
+	} {
+		if got := in.first(name); got != want {
+			t.Errorf("first(%q) = %q, want %q", name, got, want)
+		}
+	}
+}
+
+func TestWhatABuildReads(t *testing.T) {
+	dir := t.TempDir()
+	for _, c := range []struct {
+		rel          string
+		goroot, want bool
+	}{
+		{"go.mod", false, true},
+		{"m/go.sum", false, true},
+		{"go.work", false, true},
+		{"vendor/modules.txt", false, true},
+		{"m/vendor/modules.txt", false, true},
+		{"notes/modules.txt", false, false},
+		{"bin/x.so", false, true},
+		{"bin/x.so", true, false},
+		{"pkg/x.a", true, false},
+		{"src/x/zdefault.go", true, false},
+		{"src/x/zdefault.go", false, true},
+		{"src/x/default.go", true, true},
+	} {
+		in := inputs{dir: dir, goroot: c.goroot, embeds: map[string][]string{}}
+		if got := in.reads(c.rel); got != c.want {
+			t.Errorf("reads(%q) goroot=%v = %v, want %v", c.rel, c.goroot, got, c.want)
+		}
+	}
+}
+
+// A directory's embed patterns are read once.
+func TestEmbedPatternsAreReadOnce(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "e.go", "package a\n\n//go:embed data\nvar V string\n")
+	in := inputs{dir: dir, embeds: map[string][]string{}}
+	first := in.patterns("")
+	if err := os.Remove(filepath.Join(dir, "e.go")); err != nil {
+		t.Fatal(err)
+	}
+	if again := in.patterns(""); !slices.Equal(first, again) || len(again) != 1 {
+		t.Errorf("first %q, again %q", first, again)
+	}
+}
+
+// Only the root module has the checkout's exemptions and exclusions.
+func TestVetRulesAreTheRootModulesOnly(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, ".github/workflows/ci.yml", steps("go vet $(go list -e ./... | grep -vE '/x$')"))
+	if _, exclude := vetRules(dir, "."); len(exclude) != 1 {
+		t.Fatalf("control: exclude = %v", exclude)
+	}
+	if exempt, exclude := vetRules(dir, "sub"); exempt != nil || exclude != nil {
+		t.Errorf("sub: %v %v", exempt, exclude)
+	}
+}
+
+// Every package excluded runs nothing, which is said and not a silent pass.
+func TestExcludingEveryPackageIsSaid(t *testing.T) {
+	dir := newClone(t, false)
+	c := config{goos: runtime.GOOS, goarch: runtime.GOARCH, dir: "."}
+	out, err := vetOnce(c, dir, nil, []*regexp.Regexp{regexp.MustCompile(".")})
+	if err != nil || !strings.Contains(string(out), "matched no packages") {
+		t.Errorf("%q %v", out, err)
+	}
+}
+
+// A configuration that names no package names ./...
+func TestAConfigurationWithNoPackageBuildsAllOfThem(t *testing.T) {
+	built := map[string]bool{}
+	markBuilt(built, config{}, "")
+	if !built["./..."] {
+		t.Errorf("built = %v", built)
+	}
+}
