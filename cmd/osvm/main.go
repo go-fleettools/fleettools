@@ -31,6 +31,14 @@
 // allow refuses a group that more than one server carries unless --allow-shared
 // is given: a rule there opens every one of them.
 //
+//	osvm --cloud NAME bucket list|show|create|delete [--name B] [--recursive] [--confirm]
+//	osvm --cloud NAME object list|put|get|delete --bucket B [--name O] [--file F]
+//	osvm --cloud NAME s3key list|create|delete [--out F] [--access ID]
+//
+// Buckets and objects go through the Swift API of the object store (Ceph RADOS
+// Gateway, which shows the same buckets through S3); s3key makes the keys an S3
+// client needs and never prints a secret.
+//
 //	osvm --cloud NAME backup --server-id ID --server-name N --manifest FILE [--confirm] [--wait]
 //	osvm --cloud NAME restore --manifest FILE [--any-ip] [--without-volume ID]... [--confirm] [--wait]
 //
@@ -306,6 +314,9 @@ func RootCmd() *cobra.Command {
 		floatingGroupCmd(&cloud),
 		volumeGroupCmd(&cloud),
 		quotaCmd(&cloud),
+		bucketGroupCmd(&cloud),
+		objectGroupCmd(&cloud),
+		s3keyGroupCmd(&cloud),
 	)
 	return root
 }

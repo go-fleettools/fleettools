@@ -143,12 +143,12 @@ func newFake(t *testing.T) *fakeCloud {
 
 func (f *fakeCloud) token() string {
 	var cat []string
-	paths := map[string]string{"compute": "/compute/v2.1/", "network": "/network/", "image": "/image/", "identity": "/v3/", "volumev3": "/volume/v3/p1/"}
+	paths := map[string]string{"compute": "/compute/v2.1/", "network": "/network/", "image": "/image/", "identity": "/v3/", "volumev3": "/volume/v3/p1/", "object-store": "/swift/v1/AUTH_p1"}
 	for _, s := range f.services {
 		cat = append(cat, fmt.Sprintf(`{"type":%q,"name":%q,"id":%q,"endpoints":[{"interface":"public","region":"RegionOne","region_id":"RegionOne","url":%q,"id":"e"}]}`,
 			s, s, s, f.srv.URL+paths[s]))
 	}
-	return `{"token":{"expires_at":"2099-01-01T00:00:00.000000Z","project":{"id":"p1","name":"demo"},"catalog":[` + strings.Join(cat, ",") + `]}}`
+	return `{"token":{"expires_at":"2099-01-01T00:00:00.000000Z","project":{"id":"p1","name":"demo"},"user":{"id":"u1"},"catalog":[` + strings.Join(cat, ",") + `]}}`
 }
 
 // callCount is how many requests key received. A test reads the count through
