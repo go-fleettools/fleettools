@@ -54,6 +54,10 @@ type config struct {
 	// testOnly: the CI compiles this only through `go test`, whose built-in vet
 	// runs a high-confidence subset (see testVetFlags), not the full `go vet`.
 	testOnly bool
+	// off: the flags of the default branch CI's whole-tree vet for the module
+	// being vetted (wholeTreeFlags). Set by vetLanes, never read from a lane, so
+	// not in key() either.
+	off []string
 	// goroot: the checkout is a Go toolchain fork; vet with its own bin/go
 	// (gorootTool, the validated path, whose identity gorootFI re-checks before
 	// every exec). Set by vetGoroot only, never read from a workflow, so none of
