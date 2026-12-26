@@ -4,6 +4,8 @@
 package main
 
 import (
+	"go/ast"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -273,9 +275,17 @@ func TestRedeclaredNameInOneFileIsUnread(t *testing.T) {
 
 // A type check that outlasts its budget is refused, never waited on.
 func TestTypeCheckOverBudgetIsUnread(t *testing.T) {
-	old := checkBudget
+	oldBudget, oldCheck := checkBudget, typeCheck
+	release := make(chan struct{})
 	checkBudget = time.Nanosecond
-	defer func() { checkBudget = old }()
+	typeCheck = func(*token.FileSet, []*ast.File) (map[ast.Node]bool, error) {
+		<-release // still running when the budget ends
+		return nil, nil
+	}
+	defer func() {
+		close(release)
+		checkBudget, typeCheck = oldBudget, oldCheck
+	}()
 	dir := t.TempDir()
 	src := "package main\nimport \"github.com/spf13/cobra\"\nvar _ = []*cobra.Command{{Use: \"x\"}}\n"
 	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte(src), 0o600); err != nil {
