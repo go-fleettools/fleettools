@@ -9,7 +9,6 @@ import (
 	"go/printer"
 	"go/token"
 	"go/types"
-	"slices"
 	"strings"
 )
 
@@ -451,24 +450,8 @@ func (a *analyzer) comparisons(e ast.Expr) int {
 	return 0
 }
 
-// bounds reports whether a && / || chain holds an ordered geometry comparison.
-// A hit test asks whether a position lies between two edges, which needs an
-// order: a chain of equalities alone (w != b.Dx() || h != b.Dy()) asks whether
-// two sizes are the same, and no position is involved.
-func (a *analyzer) bounds(e ast.Expr) bool {
-	b, ok := ast.Unparen(e).(*ast.BinaryExpr)
-	if !ok {
-		return false
-	}
-	if b.Op == token.LAND || b.Op == token.LOR {
-		return a.bounds(b.X) || a.bounds(b.Y)
-	}
-	return b.Op != token.EQL && b.Op != token.NEQ && a.comparison(b)
-}
-
 // splitHits finds a hit test written as early returns, one comparison each:
-// two or more `if <geometry comparison> { return }` in one function body, at
-// least one of them ordered.
+// two or more `if <geometry comparison> { return }` in one function body.
 func (a *analyzer) splitHits(body *ast.BlockStmt) {
 	var conds []ast.Expr
 	ast.Inspect(body, func(n ast.Node) bool {
@@ -485,7 +468,7 @@ func (a *analyzer) splitHits(body *ast.BlockStmt) {
 		}
 		return true
 	})
-	if len(conds) >= 2 && slices.ContainsFunc(conds, a.bounds) {
+	if len(conds) >= 2 {
 		for _, c := range conds {
 			a.add(c, detHit)
 		}
@@ -638,7 +621,7 @@ func (a *analyzer) scan(root ast.Node) {
 			}
 		case *ast.BinaryExpr:
 			if n.Op == token.LAND || n.Op == token.LOR {
-				if a.comparisons(n) >= 2 && a.bounds(n) {
+				if a.comparisons(n) >= 2 {
 					a.addTree(n, detHit)
 					return false
 				}

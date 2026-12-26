@@ -77,52 +77,6 @@ func TestSplitHitsInsideAFuncLit(t *testing.T) {
 `)
 }
 
-// Equalities alone compare two sizes and are not a hit test, as a chain or as
-// early returns; one ordered comparison among them makes it one again (the row
-// and the column bound of a cell, say), on either side of the chain.
-func TestEqualitiesAloneAreNotAHitTest(t *testing.T) {
-	wantAt(t, tkHead+`func Chain(r toolkit.Rect, w, h int) bool {
-	return w != r.W || h != r.H
-}
-
-func Same(r toolkit.Rect, w, h int) bool {
-	return (w == r.W) && h == r.H
-}
-
-func Split(r toolkit.Rect, w, h int) bool {
-	if w != r.W {
-		return false
-	}
-	if h != r.H {
-		return false
-	}
-	return true
-}
-
-func OtherOrder(r toolkit.Rect, w, h, n int) bool {
-	return w == r.W && h == r.H && n < 3
-}
-
-func Right(r toolkit.Rect, x, y int) bool {
-	return y == r.Y && x < r.W // WANT hit-test
-}
-
-func Left(r toolkit.Rect, x, y int) bool {
-	return (x < r.W) && y == r.Y // WANT hit-test
-}
-
-func Mixed(r toolkit.Rect, x, y int) bool {
-	if y != r.Y { // WANT hit-test
-		return false
-	}
-	if x > r.W { // WANT hit-test
-		return false
-	}
-	return true
-}
-`)
-}
-
 // A method that mirrors a painter primitive is one when a parameter is a painter
 // struct behind a pointer or inside a slice.
 func TestPrimitiveWithPointerAndSliceParameters(t *testing.T) {
@@ -234,11 +188,6 @@ func TestGuardsAnswerTheirValue(t *testing.T) {
 	crashes(t, "comparisons of a bare name", func() {
 		if n := a.comparisons(ast.NewIdent("ok")); n != 0 {
 			t.Errorf("comparisons(ident) = %d, want 0", n)
-		}
-	})
-	crashes(t, "bounds of a bare name", func() {
-		if a.bounds(ast.NewIdent("ok")) {
-			t.Error("a bare name bounds a position")
 		}
 	})
 	crashes(t, "geomField of a bare name", func() {
