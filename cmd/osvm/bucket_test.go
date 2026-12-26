@@ -282,7 +282,9 @@ func TestStorageNamesRefusedBeforeSignIn(t *testing.T) {
 		"longer than 255":                    {"bucket", "create", "--name", strings.Repeat("a", 256)},
 		"object name is required":            {"object", "delete", "--bucket", "b"},
 		"cannot start with '/'":              {"object", "delete", "--bucket", "b", "--name", "/x"},
-		`"." is a path segment`:              {"object", "get", "--bucket", "b", "--name", ".", "--file", "f"},
+		`path segment: "."`:                  {"object", "get", "--bucket", "b", "--name", ".", "--file", "f"},
+		`path segment: "a/../../other/x"`:    {"object", "delete", "--bucket", "b", "--name", "a/../../other/x", "--confirm"},
+		`path segment: "a/.."`:               {"object", "get", "--bucket", "b", "--name", "a/..", "--file", "f"},
 		"longer than 1024":                   {"object", "put", "--bucket", "b", "--name", strings.Repeat("a", 1025), "--file", "f"},
 		"--file is required":                 {"object", "put", "--bucket", "b", "--name", "o"},
 		"--max-bytes must be positive":       {"object", "get", "--bucket", "b", "--name", "o", "--file", "f", "--max-bytes", "0"},
@@ -312,7 +314,7 @@ func TestStorageSignInFailures(t *testing.T) {
 func TestBucketDelete(t *testing.T) {
 	_, s := newStore(t)
 	lowerPages(t, 2, 10)
-	s.buckets["b"] = map[string]string{"a": "1", "d/e": "2", "f g?#": "3", "/lead": "4", "x/../y": "5"}
+	s.buckets["b"] = map[string]string{"a": "1", "d/e": "2", "f g?#": "3", "/lead": "4", "x/..y/...": "5"}
 	s.buckets["empty"] = map[string]string{}
 	refused(t, "is not empty; --recursive", "bucket", "delete", "--name", "b", "--confirm")
 	if out := mustOsvm(t, "bucket", "delete", "--name", "b", "--recursive"); out != "would delete bucket b and its 5 object(s); nothing deleted (add --confirm)\n" {
@@ -327,7 +329,7 @@ func TestBucketDelete(t *testing.T) {
 	if out := mustOsvm(t, "bucket", "delete", "--name", "b", "--recursive", "--confirm"); out != "deleted bucket b (5 object(s))\n" {
 		t.Fatalf("delete: %q", out)
 	}
-	if !slices.Contains(s.requests("DELETE"), "DELETE "+swiftRoot+"/b/x%2F..%2Fy") {
+	if !slices.Contains(s.requests("DELETE"), "DELETE "+swiftRoot+"/b/x%2F..y%2F...") {
 		t.Fatalf("an object name did not travel as one segment: %v", s.requests("DELETE"))
 	}
 	mustOsvm(t, "bucket", "delete", "--name", "empty", "--confirm")
@@ -365,7 +367,7 @@ func TestBucketDeleteRefusals(t *testing.T) {
 	if err := refused(t, "HTTP 403 AccessDenied", del...); strings.Contains(err.Error(), "S3 object") {
 		t.Fatal(err)
 	}
-	for _, seg := range []string{".", ".."} {
+	for _, seg := range []string{".", "..", "a/../../other/x", "a/./b", "a/.."} {
 		s.answer = nil
 		s.buckets["b"] = map[string]string{seg: "1"}
 		s.log = nil
@@ -513,6 +515,54 @@ func TestObjectPutRefusals(t *testing.T) {
 		return false
 	}
 	refused(t, "HTTP 412", put(in)...)
+}
+
+// RADOS Gateway's Swift PUT does not read If-None-Match: a writer between the
+// HEAD and the PUT is replaced. This records that known limit.
+func TestObjectPutIsNotAtomicWhereTheHeaderIsIgnored(t *testing.T) {
+	_, s := newStore(t)
+	s.buckets["b"] = map[string]string{}
+	s.answer = func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.Method {
+		case "HEAD":
+			s.buckets["b"]["o"] = "theirs"
+			w.WriteHeader(404)
+		case "PUT":
+			data, _ := io.ReadAll(r.Body)
+			s.buckets["b"]["o"] = string(data)
+			w.WriteHeader(201)
+		}
+		return true
+	}
+	mustOsvm(t, "object", "put", "--bucket", "b", "--name", "o", "--file", inFile(t, "mine"))
+	if s.buckets["b"]["o"] != "mine" {
+		t.Fatal(s.buckets)
+	}
+}
+
+type tripFunc func(*http.Request) (*http.Response, error)
+
+func (f tripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// An error answer to a download is read whole by gophercloud: it stays
+// bounded. Only a 200 is the object, bounded by --max-bytes instead.
+func TestObjectGetBoundsAnErrorAnswer(t *testing.T) {
+	r, err := http.NewRequestWithContext(context.WithValue(context.Background(), transferKey{}, true), "GET", "http://store", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for code, whole := range map[int]bool{200: true, 206: false, 403: false, 502: false} {
+		resp, err := storageTransport{tripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(strings.Repeat("x", maxAPIBody+1)))}, nil
+		})}.RoundTrip(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := io.Copy(io.Discard, resp.Body)
+		if whole != (n == int64(maxAPIBody+1) && err == nil) || !whole && n > int64(maxAPIBody) {
+			t.Fatalf("%d: %d bytes read, %v", code, n, err)
+		}
+	}
 }
 
 func TestObjectGetRefusals(t *testing.T) {
@@ -860,6 +910,7 @@ func TestS3KeyFailuresKeepNoSecretAndNoFile(t *testing.T) {
 	// a 200 where 201 is due: the answer holds a secret and is not quoted
 	answer("POST", 200, `{"credential":{"access":"A","secret":"SEKRIT"}}`)
 	check("create key: HTTP 200", create...)
+	check("a key may exist, see `s3key list`", create...)
 	answer("POST", 201, `SEKRIT`)
 	check("not the expected JSON", create...)
 	s.log = nil

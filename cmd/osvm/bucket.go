@@ -67,15 +67,16 @@ var (
 	maxStoragePages = 2000
 )
 
-// transferKey marks a request whose answer is an object's content, bounded by
-// its reader (--max-bytes) instead of by maxAPIBody.
+// transferKey marks a request whose 200 answer is an object's content, bounded
+// by its reader (--max-bytes) instead of by maxAPIBody. Any other status is an
+// error text, which gophercloud reads whole: it keeps the bound.
 type transferKey struct{}
 
 type storageTransport struct{ next http.RoundTripper }
 
 func (t storageTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	resp, err := t.next.RoundTrip(r)
-	if err == nil && resp.Body != nil && r.Context().Value(transferKey{}) == nil {
+	if err == nil && resp.Body != nil && (r.Context().Value(transferKey{}) == nil || resp.StatusCode != http.StatusOK) {
 		resp.Body = &limitedBody{ReadCloser: resp.Body, left: maxAPIBody}
 	}
 	return resp, err
@@ -116,8 +117,9 @@ func (s *storage) s3Endpoint() string {
 }
 
 // url builds a request URL from unescaped names. Every name is one escaped
-// segment ('/' of an object name travels as %2F), so no proxy or client path
-// cleaning can turn one name into another.
+// segment ('/' of an object name travels as %2F). That does not protect against
+// a proxy that decodes the path and then cleans it, so names holding a "." or
+// ".." segment are refused as well (hasDotSegment).
 func (s *storage) url(query url.Values, names ...string) string {
 	u := strings.TrimSuffix(s.obj.Endpoint, "/")
 	for _, n := range names {
@@ -196,7 +198,15 @@ func validObject(n string) error {
 	if strings.HasPrefix(n, "/") {
 		return fmt.Errorf("an object name cannot start with '/': %q", n)
 	}
+	if hasDotSegment(n) {
+		return fmt.Errorf("an object name cannot hold a \".\" or \"..\" path segment: %q", n)
+	}
 	return storeName("object", n, maxObjectName)
+}
+
+// hasDotSegment says whether a path cleaner could rewrite the name once decoded.
+func hasDotSegment(n string) bool {
+	return slices.ContainsFunc(strings.Split(n, "/"), func(s string) bool { return s == "." || s == ".." })
 }
 
 // s3Name says whether an S3 client can address a bucket of this name under the
@@ -259,7 +269,7 @@ func (s *storage) eachPage(ctx context.Context, prefix string, fn func([]storeEn
 		// A short page is not the end: the gateway may return fewer than asked.
 		marker = last
 	}
-	return fmt.Errorf("list: more than %d pages; narrow it with --prefix", maxStoragePages)
+	return fmt.Errorf("list: more than %d pages (object list takes --prefix; a recursive delete run again goes on with what is left)", maxStoragePages)
 }
 
 func bucketList(ctx context.Context, s *storage, w io.Writer) error {
@@ -354,8 +364,8 @@ func bucketDelete(ctx context.Context, s *storage, name string, recursive, confi
 		err = s.eachPage(ctx, "", func(es []storeEntry) error {
 			for _, e := range es {
 				// A listed name may hold what a typed one may not (it travels
-				// escaped), but these two are path segments however escaped.
-				if e.Name == "." || e.Name == ".." {
+				// escaped), but not a "." or ".." path segment.
+				if hasDotSegment(e.Name) {
 					return fmt.Errorf("object %q cannot be addressed safely: delete it with an S3 client", e.Name)
 				}
 				_, _, err := s.call(ctx, "DELETE", s.url(nil, name, e.Name), nil, 204, 200, 404)
@@ -456,7 +466,9 @@ func objectPut(ctx context.Context, s *storage, bucket, name, file string, max i
 		if statusOf(err) != http.StatusNotFound {
 			return storeError(what, err)
 		}
-		// covers a writer between the HEAD and the PUT, where the gateway honours it
+		// The HEAD above is NOT atomic with the PUT. OpenStack Swift honours this
+		// header; the Swift PUT of RADOS Gateway (v19.2.3, rgw_rest_swift.cc) does
+		// not read it, so there a concurrent writer is silently replaced.
 		hdr["If-None-Match"] = "*"
 	}
 	resp, err := s.obj.Request(ctx, "PUT", s.url(nil, bucket, name), &gophercloud.RequestOpts{RawBody: body, MoreHeaders: hdr, OkCodes: []int{201}})
@@ -650,7 +662,7 @@ func (k *keystone) post(ctx context.Context) (access, secret string, err error) 
 		JSONBody: map[string]string{"tenant_id": pid}, OkCodes: []int{201}, KeepResponseBody: true,
 	})
 	if err != nil {
-		return "", "", keyError("create key", err)
+		return "", "", fmt.Errorf("%w; if the request reached Keystone a key may exist, see `s3key list`", keyError("create key", err))
 	}
 	defer resp.Body.Close()
 	var out struct {
@@ -761,7 +773,8 @@ func bucketGroupCmd(cloud *string) *cobra.Command {
 	create := storageVerb(cloud, &cobra.Command{Use: "create", Short: "create a private bucket"}, check,
 		func(ctx context.Context, s *storage, w io.Writer) error { return bucketCreate(ctx, s, name, w) })
 
-	del := storageVerb(cloud, &cobra.Command{Use: "delete", Short: "delete an empty bucket, or with --recursive its objects too (dry run unless --confirm)"}, check,
+	del := storageVerb(cloud, &cobra.Command{Use: "delete", Short: "delete an empty bucket, or with --recursive its objects too (dry run unless --confirm)",
+		Long: "Delete an empty bucket, or with --recursive its objects too. A dry run unless --confirm.\nThe segments of a large object (SLO, DLO) are other objects: those kept in another bucket stay."}, check,
 		func(ctx context.Context, s *storage, w io.Writer) error {
 			return bucketDelete(ctx, s, name, recursive, confirm, w)
 		})
@@ -796,7 +809,8 @@ func objectGroupCmd(cloud *string) *cobra.Command {
 	list := storageVerb(cloud, &cobra.Command{Use: "list", Short: "list a bucket's objects (read-only)"}, func() error { return validContainer(bucket) },
 		func(ctx context.Context, s *storage, w io.Writer) error { return objectList(ctx, s, bucket, prefix, w) })
 
-	put := storageVerb(cloud, &cobra.Command{Use: "put", Short: "upload one file as an object"}, transfer,
+	put := storageVerb(cloud, &cobra.Command{Use: "put", Short: "upload one file as an object",
+		Long: "Upload one file as an object. Without --overwrite an existing object is refused; on RADOS Gateway\nthat check is made before the upload and is not atomic: two concurrent puts can replace each other."}, transfer,
 		func(ctx context.Context, s *storage, w io.Writer) error {
 			return objectPut(ctx, s, bucket, name, file, max, overwrite, w)
 		})
@@ -806,7 +820,8 @@ func objectGroupCmd(cloud *string) *cobra.Command {
 			return objectGet(ctx, s, bucket, name, file, max, w)
 		})
 
-	del := storageVerb(cloud, &cobra.Command{Use: "delete", Short: "delete one object (dry run unless --confirm)"}, named,
+	del := storageVerb(cloud, &cobra.Command{Use: "delete", Short: "delete one object (dry run unless --confirm)",
+		Long: "Delete one object. A dry run unless --confirm.\nThe segments of a large object (SLO, DLO) are other objects and are not deleted with it."}, named,
 		func(ctx context.Context, s *storage, w io.Writer) error {
 			return objectDelete(ctx, s, bucket, name, confirm, w)
 		})
