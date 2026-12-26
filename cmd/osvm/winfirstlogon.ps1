@@ -1,7 +1,7 @@
-# osvm first-logon wrapper. The answer file's FirstLogonCommands CommandLine is
-# capped at 1024 characters (Microsoft's reference), so the logic lives here, on
-# the provisioning media next to osvm-provision.ps1, and the answer file only
-# finds and runs this file.
+# osvm first-logon wrapper. osvm-firstlogon.cmd copies it from the provisioning
+# media to C:\, next to osvm-provision.ps1, and runs it there. Deleting this
+# file comes first: its absence tells the launcher that the wrapper has started.
+Remove-Item -Force $PSCommandPath
 function Com($m) {
     Write-Host $m
     $m = $m -replace '[&|<>^%"]', ' ' -replace '[\r\n]', ' '
@@ -12,8 +12,7 @@ $p = Join-Path $PSScriptRoot 'osvm-provision.ps1'
 if (-not (Test-Path $p)) { Com ('FAILED: ' + $p + ' not found'); exit 1 }
 Com ('running ' + $p)
 try {
-    Copy-Item $p C:\osvm-provision.ps1 -Force
-    $o = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\osvm-provision.ps1 2>&1 | Out-String)
+    $o = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $p 2>&1 | Out-String)
     $rc = $LASTEXITCODE
     Com ('provisioning script exit code ' + $rc)
     if ($rc -ne 0) { Com ('FAILED: provisioning script exit code ' + $rc) }

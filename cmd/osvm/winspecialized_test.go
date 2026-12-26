@@ -101,6 +101,9 @@ func TestDefaultMediaFilesUnchanged(t *testing.T) {
 	if string(files[provisionName]) != provisionScript || string(files[firstLogonName]) != firstLogonScript {
 		t.Fatal("the default media carries a different script")
 	}
+	if string(files[firstLogonLauncherName]) != string(firstLogonLauncherFile()) {
+		t.Fatal("the default media does not carry the first-logon launcher")
+	}
 	if !strings.Contains(string(files["autounattend.xml"]), "SetSetupComplete") && !strings.Contains(string(files["autounattend.xml"]), setupCompleteWriter) {
 		t.Fatal("the default answer file lost its SetupComplete writer")
 	}
@@ -123,6 +126,9 @@ func TestSpecializedMediaFiles(t *testing.T) {
 	}
 	if string(files[firstLogonName]) != firstLogonScript {
 		t.Fatal("the first-logon wrapper changed")
+	}
+	if string(files[firstLogonLauncherName]) != string(firstLogonLauncherFile()) {
+		t.Fatal("the specialized media does not carry the first-logon launcher")
 	}
 }
 

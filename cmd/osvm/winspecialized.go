@@ -122,7 +122,12 @@ func mediaFiles(edition, password string, specialized bool) (map[string][]byte, 
 		}
 		script = s
 	}
-	return map[string][]byte{"autounattend.xml": []byte(unattendXMLFor(edition, password, specialized)), provisionName: []byte(script), firstLogonName: []byte(firstLogonScript)}, nil
+	return map[string][]byte{
+		"autounattend.xml":     []byte(unattendXMLFor(edition, password, specialized)),
+		provisionName:          []byte(script),
+		firstLogonName:         []byte(firstLogonScript),
+		firstLogonLauncherName: firstLogonLauncherFile(),
+	}, nil
 }
 
 // specializedDryRunAnswer is what --dry-run --specialized prints first: the
