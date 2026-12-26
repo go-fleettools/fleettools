@@ -25,8 +25,9 @@ const (
 // volumeGroupCmd is `osvm volume <verb>`; the flat volume-* commands it
 // replaces were removed outright (no aliases).
 func volumeGroupCmd(cloud *string) *cobra.Command {
-	return resourceGroup("volume", "Cinder volumes: list, show, create, delete, snapshot",
+	return resourceGroup("volume", "Cinder volumes: list, show, create, extend, detach, delete, snapshot",
 		volumeListCmd(cloud), volumeShowCmd(cloud), volumeCreateCmd(cloud),
+		volumeExtendCmd(cloud), volumeDetachCmd(cloud),
 		volumeDeleteCmd(cloud), volumeSnapshotCmd(cloud))
 }
 
