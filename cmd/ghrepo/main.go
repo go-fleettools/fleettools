@@ -1,11 +1,13 @@
 // Command ghrepo does the repository-level GitHub writes sessions used to type
 // with `gh`: fork, edit settings (description, homepage, topics), rename,
-// archive, delete, sync a fork with its upstream, and set an Actions secret.
+// archive, delete, change visibility, sync a fork with its upstream, and set
+// an Actions secret.
 // Creating a repository stays with ghnew.
 //
 // Every verb shows the repository first (full name, archived, fork and parent,
 // default branch, URL) and reports the state the API returns afterwards, not
-// the one asked for. The destructive verbs (archive, delete, rename) need
+// the one asked for. The destructive verbs (archive, delete, rename,
+// visibility public|private) need
 // --confirm repeating owner/repo exactly; there is no default.
 //
 // The token is read from a 0600 file and sent only in the Authorization header,
@@ -95,11 +97,22 @@ const longHelp = `Repository-level GitHub writes, each after showing the reposit
   ghrepo <owner/repo> private-reporting <enable|disable|status>
   ghrepo <owner/repo> issues <enable|disable|status>
   ghrepo <owner/repo> actions <enable|status>
+  ghrepo <owner/repo> visibility status
+  ghrepo <owner/repo> visibility <public|private> --confirm <owner/repo>
 
 issues switches the issues tab on or off (a fork starts with it off); the state
 is read back. actions turns GitHub Actions on and enables the workflows a fork
 left in "disabled_fork" (a fork's workflows stay off until someone enables
 them); workflows disabled by hand are listed, never switched on.
+
+visibility status reads it. visibility public|private shows the repository, its
+current visibility, every branch (refused if they cannot all be listed) and what
+GitHub's documentation says the change exposes or loses, then writes and reads
+the state back. Publishing shows everyone the code, the git history, tags, issues,
+pull requests and Actions logs. From public to private, stars and watchers are
+erased and public forks are detached. If the reply to the write is lost, the
+state is read back and reported as applied, not seen as applied, or UNKNOWN; the
+write is never sent again. It needs --confirm owner/repo, also with --dry-run.
 
 environment creates or updates a deployment environment restricted to the
 given branch patterns (deployment_branch_policy: custom policies only), makes
@@ -133,8 +146,8 @@ gh-pages is left alone; any other site is refused, never changed.
 
 --topic REPLACES the whole topic set (GitHub's endpoint does); repeat it for
 several, and run edit without it to leave topics alone.
-archive, delete, rename and transfer refuse without --confirm repeating owner/repo
-exactly. A secret's value comes only from a file that only its owner may read,
+archive, delete, rename, transfer and visibility public|private refuse without
+--confirm repeating owner/repo exactly. A secret's value comes only from a file that only its owner may read,
 or from stdin; one trailing newline is removed. It is sealed with the
 repository's Actions public key (libsodium sealed box) and never printed.
 --dry-run sends only reads. The token is read from a file (default
@@ -172,8 +185,8 @@ type opts struct {
 func RootCmd() *cobra.Command {
 	var o opts
 	cmd := &cobra.Command{
-		Use:          "ghrepo <owner/repo> <fork|edit|rename|archive|delete|transfer|sync|secret-set|secret-delete|environment|pages|private-reporting|issues|actions> [arg]",
-		Short:        "Fork, edit, rename, archive, delete, sync a GitHub repository, or set an Actions secret",
+		Use:          "ghrepo <owner/repo> <fork|edit|rename|archive|delete|transfer|sync|secret-set|secret-delete|environment|pages|private-reporting|issues|actions|visibility> [arg]",
+		Short:        "Fork, edit, rename, archive, delete, sync, publish or hide a GitHub repository, or set an Actions secret",
 		Long:         longHelp,
 		Args:         cobra.RangeArgs(2, 3),
 		SilenceUsage: true,
@@ -198,7 +211,7 @@ func RootCmd() *cobra.Command {
 	f.StringArrayVar(&allowHosts, "allow-host", nil, "a GitHub Enterprise Server host the token may be sent to (repeatable)")
 	f.StringVar(&o.tokFile, "token-file", "", "file holding the token (default ~/.github-token)")
 	f.BoolVar(&o.dryRun, "dry-run", false, "send only reads")
-	f.StringVar(&o.confirm, "confirm", "", "owner/repo repeated exactly (archive, delete, rename, transfer)")
+	f.StringVar(&o.confirm, "confirm", "", "owner/repo repeated exactly (archive, delete, rename, transfer, visibility)")
 	f.StringVar(&o.org, "org", "", "fork into this organization")
 	f.StringVar(&o.name, "name", "", "name of the fork, or the new name after a transfer")
 	f.StringVar(&o.desc, "description", "", "new description")
@@ -220,6 +233,7 @@ type repoInfo struct {
 	DefaultBranch string   `json:"default_branch"`
 	Description   string   `json:"description"`
 	HasIssues     *bool    `json:"has_issues"`
+	Visibility    string   `json:"visibility"`
 	Homepage      string   `json:"homepage"`
 	Topics        []string `json:"topics"`
 	Parent        *struct {
@@ -319,8 +333,12 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 		if arg != "enable" && arg != "status" {
 			return fmt.Errorf("actions: want enable or status, got %q", arg)
 		}
+	case "visibility":
+		if arg != "public" && arg != "private" && arg != "status" {
+			return fmt.Errorf("visibility: want public, private or status, got %q", arg)
+		}
 	default:
-		return fmt.Errorf("unknown verb %q: want fork, edit, rename, archive, delete, transfer, sync, secret-set, secret-delete, environment, pages, private-reporting, issues or actions", verb)
+		return fmt.Errorf("unknown verb %q: want fork, edit, rename, archive, delete, transfer, sync, secret-set, secret-delete, environment, pages, private-reporting, issues, actions or visibility", verb)
 	}
 	if o.env != "" {
 		if verb != "secret-set" && verb != "secret-delete" {
@@ -342,12 +360,13 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 	if (verb == "fork" || verb == "transfer") && o.name != "" && strings.ContainsAny(o.name, "/ \t\r\n") {
 		return fmt.Errorf("--name %q: no slash, no spaces", o.name)
 	}
-	if verb == "archive" || verb == "delete" || verb == "rename" || verb == "transfer" || verb == "secret-delete" {
+	if verb == "archive" || verb == "delete" || verb == "rename" || verb == "transfer" || verb == "secret-delete" ||
+		verb == "visibility" && arg != "status" {
 		if o.confirm != args[0] {
 			return fmt.Errorf("%s needs --confirm %s, repeated exactly", verb, args[0])
 		}
 	} else if o.confirm != "" {
-		return fmt.Errorf("--confirm applies to archive, delete, secret-delete, rename and transfer, not %s", verb)
+		return fmt.Errorf("--confirm applies to archive, delete, secret-delete, visibility public|private, rename and transfer, not %s", verb)
 	}
 	var secret []byte
 	if verb == "secret-set" {
@@ -415,6 +434,8 @@ func run(cmd *cobra.Command, args []string, o opts) error {
 		return doIssues(out, c, repoURL, tok, r, o, arg)
 	case "actions":
 		return doActions(out, c, repoURL, tok, r, o, arg)
+	case "visibility":
+		return doVisibility(out, c, repoURL, tok, r, o, arg)
 	default:
 		return doSecret(out, c, repoURL, tok, r, o, arg, secret)
 	}
