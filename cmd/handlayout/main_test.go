@@ -149,6 +149,31 @@ func TestShapeFixtures(t *testing.T) {
 	}
 }
 
+// The page rendering engine is exempt by its exact module path. Its neighbours,
+// and a module that draws with the painter alone, are still applications.
+func TestOnlyTheRenderingEngineIsExemptByName(t *testing.T) {
+	for mp, exempt := range map[string]bool{
+		"github.com/go-webengine/engine":       true,
+		"github.com/go-webengine/engine/bench": false,
+		"github.com/go-webengine/engine2":      false,
+		"github.com/go-webengine/browser":      false,
+		"github.com/other/engine":              false,
+	} {
+		dir := t.TempDir()
+		mod := "module " + mp + "\n\ngo 1.22\n\nrequire " + painterPath + " v0.1.0\n"
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(mod), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		consumer, why, err := moduleKind(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(why, "page rendering engine"); got != exempt || consumer == exempt {
+			t.Errorf("%s: consumer %v, exempt %q; want exempt %v", mp, consumer, why, exempt)
+		}
+	}
+}
+
 // The painter-backend exemption by module path, and the names of the primitives.
 func TestBackendPathAndPrimitiveNames(t *testing.T) {
 	for p, want := range map[string]bool{
