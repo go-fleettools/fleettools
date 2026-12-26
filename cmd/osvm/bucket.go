@@ -109,7 +109,10 @@ func connectStorage(ctx context.Context, cloud string) (*storage, error) {
 // s3Endpoint is the gateway host of the Swift endpoint: RADOS Gateway serves S3
 // at its root. Derived, not read from the catalog.
 func (s *storage) s3Endpoint() string {
-	u, err := url.Parse(s.obj.Endpoint)
+	// A value, not url.Parse's nil pointer: without the refusal the answer is
+	// wrong rather than a crash.
+	var u url.URL
+	err := u.UnmarshalBinary([]byte(s.obj.Endpoint))
 	if err != nil {
 		return ""
 	}
