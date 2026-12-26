@@ -129,13 +129,25 @@ func TestDOIPathOnTheWire(t *testing.T) {
 	}
 }
 
+// A link url.Parse refuses is left to the ordinary GET, which reports it.
+func TestUnparsableLinkIsLeftToTheOrdinaryGET(t *testing.T) {
+	const link = "https://doi.org/10.1000/%zz"
+	defer func() {
+		if v := recover(); v != nil {
+			t.Errorf("doiProbe(%q) did not return: %v", link, v)
+		}
+	}()
+	if p, ok := doiProbe(link, "http://base"); ok || p != "" {
+		t.Errorf("doiProbe(%q) = %q, %v", link, p, ok)
+	}
+}
+
 func TestWhatIsNotADOILink(t *testing.T) {
 	for _, link := range []string{
 		"https://doi.org/", "https://doi.org/help.html", "https://www.doi.org/factsheets/DOIProxy.html",
 		"https://doi.org/10.1000", "https://doi.org/10.1000/", "https://doi.org/api/handles/10.1000/182",
 		"https://doi.org.example.com/10.1000/182", "https://notdoi.org/10.1000/182", "https://a.doi.org/10.1000/182",
 		"https://doi.org:8443/10.1000/182", "https://doi.org@evil.dev/10.1000/182", "ftp://doi.org/10.1000/182",
-		"https://doi.org/10.1000/%zz",
 	} {
 		if p, ok := doiProbe(link, "http://base"); ok {
 			t.Errorf("%s is not a DOI link, got %s", link, p)
