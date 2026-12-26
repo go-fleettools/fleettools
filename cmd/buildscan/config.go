@@ -61,6 +61,10 @@ type config struct {
 	goroot     string
 	gorootTool string
 	gorootFI   os.FileInfo
+	// onHost, when set, is turned true by vetModule if it vetted this
+	// configuration as the host platform instead. An out-parameter, not part of
+	// the configuration, so not in key().
+	onHost *bool
 }
 
 // vetVerbRE finds a `go vet` command among a step's commands.
