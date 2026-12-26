@@ -1,0 +1,2 @@
+go test fuzz v1
+string("https://dx.doi.org/10.1000/a/%2E%2E/./%23%3F%25?q=1#f")
