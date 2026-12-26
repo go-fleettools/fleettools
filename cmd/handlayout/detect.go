@@ -109,8 +109,16 @@ func importsWidgets(p *packages.Package) bool {
 // loadPackages is a variable so a test can make the driver itself fail.
 var loadPackages = packages.Load
 
+// enginePath is the module that lays out and paints web pages. It imports the
+// painter as an application would, but what it computes is the page, so nothing
+// in it could move into the toolkit (fleettools#506). It is named, not deduced:
+// "imports the painter and not the toolkit" also describes an application that
+// draws its whole interface by hand, the very thing this command refuses.
+const enginePath = "github.com/go-webengine/engine"
+
 // moduleKind reads dir/go.mod: whether the module depends on the toolkit or the
-// painter, and, when it IS one of them, the reason it is exempt.
+// painter, and, when it IS one of them, a painter backend or the page rendering
+// engine, the reason it is exempt.
 func moduleKind(dir string) (consumer bool, exempt string, err error) {
 	b, err := os.ReadFile(filepath.Join(dir, "go.mod"))
 	if err != nil {
@@ -126,6 +134,8 @@ func moduleKind(dir string) (consumer bool, exempt string, err error) {
 			return false, "the module is " + mp + " itself", nil
 		case isBackendPath(mp):
 			return false, "the module " + mp + " is a painter backend (its primitives are the painter's own code)", nil
+		case mp == enginePath:
+			return false, "the module " + mp + " is a page rendering engine (laying out and painting a page is its product, not its interface)", nil
 		}
 	}
 	for _, r := range mf.Require {

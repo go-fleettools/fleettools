@@ -34,8 +34,9 @@
 //
 // # What it never looks at
 //
-// go-widgets/toolkit and go-widgets/painter themselves (the module path), any
-// _test.go, and any repository that does not depend on them.
+// go-widgets/toolkit and go-widgets/painter themselves (the module path), the
+// page rendering engine go-webengine/engine (by name: the page it lays out is its
+// product), any _test.go, and any repository that does not depend on them.
 //
 // # Waiver, and what it cannot read
 //
@@ -202,8 +203,9 @@ DETECTORS (type-resolved with go/types, over non-test Go files):
   hit-test            two or more bound comparisons over such values in one
                       && / || chain
 
-EXEMPT: go-widgets/toolkit and go-widgets/painter themselves, any _test.go, a
-repository that does not depend on them.
+EXEMPT: go-widgets/toolkit and go-widgets/painter themselves, the page rendering
+engine go-webengine/engine, any _test.go, a repository that does not depend on
+them.
 
 WAIVER: a commit message line of the pushed range, "handlayout-waiver: <reason>";
 the reason is required and printed.
