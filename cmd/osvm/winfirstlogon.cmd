@@ -39,7 +39,9 @@ call :waitstart 18
 call :processes 3
 call :waitstart 42
 call :processes 10
-if exist C:\osvm-firstlogon.ps1 (>\\.\COM1 echo OSVM: FAILED: the first-logon wrapper did not start within 10 minutes of launching PowerShell)
+rem no FAILED here: an emulated guest (--no-kvm) can be this slow and healthy;
+rem the host ends the build when the console then stays silent
+if exist C:\osvm-firstlogon.ps1 (>\\.\COM1 echo OSVM: firstlogon wrapper still not started, end of the process lists)
 exit
 
 rem waits %1 times 10 s and ends the watcher as soon as the wrapper has started
@@ -53,7 +55,7 @@ exit /b 0
 
 rem the CPU times of the two lists tell a busy process from a blocked one
 :processes
->\\.\COM1 echo OSVM: firstlogon wrapper not started after %1 minutes, processes follow
+if exist C:\osvm-firstlogon.ps1 (>\\.\COM1 echo OSVM: firstlogon wrapper not started after %1 minutes, processes follow)
 for /f "delims=" %%l in ('tasklist /v /nh') do (
   if exist C:\osvm-firstlogon.ps1 (>\\.\COM1 echo OSVM: process at %1 min: %%l)
 )

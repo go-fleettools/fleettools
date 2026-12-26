@@ -7,6 +7,7 @@ function Com($m) {
     $m = $m -replace '[&|<>^%"]', ' ' -replace '[\r\n]', ' '
     try { cmd.exe /c ('>\\.\COM1 echo OSVM: ' + $m) | Out-Null } catch { }
 }
+if (Test-Path $PSCommandPath) { Com ('FAILED: the wrapper could not delete ' + $PSCommandPath); exit 1 }
 Com 'firstlogon wrapper started'
 $p = Join-Path $PSScriptRoot 'osvm-provision.ps1'
 if (-not (Test-Path $p)) { Com ('FAILED: ' + $p + ' not found'); exit 1 }
