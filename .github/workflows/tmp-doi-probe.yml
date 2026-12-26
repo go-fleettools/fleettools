@@ -1,0 +1,21 @@
+name: tmp doi probe
+on:
+  push:
+    branches: [linkcheck-doi-api]
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: DOI proxy API and redirect chain
+        run: |
+          ua='linkcheck (github.com/go-fleettools/fleettools)'
+          for h in 10.1000/182 10.99999/linkcheck-unknown-doi 10.1007/BF00994018 10.1023/A:1010933404324; do
+            code=$(curl -sS -A "$ua" -o body -w '%{http_code}' "https://doi.org/api/handles/$h")
+            echo "API $h status=$code"
+            head -c 400 body; echo
+          done
+          for h in 10.1007/BF00994018 10.1023/A:1010933404324; do
+            curl -sS -A "$ua" -o /dev/null -w "DOI $h status=%{http_code} redirect=%{redirect_url}\n" "https://doi.org/$h"
+            curl -sS -A "$ua" -L --max-redirs 10 -o /dev/null -w "FOLLOW $h status=%{http_code} hops=%{num_redirects} final=%{url_effective}\n" "https://doi.org/$h" || true
+          done
