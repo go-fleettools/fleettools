@@ -371,7 +371,12 @@ func TestBucketDeleteRefusals(t *testing.T) {
 		s.answer = nil
 		s.buckets["b"] = map[string]string{seg: "1"}
 		s.log = nil
-		refused(t, "cannot be addressed safely", del...)
+		// A name that IS a dot segment, and one that only holds one.
+		want := "holds a \".\" or \"..\" path segment and cannot be addressed safely"
+		if seg == "." || seg == ".." {
+			want = fmt.Sprintf("object %q cannot be addressed safely", seg)
+		}
+		refused(t, want, del...)
 		if d := s.requests("DELETE"); len(d) != 0 {
 			t.Fatalf("%q: %v", seg, d)
 		}
@@ -912,7 +917,10 @@ func TestS3KeyFailuresKeepNoSecretAndNoFile(t *testing.T) {
 	check("create key: HTTP 200", create...)
 	check("a key may exist, see `s3key list`", create...)
 	answer("POST", 201, `SEKRIT`)
-	check("not the expected JSON", create...)
+	// this error already points to the listing: the hint is not added twice
+	if msg := check("not the expected JSON", create...); strings.Contains(msg, "may exist") {
+		t.Fatalf("hint added twice: %s", msg)
+	}
 	s.log = nil
 	answer("POST", 201, `{"credential":{"access":"A","secret":"SEKRIT\nx"}}`)
 	check("the new key was deleted", create...)

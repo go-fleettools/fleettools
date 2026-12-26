@@ -364,9 +364,13 @@ func bucketDelete(ctx context.Context, s *storage, name string, recursive, confi
 		err = s.eachPage(ctx, "", func(es []storeEntry) error {
 			for _, e := range es {
 				// A listed name may hold what a typed one may not (it travels
-				// escaped), but not a "." or ".." path segment.
-				if hasDotSegment(e.Name) {
+				// escaped), but these two are path segments however escaped.
+				if e.Name == "." || e.Name == ".." {
 					return fmt.Errorf("object %q cannot be addressed safely: delete it with an S3 client", e.Name)
+				}
+				// The same inside a longer name, for a proxy that decodes then cleans.
+				if hasDotSegment(e.Name) {
+					return fmt.Errorf("object %q holds a \".\" or \"..\" path segment and cannot be addressed safely: delete it with an S3 client", e.Name)
 				}
 				_, _, err := s.call(ctx, "DELETE", s.url(nil, name, e.Name), nil, 204, 200, 404)
 				if err != nil {
@@ -662,7 +666,7 @@ func (k *keystone) post(ctx context.Context) (access, secret string, err error) 
 		JSONBody: map[string]string{"tenant_id": pid}, OkCodes: []int{201}, KeepResponseBody: true,
 	})
 	if err != nil {
-		return "", "", fmt.Errorf("%w; if the request reached Keystone a key may exist, see `s3key list`", keyError("create key", err))
+		return "", "", keyError("create key", err)
 	}
 	defer resp.Body.Close()
 	var out struct {
@@ -697,6 +701,10 @@ func s3keyCreate(ctx context.Context, k *keystone, out string, w io.Writer) (err
 		}
 	}()
 	access, secret, err := k.post(ctx)
+	// A lost or unexpected answer does not say that no key was made.
+	if err != nil && !strings.Contains(err.Error(), "`s3key list`") {
+		return fmt.Errorf("%w; if the request reached Keystone a key may exist, see `s3key list`", err)
+	}
 	if err != nil {
 		return err
 	}
