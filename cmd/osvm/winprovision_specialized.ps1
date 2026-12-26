@@ -120,7 +120,7 @@ try {
     if (-not (Get-Service cloudbase-init -ErrorAction SilentlyContinue)) { throw 'cloudbase-init service is missing' }
 
     # No Windows Setup runs on a clone, so SetupComplete.cmd would never fire:
-    # the service stays AUTOMATIC and cloudbase-init re-runs its plugins when it
+    # the image ships the service AUTOMATIC (set by the verify phase) and cloudbase-init re-runs its plugins when it
     # sees a new instance id. The machine name is set offline, so the list below
     # has no SetHostNamePlugin (it would rename and reboot). debug=false: debug
     # plus the COM1 log would print the multipart userdata (a runner registration
@@ -134,21 +134,28 @@ try {
         }
         $text = [IO.File]::ReadAllText($conf)
         $text = [regex]::Replace($text, '(?m)^[ \t]*(plugins|debug)[ \t]*=.*\r?\n?', '')
-        if ($text -notmatch '(?m)^\[DEFAULT\][ \t]*$') { throw "$name has no [DEFAULT] section" }
+        if ($text -notmatch '(?m)^\[DEFAULT\][ \t]*\r?$') { throw "$name has no [DEFAULT] section" }
         $text = [regex]::Replace($text, '(?m)^\[DEFAULT\][ \t]*\r?\n?', "[DEFAULT]`r`ndebug=false`r`nplugins=$plugins`r`n")
         [IO.File]::WriteAllText($conf, $text)
         $back = [IO.File]::ReadAllText($conf)
-        if ($back -notmatch '(?m)^debug=false\s*$') { throw "$name: debug=false was not written" }
-        if ($back -notmatch '(?m)^plugins=') { throw "$name: plugins= was not written" }
+        if ($back -notmatch '(?m)^debug=false\s*$') { throw "${name}: debug=false was not written" }
+        if ($back -notmatch '(?m)^plugins=') { throw "${name}: plugins= was not written" }
         if ($back -match '(?i)SetHostNamePlugin') { throw "$name still names SetHostNamePlugin" }
-        Say "$name: plugins list set, debug off"
+        Say "${name}: plugins list set, debug off"
     }
-    Set-Service -Name cloudbase-init -StartupType Automatic
-    if ((Get-Service cloudbase-init).StartType -ne 'Automatic') { throw 'cloudbase-init is not an Automatic service' }
+    # MANUAL until the verify phase: cloudbase-init logs to COM1 and holds the
+    # port exclusively while it runs, so an Automatic service would start at the
+    # verify boot and swallow the marker. The verify phase sets it Automatic,
+    # asserts it, and only then writes the marker.
+    Set-Service -Name cloudbase-init -StartupType Manual
+    Stop-Service -Name cloudbase-init -Force -ErrorAction SilentlyContinue
+    $svc = Get-Service cloudbase-init
+    if ($svc.StartType -ne 'Manual') { throw "cloudbase-init is $($svc.StartType), want Manual until the verify phase" }
+    if ($svc.Status -eq 'Running') { throw 'cloudbase-init is still running' }
     $sc = "$env:windir\Setup\Scripts\SetupComplete.cmd"
     Remove-Item -Force $sc -ErrorAction SilentlyContinue
     if (Test-Path $sc) { throw 'a SetupComplete.cmd is present' }
-    Say 'cloudbase-init Automatic, no SetupComplete.cmd'
+    Say 'cloudbase-init Manual until the verify phase, no SetupComplete.cmd'
 
     # virtio drivers (when the virtio-win CD is attached): staged in the driver
     # store so a virtio NIC or disk can be switched on later; best effort.

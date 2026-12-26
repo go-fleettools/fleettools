@@ -67,6 +67,13 @@ try {
     if (@(Get-ChildItem -Path C:\ -Filter 'osvm-msi-*.log' -Force).Count -ne 0) { throw 'an osvm-msi log is still present' }
     Say 'build leftovers removed'
 
+    # Clones must run cloudbase-init at boot (no Windows Setup runs on them, so
+    # nothing else would start it). It stayed Manual until now so it could not
+    # hold COM1 during this boot; set it Automatic last, without starting it.
+    Set-Service -Name cloudbase-init -StartupType Automatic
+    if ((Get-Service cloudbase-init).StartType -ne 'Automatic') { throw 'cloudbase-init is not an Automatic service' }
+    Say 'cloudbase-init Automatic'
+
     Say 'OSVM-IMAGE-BUILD-OK'
     Start-Sleep 20
     shutdown /s /t 0
