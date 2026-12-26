@@ -414,6 +414,9 @@ func qemuArgs(o kvmOpts, p kvmPaths) []string {
 		"-rtc", "base=utc")
 }
 
+// processLine starts each line of the process list winfirstlogon.cmd sends.
+const processLine = "OSVM: process at "
+
 // consoleProgress prints the "OSVM: " lines of the guest console that are new,
 // and reports the success marker and the first FAILED line.
 func consoleProgress(out string, seen map[string]bool, w io.Writer) (marker bool, failure string) {
@@ -423,10 +426,12 @@ func consoleProgress(out string, seen map[string]bool, w io.Writer) (marker bool
 		if i < 0 {
 			continue
 		}
-		if strings.Contains(line, buildMarker) {
+		// a process list line carries window titles: printed, never a verdict
+		verdict := !strings.HasPrefix(line[i:], processLine)
+		if verdict && strings.Contains(line, buildMarker) {
 			marker = true
 		}
-		if strings.Contains(line, "FAILED:") && failure == "" {
+		if verdict && strings.Contains(line, "FAILED:") && failure == "" {
 			failure = line[i:]
 		}
 		if seen[line] {
