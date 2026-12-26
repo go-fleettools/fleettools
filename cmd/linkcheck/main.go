@@ -35,6 +35,18 @@ github.com URLs naming a repository or a path in it (/owner/repo, /blob/…,
 contents at a ref), authenticated when --token-file is given, instead of the
 HTML page, which answers 504 and 429 to a runner under load.
 
+DOI links (doi.org, dx.doi.org, www.doi.org, path 10.PREFIX/SUFFIX) are decided
+by the DOI proxy REST API (/api/handles/DOI), without the token, instead of the
+redirect to the publisher, which can answer 503 to a runner. Query and fragment
+are not part of the DOI. ⛔ This proves that the DOI is registered and names a
+URL, NOT that the publisher's page loads.
+  ok      HTTP 200, responseCode 1, a value of type URL
+  DEAD    HTTP 404 with responseCode 100 (DOI not found); or a registered DOI
+          with no URL value (responseCode 1 without one, or 200)
+  FLAKY   anything else: 429, 5xx, a 404 without that JSON, unreadable or
+          oversized JSON, a status and a code that disagree
+Other doi.org pages are fetched like any URL.
+
 Never checked, and each one printed as skipped with its reason and counted:
   no host            a bare http:// or https:// (prose such as https://<host>/),
                      a scheme glued to a backtick, a shell variable as host;
@@ -52,7 +64,7 @@ value, the environment or a URL, and is sent to the API host only. It is never
 printed.
 
 Exit status: 0 every link resolves, 1 at least one is DEAD (404, 410, other
-4xx), 2 no link was dead but some could not be checked (FLAKY: 429, 5xx,
+4xx; for a DOI, as above), 2 no link was dead but some could not be checked (FLAKY: 429, 5xx,
 timeout, run deadline) or the run could not be set up.`
 
 func main() {
@@ -92,6 +104,7 @@ func RootCmd() *cobra.Command {
 		deadline    time.Duration
 		timeout     time.Duration
 		apiURL      string
+		doiURL      string
 	)
 	c := cli.New("linkcheck [flags] PATH...", "Does every external link of these sources resolve?", longHelp)
 	c.RunE = func(cmd *cobra.Command, args []string) error {
@@ -131,6 +144,7 @@ func RootCmd() *cobra.Command {
 			Client:     &http.Client{Timeout: timeout},
 			APIBase:    strings.TrimRight(apiURL, "/"),
 			Token:      token,
+			DOIBase:    strings.TrimRight(doiURL, "/"),
 			Attempts:   attempts,
 			Backoff:    backoff,
 			MaxBackoff: maxBackoff,
@@ -157,5 +171,7 @@ func RootCmd() *cobra.Command {
 	f.DurationVar(&timeout, "timeout", 25*time.Second, "per-request timeout")
 	f.StringVar(&apiURL, "api-url", "https://api.github.com", "GitHub REST API base URL")
 	_ = f.MarkHidden("api-url")
+	f.StringVar(&doiURL, "doi-url", "https://doi.org", "DOI proxy base URL")
+	_ = f.MarkHidden("doi-url")
 	return c
 }

@@ -1,0 +1,2 @@
+go test fuzz v1
+string("https://doi.org/10.1002/(SICI)1097-4636(199706)35:4%3C433::AID-JBM1%3E3.0.CO;2-M")

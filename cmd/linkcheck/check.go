@@ -40,7 +40,7 @@ type Result struct {
 	URL      string
 	Class    Class
 	Code     int    // last HTTP status, 0 when none arrived
-	Via      string // "api" or "html"
+	Via      string // "api", "doi" or "html"
 	Detail   string // why, for a failure
 	Attempts int
 }
@@ -51,6 +51,7 @@ type Checker struct {
 	Client     *http.Client
 	APIBase    string // https://api.github.com
 	Token      string
+	DOIBase    string        // https://doi.org, never sent the token
 	Attempts   int           // per probe, at least 1
 	Backoff    time.Duration // first wait; doubles
 	MaxBackoff time.Duration // ceiling for any wait, Retry-After included
@@ -110,8 +111,8 @@ func retryAfter(h http.Header, now time.Time) time.Duration {
 
 // probe fetches one URL, retrying transient failures. api=true means the
 // request goes to the GitHub REST API: it carries the token and the API
-// headers.
-func (c *Checker) probe(ctx context.Context, target string, api bool, accept string) (cls Class, code int, detail string, attempts int) {
+// headers. judge, when set, reads the answer instead of its status alone.
+func (c *Checker) probe(ctx context.Context, target string, api bool, accept string, judge func(*http.Response) (Class, string)) (cls Class, code int, detail string, attempts int) {
 	n := max(c.Attempts, 1)
 	for i := 0; i < n; i++ {
 		attempts = i + 1
@@ -135,9 +136,14 @@ func (c *Checker) probe(ctx context.Context, target string, api bool, accept str
 			}
 			cls, code, detail = Flaky, 0, "no answer: "+shortErr(err)
 		} else {
-			io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+			code = resp.StatusCode
+			if judge != nil {
+				cls, detail = judge(resp)
+			} else {
+				io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+				cls, detail = classify(code, resp.Header), "HTTP "+strconv.Itoa(code)
+			}
 			resp.Body.Close()
-			cls, code, detail = classify(resp.StatusCode, resp.Header), resp.StatusCode, "HTTP "+strconv.Itoa(resp.StatusCode)
 			if cls == OK {
 				return OK, code, "", attempts
 			}
@@ -181,7 +187,7 @@ func (c *Checker) Check(ctx context.Context, raw string) Result {
 		// several ways to be split into ref and path.
 		var worst Result
 		for i, p := range probes {
-			cls, code, detail, att := c.probe(ctx, p.url, true, p.accept)
+			cls, code, detail, att := c.probe(ctx, p.url, true, p.accept, nil)
 			r.Attempts += att
 			if cls == OK {
 				r.Class, r.Code, r.Detail = OK, code, ""
@@ -194,7 +200,12 @@ func (c *Checker) Check(ctx context.Context, raw string) Result {
 		r.Class, r.Code, r.Detail = worst.Class, worst.Code, worst.Detail
 		return r
 	}
-	r.Class, r.Code, r.Detail, r.Attempts = c.probe(ctx, raw, false, "")
+	if target, ok := doiProbe(raw, c.DOIBase); ok {
+		r.Via = "doi"
+		r.Class, r.Code, r.Detail, r.Attempts = c.probe(ctx, target, false, "", judgeDOI)
+		return r
+	}
+	r.Class, r.Code, r.Detail, r.Attempts = c.probe(ctx, raw, false, "", nil)
 	return r
 }
 
@@ -294,7 +305,11 @@ func Report(w io.Writer, rs []Result) (dead, flaky int) {
 			fmt.Fprintf(w, "  ok    %d  %s  (%s)\n", r.Code, r.URL, r.Via)
 		case Dead:
 			dead++
-			fmt.Fprintf(w, "  DEAD  %d  %s  (%s)\n", r.Code, r.URL, r.Via)
+			via := r.Via
+			if via == "doi" {
+				via += ": " + r.Detail // "not found" and "no URL" are different defects
+			}
+			fmt.Fprintf(w, "  DEAD  %d  %s  (%s)\n", r.Code, r.URL, via)
 		default:
 			flaky++
 			code := "---"
