@@ -81,8 +81,8 @@ func TestAllowFromGroupRefusals(t *testing.T) {
 		"a port out of range": {[]string{cloudArg, "secgroup", "allow", "--group=g", "--from-group=s", "--port=0"}, "out of range"},
 	} {
 		f := newFake(t)
-		if _, err := run(tc.args...); err == nil || !strings.Contains(err.Error(), tc.want) || len(f.calls) != 0 {
-			t.Errorf("%s: %v (calls %v)", name, err, f.calls)
+		if _, err := run(tc.args...); err == nil || !strings.Contains(err.Error(), tc.want) || len(f.callsSnapshot()) != 0 {
+			t.Errorf("%s: %v (calls %v)", name, err, f.callsSnapshot())
 		}
 	}
 	f := newFake(t)
@@ -358,8 +358,8 @@ func TestImageBuildValidationRefusesBeforeAnyCall(t *testing.T) {
 			// bounded: a guard that stops refusing must fail here, not hang for 25 minutes
 			args = append(args[:len(args):len(args)], "--timeout=2s")
 		}
-		if _, err := run(args...); err == nil || !strings.Contains(err.Error(), tc.want) || len(f.calls) != 0 {
-			t.Errorf("%s: %v (calls %v)", name, err, f.calls)
+		if _, err := run(args...); err == nil || !strings.Contains(err.Error(), tc.want) || len(f.callsSnapshot()) != 0 {
+			t.Errorf("%s: %v (calls %v)", name, err, f.callsSnapshot())
 		}
 	}
 }

@@ -179,7 +179,7 @@ func TestFollowNewBuilderDeletesOnFailure(t *testing.T) {
 		if (err != nil) != c.fails {
 			t.Errorf("%s keep=%v: err = %v\n%s", c.status, c.keep, err, b.String())
 		}
-		if n := f.calls["DELETE /compute/v2.1/servers/s1"]; n != c.del || !strings.Contains(b.String(), c.say) ||
+		if n := f.callCount("DELETE /compute/v2.1/servers/s1"); n != c.del || !strings.Contains(b.String(), c.say) ||
 			c.status == "ERROR-undeletable" && strings.Contains(b.String(), "builder deleted") {
 			t.Errorf("%s keep=%v: %d deletes\n%s", c.status, c.keep, n, b.String())
 		}

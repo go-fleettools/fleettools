@@ -165,8 +165,8 @@ func TestRestoreNetworkWithoutFixedIP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err, out)
 	}
-	if b.f.calls["GET /network/v2.0/ports"] != 0 || strings.Contains(b.created(), "fixed_ip") {
-		t.Fatalf("a network without an address was checked for one: %v", b.f.calls)
+	if b.f.callCount("GET /network/v2.0/ports") != 0 || strings.Contains(b.created(), "fixed_ip") {
+		t.Fatalf("a network without an address was checked for one: %v", b.f.callsSnapshot())
 	}
 }
 

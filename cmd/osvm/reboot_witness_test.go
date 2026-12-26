@@ -32,7 +32,7 @@ func TestRebootOfAnErrorServerWaitsForTheAction(t *testing.T) {
 	if err != nil || !strings.Contains(out, "rebooted: vm is ACTIVE") {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	if n := f.calls["GET /compute/v2.1/servers/s1"]; n < 3 {
+	if n := f.callCount("GET /compute/v2.1/servers/s1"); n < 3 {
 		t.Errorf("only %d status reads", n)
 	}
 }
@@ -137,7 +137,7 @@ func TestRebootWithoutWaitReadsNoStatus(t *testing.T) {
 	if _, err := run(append(append([]string{}, rebootArgs...), "--hard", "--confirm", "--allow-status=SHUTOFF")...); err != nil {
 		t.Fatal(err)
 	}
-	if n := f.calls["GET /compute/v2.1/servers/s1"]; n != 0 {
+	if n := f.callCount("GET /compute/v2.1/servers/s1"); n != 0 {
 		t.Errorf("%d status reads without --wait", n)
 	}
 }
