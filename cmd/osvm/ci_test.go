@@ -163,7 +163,7 @@ func TestAllowFromJSONURLRefusals(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), c.want) {
 				t.Fatalf("err=%v, want %q", err, c.want)
 			}
-			if len(ruleBodies(f)) != 0 || f.calls["POST /v3/auth/tokens"] != 0 {
+			if len(ruleBodies(f)) != 0 || f.callCount("POST /v3/auth/tokens") != 0 {
 				t.Errorf("acted before refusing: %v", f.created)
 			}
 		})

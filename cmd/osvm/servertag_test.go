@@ -110,6 +110,74 @@ func TestServerListAnyFilterIgnoredByCloud(t *testing.T) {
 	}
 }
 
+// newPagedTagFake serves the listing in two pages. The next link repeats the
+// first request's query plus a marker, as Nova's does.
+func newPagedTagFake(t *testing.T, page1, page2 string) *tagFake {
+	t.Helper()
+	f, rec := newTagFake(t, "", 0)
+	f.override = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != "GET" || r.URL.Path != "/compute/v2.1/servers/detail" {
+			return false
+		}
+		q := r.URL.Query()
+		f.mu.Lock()
+		rec.queries = append(rec.queries, q.Get("tags"))
+		rec.anys = append(rec.anys, q.Get("tags-any"))
+		rec.versions = append(rec.versions, r.Header.Get("X-OpenStack-Nova-API-Version"))
+		f.mu.Unlock()
+		body := `{"servers":` + page2 + `}`
+		switch q.Get("marker") {
+		case "":
+			q.Set("marker", "m1")
+			body = `{"servers":` + page1 + `,"servers_links":[{"rel":"next","href":"` + f.srv.URL + r.URL.Path + "?" + q.Encode() + `"}]}`
+		case "m1":
+		default:
+			body = `{"servers":[]}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+		return true
+	}
+	return rec
+}
+
+// Every page of an --any listing is asked with tags-any at 2.26 and listed, and
+// a later page is held to the same check as the first.
+func TestServerListAnyTwoPages(t *testing.T) {
+	const page1 = `[{"id":"s1","name":"vm","tags":["offload"]}]`
+	for name, c := range map[string]struct {
+		page2, err string
+	}{
+		"both pages match":      {page2: `[{"id":"s2","name":"vm2","tags":["zeta"]}]`},
+		"page 2 carries no tag": {page2: `[{"id":"s2","name":"vm2","tags":["other"]}]`, err: "without any of the tags"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := newPagedTagFake(t, page1, c.page2)
+			out, err := run(cloudArg, "server", "list", "--any", "--tag=offload", "--tag=zeta")
+			if len(rec.anys) != 2 {
+				t.Fatalf("%d requests, want 2: err=%v", len(rec.anys), err)
+			}
+			for i := range rec.anys {
+				if rec.anys[i] != "offload,zeta" || rec.queries[i] != "" || rec.versions[i] != "2.26" {
+					t.Errorf("request %d: anys=%q tags=%q versions=%q", i+1, rec.anys, rec.queries, rec.versions)
+				}
+			}
+			if c.err == "" {
+				if err != nil || !strings.Contains(out, "server vm id=s1") || !strings.Contains(out, "server vm2 id=s2") {
+					t.Errorf("err=%v out=%s", err, out)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), c.err) || !strings.Contains(err.Error(), `id="s2"`) {
+				t.Errorf("err=%v out=%s", err, out)
+			}
+			if strings.Contains(out, "server vm") {
+				t.Errorf("printed a server: %s", out)
+			}
+		})
+	}
+}
+
 func TestServerList(t *testing.T) {
 	_, rec := newTagFake(t, taggedList, 0)
 	out, err := run(cloudArg, "server", "list")
@@ -183,7 +251,7 @@ func TestTagRefusals(t *testing.T) {
 				t.Errorf("%q: err=%v", args, err)
 			}
 		}
-		if len(rec.writes)+len(rec.queries)+f.calls["POST /v3/auth/tokens"] != 0 {
+		if len(rec.writes)+len(rec.queries)+f.callCount("POST /v3/auth/tokens") != 0 {
 			t.Errorf("tag %q reached the cloud", tag)
 		}
 	}

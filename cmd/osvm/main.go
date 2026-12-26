@@ -4,7 +4,7 @@
 // resource names reach the output.
 //
 //	osvm --cloud NAME inventory
-//	osvm --cloud NAME server list [--tag T]...
+//	osvm --cloud NAME server list [--tag T]... [--any]
 //	osvm --cloud NAME server tag add|remove --id ID --server NAME --tag T [--confirm]
 //	osvm --cloud NAME create --name N --network NET --pubkey-file F.pub [--image-match debian-13] [--ssh-from CIDR]
 //

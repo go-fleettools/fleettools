@@ -102,7 +102,7 @@ func TestImageUploadMismatchDeletesFileAndTouchesNoCloud(t *testing.T) {
 	if _, serr := os.Stat(filepath.Join(dir, "img.qcow2")); serr == nil {
 		t.Error("the mismatching file was kept")
 	}
-	if f.calls["POST /v3/auth/tokens"] != 0 || len(f.created) != 0 {
+	if f.callCount("POST /v3/auth/tokens") != 0 || len(f.created) != 0 {
 		t.Errorf("the cloud was touched: %v", f.created)
 	}
 }
@@ -147,7 +147,7 @@ func TestImageUploadDryRunUploadsNothing(t *testing.T) {
 	if err != nil || !strings.Contains(out, "verified:") {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	if f.calls["POST /v3/auth/tokens"] != 0 {
+	if f.callCount("POST /v3/auth/tokens") != 0 {
 		t.Error("dry run authenticated")
 	}
 }
