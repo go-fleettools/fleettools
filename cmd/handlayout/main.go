@@ -27,7 +27,9 @@
 //	                    or StatusbarH, TextWidth and the like — directly, or through
 //	                    a local computed from them
 //	hit-test            two or more bound comparisons over such values in one
-//	                    && / || chain (a point-in-rect test written by hand)
+//	                    && / || chain (a point-in-rect test written by hand),
+//	                    at least one of them ordered: equalities alone compare
+//	                    two sizes
 //
 // A plain i+1, arithmetic on the application's own values, a toolkit constant
 // that is not a metric, and string concatenation do not fire.
@@ -200,7 +202,7 @@ DETECTORS (type-resolved with go/types, over non-test Go files):
                       fields, SplitterHandleW-like constants, TextWidth ...),
                       directly or through a local computed from them
   hit-test            two or more bound comparisons over such values in one
-                      && / || chain
+                      && / || chain, at least one of them ordered
 
 EXEMPT: go-widgets/toolkit and go-widgets/painter themselves, any _test.go, a
 repository that does not depend on them.
