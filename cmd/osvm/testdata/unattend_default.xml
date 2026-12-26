@@ -80,7 +80,7 @@
       </AutoLogon>
       <FirstLogonCommands>
         <SynchronousCommand wcm:action="add"><Order>1</Order><Description>osvm first-logon marker</Description><CommandLine>cmd.exe /c echo OSVM: firstlogon pass&gt;\\.\COM1</CommandLine></SynchronousCommand>
-        <SynchronousCommand wcm:action="add"><Order>2</Order><Description>osvm provisioning</Description><CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Normal -Command "foreach ($d in Get-PSDrive -PSProvider FileSystem) { $p = Join-Path $d.Root 'osvm-firstlogon.ps1'; if (Test-Path $p) { &amp; $p; break } }"</CommandLine></SynchronousCommand>
+        <SynchronousCommand wcm:action="add"><Order>2</Order><Description>osvm provisioning</Description><CommandLine>cmd.exe /c (for /l %i in (1,1,24) do @(for %d in (C D E F G H I J K L) do @if exist %d:\osvm-firstlogon.cmd (call %d:\osvm-firstlogon.cmd &amp; exit)) &amp; ping -n 6 127.0.0.1 &gt;nul) &amp; &gt;\\.\COM1 echo OSVM: FAILED: no drive from C to L holds osvm-firstlogon.cmd</CommandLine></SynchronousCommand>
       </FirstLogonCommands>
     </component>
   </settings>

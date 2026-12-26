@@ -22,6 +22,18 @@ var firstLogonScript string
 // firstLogonName is the wrapper's name on the provisioning media.
 const firstLogonName = "osvm-firstlogon.ps1"
 
+//go:embed winfirstlogon.cmd
+var firstLogonLauncher string
+
+// firstLogonLauncherName is the launcher's name on the provisioning media.
+const firstLogonLauncherName = "osvm-firstlogon.cmd"
+
+// firstLogonLauncherFile is the launcher as it goes on the media: cmd.exe
+// wants CRLF line ends (with bare LF its label search can miss a label).
+func firstLogonLauncherFile() []byte {
+	return []byte(strings.ReplaceAll(strings.ReplaceAll(firstLogonLauncher, "\r\n", "\n"), "\n", "\r\n"))
+}
+
 // firstLogonCommand is what Windows runs at the first logon (Microsoft's
 // FirstLogonCommands reference: it runs after logon, before the desktop, as
 // the elevated administrator). The CommandLine is capped at 1024 characters
@@ -29,10 +41,13 @@ const firstLogonName = "osvm-firstlogon.ps1"
 // commandline: "a string with a maximum length of 1024 characters"); the
 // 1.5 KB inline wrapper of 980dfa3 exceeded it and Setup refused the answer
 // file ("Windows could not complete the installation"). So it only finds
-// the wrapper script on the media (winfirstlogon.ps1) and runs it. Written
-// XML-escaped.
-const firstLogonCommand = `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Normal -Command "` +
-	`foreach ($d in Get-PSDrive -PSProvider FileSystem) { $p = Join-Path $d.Root '` + firstLogonName + `'; if (Test-Path $p) { &amp; $p; break } }"`
+// the launcher on the media (winfirstlogon.cmd) and runs it. It looks for
+// about two minutes, in case the media's drive appears late, and then says on
+// COM1 that it found nothing: the PowerShell loop it replaces ended without a
+// word. Written XML-escaped.
+const firstLogonCommand = `cmd.exe /c (for /l %i in (1,1,24) do @(for %d in (C D E F G H I J K L) do ` +
+	`@if exist %d:\` + firstLogonLauncherName + ` (call %d:\` + firstLogonLauncherName + ` &amp; exit)) &amp; ping -n 6 127.0.0.1 &gt;nul) ` +
+	`&amp; &gt;\\.\COM1 echo OSVM: FAILED: no drive from C to L holds ` + firstLogonLauncherName
 
 // firstLogonMarker is the first FirstLogonCommands entry: one cmd.exe line on
 // COM1, no PowerShell involved.

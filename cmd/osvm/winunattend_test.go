@@ -28,7 +28,7 @@ func TestUnattendXMLContent(t *testing.T) {
 			t.Errorf("missing LabConfig bypass %s", k)
 		}
 	}
-	for _, want := range []string{genericProKeyValue, "<Value>Windows 11 Pro</Value>", firstLogonName, "<Value>s3cret</Value>"} {
+	for _, want := range []string{genericProKeyValue, "<Value>Windows 11 Pro</Value>", firstLogonLauncherName, "<Value>s3cret</Value>"} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("answer file lacks %q", want)
 		}
@@ -197,7 +197,7 @@ func TestValidate(t *testing.T) {
 // from one whose command never ran.
 func TestUnattendXMLReportsOnCOM1(t *testing.T) {
 	doc := unattendXML("Windows 11 Pro", "pw")
-	for _, want := range []string{"-WindowStyle Normal", `\\.\COM1`, "OSVM: specialize pass", "<Description>", firstLogonName} {
+	for _, want := range []string{`\\.\COM1`, "OSVM: specialize pass", "<Description>", firstLogonLauncherName, "&gt;\\\\.\\COM1 echo OSVM: FAILED: no drive"} {
 		if !strings.Contains(doc, want) {
 			t.Errorf("answer file lacks %q", want)
 		}
