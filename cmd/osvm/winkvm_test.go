@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -141,6 +143,156 @@ func TestConsoleProgress(t *testing.T) {
 	m, f = consoleProgress("OSVM: one\nOSVM: three\nOSVM: FAILED: boom\nOSVM: "+buildMarker+"\n", seen, &w)
 	if !m || f != "OSVM: FAILED: boom" || w.String() != "guest: three\nguest: FAILED: boom\nguest: "+buildMarker+"\n" {
 		t.Fatalf("m=%v f=%q out=%q", m, f, w.String())
+	}
+}
+
+// What the guest writes reaches the CI log: escaped, and bounded per line.
+func TestConsoleProgressPrintsGuestTextSafely(t *testing.T) {
+	var w bytes.Buffer
+	long := strings.Repeat("x", 2*maxErrText)
+	_, f := consoleProgress("OSVM: a\x1b[2Jb\nOSVM: "+long+"\nOSVM: FAILED: \x1b[31m"+long+"\n", map[string]bool{}, &w)
+	if !strings.HasPrefix(w.String(), "guest: a\\u001b[2Jb\n") {
+		t.Errorf("the escape sequence is not shown escaped: %.60q", w.String())
+	}
+	if !strings.HasPrefix(f, "OSVM: FAILED: \\u001b[31mx") || len(f) > maxErrText+100 {
+		t.Errorf("failure of %d bytes: %.60q", len(f), f)
+	}
+	for _, line := range strings.Split(w.String(), "\n") {
+		if strings.ContainsRune(line, 0x1b) || len(line) > maxErrText+100 {
+			t.Errorf("printed line of %d bytes: %.60q", len(line), line)
+		}
+	}
+}
+
+// The runner obeys "##[command]" anywhere in a log line, so the "guest:" prefix
+// does not disarm it.
+func TestGuestTextCannotCommandTheRunner(t *testing.T) {
+	var w bytes.Buffer
+	_, f := consoleProgress("OSVM: a ##[add-mask]b\nOSVM: FAILED: ###[error]c ##\x1b[2J\n", map[string]bool{}, &w)
+	if got := w.String() + f; strings.Contains(got, "##[") {
+		t.Errorf("a runner command got through: %q", got)
+	}
+	if !strings.HasPrefix(w.String(), "guest: a #\\u0023[add-mask]b\n") {
+		t.Errorf("the command is not shown escaped: %q", w.String())
+	}
+}
+
+// The seen lines of a long build must not keep the console of every tick alive.
+func TestConsoleProgressKeepsOnlyTheLines(t *testing.T) {
+	seen := map[string]bool{}
+	pad := strings.Repeat("x", maxConsoleBytes-100)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	const ticks = 64
+	for i := range ticks {
+		consoleProgress(fmt.Sprintf("OSVM: line %d\nOSVM: %d%s\n", i, i, pad), seen, io.Discard)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	if len(seen) != 2*ticks {
+		t.Fatalf("%d lines seen, want %d", len(seen), 2*ticks)
+	}
+	for k := range seen {
+		if len(k) > maxErrText+100 {
+			t.Fatalf("a seen line of %d bytes is kept whole", len(k))
+		}
+	}
+	if grown := int64(after.HeapAlloc) - int64(before.HeapAlloc); grown > ticks*maxConsoleBytes/4 {
+		t.Errorf("%d MiB kept for %d lines", grown>>20, len(seen))
+	}
+	runtime.KeepAlive(seen)
+}
+
+func TestReadConsoleIsBounded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "console.log")
+	if _, err := readConsole(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing console: err = %v", err)
+	}
+	if _, err := readConsole(filepath.Dir(path)); err == nil {
+		t.Fatal("a console that cannot be read (a directory) was taken for an empty one")
+	}
+	for _, c := range []struct {
+		size int
+		ok   bool
+	}{{maxConsoleBytes, true}, {maxConsoleBytes + 1, false}} {
+		if err := os.WriteFile(path, bytes.Repeat([]byte("x"), c.size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := readConsole(path)
+		if (err == nil) != c.ok || c.ok && len(out) != c.size {
+			t.Errorf("%d bytes: read %d, err = %v", c.size, len(out), err)
+		}
+	}
+}
+
+// A guest that floods its console is stopped, whether it still runs or has
+// already powered off with the success marker, and none of the flood is printed.
+func TestRunQemuStopsAFloodingGuest(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stand-in for qemu")
+	}
+	defer func(d time.Duration) { tickEvery = d }(tickEvery)
+	for name, c := range map[string]struct {
+		tick   time.Duration
+		script string
+	}{
+		"still running": {time.Millisecond, "exec sleep 300"},
+		"powered off":   {time.Hour, "exit 0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tickEvery = c.tick
+			dir := t.TempDir()
+			o := goodKVM()
+			o.Qemu = filepath.Join(dir, "qemu")
+			if err := os.WriteFile(o.Qemu, []byte("#!/bin/sh\n"+c.script+"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			p := kvmPaths{console: filepath.Join(dir, "console.log")}
+			flood := "OSVM: " + buildMarker + "\n" + strings.Repeat("OSVM: flood\n", maxConsoleBytes/12+1)
+			if err := os.WriteFile(p.console, []byte(flood), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var w bytes.Buffer
+			err := runQemu(t.Context(), o, p, &w)
+			if err == nil || !strings.Contains(err.Error(), "more than 1024 KiB on its console") {
+				t.Fatalf("err = %v", err)
+			}
+			if strings.Contains(w.String(), "flood") {
+				t.Errorf("the flood was printed: %.80q", w.String())
+			}
+		})
+	}
+}
+
+// The last line quoted by a silence error is the guest's too.
+func TestRunQemuBoundsTheQuotedLastLine(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stand-in for qemu")
+	}
+	defer func(d time.Duration) { tickEvery = d }(tickEvery)
+	tickEvery = time.Millisecond
+	long := "OSVM: ##[add-mask]" + strings.Repeat("x", 4*maxErrText) + "\n"
+	for name, console := range map[string]string{
+		"silent":      "OSVM: firstlogon pass\nOSVM: provision start\n" + long,
+		"never began": long,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			o := goodKVM()
+			o.Qemu = filepath.Join(dir, "qemu")
+			if err := os.WriteFile(o.Qemu, []byte("#!/bin/sh\nexec sleep 300\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			p := kvmPaths{console: filepath.Join(dir, "console.log")}
+			if err := os.WriteFile(p.console, []byte(console), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := runQemu(t.Context(), o, p, &bytes.Buffer{})
+			if err == nil || !strings.Contains(err.Error(), "truncated") || strings.Contains(err.Error(), "##[") || len(err.Error()) > maxErrText+1000 {
+				t.Fatalf("err = %.200v", err)
+			}
+		})
 	}
 }
 
