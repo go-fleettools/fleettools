@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -44,7 +45,7 @@ func TestQemuArgsLayout(t *testing.T) {
 	p := kvmPaths{root: "r.qcow2", answer: "a.iso", vars: "v.fd", code: "c.fd", console: "c.log", iso: "w.iso"}
 	a := strings.Join(qemuArgs(goodKVM(), p), " ")
 	for _, want := range []string{
-		"accel=kvm", "-cpu host,-vmx", "-m 6144", "-smp 4", "-serial file:c.log",
+		"accel=kvm", "-cpu host,-vmx,hv-relaxed,", "-m 6144", "-smp 4", "-serial file:c.log",
 		"readonly=on,file=c.fd", "if=pflash,format=raw,file=v.fd",
 		"file=r.qcow2 -device ide-hd,drive=root,bus=ahci.0,bootindex=1",
 		"file=w.iso -device ide-cd,drive=iso,bus=ahci.1,bootindex=2", "file=a.iso -device ide-cd,drive=answer,bus=ahci.2",
@@ -66,8 +67,49 @@ func TestQemuArgsLayout(t *testing.T) {
 	}
 	o := goodKVM()
 	o.NoKVM = true
-	if a := strings.Join(qemuArgs(o, p), " "); !strings.Contains(a, "accel=tcg") || strings.Contains(a, "-cpu host") {
+	if a := strings.Join(qemuArgs(o, p), " "); !strings.Contains(a, "accel=tcg") || strings.Contains(a, "-cpu host") || strings.Contains(a, "hv-") {
 		t.Errorf("--no-kvm: %s", a)
+	}
+}
+
+// QEMU refuses to start when an enlightenment is on without the ones it needs
+// (docs/system/i386/hyperv.rst), and hv-stimer is the one that keeps Windows
+// off the HPET.
+func TestHVFlagsHaveWhatTheyNeed(t *testing.T) {
+	flags := strings.Split(hvFlags, ",")
+	needs := map[string][]string{
+		"hv-stimer":   {"hv-vpindex", "hv-synic", "hv-time"},
+		"hv-synic":    {"hv-vpindex"},
+		"hv-tlbflush": {"hv-vpindex"},
+		"hv-ipi":      {"hv-vpindex"},
+	}
+	for f, deps := range needs {
+		for _, want := range append([]string{f}, deps...) {
+			if !slices.Contains(flags, want) {
+				t.Errorf("%s is missing (%s needs %v): %s", want, f, deps, hvFlags)
+			}
+		}
+	}
+}
+
+func TestSnapshotSaysWhenTheDiskWasWritten(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "root.qcow2")
+	if err := os.WriteFile(f, make([]byte, 3<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(f, old, old); err != nil {
+		t.Fatal(err)
+	}
+	var w bytes.Buffer
+	snapshot(kvmPaths{root: f}, 1, &w)
+	if got := w.String(); !strings.HasPrefix(got, "disk: 3 MiB allocated, last written 2h0m") {
+		t.Errorf("got %q", got)
+	}
+	w.Reset()
+	snapshot(kvmPaths{root: f + ".none"}, 1, &w)
+	if w.Len() != 0 {
+		t.Errorf("a missing disk printed %q", w.String())
 	}
 }
 
@@ -414,13 +456,124 @@ func TestGuestQuiet(t *testing.T) {
 		for _, l := range c.lines {
 			seen[l] = true
 		}
-		if got := guestQuiet(seen, c.ticks, c.last); got != c.want {
+		if got := guestQuiet(seen, c.ticks, c.last, quietTicks); got != c.want {
 			t.Errorf("%s: guestQuiet = %t", c.name, got)
 		}
 	}
 	// a guest that dies before its logon is still stopped, by the longer bound
 	if consoleSilence(100+provisionTicks, 100, false) == "" {
 		t.Error("nothing bounds a guest that goes silent before its first logon")
+	}
+}
+
+// Run 52040129693 was killed 20 minutes into the one reboot of a specialized
+// build; the longer bound holds only while the reboot line is the last one.
+func TestQuietBoundDuringTheReboot(t *testing.T) {
+	console := "OSVM: firstlogon pass\r\nOSVM: provision start\r\nOSVM: " + rebootLine + "\r\n"
+	seen := map[string]bool{}
+	consoleProgress(console, seen, &bytes.Buffer{})
+	bound := quietBound(lastGuestLine(console))
+	if guestQuiet(seen, 100+quietTicks, 100, bound) || guestQuiet(seen, 100+rebootTicks-1, 100, bound) {
+		t.Error("a rebooting guest was stopped before rebootTicks")
+	}
+	if !guestQuiet(seen, 100+rebootTicks, 100, bound) {
+		t.Error("nothing bounds a guest that never comes back from its reboot")
+	}
+	if got := quietBound(lastGuestLine(console + "OSVM: verify start (after the reboot)\r\n")); got != quietTicks {
+		t.Errorf("after the reboot the bound is %d ticks, want %d", got, quietTicks)
+	}
+	if rebootTicks <= 85*6 {
+		t.Errorf("rebootTicks = %d, under the 85 minutes green run 49144716154 needed", rebootTicks)
+	}
+}
+
+// runQemu itself must apply the bound of the last new line: a guest that stops
+// talking is killed, and the error names the bound that was applied.
+func TestRunQemuStopsASilentGuest(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stand-in for qemu")
+	}
+	defer func(d time.Duration) { tickEvery = d }(tickEvery)
+	tickEvery = time.Millisecond
+	qemu := filepath.Join(t.TempDir(), "qemu")
+	if err := os.WriteFile(qemu, []byte("#!/bin/sh\nexec sleep 300\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	started := "OSVM: firstlogon pass\nOSVM: provision start\n"
+	for name, c := range map[string]struct{ console, want string }{
+		"after an ordinary line":  {started + "OSVM: git\n", `silent for 20 minutes without ` + buildMarker + ` (3 lines seen, last "git"`},
+		"after the reboot line":   {started + "OSVM: " + rebootLine + "\n", `silent for 120 minutes without ` + buildMarker + ` (3 lines seen, last "` + rebootLine + `"`},
+		"script that never began": {"OSVM: specialize pass\n", `no "provision start" line 60 minutes after`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := goodKVM()
+			o.Qemu = qemu
+			p := kvmPaths{console: filepath.Join(t.TempDir(), "console.log")}
+			if err := os.WriteFile(p.console, []byte(c.console), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := runQemu(t.Context(), o, p, &bytes.Buffer{})
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want %q", err, c.want)
+			}
+		})
+	}
+}
+
+// repeatAfterReboot appends an already seen line to the console as soon as
+// runQemu reports the reboot line, so the next tick reads it as the last line.
+type repeatAfterReboot struct {
+	console string
+	done    bool
+	err     error
+}
+
+func (r *repeatAfterReboot) Write(b []byte) (int, error) {
+	if !r.done && bytes.Contains(b, []byte(rebootLine)) {
+		r.done = true
+		f, err := os.OpenFile(r.console, os.O_APPEND|os.O_WRONLY, 0)
+		if err == nil {
+			_, err = f.WriteString("OSVM: git\n")
+			err = errors.Join(err, f.Close())
+		}
+		r.err = err
+	}
+	return len(b), nil
+}
+
+// A line that repeats is not news: it must not shorten the reboot bound.
+func TestRunQemuKeepsTheRebootBoundOnARepeatedLine(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stand-in for qemu")
+	}
+	defer func(d time.Duration) { tickEvery = d }(tickEvery)
+	tickEvery = time.Millisecond
+	dir := t.TempDir()
+	o := goodKVM()
+	o.Qemu = filepath.Join(dir, "qemu")
+	if err := os.WriteFile(o.Qemu, []byte("#!/bin/sh\nexec sleep 300\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := kvmPaths{console: filepath.Join(dir, "console.log")}
+	console := "OSVM: firstlogon pass\nOSVM: provision start\nOSVM: git\nOSVM: " + rebootLine + "\n"
+	if err := os.WriteFile(p.console, []byte(console), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := &repeatAfterReboot{console: p.console}
+	err := runQemu(t.Context(), o, p, w)
+	if !w.done || w.err != nil {
+		t.Fatalf("the repeated line was not written: done %t, %v", w.done, w.err)
+	}
+	want := `silent for 120 minutes without ` + buildMarker + ` (4 lines seen, last "git"`
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+}
+
+// The longer bound is chosen by the exact line the script prints last.
+func TestRebootLineIsWhatTheScriptPrints(t *testing.T) {
+	if n := strings.Count(specializedProvisionScript, "Say '"+rebootLine+"'"); n != 1 {
+		t.Errorf("winprovision_specialized.ps1 says %q %d times, want once", rebootLine, n)
 	}
 }
 

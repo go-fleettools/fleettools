@@ -7,11 +7,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
 type visServer struct {
 	*httptest.Server
+	// mu orders the repository handlers. A handler that drops its reply closes
+	// the connection before the server records that anywhere the race detector
+	// sees, so the next request is not otherwise ordered after its writes.
+	mu          sync.Mutex
 	visibility  string
 	patchStatus int  // 0: 200
 	stuck       bool // accept the PATCH and change nothing
@@ -30,6 +35,8 @@ func newVisServer(t *testing.T, visibility string) *visServer {
 	s := &visServer{visibility: visibility, branches: 2}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/repos/o/r", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		defer s.mu.Unlock() // runs on the ErrAbortHandler panic too
 		if r.Method != http.MethodGet {
 			b, _ := io.ReadAll(r.Body)
 			s.writes = append(s.writes, r.Method+" "+string(b))
