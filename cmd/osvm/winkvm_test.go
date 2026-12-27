@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -516,6 +517,56 @@ func TestRunQemuStopsASilentGuest(t *testing.T) {
 				t.Fatalf("err = %v, want %q", err, c.want)
 			}
 		})
+	}
+}
+
+// repeatAfterReboot appends an already seen line to the console as soon as
+// runQemu reports the reboot line, so the next tick reads it as the last line.
+type repeatAfterReboot struct {
+	console string
+	done    bool
+	err     error
+}
+
+func (r *repeatAfterReboot) Write(b []byte) (int, error) {
+	if !r.done && bytes.Contains(b, []byte(rebootLine)) {
+		r.done = true
+		f, err := os.OpenFile(r.console, os.O_APPEND|os.O_WRONLY, 0)
+		if err == nil {
+			_, err = f.WriteString("OSVM: git\n")
+			err = errors.Join(err, f.Close())
+		}
+		r.err = err
+	}
+	return len(b), nil
+}
+
+// A line that repeats is not news: it must not shorten the reboot bound.
+func TestRunQemuKeepsTheRebootBoundOnARepeatedLine(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stand-in for qemu")
+	}
+	defer func(d time.Duration) { tickEvery = d }(tickEvery)
+	tickEvery = time.Millisecond
+	dir := t.TempDir()
+	o := goodKVM()
+	o.Qemu = filepath.Join(dir, "qemu")
+	if err := os.WriteFile(o.Qemu, []byte("#!/bin/sh\nexec sleep 300\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := kvmPaths{console: filepath.Join(dir, "console.log")}
+	console := "OSVM: firstlogon pass\nOSVM: provision start\nOSVM: git\nOSVM: " + rebootLine + "\n"
+	if err := os.WriteFile(p.console, []byte(console), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := &repeatAfterReboot{console: p.console}
+	err := runQemu(t.Context(), o, p, w)
+	if !w.done || w.err != nil {
+		t.Fatalf("the repeated line was not written: done %t, %v", w.done, w.err)
+	}
+	want := `silent for 120 minutes without ` + buildMarker + ` (4 lines seen, last "git"`
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("err = %v, want %q", err, want)
 	}
 }
 
