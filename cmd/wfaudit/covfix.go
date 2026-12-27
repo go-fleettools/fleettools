@@ -1105,7 +1105,6 @@ func findCoverEdits(out io.Writer, f string, src []byte) ([]coverEdit, error) {
 		if steps == nil || steps.Kind != yaml.SequenceNode {
 			continue
 		}
-		jobWhy := jobRefusal(doc.Content[0], job)
 		var ts *treeScan
 		for si, st := range steps.Content {
 			_, run := get(st, "run")
@@ -1121,8 +1120,8 @@ func findCoverEdits(out io.Writer, f string, src []byte) ([]coverEdit, error) {
 			refuse := func(why string) {
 				fmt.Fprintf(out, "%s:%d not rewritten: %s\n", base, line, why)
 			}
-			if jobWhy != "" {
-				refuse(jobWhy)
+			if why := jobRefusal(doc.Content[0], job, st); why != "" {
+				refuse(why)
 				continue
 			}
 			if ts == nil {
