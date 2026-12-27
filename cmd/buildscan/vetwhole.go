@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -29,8 +30,12 @@ var wholeVetRE = regexp.MustCompile(`^go vet((?:\s+-[A-Za-z]+=false)*)\s+\./\.\.
 
 var (
 	// vetWordRE finds any other way of asking for a vet (`$GO vet`, `make vet`,
-	// `go tool vet`), so that it is never overlooked. `-vet=off` is not one.
-	vetWordRE = regexp.MustCompile(`(?:^|[\s"'])vet(?:$|[\s"';&|)])`)
+	// `go tool vet`, `go test -vet=all`), so that it is never overlooked.
+	// `-vet=off` is the one value of `-vet` that is not one.
+	vetWordRE = regexp.MustCompile(`(?:^|[\s"'])vet(?:$|[\s"';&|)])|-vet(?:=|\s+)["']?(?:[^o\s"']|o[^f]|of[^f]|off[^\s"';&|)])`)
+	// commentRE is a whole-line comment. It goes before continued lines are
+	// joined: a `\` at its end does not continue it.
+	commentRE = regexp.MustCompile(`(?m)^[ \t]*#.*$`)
 	// vetMovedRE finds a script that may vet somewhere else than its step's
 	// directory.
 	vetMovedRE = regexp.MustCompile(`\b(?:cd|pushd)\s|\s-C[\s=]`)
@@ -67,6 +72,39 @@ type wholeJob struct {
 type wholeVet struct {
 	flags    map[string][]string // by directory: the flags every strict line turns off
 	doubtful []string            // directories with a line that is not understood
+	module   func(string) bool   // whether a directory is a module of its own
+}
+
+// reaches reports whether a vet in one of two directories may cover packages of
+// the other: one holds the other, and no module starts between them.
+func (w *wholeVet) reaches(a, b string) bool {
+	if b == "." || (a != "." && len(a) > len(b)) {
+		a, b = b, a
+	}
+	if a != "." && a != b && !strings.HasPrefix(b, a+"/") {
+		return false
+	}
+	for d := b; d != a && d != "."; d = path.Dir(d) {
+		if w.module(d) {
+			return false
+		}
+	}
+	return true
+}
+
+// shared cuts off down to what every vet that may cover dir's packages turns
+// off: a package is relaxed only when all of them relax it.
+func (w *wholeVet) shared(dir string, off []string) []string {
+	if slices.ContainsFunc(w.doubtful, func(d string) bool { return w.reaches(dir, d) }) {
+		return nil
+	}
+	off = slices.Clone(off)
+	for other, have := range w.flags {
+		if w.reaches(dir, other) {
+			off = slices.DeleteFunc(off, func(f string) bool { return !slices.Contains(have, f) })
+		}
+	}
+	return off
 }
 
 // read adds one workflow. It reports false when the workflow cannot be read, or
@@ -79,7 +117,7 @@ func (w *wholeVet) read(src []byte) bool {
 	for _, j := range wf.Jobs {
 		for _, m := range expand(j.Strategy.Matrix) {
 			for _, st := range j.Steps {
-				script := substText(strings.ReplaceAll(st.Run, "\\\n", " "), m)
+				script := substText(strings.ReplaceAll(commentRE.ReplaceAllString(st.Run, ""), "\\\n", " "), m)
 				var lines []string
 				for _, line := range strings.Split(script, "\n") {
 					line = strings.TrimSpace(line)
@@ -144,6 +182,7 @@ func (w *wholeVet) granted() map[string][]string {
 		doubted := slices.ContainsFunc(w.doubtful, func(d string) bool {
 			return d == "." || d == dir || strings.HasPrefix(dir, d+"/")
 		})
+		off = w.shared(dir, off)
 		if len(off) > 0 && !doubted {
 			out[dir] = off
 		}
@@ -170,6 +209,15 @@ func wholeTreeFlags(dir string) (map[string][]string, string) {
 			return nil, ref
 		}
 		w := &wholeVet{flags: map[string][]string{}}
+		// A module of its own on the default branch AND in the tree being
+		// vetted: a branch that folds one into its parent keeps its vet.
+		w.module = func(d string) bool {
+			if _, err := gitIn(dir, "cat-file", "-e", ref+":./"+d+"/go.mod"); err != nil {
+				return false
+			}
+			_, err := os.Stat(filepath.Join(dir, d, "go.mod"))
+			return err == nil
+		}
 		for _, name := range strings.Split(list, "\x00") {
 			if ext := filepath.Ext(name); ext != ".yml" && ext != ".yaml" {
 				continue

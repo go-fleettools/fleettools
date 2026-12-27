@@ -131,7 +131,16 @@ func TestWholeTreeFlagsOfTheLines(t *testing.T) {
 		{"unknown matrix value in the line", []string{step("go vet ${{ matrix.f }} ./...")}, "map[]"},
 		{"job default directory", []string{"jobs:\n  v:\n    defaults:\n      run:\n        working-directory: ./a/\n    steps:\n      - run: " + off + "\n"}, "map[a:[-unsafeptr=false]]"},
 		{"workflow default directory", []string{"defaults:\n  run:\n    working-directory: w\njobs:\n  v:\n    steps:\n      - run: " + off + "\n"}, "map[w:[-unsafeptr=false]]"},
-		{"a doubt below does not reach up", []string{step(off), "jobs:\n  v:\n    steps:\n      - working-directory: a\n        run: go vet ./s\n"}, "map[.:[-unsafeptr=false]]"},
+		{"a doubt below reaches up within the module", []string{step(off), "jobs:\n  v:\n    steps:\n      - working-directory: a\n        run: go vet ./s\n"}, "map[]"},
+		{"a plain vet below reaches up", []string{step(off), "jobs:\n  v:\n    steps:\n      - working-directory: a/b\n        run: go vet ./...\n"}, "map[]"},
+		{"a plain vet above reaches down", []string{step("go vet ./..."), "jobs:\n  v:\n    steps:\n      - working-directory: a\n        run: " + off + "\n"}, "map[]"},
+		{"a plain vet beside does not", []string{"jobs:\n  v:\n    steps:\n      - working-directory: a\n        run: " + off + "\n      - working-directory: ab\n        run: go vet ./...\n"}, "map[a:[-unsafeptr=false]]"},
+		{"go test -vet=all", []string{step(off), step("go test -vet=all ./...")}, "map[]"},
+		{"go test -vet all", []string{step(off), step("go test -vet all ./...")}, "map[]"},
+		{"go test -vet with a list", []string{step(off), step("go test -vet='off,printf' ./...")}, "map[]"},
+		{"go test --vet=atomic", []string{step(off), step("go test --vet=atomic ./...")}, "map[]"},
+		{"go test -vet \"off\"", []string{step(off), step("go test -vet \"off\" ./...")}, "map[.:[-unsafeptr=false]]"},
+		{"a comment ending in a backslash", []string{step(off + "\n# the strict one \\\ngo vet ./s")}, "map[]"},
 		{"a doubt above reaches down", []string{step("go vet ./a/s"), "jobs:\n  v:\n    steps:\n      - working-directory: a\n        run: " + off + "\n"}, "map[]"},
 		{"a doubt covers its directory and below", []string{"jobs:\n  v:\n    steps:\n      - working-directory: a\n        run: go vet ./s\n      - working-directory: a\n        run: " + off + "\n      - working-directory: a/b\n        run: " + off + "\n      - working-directory: ab\n        run: " + off + "\n"}, "map[ab:[-unsafeptr=false]]"},
 	} {
@@ -148,6 +157,43 @@ func TestWholeTreeFlagsOfTheLines(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A vet of a module of its own says nothing about its parent, unless the tree
+// being vetted no longer has it as one.
+func TestWholeTreeFlagsStopAtAModule(t *testing.T) {
+	const sub = "jobs:\n  v:\n    steps:\n      - working-directory: a/b\n        run: "
+	for name, ci := range map[string]string{
+		"plain vet": sub + "go vet ./...\n",
+		"doubt":     sub + "go vet ./s\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := newClone(t, false)
+			write(t, dir, ".github/workflows/root.yml", step("go vet -unsafeptr=false ./..."))
+			write(t, dir, "a/b/go.mod", "module example.test/b\n\ngo 1.27\n")
+			publishCI(t, dir, ci)
+			if got, _ := wholeTreeFlags(dir); fmt.Sprint(got) != "map[.:[-unsafeptr=false]]" {
+				t.Fatalf("flags %v beside a nested module", got)
+			}
+			if err := os.Remove(filepath.Join(dir, "a", "b", "go.mod")); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := wholeTreeFlags(dir); len(got) != 0 {
+				t.Fatalf("flags %v once the module is folded into the root", got)
+			}
+		})
+	}
+	// A module only the pushed tree has does not shelter the root from the CI's
+	// vet of that directory.
+	t.Run("only pushed", func(t *testing.T) {
+		dir := newClone(t, false)
+		write(t, dir, ".github/workflows/root.yml", step("go vet -unsafeptr=false ./..."))
+		publishCI(t, dir, sub+"go vet ./...\n")
+		write(t, dir, "a/b/go.mod", "module example.test/b\n\ngo 1.27\n")
+		if got, _ := wholeTreeFlags(dir); len(got) != 0 {
+			t.Fatalf("flags %v", got)
+		}
+	})
 }
 
 func TestWholeTreeFlagsNeedAReadableDefaultBranch(t *testing.T) {
