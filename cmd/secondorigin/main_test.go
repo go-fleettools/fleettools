@@ -157,10 +157,10 @@ func TestVerifyOrgSettings(t *testing.T) {
 			}
 		})
 	}
-	// A run that fails for another reason still names what it did not check.
+	// A run that fails for another reason still prints what it did not check.
 	f, srv := newFake(t)
 	delete(f.body, "/shell.html")
-	if code, out := verifyRun(t, srv, decl(t, nil)); code != 1 || !strings.Contains(out, "\nNOT CHECKED: org settings\n") {
+	if code, out := verifyRun(t, srv, decl(t, nil)); code != 1 || !strings.Contains(out, "\nUNCHECKED  org settings: ") {
 		t.Fatalf("code %d:\n%s", code, out)
 	}
 }
