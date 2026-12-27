@@ -95,7 +95,7 @@ func connectStorage(ctx context.Context, cloud string) (*storage, error) {
 	// A stored "Content-Encoding: gzip" object must arrive as it is stored.
 	base.DisableCompression = true
 	base.ResponseHeaderTimeout = requestTimeout
-	c, err := connectWith(ctx, cloud, &http.Client{Transport: storageTransport{base}})
+	c, err := connectWith(ctx, cloud, &http.Client{Transport: storageTransport{base}, CheckRedirect: noWriteRedirect})
 	if err != nil {
 		return nil, err
 	}
@@ -104,6 +104,21 @@ func connectStorage(ctx context.Context, cloud string) (*storage, error) {
 		return nil, fmt.Errorf("the catalog of %q has no usable object-store service: %w", cloud, err)
 	}
 	return &storage{c: c, obj: obj}, nil
+}
+
+// noWriteRedirect never follows the redirect of a write: after 301, 302 or 303
+// net/http sends a GET instead, whose 200 would read as "deleted" or "created"
+// while nothing was. The redirect answer itself is returned, and refused as any
+// unexpected status. Reads keep the default limit of net/http.
+func noWriteRedirect(_ *http.Request, via []*http.Request) error {
+	switch via[0].Method {
+	case http.MethodPut, http.MethodPost, http.MethodDelete:
+		return http.ErrUseLastResponse
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return nil
 }
 
 // s3Endpoint is the gateway host of the Swift endpoint: RADOS Gateway serves S3
@@ -138,6 +153,11 @@ func (s *storage) url(query url.Values, names ...string) string {
 func (s *storage) call(ctx context.Context, method, u string, hdr map[string]string, ok ...int) (*http.Response, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
+	// The Swift API documents 204 for a DELETE: a 200, which callers may list,
+	// is not taken as "deleted".
+	if method == http.MethodDelete {
+		ok = slices.DeleteFunc(ok, func(code int) bool { return code == http.StatusOK })
+	}
 	resp, err := s.obj.Request(ctx, method, u, &gophercloud.RequestOpts{OkCodes: ok, MoreHeaders: hdr, KeepResponseBody: true})
 	if err != nil {
 		return nil, nil, err
@@ -204,6 +224,11 @@ func validObject(n string) error {
 	if hasDotSegment(n) {
 		return fmt.Errorf("an object name cannot hold a \".\" or \"..\" path segment: %q", n)
 	}
+	// Legal in Swift, but a proxy that decodes then cleans the path would make
+	// "a//b" reach "a/b", another object: the same reason as for dot segments.
+	if hasEmptySegment(n) {
+		return fmt.Errorf("an object name cannot hold an empty path segment (\"//\"): %q", n)
+	}
 	return storeName("object", n, maxObjectName)
 }
 
@@ -211,6 +236,9 @@ func validObject(n string) error {
 func hasDotSegment(n string) bool {
 	return slices.ContainsFunc(strings.Split(n, "/"), func(s string) bool { return s == "." || s == ".." })
 }
+
+// hasEmptySegment says whether a path cleaner would merge slashes of the name.
+func hasEmptySegment(n string) bool { return strings.Contains(n, "//") }
 
 // s3Name says whether an S3 client can address a bucket of this name under the
 // gateway's strict rules.
@@ -375,6 +403,9 @@ func bucketDelete(ctx context.Context, s *storage, name string, recursive, confi
 				if hasDotSegment(e.Name) {
 					return fmt.Errorf("object %q holds a \".\" or \"..\" path segment and cannot be addressed safely: delete it with an S3 client", e.Name)
 				}
+				if hasEmptySegment(e.Name) {
+					return fmt.Errorf("object %q holds an empty path segment (\"//\") and cannot be addressed safely: delete it with an S3 client", e.Name)
+				}
 				_, _, err := s.call(ctx, "DELETE", s.url(nil, name, e.Name), nil, 204, 200, 404)
 				if err != nil {
 					return storeError("delete object "+strconv.Quote(e.Name), err)
@@ -432,6 +463,14 @@ var (
 	newIdentity = openstack.NewIdentityV3
 	authResult  = (*gophercloud.ProviderClient).GetAuthResult
 )
+
+// canLink tries, on the temporary file of a download, the hard link that will
+// publish it.
+func canLink(name string) error {
+	probe := name + ".link"
+	defer os.Remove(probe)
+	return linkFile(name, probe)
+}
 
 func objectPut(ctx context.Context, s *storage, bucket, name, file string, max int64, overwrite bool, w io.Writer) error {
 	// Stat before opening: opening a FIFO blocks until it has a writer.
@@ -512,6 +551,11 @@ func objectGet(ctx context.Context, s *storage, bucket, name, file string, max i
 	}
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
+	// Found out before the transfer, not after it. There is no fallback: a
+	// rename would replace a file that appeared meanwhile.
+	if err := canLink(tmp.Name()); err != nil {
+		return fmt.Errorf("%s: the directory of --file takes no hard link, which is how the file is published without replacing one; get it on another file system: %w", what, err)
+	}
 	sum := md5.New() //nolint:gosec
 	src := io.Reader(resp.Body)
 	if max < 1<<62 {
@@ -785,7 +829,7 @@ func bucketGroupCmd(cloud *string) *cobra.Command {
 		func(ctx context.Context, s *storage, w io.Writer) error { return bucketCreate(ctx, s, name, w) })
 
 	del := storageVerb(cloud, &cobra.Command{Use: "delete", Short: "delete an empty bucket, or with --recursive its objects too (dry run unless --confirm)",
-		Long: "Delete an empty bucket, or with --recursive its objects too. A dry run unless --confirm.\nThe segments of a large object (SLO, DLO) are other objects: those kept in another bucket stay."}, check,
+		Long: "Delete an empty bucket, or with --recursive its objects too. A dry run unless --confirm.\nThe segments of a large object (SLO, DLO) are other objects: those kept in another bucket stay.\n--recursive stops at an object name holding \"//\", \".\" or \"..\" segments: delete that one with an S3 client."}, check,
 		func(ctx context.Context, s *storage, w io.Writer) error {
 			return bucketDelete(ctx, s, name, recursive, confirm, w)
 		})
@@ -797,6 +841,9 @@ func bucketGroupCmd(cloud *string) *cobra.Command {
 	del.Flags().BoolVar(&confirm, "confirm", false, "really delete")
 	return resourceGroup("bucket", "object-store buckets (Swift containers, also visible through S3): list, show, create, delete", list, show, create, del)
 }
+
+// objectNameHelp states what validObject refuses though Swift allows it.
+const objectNameHelp = "An object name with an empty (\"//\"), \".\" or \"..\" path segment is refused: a proxy that cleans\nthe path would reach another object. Use an S3 client for it."
 
 func objectGroupCmd(cloud *string) *cobra.Command {
 	var bucket, name, file, prefix string
@@ -821,18 +868,19 @@ func objectGroupCmd(cloud *string) *cobra.Command {
 		func(ctx context.Context, s *storage, w io.Writer) error { return objectList(ctx, s, bucket, prefix, w) })
 
 	put := storageVerb(cloud, &cobra.Command{Use: "put", Short: "upload one file as an object",
-		Long: "Upload one file as an object. Without --overwrite an existing object is refused; on RADOS Gateway\nthat check is made before the upload and is not atomic: two concurrent puts can replace each other."}, transfer,
+		Long: "Upload one file as an object. Without --overwrite an existing object is refused; on RADOS Gateway\nthat check is made before the upload and is not atomic: two concurrent puts can replace each other.\n" + objectNameHelp}, transfer,
 		func(ctx context.Context, s *storage, w io.Writer) error {
 			return objectPut(ctx, s, bucket, name, file, max, overwrite, w)
 		})
 
-	get := storageVerb(cloud, &cobra.Command{Use: "get", Short: "download one object to a new file"}, transfer,
+	get := storageVerb(cloud, &cobra.Command{Use: "get", Short: "download one object to a new file",
+		Long: "Download one object to a new file; an existing file is never replaced. The directory of --file must\ntake hard links (exFAT, FAT and some network shares do not): that is checked before the transfer.\n" + objectNameHelp}, transfer,
 		func(ctx context.Context, s *storage, w io.Writer) error {
 			return objectGet(ctx, s, bucket, name, file, max, w)
 		})
 
 	del := storageVerb(cloud, &cobra.Command{Use: "delete", Short: "delete one object (dry run unless --confirm)",
-		Long: "Delete one object. A dry run unless --confirm.\nThe segments of a large object (SLO, DLO) are other objects and are not deleted with it."}, named,
+		Long: "Delete one object. A dry run unless --confirm.\nThe segments of a large object (SLO, DLO) are other objects and are not deleted with it.\n" + objectNameHelp}, named,
 		func(ctx context.Context, s *storage, w io.Writer) error {
 			return objectDelete(ctx, s, bucket, name, confirm, w)
 		})
