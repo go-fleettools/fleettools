@@ -1,0 +1,92 @@
+# Temporary branch, never merged: one job on the OpenStack Windows pool, to read
+# back what the offline rename (garm-provider-openstack, offline_hostname) left.
+# Filtered lines only: the cloudbase-init log can hold runner configuration.
+name: win-offline-hostname-trial
+
+on:
+  push:
+    branches: [win-offline-hostname-trial]
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: [self-hosted, windows, openstack]
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: job start and last boot
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          "now (UTC)       : " + (Get-Date).ToUniversalTime().ToString('s')
+          "last boot (UTC) : " + $os.LastBootUpTime.ToUniversalTime().ToString('s')
+          "install (UTC)   : " + $os.InstallDate.ToUniversalTime().ToString('s')
+          "version         : " + $os.Version
+
+      - name: boots recorded in the last 12 hours
+        if: always()
+        run: |
+          $since = (Get-Date).AddHours(-12)
+          Get-WinEvent -FilterHashtable @{LogName='System'; Id=12,13,41,1074,6005,6006,6008; StartTime=$since} -ErrorAction SilentlyContinue |
+            Sort-Object TimeCreated |
+            ForEach-Object { "{0} {1} {2}" -f $_.TimeCreated.ToUniversalTime().ToString('s'), $_.Id, $_.ProviderName }
+
+      - name: setup state
+        if: always()
+        run: |
+          $s = Get-ItemProperty 'HKLM:\SYSTEM\Setup'
+          "SystemSetupInProgress : $($s.SystemSetupInProgress)"
+          "SetupType             : $($s.SetupType)"
+          "OOBEInProgress        : $($s.OOBEInProgress)"
+          "CmdLine               : $($s.CmdLine)"
+          $i = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State' -ErrorAction SilentlyContinue
+          "ImageState            : $($i.ImageState)"
+
+      - name: cloudbase-init stages
+        if: always()
+        run: |
+          $log = 'C:\Program Files\Cloudbase Solutions\Cloudbase-Init\log\cloudbase-init.log'
+          if (Test-Path $log) {
+            Select-String -Path $log -Pattern "Executing plugin '|Plugins execution done|Cloudbase-Init version|Stage '|[Rr]eboot" |
+              ForEach-Object { $l = $_.Line; $l.Substring(0, [Math]::Min(160, $l.Length)) }
+          } else { "no cloudbase-init log at the usual place" }
+
+      - name: directory index sizes, against the 8 MiB read cap
+        if: always()
+        run: |
+          foreach ($d in 'C:\', 'C:\Windows', 'C:\Windows\System32', 'C:\Windows\System32\config') {
+            "== $d : " + @(Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue).Count + " entries"
+            $out = @(fsutil file layout $d)
+            "fsutil exit $LASTEXITCODE, $($out.Count) lines"
+            $out | Select-String -SimpleMatch 'INDEX_ALLOCATION' -Context 0,4 |
+              ForEach-Object { $_.Line; $_.Context.PostContext }
+          }
+          exit 0
+
+      # Last, so that a wrong name still leaves every other line in the log.
+      - name: the machine carries the runner's name
+        if: always()
+        run: |
+          $want = $env:RUNNER_NAME.ToLowerInvariant()
+          $nb = $want
+          if ($nb.Length -gt 15) { $nb = $nb.Substring($nb.Length - 15) }
+          $nb = $nb.TrimStart('-', '.').ToUpperInvariant()
+          $c = 'HKLM:\SYSTEM\CurrentControlSet'
+          $t = Get-ItemProperty "$c\Services\Tcpip\Parameters"
+          $got = [ordered]@{
+            'Hostname'           = @($t.Hostname, $want)
+            'NV Hostname'        = @($t.'NV Hostname', $want)
+            'ComputerName'       = @((Get-ItemProperty "$c\Control\ComputerName\ComputerName").ComputerName, $nb)
+            'ActiveComputerName' = @((Get-ItemProperty "$c\Control\ComputerName\ActiveComputerName").ComputerName, $nb)
+            'COMPUTERNAME'       = @($env:COMPUTERNAME, $nb)
+          }
+          "runner name : $want"
+          $bad = 0
+          foreach ($k in $got.Keys) {
+            $ok = $got[$k][0] -ieq $got[$k][1]
+            if (-not $ok) { $bad++ }
+            "{0,-19} got '{1}' want '{2}' {3}" -f $k, $got[$k][0], $got[$k][1], $(if ($ok) { 'ok' } else { 'WRONG' })
+          }
+          if ($bad -gt 0) { exit 1 }
