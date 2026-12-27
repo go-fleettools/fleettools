@@ -386,6 +386,8 @@ func verify(d Decl, o options, token string) []finding {
 	// 4. the whole organisation: any other Pages site of it is served on THIS
 	// origin (https://<org>.github.io/<repo>/) and can read what the frame keeps.
 	fs = append(fs, verifyOrg(d, o, token)...)
+	// Apart, so a repository list that cannot be read does not hide it.
+	fs = append(fs, verifyOrgSettings(d, o, token)...)
 
 	// 5. the frame, run: only when everything static held (a shell that fails the
 	// cheap pass is not worth a browser), and never skipped silently.
@@ -408,17 +410,15 @@ var behaviour = runBehaviour
 // with Pages enabled is served at https://<org>.github.io/<repo>/, the SAME
 // origin as the frame: its script can read the frame's localStorage, where a
 // remembered forge token is kept. A second PUBLIC repository is one settings
-// click from being that. The organisation's own switches
-// (members_can_create_pages, members_can_create_public_pages) are judged when
-// the API shows them, which it does to an owner only; otherwise the finding is
-// UNCHECKED. A read that fails is UNVERIFIED, like any other.
+// click from being that. A list without the declared repository, which the repo
+// check reads as public, is partial: UNVERIFIED.
 func verifyOrg(d Decl, o options, token string) []finding {
 	var fs []finding
 	add := func(v verdict, check, format string, a ...any) {
 		fs = append(fs, finding{v, check, fmt.Sprintf(format, a...)})
 	}
 	var others []string
-	pages := false
+	pages, listed := false, false
 	for page := 1; page <= 10; page++ {
 		r := get(fmt.Sprintf("%s/orgs/%s/repos?type=all&per_page=100&page=%d", apiBase, d.Org, page), o, token, false)
 		if r.err != nil || r.code != 200 {
@@ -440,6 +440,7 @@ func verifyOrg(d Decl, o options, token string) []finding {
 		}
 		for _, r := range repos {
 			if strings.EqualFold(r.Name, d.Repo) {
+				listed = true
 				continue
 			}
 			if r.HasPages == nil {
@@ -464,14 +465,34 @@ func verifyOrg(d Decl, o options, token string) []finding {
 		add(fail, "org pages", "another Pages site is served on the frame's origin: %s", strings.Join(others, ", "))
 	case len(others) > 0:
 		add(fail, "org pages", "the frame's repository must be the organisation's only public repository: %s", strings.Join(others, ", "))
+	case !listed:
+		add(unverified, "org pages", "the repository list does not hold %s: it is partial", d.Repo)
 	default:
 		add(pass, "org pages", "%s is the organisation's only public repository and Pages site", d.Repo)
 	}
+	return fs
+}
+
+// verifyOrgSettings judges the organisation's own switches
+// (members_can_create_pages, members_can_create_public_pages), which the API
+// shows to an owner only: absent, the finding is UNCHECKED. A read that fails,
+// an answer that is not the organisation and a null switch are UNVERIFIED.
+func verifyOrgSettings(d Decl, o options, token string) []finding {
+	var fs []finding
+	add := func(v verdict, check, format string, a ...any) {
+		fs = append(fs, finding{v, check, fmt.Sprintf(format, a...)})
+	}
 	r := get(apiBase+"/orgs/"+d.Org, o, token, false)
 	var s struct {
-		Pages       *bool `json:"members_can_create_pages"`
-		PublicPages *bool `json:"members_can_create_public_pages"`
+		Type        string `json:"type"`
+		Pages       *bool  `json:"members_can_create_pages"`
+		PublicPages *bool  `json:"members_can_create_public_pages"`
 	}
+	// A nil pointer is an absent switch or a null one; only the keys tell. A body
+	// that does not parse is refused below.
+	var keys map[string]json.RawMessage
+	_ = json.Unmarshal(r.body, &keys)
+	null := func(k string) bool { return string(keys[k]) == "null" }
 	switch {
 	case r.err != nil:
 		add(unverified, "org settings", "%v", r.err)
@@ -479,8 +500,12 @@ func verifyOrg(d Decl, o options, token string) []finding {
 		add(unverified, "org settings", "the API answered %d", r.code)
 	case json.Unmarshal(r.body, &s) != nil:
 		add(unverified, "org settings", "unreadable answer")
+	case s.Type != "Organization":
+		add(unverified, "org settings", "the answer is not an organisation")
 	case (s.Pages != nil && *s.Pages) || (s.PublicPages != nil && *s.PublicPages):
 		add(fail, "org settings", "members may create Pages sites (members_can_create_pages, members_can_create_public_pages): any new repository would share the frame's origin")
+	case null("members_can_create_pages") || null("members_can_create_public_pages"):
+		add(unverified, "org settings", "a switch is null")
 	case s.Pages == nil || s.PublicPages == nil:
 		add(unchecked, "org settings", "not visible without an owner's token (members_can_create_pages, members_can_create_public_pages)")
 	default:

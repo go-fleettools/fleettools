@@ -58,8 +58,8 @@ Exit status: 0 verified, 1 drifted or gone, 2 not verified (unreadable answer,
 rate limit, bad declaration). Not verified is never a pass.
 
 The organisation's members_can_create_pages switches are shown to an owner's
-token only. Without one the check is UNCHECKED: never a PASS, named on the last
-line, and it does not change the exit status.
+token only. Without one the check is UNCHECKED: never a PASS, named on a
+"NOT CHECKED:" line before the verdict, and it does not change the exit status.
 
 init never creates an organisation. When it is missing, init prints what a
 human must create and stops.`
