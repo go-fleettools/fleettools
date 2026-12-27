@@ -413,8 +413,10 @@ func snapshot(p kvmPaths, n int, w io.Writer) {
 // (https://qemu.readthedocs.io/en/master/system/i386/hyperv.html). hv-stimer
 // needs hv-vpindex, hv-synic and hv-time; hv-tlbflush and hv-ipi need
 // hv-vpindex. Left out: what only a nested Hyper-V uses (hv-evmcs,
-// hv-reenlightenment, hv-stimer-direct: VMX is hidden), and hv-passthrough and
-// hv-syndbg, which are for debugging.
+// hv-reenlightenment, hv-stimer-direct: VMX is hidden), hv-passthrough and
+// hv-syndbg, which are for debugging, and hv-avic, hv-xmm-input and
+// hv-tlbflush-ext: QEMU does not start when the host's KVM lacks a flag, and
+// nothing here has shown a need for these three.
 const hvFlags = "hv-relaxed,hv-vapic,hv-spinlocks=0x1fff,hv-vpindex,hv-runtime,hv-synic,hv-time,hv-stimer,hv-frequencies,hv-tlbflush,hv-ipi"
 
 // qemuArgs is the whole QEMU command line. The Windows disk is the ONLY fixed
@@ -609,6 +611,9 @@ func imageBuildWindowsKVM(ctx context.Context, cloud string, o kvmOpts, w io.Wri
 	return nil
 }
 
+// tickEvery is the length of one tick of runQemu; tests shorten it.
+var tickEvery = 10 * time.Second
+
 // runQemu runs the guest until it powers itself off (sysprep /shutdown) and
 // follows its console. A power-off without the marker, a FAILED line or the
 // timeout kills the guest and fails the build: no image is taken from it.
@@ -638,6 +643,7 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 	ticks, shots := 0, 0
 	var disk diskWatch
 	firstLine, lastNew, lastCount := 0, 0, 0
+	bound := quietTicks // chosen by the last NEW line, as lastNew is
 	lastReset, resets := 0, 0
 	for {
 		select {
@@ -658,7 +664,7 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 			<-done
 			read()
 			return fmt.Errorf("the guest did not finish (marker seen: %t): %w", marker, ctx.Err())
-		case <-time.After(10 * time.Second):
+		case <-time.After(tickEvery):
 			ticks++
 			if shotDue(ticks) {
 				shots++
@@ -697,9 +703,9 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 				firstLine = ticks
 			}
 			if len(seen) != lastCount {
-				lastCount, lastNew = len(seen), ticks
+				lastCount, lastNew, bound = len(seen), ticks, quietBound(lastLine)
 			}
-			if bound := quietBound(lastLine); !marker && guestQuiet(seen, ticks, lastNew, bound) {
+			if !marker && guestQuiet(seen, ticks, lastNew, bound) {
 				snapshot(p, 995, w)
 				_ = cmd.Process.Kill()
 				<-done

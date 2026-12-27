@@ -486,6 +486,39 @@ func TestQuietBoundDuringTheReboot(t *testing.T) {
 	}
 }
 
+// runQemu itself must apply the bound of the last new line: a guest that stops
+// talking is killed, and the error names the bound that was applied.
+func TestRunQemuStopsASilentGuest(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stand-in for qemu")
+	}
+	defer func(d time.Duration) { tickEvery = d }(tickEvery)
+	tickEvery = time.Millisecond
+	qemu := filepath.Join(t.TempDir(), "qemu")
+	if err := os.WriteFile(qemu, []byte("#!/bin/sh\nexec sleep 300\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	started := "OSVM: firstlogon pass\nOSVM: provision start\n"
+	for name, c := range map[string]struct{ console, want string }{
+		"after an ordinary line":  {started + "OSVM: git\n", `silent for 20 minutes without ` + buildMarker + ` (3 lines seen, last "git"`},
+		"after the reboot line":   {started + "OSVM: " + rebootLine + "\n", `silent for 120 minutes without ` + buildMarker + ` (3 lines seen, last "` + rebootLine + `"`},
+		"script that never began": {"OSVM: specialize pass\n", `no "provision start" line 60 minutes after`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := goodKVM()
+			o.Qemu = qemu
+			p := kvmPaths{console: filepath.Join(t.TempDir(), "console.log")}
+			if err := os.WriteFile(p.console, []byte(c.console), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := runQemu(t.Context(), o, p, &bytes.Buffer{})
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want %q", err, c.want)
+			}
+		})
+	}
+}
+
 // The longer bound is chosen by the exact line the script prints last.
 func TestRebootLineIsWhatTheScriptPrints(t *testing.T) {
 	if n := strings.Count(specializedProvisionScript, "Say '"+rebootLine+"'"); n != 1 {
