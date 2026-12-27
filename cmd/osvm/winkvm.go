@@ -205,6 +205,14 @@ const (
 	// with OOBE on its screen and the disk still growing. That stretch is
 	// bounded by provisionTicks alone.
 	quietTicks = 120
+	// rebootLine is the last line of a specialized build before its one reboot,
+	// and rebootTicks (120 min) replaces quietTicks while it is still the last
+	// line: nothing of ours runs until Windows has shut down and booted again.
+	// Run 52040129693 was killed there after 20 minutes, "Restarting" on its
+	// screen; green run 49144716154 went 85 minutes between its last line and
+	// its power-off (the end of sysprep and the shutdown) and then succeeded.
+	rebootLine  = "rebooting once to verify the placeholders"
+	rebootTicks = 720
 )
 
 // diskStalled reports whether the Windows disk has not been written for
@@ -238,11 +246,20 @@ func logonBegun(seen map[string]bool) bool {
 	return false
 }
 
+// quietBound is how many ticks the guest may stay silent after line, its last
+// one: rebootTicks while it reboots, quietTicks otherwise.
+func quietBound(line string) int {
+	if line == rebootLine {
+		return rebootTicks
+	}
+	return quietTicks
+}
+
 // guestQuiet reports whether the guest, its first logon begun, has been silent
-// for quietTicks since its last new line (last = tick of that line, 0 = none
-// yet). Before the first logon consoleSilence bounds the wait.
-func guestQuiet(seen map[string]bool, ticks, last int) bool {
-	return last != 0 && ticks-last >= quietTicks && logonBegun(seen)
+// for bound ticks (see quietBound) since its last new line (last = tick of that
+// line, 0 = none yet). Before the first logon consoleSilence bounds the wait.
+func guestQuiet(seen map[string]bool, ticks, last, bound int) bool {
+	return last != 0 && ticks-last >= bound && logonBegun(seen)
 }
 
 // consoleSilence returns why the build must fail, or "" while it may go on:
@@ -372,10 +389,11 @@ func writeAnswerISOFor(path, edition string, specialized bool, w io.Writer) erro
 const keyFor = 45 * time.Second
 
 // snapshot writes one numbered screenshot and says how big the Windows disk
-// has grown, the cheapest sign that Setup is copying files.
+// has grown and how long ago it was last written: a guest that writes into
+// clusters it already has keeps its size and is still at work.
 func snapshot(p kvmPaths, n int, w io.Writer) {
-	if fi, err := os.Stat(p.root); err == nil {
-		fmt.Fprintf(w, "disk: %d MiB allocated\n", fi.Size()>>20)
+	if st, ok := statDisk(p.root); ok {
+		fmt.Fprintf(w, "disk: %d MiB allocated, last written %s ago\n", st.size>>20, time.Since(st.mtime).Round(time.Second))
 	}
 	if p.monitor == "" || p.screens == "" {
 		return
@@ -388,6 +406,19 @@ func snapshot(p kvmPaths, n int, w io.Writer) {
 	fmt.Fprintln(w, "screenshot:", f)
 }
 
+// hvFlags are the Hyper-V enlightenments KVM offers a Windows guest. Without
+// hv-stimer "certain Windows versions revert to using HPET (or even RTC when
+// HPET is unavailable) extensively", every read of which leaves the guest, and
+// QEMU recommends all of them unless there is a reason not to
+// (https://qemu.readthedocs.io/en/master/system/i386/hyperv.html). hv-stimer
+// needs hv-vpindex, hv-synic and hv-time; hv-tlbflush and hv-ipi need
+// hv-vpindex. Left out: what only a nested Hyper-V uses (hv-evmcs,
+// hv-reenlightenment, hv-stimer-direct: VMX is hidden), hv-passthrough and
+// hv-syndbg, which are for debugging, and hv-avic, hv-xmm-input and
+// hv-tlbflush-ext: QEMU does not start when the host's KVM lacks a flag, and
+// nothing here has shown a need for these three.
+const hvFlags = "hv-relaxed,hv-vapic,hv-spinlocks=0x1fff,hv-vpindex,hv-runtime,hv-synic,hv-time,hv-stimer,hv-frequencies,hv-tlbflush,hv-ipi"
+
 // qemuArgs is the whole QEMU command line. The Windows disk is the ONLY fixed
 // disk (so Setup's DiskID 0 is it) and the first boot device; it is blank, so
 // the firmware falls through to the Windows installer ISO attached as a CD (the
@@ -399,7 +430,7 @@ func snapshot(p kvmPaths, n int, w io.Writer) {
 // not try to turn on VBS/Hyper-V on top of the runner's nested KVM.
 func qemuArgs(o kvmOpts, p kvmPaths) []string {
 	accel := "kvm"
-	cpu := "host,-vmx"
+	cpu := "host,-vmx," + hvFlags
 	if o.NoKVM {
 		accel, cpu = "tcg", "qemu64"
 	}
@@ -580,6 +611,9 @@ func imageBuildWindowsKVM(ctx context.Context, cloud string, o kvmOpts, w io.Wri
 	return nil
 }
 
+// tickEvery is the length of one tick of runQemu; tests shorten it.
+var tickEvery = 10 * time.Second
+
 // runQemu runs the guest until it powers itself off (sysprep /shutdown) and
 // follows its console. A power-off without the marker, a FAILED line or the
 // timeout kills the guest and fails the build: no image is taken from it.
@@ -598,8 +632,10 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 	}
 	seen := map[string]bool{}
 	marker := false
+	lastLine := ""
 	read := func() string {
 		b, _ := os.ReadFile(p.console)
+		lastLine = lastGuestLine(string(b))
 		m, fail := consoleProgress(string(b), seen, w)
 		marker = marker || m
 		return fail
@@ -607,6 +643,7 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 	ticks, shots := 0, 0
 	var disk diskWatch
 	firstLine, lastNew, lastCount := 0, 0, 0
+	bound := quietTicks // chosen by the last NEW line, as lastNew is
 	lastReset, resets := 0, 0
 	for {
 		select {
@@ -627,7 +664,7 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 			<-done
 			read()
 			return fmt.Errorf("the guest did not finish (marker seen: %t): %w", marker, ctx.Err())
-		case <-time.After(10 * time.Second):
+		case <-time.After(tickEvery):
 			ticks++
 			if shotDue(ticks) {
 				shots++
@@ -666,23 +703,21 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 				firstLine = ticks
 			}
 			if len(seen) != lastCount {
-				lastCount, lastNew = len(seen), ticks
+				lastCount, lastNew, bound = len(seen), ticks, quietBound(lastLine)
 			}
-			if !marker && guestQuiet(seen, ticks, lastNew) {
+			if !marker && guestQuiet(seen, ticks, lastNew, bound) {
 				snapshot(p, 995, w)
 				_ = cmd.Process.Kill()
 				<-done
-				b, _ := os.ReadFile(p.console)
 				sz, _ := diskBytes(p.root)
-				return fmt.Errorf("the guest console has been silent for %d minutes without %s (%d lines seen, last %q, disk %d MiB): the guest is not progressing", quietTicks/6, buildMarker, len(seen), lastGuestLine(string(b)), sz>>20)
+				return fmt.Errorf("the guest console has been silent for %d minutes without %s (%d lines seen, last %q, disk %d MiB): the guest is not progressing", bound/6, buildMarker, len(seen), lastLine, sz>>20)
 			}
 			if why := consoleSilence(ticks, firstLine, started); why != "" {
 				snapshot(p, 996, w)
 				_ = cmd.Process.Kill()
 				<-done
-				b, _ := os.ReadFile(p.console)
 				sz, _ := diskBytes(p.root)
-				return fmt.Errorf("%s (%d lines seen, last %q, disk %d MiB)", why, len(seen), lastGuestLine(string(b)), sz>>20)
+				return fmt.Errorf("%s (%d lines seen, last %q, disk %d MiB)", why, len(seen), lastLine, sz>>20)
 			}
 		}
 	}
