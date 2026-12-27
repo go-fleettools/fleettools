@@ -72,7 +72,22 @@ const longHelp = `Creates, lists and publishes a repository's security advisorie
              [--severity S | --cvss-vector CVSS:3.1/...] [--patched MODULE=VERSIONS]...
              [--vulnerable-range MODULE=RANGE]... [--add-package] [--dry-run]
   ghadvisory <owner/repo> fork GHSA-xxxx-xxxx-xxxx
+  ghadvisory <owner/repo> request-cve GHSA-<id> [--dry-run]
   ghadvisory <owner/repo> list [--state draft|published|closed|triage]
+
+request-cve asks GitHub (a CVE Numbering Authority) to reserve a CVE id for an
+advisory (POST .../security-advisories/GHSA/cve, no body; 202). It reads the
+repository and the advisory first, prints the advisory, and refuses, sending
+nothing, when the repository is not public, when the advisory already has a CVE
+id, when it is not a DRAFT (the documented request belongs to the draft
+workflow) or names no affected version. --dry-run stops there. After the 202 the
+advisory is READ AGAIN and only what it shows is reported: 202 means the request
+was accepted, not that a CVE exists (GitHub usually reviews it within 72 hours;
+it cannot assign one when another CNA covers the project). Needs repository
+admin, security manager, or a role with publish plus view/manage advisories;
+token scope repo or repository_advisories:write. Exit 3: advisory or repository
+absent; 4: not allowed (401/403); 2: refused (including 422, 400, an answer
+other than 202) or failed; 0: accepted, whatever the read-back shows.
 
 edit REPLACES the description of a DRAFT with the file's text (private-path and
 bit-parity gates as --new), after printing the advisory and a line diff of old
@@ -199,6 +214,11 @@ func RootCmd() *cobra.Command {
 					return errors.New("fork wants a GHSA id: ghadvisory <owner/repo> fork GHSA-xxxx-xxxx-xxxx")
 				}
 				return runFork(cmd, owner, repo, args[2], o)
+			case "request-cve":
+				if len(args) != 3 {
+					return errors.New("request-cve wants a GHSA id: ghadvisory <owner/repo> request-cve GHSA-<id>")
+				}
+				return runRequestCVE(cmd, owner, repo, args[2], o)
 			case "list":
 				if len(args) != 2 {
 					return errors.New("list takes no argument")
@@ -738,6 +758,132 @@ func forkError(owner, repo, id string, code int, err error) error {
 		return &cli.Exit{Code: 2, Err: fmt.Errorf("422: GitHub refused the fork of %s (validation failed, or the endpoint was called too often; wait and retry): %w", id, err)}
 	}
 	return err
+}
+
+// readError maps a refused READ (repository or advisory) to the fleet's
+// statuses: 3 absent, 4 not allowed, 2 anything else.
+func readError(what string, code int, err error) error {
+	switch code {
+	case 404:
+		return &cli.Exit{Code: 3, Err: fmt.Errorf("404: %s absent (or hidden from this token): %w", what, err)}
+	case 401, 403:
+		return &cli.Exit{Code: 4, Err: fmt.Errorf("%d: not allowed to read %s: %w", code, what, err)}
+	}
+	return err
+}
+
+// requestCVEError maps a refused request to the fleet's statuses: 3 absent, 4
+// not allowed (the permission is named), 2 anything else.
+func requestCVEError(id string, code int, err error) error {
+	switch code {
+	case 404:
+		return &cli.Exit{Code: 3, Err: fmt.Errorf("404: advisory %s or its repository absent (or hidden from this token): %w", id, err)}
+	case 401, 403:
+		return &cli.Exit{Code: 4, Err: fmt.Errorf("%d: not allowed to request a CVE for %s: needs repository admin, security manager, or a custom role with publish and view/manage advisories permissions, and a token with the repo or repository_advisories:write scope: %w", code, id, err)}
+	case 422:
+		return &cli.Exit{Code: 2, Err: fmt.Errorf("422: GitHub refused the CVE request for %s (validation failed, or the endpoint was called too often; wait and retry): %w", id, err)}
+	}
+	return err
+}
+
+// runRequestCVE asks GitHub, as a CVE Numbering Authority, to reserve a CVE
+// identification number for a DRAFT advisory of a PUBLIC repository.
+//
+// Preconditions, as the documentation states them (read 2026-12-20):
+//
+//	https://docs.github.com/en/rest/security-advisories/repository-advisories
+//	  POST /repos/{owner}/{repo}/security-advisories/{ghsa_id}/cve, no body;
+//	  202; 400, 403, 404, 422 (validation failed, or spammed); public
+//	  repositories only; repository admin, security manager, or a custom role
+//	  with publish + view/manage advisories; repo or repository_advisories:write
+//	https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/fix-reported-vulnerabilities/publishing-a-repository-security-advisory
+//	  the request belongs to the DRAFT workflow (the Request CVE button takes the
+//	  place of Publish advisory), after the affected versions are given; it does
+//	  not say a published or closed advisory may be requested, so those are refused
+//	https://docs.github.com/en/code-security/concepts/vulnerability-reporting-and-management/about-repository-security-advisories
+//	  GitHub cannot assign a CVE when another CNA covers the project; it
+//	  "usually reviews the request within 72 hours"; the request does not make
+//	  the advisory public
+//
+// A 202 means the request was ACCEPTED, not that a CVE exists: the advisory is
+// read again and only what it shows is reported.
+func runRequestCVE(cmd *cobra.Command, owner, repo, id string, o opts) error {
+	out := cmd.OutOrStdout()
+	if !validGHSA(id) {
+		return fmt.Errorf("%q: want a GHSA id (GHSA- and three groups of four)", id)
+	}
+	tok, err := readToken(o.tokFile)
+	if err != nil {
+		return err
+	}
+	c := newClient()
+	rb, code, err := do(c, http.MethodGet, fmt.Sprintf("%s/repos/%s/%s", strings.TrimRight(o.base, "/"), owner, repo), tok, nil, 200)
+	if err != nil {
+		return readError("repository "+owner+"/"+repo, code, err)
+	}
+	var rp struct {
+		Private    bool   `json:"private"`
+		Visibility string `json:"visibility"`
+	}
+	if err := json.Unmarshal(rb, &rp); err != nil {
+		return fmt.Errorf("repository: %w", err)
+	}
+	if rp.Private || (rp.Visibility != "" && rp.Visibility != "public") {
+		return fmt.Errorf("refused: %s/%s is not public (visibility %q): GitHub requests a CVE for public repositories only", owner, repo, clean(rp.Visibility))
+	}
+	a, err := readAdvisory(c, o.base, tok, owner, repo, id)
+	if err != nil {
+		return err
+	}
+	a.show(out)
+	if a.CVEID != "" {
+		return fmt.Errorf("refused: %s already has the CVE id %s", id, clean(a.CVEID))
+	}
+	if a.State != "draft" {
+		return fmt.Errorf("refused: %s is %s: the documented request is made on a draft advisory", id, clean(a.State))
+	}
+	if len(a.Vulnerabilities) == 0 {
+		return errors.New("refused: the advisory names no affected version, which a CVE request needs")
+	}
+	u := advURL(o.base, owner, repo, id) + "/cve"
+	if o.dryRun {
+		fmt.Fprintf(out, "POST %s\nNOT sent (--dry-run)\n", u)
+		return nil
+	}
+	_, code, err = do(c, http.MethodPost, u, tok, nil, 202)
+	if err != nil {
+		if code/100 == 2 {
+			return fmt.Errorf("request-cve: GitHub answered %d, not the documented 202; the request may have been recorded, read the advisory before asking again: %w", code, err)
+		}
+		return requestCVEError(id, code, err)
+	}
+	got, err := readAdvisory(c, o.base, tok, owner, repo, id)
+	if err != nil {
+		return fmt.Errorf("the request was accepted (202) but the advisory could not be read back: %w", err)
+	}
+	got.show(out)
+	if got.CVEID == "" {
+		fmt.Fprintf(out, "request accepted (202); the advisory shows no CVE id yet: nothing is assigned until GitHub reviews it (usually within 72 hours, per its documentation)\n")
+		return nil
+	}
+	fmt.Fprintf(out, "request accepted (202); the advisory now shows the CVE id %s\n", clean(got.CVEID))
+	return nil
+}
+
+// readAdvisory reads one advisory and insists that it is the one asked for.
+func readAdvisory(c *http.Client, base, tok, owner, repo, id string) (advisory, error) {
+	var a advisory
+	b, code, err := do(c, http.MethodGet, advURL(base, owner, repo, id), tok, nil, 200)
+	if err != nil {
+		return a, readError("advisory "+id, code, err)
+	}
+	if err := json.Unmarshal(b, &a); err != nil {
+		return a, fmt.Errorf("advisory: %w", err)
+	}
+	if a.GHSAID != id {
+		return a, fmt.Errorf("advisory: asked for %s, the reply is %q", id, clean(a.GHSAID))
+	}
+	return a, nil
 }
 
 // patchVuln is one vulnerabilities[] entry as the API reports it, kept raw so
