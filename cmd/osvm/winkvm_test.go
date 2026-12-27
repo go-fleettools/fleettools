@@ -44,7 +44,7 @@ func TestQemuArgsLayout(t *testing.T) {
 	p := kvmPaths{root: "r.qcow2", answer: "a.iso", vars: "v.fd", code: "c.fd", console: "c.log", iso: "w.iso"}
 	a := strings.Join(qemuArgs(goodKVM(), p), " ")
 	for _, want := range []string{
-		"accel=kvm", "-cpu host,-vmx", "-m 6144", "-smp 4", "-serial file:c.log",
+		"accel=kvm", "-cpu host,-vmx,hv-relaxed,", "-m 6144", "-smp 4", "-serial file:c.log",
 		"readonly=on,file=c.fd", "if=pflash,format=raw,file=v.fd",
 		"file=r.qcow2 -device ide-hd,drive=root,bus=ahci.0,bootindex=1",
 		"file=w.iso -device ide-cd,drive=iso,bus=ahci.1,bootindex=2", "file=a.iso -device ide-cd,drive=answer,bus=ahci.2",
@@ -66,8 +66,49 @@ func TestQemuArgsLayout(t *testing.T) {
 	}
 	o := goodKVM()
 	o.NoKVM = true
-	if a := strings.Join(qemuArgs(o, p), " "); !strings.Contains(a, "accel=tcg") || strings.Contains(a, "-cpu host") {
+	if a := strings.Join(qemuArgs(o, p), " "); !strings.Contains(a, "accel=tcg") || strings.Contains(a, "-cpu host") || strings.Contains(a, "hv-") {
 		t.Errorf("--no-kvm: %s", a)
+	}
+}
+
+// QEMU refuses to start when an enlightenment is on without the ones it needs
+// (docs/system/i386/hyperv.rst), and hv-stimer is the one that keeps Windows
+// off the HPET.
+func TestHVFlagsHaveWhatTheyNeed(t *testing.T) {
+	flags := strings.Split(hvFlags, ",")
+	needs := map[string][]string{
+		"hv-stimer":   {"hv-vpindex", "hv-synic", "hv-time"},
+		"hv-synic":    {"hv-vpindex"},
+		"hv-tlbflush": {"hv-vpindex"},
+		"hv-ipi":      {"hv-vpindex"},
+	}
+	for f, deps := range needs {
+		for _, want := range append([]string{f}, deps...) {
+			if !slices.Contains(flags, want) {
+				t.Errorf("%s is missing (%s needs %v): %s", want, f, deps, hvFlags)
+			}
+		}
+	}
+}
+
+func TestSnapshotSaysWhenTheDiskWasWritten(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "root.qcow2")
+	if err := os.WriteFile(f, make([]byte, 3<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(f, old, old); err != nil {
+		t.Fatal(err)
+	}
+	var w bytes.Buffer
+	snapshot(kvmPaths{root: f}, 1, &w)
+	if got := w.String(); !strings.HasPrefix(got, "disk: 3 MiB allocated, last written 2h0m") {
+		t.Errorf("got %q", got)
+	}
+	w.Reset()
+	snapshot(kvmPaths{root: f + ".none"}, 1, &w)
+	if w.Len() != 0 {
+		t.Errorf("a missing disk printed %q", w.String())
 	}
 }
 
@@ -414,13 +455,41 @@ func TestGuestQuiet(t *testing.T) {
 		for _, l := range c.lines {
 			seen[l] = true
 		}
-		if got := guestQuiet(seen, c.ticks, c.last); got != c.want {
+		if got := guestQuiet(seen, c.ticks, c.last, quietTicks); got != c.want {
 			t.Errorf("%s: guestQuiet = %t", c.name, got)
 		}
 	}
 	// a guest that dies before its logon is still stopped, by the longer bound
 	if consoleSilence(100+provisionTicks, 100, false) == "" {
 		t.Error("nothing bounds a guest that goes silent before its first logon")
+	}
+}
+
+// Run 52040129693 was killed 20 minutes into the one reboot of a specialized
+// build; the longer bound holds only while the reboot line is the last one.
+func TestQuietBoundDuringTheReboot(t *testing.T) {
+	console := "OSVM: firstlogon pass\r\nOSVM: provision start\r\nOSVM: " + rebootLine + "\r\n"
+	seen := map[string]bool{}
+	consoleProgress(console, seen, &bytes.Buffer{})
+	bound := quietBound(lastGuestLine(console))
+	if guestQuiet(seen, 100+quietTicks, 100, bound) || guestQuiet(seen, 100+rebootTicks-1, 100, bound) {
+		t.Error("a rebooting guest was stopped before rebootTicks")
+	}
+	if !guestQuiet(seen, 100+rebootTicks, 100, bound) {
+		t.Error("nothing bounds a guest that never comes back from its reboot")
+	}
+	if got := quietBound(lastGuestLine(console + "OSVM: verify start (after the reboot)\r\n")); got != quietTicks {
+		t.Errorf("after the reboot the bound is %d ticks, want %d", got, quietTicks)
+	}
+	if rebootTicks <= 85*6 {
+		t.Errorf("rebootTicks = %d, under the 85 minutes green run 49144716154 needed", rebootTicks)
+	}
+}
+
+// The longer bound is chosen by the exact line the script prints last.
+func TestRebootLineIsWhatTheScriptPrints(t *testing.T) {
+	if n := strings.Count(specializedProvisionScript, "Say '"+rebootLine+"'"); n != 1 {
+		t.Errorf("winprovision_specialized.ps1 says %q %d times, want once", rebootLine, n)
 	}
 }
 
