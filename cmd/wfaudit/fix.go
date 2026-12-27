@@ -236,7 +236,6 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 			continue
 		}
 		for i := 1; i < len(jobs.Content); i += 2 {
-			jobWhy := jobRefusal(doc.Content[0], jobs.Content[i])
 			_, steps := get(jobs.Content[i], "steps")
 			if steps == nil || steps.Kind != yaml.SequenceNode {
 				continue
@@ -258,7 +257,7 @@ func findPins(files []string) ([]pin, map[string][]byte, error) {
 				}
 				for _, p := range ps {
 					scanSteps.Add(1)
-					why := jobWhy
+					why := jobRefusal(doc.Content[0], jobs.Content[i], st)
 					if why == "" {
 						if ts == nil {
 							ts = newTreeScan(steps.Content)

@@ -11,8 +11,11 @@ import (
 // it needs bash, the triggering repository at the workspace, and the host path
 // as the path the step sees.
 
-// jobRefusal says why no step of this job may be rewritten, or "".
-func jobRefusal(root, job *yaml.Node) string {
+// jobRefusal says why step, a step of job, may not be rewritten because of where
+// and how its job runs, or "". On Windows the default shell is pwsh; a step's
+// own shell: bash runs Git Bash there, where the rewritten command works
+// (go-notebook/notebook runs it on windows-latest).
+func jobRefusal(root, job, step *yaml.Node) string {
 	if _, on := get(root, "on"); on != nil && mentionsWorkflowCall(on) {
 		return "its workflow is reusable (on: workflow_call), where github.* belongs to the caller and the checkout reads the caller's repository"
 	}
@@ -22,17 +25,29 @@ func jobRefusal(root, job *yaml.Node) string {
 	if why := shellRefusal(defaultShell(root, job), "its job's default shell"); why != "" {
 		return why
 	}
-	if _, ro := get(job, "runs-on"); ro != nil && !hasShell(root, job) {
+	if _, ro := get(job, "runs-on"); ro != nil && !hasShell(root, job) && !stepBash(step) {
 		if strings.Contains(strings.ToLower(text(ro)), "windows") {
 			return "its job runs on Windows, whose default shell is pwsh, and the rewritten command is bash-only"
 		}
 	}
-	if _, st := get(job, "strategy"); st != nil && !hasShell(root, job) {
+	if _, st := get(job, "strategy"); st != nil && !hasShell(root, job) && !stepBash(step) {
 		if strings.Contains(strings.ToLower(text(st)), "windows") {
 			return "its job's matrix includes Windows, whose default shell is pwsh, and the rewritten command is bash-only"
 		}
 	}
 	return ""
+}
+
+// stepBash reports whether step sets shell: bash itself. Only bash counts:
+// GitHub runs sh on non-Windows platforms only.
+func stepBash(step *yaml.Node) bool {
+	_, sh := get(step, "shell")
+	sh = deref(sh) // `shell: *b` is the scalar it names
+	if sh == nil {
+		return false
+	}
+	w := strings.Fields(sh.Value)
+	return len(w) > 0 && w[0] == "bash"
 }
 
 func mentionsWorkflowCall(on *yaml.Node) bool {
