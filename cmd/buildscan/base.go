@@ -108,6 +108,9 @@ func judgeAgainstBase(stderr io.Writer, dir string, f finding) finding {
 	if len(f.vetFail) == 0 {
 		return f
 	}
+	if st, err := gitIn(dir, "status", "--porcelain"); err != nil || strings.TrimSpace(st) != "" {
+		return f // no pass can be recorded for this tree anyway
+	}
 	if dirt, err := treeDirt(dir); err != nil || dirt != "" {
 		return f // no pass can be recorded for this tree anyway
 	}

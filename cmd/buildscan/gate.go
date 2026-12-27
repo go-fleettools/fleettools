@@ -226,7 +226,16 @@ func recordVet(stderr io.Writer, dir string, f finding) {
 		fmt.Fprintf(stderr, "buildscan: no record: %s is not the repository root (%s), the vet covered part of it\n", dir, top)
 		return
 	}
-	dirt, err := treeDirt(dir)
+	st, err := gitIn(dir, "status", "--porcelain")
+	if err != nil {
+		fmt.Fprintf(stderr, "buildscan: no record: %v\n", oneLine(err))
+		return
+	}
+	if strings.TrimSpace(st) != "" {
+		fmt.Fprintf(stderr, "buildscan: no record: the working tree has uncommitted changes, so this pass describes bytes HEAD does not hold; commit and vet again\n")
+		return
+	}
+	dirt, err := treeDirt(dir) // what that status leaves out
 	if err != nil {
 		fmt.Fprintf(stderr, "buildscan: no record: %v\n", oneLine(err))
 		return
@@ -306,6 +315,10 @@ var headTree = gitIn
 // cleanTree is the HEAD tree of the repository at dir when its working tree is
 // clean (treeDirt), else "".
 func cleanTree(dir string) string {
+	st, err := gitIn(dir, "status", "--porcelain")
+	if err != nil || strings.TrimSpace(st) != "" {
+		return ""
+	}
 	if dirt, err := treeDirt(dir); err != nil || dirt != "" {
 		return ""
 	}

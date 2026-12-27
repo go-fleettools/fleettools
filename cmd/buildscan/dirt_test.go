@@ -37,11 +37,14 @@ func TestTreeDirtCouldNotLookIsNotClean(t *testing.T) {
 	old := dirtGit
 	t.Cleanup(func() { dirtGit = old })
 	for name, q := range map[string]struct{ dir, arg string }{
-		"status":               {dir, "status"},
+		"untracked":            {dir, ":/"},
 		"flags":                {dir, "-v"},
 		"ignored":              {dir, "--ignored"},
 		"staged":               {dir, "-s"},
-		"inside the submodule": {sub, "status"},
+		"the gitlink in HEAD":  {dir, "ls-tree"},
+		"the submodule's HEAD": {sub, "rev-parse"},
+		"the submodule status": {sub, "status"},
+		"inside the submodule": {sub, "-v"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dirtGit = func(d string, args ...string) (string, error) {
@@ -52,6 +55,36 @@ func TestTreeDirtCouldNotLookIsNotClean(t *testing.T) {
 			}
 			if why, err := treeDirt(dir); err == nil {
 				t.Errorf("why = %q, want an error", why)
+			}
+		})
+	}
+}
+
+// Under ignore=all, status says nothing of a gitlink that moved.
+func TestASubmoduleAtAnotherCommitIsNotClean(t *testing.T) {
+	for name, stage := range map[string]bool{"checked out": false, "staged": true} {
+		t.Run(name, func(t *testing.T) {
+			dir, sub := gitlinkClone(t)
+			git(t, dir, "config", "-f", ".gitmodules", "submodule.sub.path", "sub")
+			git(t, dir, "config", "-f", ".gitmodules", "submodule.sub.url", "./sub")
+			git(t, dir, "config", "-f", ".gitmodules", "submodule.sub.ignore", "all")
+			git(t, dir, "add", ".gitmodules")
+			git(t, dir, "commit", "-q", "-m", "ignore")
+			write(t, sub, "t.go", "package s\n")
+			git(t, sub, "add", "-A")
+			git(t, sub, "commit", "-q", "-m", "t")
+			want := "checked out at another commit"
+			if stage {
+				// -f: newer git does not add an ignored submodule otherwise.
+				git(t, dir, "add", "-f", "sub")
+				want = "staged at another commit"
+			}
+			why, err := treeDirt(dir)
+			if err != nil || !strings.Contains(why, want) {
+				t.Errorf("%q %v, want %q", why, err, want)
+			}
+			if tree := cleanTree(dir); tree != "" {
+				t.Errorf("cleanTree = %q, want none", tree)
 			}
 		})
 	}

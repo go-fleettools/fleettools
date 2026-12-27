@@ -17,7 +17,8 @@ import (
 // ⛔ Plain `git status --porcelain` does not say that: it is silent about ignored
 // files, about untracked ones under status.showUntrackedFiles=no, about files
 // marked assume-unchanged or skip-worktree, and about a submodule set to
-// ignore=all. Each is asked for by name here.
+// ignore=all. Every caller asks plain status first, in its own guard; treeDirt
+// asks by name for each thing status can leave out.
 //
 // ⚠ Not seen, and stated rather than guessed at: an edit made and reverted while
 // the vet ran; bytes outside the repository (a `replace` to a sibling directory,
@@ -30,15 +31,19 @@ import (
 // dirtGit is how treeDirt asks git; a test makes one question fail.
 var dirtGit = gitIn
 
-// treeDirt says why the bytes under dir may not be HEAD's, "" when nothing says
-// so. An error is "could not look", which is not clean.
+// treeDirt says why the bytes under dir may not be HEAD's although plain
+// `git status --porcelain` is silent, "" when nothing says so. ⛔ It does not
+// repeat that status: the caller asks it first. An error is "could not look",
+// which is not clean.
 func treeDirt(dir string) (string, error) {
-	st, err := dirtGit(dir, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")
+	// status.showUntrackedFiles=no hides these from status; ":/" is the whole
+	// repository, as status is.
+	untracked, err := dirtGit(dir, "ls-files", "-z", "--others", "--exclude-standard", "--", ":/")
 	if err != nil {
 		return "", err
 	}
-	if strings.TrimSpace(st) != "" {
-		return "the working tree has uncommitted changes, so this pass describes bytes HEAD does not hold", nil
+	if name, _, _ := strings.Cut(untracked, "\x00"); name != "" {
+		return "the untracked file " + name + " is an uncommitted change, so this pass describes bytes HEAD does not hold", nil
 	}
 	flags, err := dirtGit(dir, "ls-files", "-z", "-v")
 	if err != nil {
@@ -79,6 +84,15 @@ func submoduleDirt(dir string) (string, error) {
 		if !ok || !strings.HasPrefix(meta, "160000 ") {
 			continue
 		}
+		// ignore=all hides a gitlink staged or checked out at another commit.
+		sha := strings.Fields(meta)[1]
+		head, err := dirtGit(dir, "ls-tree", "HEAD", "--", name)
+		if err != nil {
+			return "", err
+		}
+		if !strings.Contains(head, sha) {
+			return "the submodule " + name + " is staged at another commit than HEAD records", nil
+		}
 		sub := filepath.Join(dir, filepath.FromSlash(name))
 		if _, err := os.Lstat(filepath.Join(sub, ".git")); err != nil {
 			// Not checked out: git calls it clean whatever it holds.
@@ -86,6 +100,21 @@ func submoduleDirt(dir string) (string, error) {
 				return "the submodule " + name + " is not checked out but holds files", nil
 			}
 			continue
+		}
+		at, err := dirtGit(sub, "rev-parse", "HEAD")
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(at) != sha {
+			return "the submodule " + name + " is checked out at another commit than HEAD records", nil
+		}
+		// The submodule is a tree of its own: plain status, then the rest.
+		st, err := dirtGit(sub, "status", "--porcelain")
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(st) != "" {
+			return "in the submodule " + name + ": uncommitted changes", nil
 		}
 		why, err := treeDirt(sub)
 		if err != nil {

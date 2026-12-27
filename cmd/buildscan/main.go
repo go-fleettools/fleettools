@@ -701,11 +701,8 @@ func (f finding) ranAsDeclared(c config) bool {
 // It files in f.skipped and f.substituted what it did not vet as declared.
 func vetLanes(f *finding, dir string) []vetFailure {
 	f.skipped, f.substituted = map[string]string{}, map[string]string{}
-	mods, err := modules(dir)
+	mods, err := laneModules(f, dir)
 	if err != nil || len(mods) == 0 {
-		for _, c := range f.configs {
-			f.skipped[c.vetKey()] = "no module was found to vet"
-		}
 		return nil
 	}
 	var out []vetFailure
@@ -795,6 +792,31 @@ func vetLanes(f *finding, dir string) []vetFailure {
 	return out
 }
 
+// laneModules is modules(dir), filing every lane of f as skipped when there is
+// none to vet them in.
+func laneModules(f *finding, dir string) ([]string, error) {
+	mods, err := modules(dir)
+	if err != nil || len(mods) == 0 {
+		for _, c := range f.configs {
+			f.skipped[c.vetKey()] = "no module was found to vet"
+		}
+	}
+	return mods, err
+}
+
+// retagTags is the tags the lane c is retried with in a module where every file
+// is build-constrained; when there are any, c files why it did not run as
+// written.
+func retagTags(c config, modDir string) []string {
+	tags := constrainedOnlyTags(modDir)
+	// ⛔ Not the step as written, even when a tag names an OS.
+	if len(tags) > 0 && c.retagged != nil {
+		*c.retagged = fmt.Sprintf("vetted with -tags=%s: every file of the module is build-constrained, so the step as written compiles nothing",
+			strings.Join(mergeTags(c.tags, tags), ","))
+	}
+	return tags
+}
+
 // vetModule vets one module for one configuration. Packages the repository's CI
 // vets with checks turned off (vetExemptions) get exactly those flags here too;
 // every other package is vetted plainly. Packages the CI leaves out of its vet
@@ -806,14 +828,9 @@ func vetModule(c config, modDir string, exempt map[string][]string, exclude []*r
 		// ⛔ Only when EVERY file of the module carries a build constraint (a Hugo
 		// site's `//go:build tools` kit.go): the module is real, and a tag the files
 		// themselves name is what compiles it. Any other "no packages" stays a failure.
-		if tags := constrainedOnlyTags(modDir); len(tags) > 0 {
+		if tags := retagTags(c, modDir); len(tags) > 0 {
 			t := c
 			t.tags = mergeTags(c.tags, tags)
-			// ⛔ Not the step as written, even when a tag names an OS.
-			if c.retagged != nil {
-				*c.retagged = fmt.Sprintf("vetted with -tags=%s: every file of the module is build-constrained, so the step as written compiles nothing",
-					strings.Join(t.tags, ","))
-			}
 			return vetOnce(t, modDir, exempt, exclude)
 		}
 	}
