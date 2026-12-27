@@ -1074,7 +1074,10 @@ func connectWith(ctx context.Context, cloud string, hc *http.Client) (*clients, 
 			pc.HTTPClient = *hc
 		}
 		pc.HTTPClient.CheckRedirect = keepOrigin(pc.HTTPClient.CheckRedirect)
-		err = openstack.Authenticate(ctx, pc, *ao)
+		g := guardOrigins(pc)
+		if err = openstack.Authenticate(ctx, pc, *ao); err == nil {
+			g.learn(pc.GetAuthResult())
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("authenticate %q: %w", cloud, err)
