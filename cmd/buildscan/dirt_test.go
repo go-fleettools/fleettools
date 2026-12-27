@@ -212,6 +212,48 @@ func TestExcludingEveryPackageIsSaid(t *testing.T) {
 	}
 }
 
+// What status leaves out is as dirty for the base as what it shows: the findings
+// stay findings, also when git does not answer the question.
+func TestWhatStatusHidesKeepsTheFindingsWithoutTouchingTheBase(t *testing.T) {
+	check := func(t *testing.T, dir string) {
+		t.Helper()
+		f, msg, calls, _ := judged(t, dir, []vetFailure{boom})
+		if calls != 0 || msg != "" || len(f.vetFail) != 1 {
+			t.Fatalf("calls %d msg %q f %+v", calls, msg, f)
+		}
+	}
+	t.Run("an ignored build input", func(t *testing.T) {
+		dir := aDiffOnABase(t)
+		commit(t, dir, ".gitignore", "gen.go\n")
+		write(t, dir, "gen.go", "package a\n")
+		check(t, dir)
+	})
+	t.Run("git did not answer", func(t *testing.T) {
+		dir := aDiffOnABase(t)
+		old := dirtGit
+		t.Cleanup(func() { dirtGit = old })
+		dirtGit = func(string, ...string) (string, error) { return "", errors.New("git did not answer") }
+		check(t, dir)
+	})
+}
+
+// A tree the record step could not look at is not recorded, and it says so.
+func TestNoRecordWhenTheTreeCouldNotBeLookedAt(t *testing.T) {
+	dir := newClone(t, true)
+	commit(t, dir, "x_windows.go", "package a\n")
+	old := dirtGit
+	t.Cleanup(func() { dirtGit = old })
+	dirtGit = func(string, ...string) (string, error) { return "", errors.New("git did not answer") }
+	var errOut strings.Builder
+	recordVet(&errOut, dir, finding{configs: []config{{goos: "windows", goarch: "amd64", dir: "."}}})
+	if got := errOut.String(); got != "buildscan: no record: git did not answer\n" {
+		t.Errorf("stderr = %q", got)
+	}
+	if d := decide(pushOf(dir)); !d.deny {
+		t.Errorf("a pass was recorded for a tree nobody could look at: %+v", d)
+	}
+}
+
 // A configuration that names no package names ./...
 func TestAConfigurationWithNoPackageBuildsAllOfThem(t *testing.T) {
 	built := map[string]bool{}
