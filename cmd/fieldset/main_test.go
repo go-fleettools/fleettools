@@ -2,12 +2,17 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"go/ast"
+	"go/types"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	cli "github.com/go-fleettools/fleettools/internal/hcli"
+	"golang.org/x/tools/go/packages"
 )
 
 func drive(args ...string) (int, string, string) {
@@ -217,5 +222,123 @@ func TestMainExits(t *testing.T) {
 	main()
 	if code != 2 {
 		t.Errorf("status %d, want 2", code)
+	}
+}
+
+// Sites are ordered by file first, whatever their line numbers.
+func TestSitesSortByFileThenLine(t *testing.T) {
+	dir := module(t, map[string]string{
+		"a.go": "package m\n\ntype ref struct{ owner string }\n\n\n\nfunc a(r *ref) { r.owner = \"a\" }\n",
+		"b.go": "package m\n\nfunc b(r *ref) { r.owner = \"b\" }\n",
+	})
+	_, out, errOut := drive("--type", "ref", "--field", "owner", dir)
+	same(t, strings.Split(out, "\n"),
+		`a.go:7:18: assign     ref.owner r.owner = "a"`,
+		`b.go:3:18: assign     ref.owner r.owner = "b"`,
+		"1 package(s), 2 file(s), 0 composite literal(s)",
+		"")
+	if errOut != "" {
+		t.Error(errOut)
+	}
+}
+
+// The zero value is found through a struct holding the type, and through an
+// embedded one whose other field a promoted key sets.
+func TestZeroValueNestedAndPromoted(t *testing.T) {
+	dir := module(t, map[string]string{"a.go": `package m
+
+type ref struct {
+	owner string
+	n     int
+}
+
+type box struct{ inner ref }
+
+type wrap struct{ ref }
+
+func f() {
+	var b box
+	_ = b
+	_ = wrap{n: 1}
+}
+`})
+	// A promoted field as a key is Go 1.27.
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.test/m\n\ngo 1.27\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, out, errOut := drive("--type", "ref", "--field", "owner", dir)
+	same(t, strings.Split(out, "\n"),
+		"a.go:13:6: zero       ref.owner left zero by var b box",
+		"a.go:15:6: zero       ref.owner left zero by wrap{}, which omits it",
+		"1 package(s), 1 file(s), 1 composite literal(s)",
+		"")
+	if errOut != "" {
+		t.Error(errOut)
+	}
+}
+
+// A type already visited is not walked again: without that, a chain of structs
+// holding the previous one twice costs 2^n.
+func TestHoldsVisitsATypeOnce(t *testing.T) {
+	pkgs, fset, err := load("testdata/shapes", options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &scanner{fset: fset, typeName: "ref", field: "owner"}
+	if err := s.resolve(pkgs); err != nil {
+		t.Fatal(err)
+	}
+	outer := pkgs[0].Types.Scope().Lookup("outer").Type()
+	if !s.holds(outer, map[types.Type]bool{}) {
+		t.Error("outer holds a ref")
+	}
+	if s.holds(outer, map[types.Type]bool{outer: true}) {
+		t.Error("a visited type was walked again")
+	}
+}
+
+func TestLiteralWithNoRecordedTypeIsSkipped(t *testing.T) {
+	s := &scanner{pkg: &packages.Package{TypesInfo: &types.Info{}}}
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("literal panicked: %v", r)
+		}
+	}()
+	s.literal(&ast.CompositeLit{})
+	if len(s.sites) != 0 {
+		t.Error(s.sites)
+	}
+}
+
+// A directory that can be listed but not entered: the entries cannot be judged.
+func TestEntryThatCannotBeStatedIsRefused(t *testing.T) {
+	dir := module(t, map[string]string{"a.go": "package m\n"})
+	if err := os.Chmod(dir, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if _, err := os.Lstat(filepath.Join(dir, "a.go")); err == nil {
+		t.Skip("this user or platform enters the directory anyway")
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("checkDir panicked: %v", r)
+		}
+	}()
+	if err := checkDir(dir); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("got %v", err)
+	}
+}
+
+func TestNoGoCommandIsRefused(t *testing.T) {
+	t.Setenv("PATH", "")
+	refused(t, "testdata/shapes", "ref", "owner", "executable file not found")
+}
+
+func TestOnlyExternalTestsWithoutTestsFlag(t *testing.T) {
+	dir := module(t, map[string]string{"a_test.go": "package m_test\n"})
+	code, out, errOut := drive("--type", "ref", "--field", "owner", "--tests=false", dir)
+	if code != 1 || out != "" || !strings.Contains(errOut, "holds no file of this build") {
+		t.Errorf("status %d, out %q, err %q", code, out, errOut)
 	}
 }
