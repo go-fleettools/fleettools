@@ -300,8 +300,11 @@ func (s *storage) eachPage(ctx context.Context, prefix string, fn func([]storeEn
 		// A short page is not the end: the gateway may return fewer than asked.
 		marker = last
 	}
-	return fmt.Errorf("list: more than %d pages (object list takes --prefix; a recursive delete run again goes on with what is left)", maxStoragePages)
+	return fmt.Errorf("list: more than %d pages (%w)", maxStoragePages, errPageLimit)
 }
+
+// errPageLimit ends a listing longer than maxStoragePages.
+var errPageLimit = errors.New("object list takes --prefix; a recursive delete run again goes on with what is left")
 
 func bucketList(ctx context.Context, s *storage, w io.Writer) error {
 	n := 0
@@ -382,6 +385,47 @@ func bucketDelete(ctx context.Context, s *storage, name string, recursive, confi
 	if len(first) > 0 && !recursive {
 		return fmt.Errorf("bucket %q is not empty; --recursive deletes its objects too", name)
 	}
+	deleted := 0
+	deleting := false
+	// One walk of the listing, run twice: it only checks the names, then it
+	// deletes, so that a name which stops it does so before anything is gone.
+	walk := func(es []storeEntry) error {
+		for _, e := range es {
+			// A listed name may hold what a typed one may not (it travels
+			// escaped), but these two are path segments however escaped.
+			if e.Name == "." || e.Name == ".." {
+				return fmt.Errorf("object %q cannot be addressed safely: delete it with an S3 client", e.Name)
+			}
+			// The same inside a longer name, for a proxy that decodes then cleans.
+			if hasDotSegment(e.Name) {
+				return fmt.Errorf("object %q holds a \".\" or \"..\" path segment and cannot be addressed safely: delete it with an S3 client", e.Name)
+			}
+			if hasEmptySegment(e.Name) {
+				return fmt.Errorf("object %q holds an empty path segment (\"//\") and cannot be addressed safely: delete it with an S3 client", e.Name)
+			}
+			// A leading "/" makes "//" in the URL, after the bucket.
+			if strings.HasPrefix(e.Name, "/") {
+				return fmt.Errorf("object %q starts with \"/\" and cannot be addressed safely: delete it with an S3 client", e.Name)
+			}
+			if !deleting {
+				continue
+			}
+			_, _, err := s.call(ctx, "DELETE", s.url(nil, name, e.Name), nil, 204, 200, 404)
+			if err != nil {
+				return storeError("delete object "+strconv.Quote(e.Name), err)
+			}
+			deleted++
+		}
+		return nil
+	}
+	if len(first) > 0 {
+		if err := s.eachPage(ctx, "", walk, name); err != nil {
+			if !errors.Is(err, errPageLimit) {
+				return fmt.Errorf("%s (nothing deleted): %w", what, err)
+			}
+			fmt.Fprintf(w, "note: only the names of the first %d pages were checked\n", maxStoragePages)
+		}
+	}
 	if !confirm {
 		n := h.Get("X-Container-Object-Count")
 		if len(first) == 0 {
@@ -390,30 +434,9 @@ func bucketDelete(ctx context.Context, s *storage, name string, recursive, confi
 		fmt.Fprintf(w, "would delete bucket %s and its %s object(s); nothing deleted (add --confirm)\n", q(name), q(n))
 		return nil
 	}
-	deleted := 0
+	deleting = true
 	if len(first) > 0 {
-		err = s.eachPage(ctx, "", func(es []storeEntry) error {
-			for _, e := range es {
-				// A listed name may hold what a typed one may not (it travels
-				// escaped), but these two are path segments however escaped.
-				if e.Name == "." || e.Name == ".." {
-					return fmt.Errorf("object %q cannot be addressed safely: delete it with an S3 client", e.Name)
-				}
-				// The same inside a longer name, for a proxy that decodes then cleans.
-				if hasDotSegment(e.Name) {
-					return fmt.Errorf("object %q holds a \".\" or \"..\" path segment and cannot be addressed safely: delete it with an S3 client", e.Name)
-				}
-				if hasEmptySegment(e.Name) {
-					return fmt.Errorf("object %q holds an empty path segment (\"//\") and cannot be addressed safely: delete it with an S3 client", e.Name)
-				}
-				_, _, err := s.call(ctx, "DELETE", s.url(nil, name, e.Name), nil, 204, 200, 404)
-				if err != nil {
-					return storeError("delete object "+strconv.Quote(e.Name), err)
-				}
-				deleted++
-			}
-			return nil
-		}, name)
+		err = s.eachPage(ctx, "", walk, name)
 		if err != nil {
 			return fmt.Errorf("%s (%d object(s) already deleted): %w", what, deleted, err)
 		}
@@ -829,7 +852,7 @@ func bucketGroupCmd(cloud *string) *cobra.Command {
 		func(ctx context.Context, s *storage, w io.Writer) error { return bucketCreate(ctx, s, name, w) })
 
 	del := storageVerb(cloud, &cobra.Command{Use: "delete", Short: "delete an empty bucket, or with --recursive its objects too (dry run unless --confirm)",
-		Long: "Delete an empty bucket, or with --recursive its objects too. A dry run unless --confirm.\nThe segments of a large object (SLO, DLO) are other objects: those kept in another bucket stay.\n--recursive stops at an object name holding \"//\", \".\" or \"..\" segments: delete that one with an S3 client."}, check,
+		Long: "Delete an empty bucket, or with --recursive its objects too. A dry run unless --confirm.\nThe segments of a large object (SLO, DLO) are other objects: those kept in another bucket stay.\n--recursive refuses an object name starting with \"/\" or holding \"//\", \".\" or \"..\" segments: delete that one\nwith an S3 client. All names are checked before the first delete (and by the dry run), up to the listing's page bound."}, check,
 		func(ctx context.Context, s *storage, w io.Writer) error {
 			return bucketDelete(ctx, s, name, recursive, confirm, w)
 		})

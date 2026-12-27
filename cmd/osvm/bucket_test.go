@@ -314,7 +314,7 @@ func TestStorageSignInFailures(t *testing.T) {
 func TestBucketDelete(t *testing.T) {
 	_, s := newStore(t)
 	lowerPages(t, 2, 10)
-	s.buckets["b"] = map[string]string{"a": "1", "d/e": "2", "f g?#": "3", "/lead": "4", "x/..y/...": "5"}
+	s.buckets["b"] = map[string]string{"a": "1", "d/e": "2", "f g?#": "3", "mid/lead": "4", "x/..y/...": "5"}
 	s.buckets["empty"] = map[string]string{}
 	refused(t, "is not empty; --recursive", "bucket", "delete", "--name", "b", "--confirm")
 	if out := mustOsvm(t, "bucket", "delete", "--name", "b", "--recursive"); out != "would delete bucket b and its 5 object(s); nothing deleted (add --confirm)\n" {

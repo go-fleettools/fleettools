@@ -154,3 +154,38 @@ func TestObjectGetLeavesNoProbe(t *testing.T) {
 		t.Fatalf("left in the directory: %v %v", left, err)
 	}
 }
+
+// A name which stops a recursive delete stops it before the first DELETE, and
+// the dry run says so too.
+func TestRecursiveDeleteChecksEveryNameFirst(t *testing.T) {
+	_, s := newStore(t)
+	lowerPages(t, 1, 10)
+	for name, want := range map[string]string{
+		"z/..":  "path segment",
+		"z//x":  "empty path segment",
+		"~/x//": "empty path segment",
+		"/lead": `starts with "/"`,
+	} {
+		// Pages of one name: "a" is listed before some of the bad ones.
+		s.buckets["b"] = map[string]string{name: "1", "a": "2"}
+		s.log = nil
+		refused(t, want, "bucket", "delete", "--name", "b", "--recursive")
+		refused(t, "(nothing deleted)", "bucket", "delete", "--name", "b", "--recursive", "--confirm")
+		if d := s.requests("DELETE"); len(d) != 0 {
+			t.Fatalf("%q: deleted %v", name, d)
+		}
+	}
+}
+
+// Past the listing's page bound the names are not all checked: it says so, and
+// the delete goes on as far as the bound.
+func TestRecursiveDeletePastThePageBound(t *testing.T) {
+	_, s := newStore(t)
+	lowerPages(t, 1, 2)
+	s.buckets["b"] = map[string]string{"a": "1", "b": "2", "c": "3"}
+	out := mustOsvm(t, "bucket", "delete", "--name", "b", "--recursive")
+	if !strings.Contains(out, "only the names of the first 2 pages were checked") || !strings.Contains(out, "nothing deleted") {
+		t.Fatalf("plan: %q", out)
+	}
+	refused(t, "2 object(s) already deleted): list: more than 2 pages", "bucket", "delete", "--name", "b", "--recursive", "--confirm")
+}
