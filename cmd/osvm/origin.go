@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/gophercloud/gophercloud/v2"
@@ -51,9 +52,11 @@ func (g *originGuard) learn(result gophercloud.AuthResult) {
 		}
 	}
 	for _, s := range urls {
-		// An unreadable URL gives a value which is no request's origin.
+		// An empty or unreadable URL names no origin and is not one.
 		var u url.URL
-		_ = u.UnmarshalBinary([]byte(s))
+		if err := u.UnmarshalBinary([]byte(s)); err != nil || u.Host == "" {
+			continue
+		}
 		g.endpoints = append(g.endpoints, u)
 	}
 }
@@ -88,9 +91,32 @@ func (g *originGuard) RoundTrip(r *http.Request) (*http.Response, error) {
 	return nil, fmt.Errorf("request to %s://%s refused: %s", r.URL.Scheme, r.URL.Host, why)
 }
 
-// quietError takes the query, and an unreadable Location, out of a transport
-// error: net/http quotes both. An error which wraps one is left whole.
+// Where a URL's query shows in an error message: a URL net/url could not parse
+// (quoted, and it may hold spaces), the URL of an unexpected status (bracketed),
+// and any other http URL.
+var (
+	queryOfUnparsed = regexp.MustCompile(`(parse "(?:\\.|[^"\\?])*)\?(?:\\.|[^"\\])*`)
+	queryOfStatus   = regexp.MustCompile(`(when accessing \[[A-Z]+ [^?\n]*?)\?[^\n]*?(\], but got )`)
+	queryOfURL      = regexp.MustCompile(`(?i)(https?://[^\s"?\]]*)\?[^\s"\]]*`)
+)
+
+// quietMessage takes the queries out of a message about to be printed. It is for
+// the errors quietError never sees: those of building a request, and those
+// gophercloud wraps around another.
+func quietMessage(s string) string {
+	s = queryOfUnparsed.ReplaceAllString(s, "$1")
+	s = queryOfStatus.ReplaceAllString(s, "$1$2")
+	return queryOfURL.ReplaceAllString(s, "$1")
+}
+
+// quietError takes the query out of an unexpected status, and the query and an
+// unreadable Location out of a transport error: net/http quotes both. An error
+// which wraps one is left whole.
 func quietError(err error) error {
+	if se, ok := err.(gophercloud.ErrUnexpectedResponseCode); ok {
+		se.URL, _, _ = strings.Cut(se.URL, "?")
+		return se
+	}
 	ue, ok := err.(*url.Error)
 	if !ok {
 		return err
@@ -104,7 +130,7 @@ func quietError(err error) error {
 }
 
 // quietRetry is the RetryFunc of every signed-in client. It retries nothing: it
-// is the one place gophercloud hands every transport error to.
+// is the one place gophercloud hands every transport and status error to.
 func quietRetry(_ context.Context, _, _ string, _ *gophercloud.RequestOpts, err error, _ uint) error {
 	return quietError(err)
 }
