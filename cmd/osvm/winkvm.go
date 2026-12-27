@@ -489,8 +489,12 @@ func readConsole(path string) (string, error) {
 	return string(b), nil
 }
 
-// guestText makes a text of the guest safe to print: escaped and bounded.
-func guestText(s string) string { return capText(cleanText(s)) }
+// guestText makes a text of the guest safe to print: escaped and bounded. The
+// GitHub Actions runner obeys "##[command]" ANYWHERE in a log line (ActionCommand
+// TryParse), so a prefix does not disarm it; "::" counts only at the start.
+func guestText(s string) string {
+	return capText(strings.ReplaceAll(cleanText(s), "##[", `#\u0023[`))
+}
 
 // consoleProgress prints the "OSVM: " lines of the guest console that are new,
 // and reports the success marker and the first FAILED line.
@@ -509,10 +513,12 @@ func consoleProgress(out string, seen map[string]bool, w io.Writer) (marker bool
 		if verdict && strings.Contains(line, "FAILED:") && failure == "" {
 			failure = guestText(line[i:])
 		}
-		if seen[line] {
+		// a copy: a substring would keep the whole console of this tick in memory
+		key := strings.Clone(capText(line))
+		if seen[key] {
 			continue
 		}
-		seen[line] = true
+		seen[key] = true
 		fmt.Fprintln(w, "guest:", guestText(line[i+len("OSVM: "):]))
 	}
 	return marker, failure
@@ -742,14 +748,14 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 				_ = cmd.Process.Kill()
 				<-done
 				sz, _ := diskBytes(p.root)
-				return fmt.Errorf("the guest console has been silent for %d minutes without %s (%d lines seen, last %q, disk %d MiB): the guest is not progressing", bound/6, buildMarker, len(seen), capText(lastLine), sz>>20)
+				return fmt.Errorf("the guest console has been silent for %d minutes without %s (%d lines seen, last %q, disk %d MiB): the guest is not progressing", bound/6, buildMarker, len(seen), guestText(lastLine), sz>>20)
 			}
 			if why := consoleSilence(ticks, firstLine, started); why != "" {
 				snapshot(p, 996, w)
 				_ = cmd.Process.Kill()
 				<-done
 				sz, _ := diskBytes(p.root)
-				return fmt.Errorf("%s (%d lines seen, last %q, disk %d MiB)", why, len(seen), capText(lastLine), sz>>20)
+				return fmt.Errorf("%s (%d lines seen, last %q, disk %d MiB)", why, len(seen), guestText(lastLine), sz>>20)
 			}
 		}
 	}

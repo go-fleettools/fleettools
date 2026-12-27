@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -162,6 +164,46 @@ func TestConsoleProgressPrintsGuestTextSafely(t *testing.T) {
 	}
 }
 
+// The runner obeys "##[command]" anywhere in a log line, so the "guest:" prefix
+// does not disarm it.
+func TestGuestTextCannotCommandTheRunner(t *testing.T) {
+	var w bytes.Buffer
+	_, f := consoleProgress("OSVM: a ##[add-mask]b\nOSVM: FAILED: ###[error]c ##\x1b[2J\n", map[string]bool{}, &w)
+	if got := w.String() + f; strings.Contains(got, "##[") {
+		t.Errorf("a runner command got through: %q", got)
+	}
+	if !strings.HasPrefix(w.String(), "guest: a #\\u0023[add-mask]b\n") {
+		t.Errorf("the command is not shown escaped: %q", w.String())
+	}
+}
+
+// The seen lines of a long build must not keep the console of every tick alive.
+func TestConsoleProgressKeepsOnlyTheLines(t *testing.T) {
+	seen := map[string]bool{}
+	pad := strings.Repeat("x", maxConsoleBytes-100)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	const ticks = 64
+	for i := range ticks {
+		consoleProgress(fmt.Sprintf("OSVM: line %d\nOSVM: %d%s\n", i, i, pad), seen, io.Discard)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	if len(seen) != 2*ticks {
+		t.Fatalf("%d lines seen, want %d", len(seen), 2*ticks)
+	}
+	for k := range seen {
+		if len(k) > maxErrText+100 {
+			t.Fatalf("a seen line of %d bytes is kept whole", len(k))
+		}
+	}
+	if grown := int64(after.HeapAlloc) - int64(before.HeapAlloc); grown > ticks*maxConsoleBytes/4 {
+		t.Errorf("%d MiB kept for %d lines", grown>>20, len(seen))
+	}
+	runtime.KeepAlive(seen)
+}
+
 func TestReadConsoleIsBounded(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "console.log")
 	if _, err := readConsole(path); !errors.Is(err, os.ErrNotExist) {
@@ -230,7 +272,7 @@ func TestRunQemuBoundsTheQuotedLastLine(t *testing.T) {
 	}
 	defer func(d time.Duration) { tickEvery = d }(tickEvery)
 	tickEvery = time.Millisecond
-	long := "OSVM: " + strings.Repeat("x", 4*maxErrText) + "\n"
+	long := "OSVM: ##[add-mask]" + strings.Repeat("x", 4*maxErrText) + "\n"
 	for name, console := range map[string]string{
 		"silent":      "OSVM: firstlogon pass\nOSVM: provision start\n" + long,
 		"never began": long,
@@ -247,7 +289,7 @@ func TestRunQemuBoundsTheQuotedLastLine(t *testing.T) {
 				t.Fatal(err)
 			}
 			err := runQemu(t.Context(), o, p, &bytes.Buffer{})
-			if err == nil || !strings.Contains(err.Error(), "truncated") || len(err.Error()) > maxErrText+1000 {
+			if err == nil || !strings.Contains(err.Error(), "truncated") || strings.Contains(err.Error(), "##[") || len(err.Error()) > maxErrText+1000 {
 				t.Fatalf("err = %.200v", err)
 			}
 		})
