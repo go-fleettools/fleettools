@@ -212,7 +212,7 @@ func (f *fakeCloud) handle(w http.ResponseWriter, r *http.Request) {
 			reply(401, `{"error":"no"}`)
 			return
 		}
-		w.Header().Set("X-Subject-Token", "tok")
+		w.Header().Set("X-Subject-Token", "fake-token-value")
 		reply(201, f.token())
 	case "GET /network/":
 		reply(200, `{"versions":[{"id":"v2.0","status":"CURRENT","links":[{"rel":"self","href":"`+f.srv.URL+`/network/v2.0/"}]}]}`)

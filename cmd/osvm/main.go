@@ -1067,14 +1067,14 @@ func connectWith(ctx context.Context, cloud string, hc *http.Client) (*clients, 
 	}
 	ao.AllowReauth = true
 	var pc *gophercloud.ProviderClient
-	if hc == nil {
-		pc, err = openstack.AuthenticatedClient(ctx, *ao)
-	} else {
-		// what AuthenticatedClient does, with the client in place first
-		if pc, err = openstack.NewClient(ao.IdentityEndpoint); err == nil {
+	// what AuthenticatedClient does, with the client and its redirect policy in
+	// place before the sign-in sends the password
+	if pc, err = openstack.NewClient(ao.IdentityEndpoint); err == nil {
+		if hc != nil {
 			pc.HTTPClient = *hc
-			err = openstack.Authenticate(ctx, pc, *ao)
 		}
+		pc.HTTPClient.CheckRedirect = keepOrigin(pc.HTTPClient.CheckRedirect)
+		err = openstack.Authenticate(ctx, pc, *ao)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("authenticate %q: %w", cloud, err)
