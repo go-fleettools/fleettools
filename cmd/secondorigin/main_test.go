@@ -125,9 +125,9 @@ func TestVerifyOrgSettings(t *testing.T) {
 		line, last         string
 	}{
 		{"not an owner", `{"type":"Organization"}`, "", 0,
-			"UNCHECKED  org settings: not visible", "verified, NOT CHECKED: org settings"},
+			"UNCHECKED  org settings: not visible", "NOT CHECKED: org settings\nverified"},
 		{"only one switch shown", `{"type":"Organization","members_can_create_pages":false}`, "", 0,
-			"UNCHECKED  org settings: not visible", "verified, NOT CHECKED: org settings"},
+			"UNCHECKED  org settings: not visible", "NOT CHECKED: org settings\nverified"},
 		{"an owner, both off", owner, "", 0,
 			"PASS       org settings: members cannot create Pages sites", "verified"},
 		{"one switch on, the other hidden", `{"type":"Organization","members_can_create_public_pages":true}`, "", 1,
@@ -155,12 +155,15 @@ func TestVerifyOrgSettings(t *testing.T) {
 			if tc.last != "" && !strings.HasSuffix(out, "\n"+tc.last+"\n") {
 				t.Fatalf("want last line %q:\n%s", tc.last, out)
 			}
+			if !strings.HasPrefix(tc.line, "UNCHECKED") && strings.Contains(out, "NOT CHECKED") {
+				t.Fatalf("everything was read, yet:\n%s", out)
+			}
 		})
 	}
 	// A run that fails for another reason still prints what it did not check.
 	f, srv := newFake(t)
 	delete(f.body, "/shell.html")
-	if code, out := verifyRun(t, srv, decl(t, nil)); code != 1 || !strings.Contains(out, "\nUNCHECKED  org settings: ") {
+	if code, out := verifyRun(t, srv, decl(t, nil)); code != 1 || !strings.Contains(out, "\nNOT CHECKED: org settings\n") {
 		t.Fatalf("code %d:\n%s", code, out)
 	}
 }

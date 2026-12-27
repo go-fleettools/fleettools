@@ -228,16 +228,19 @@ func runVerify(out, errOut io.Writer, o options) error {
 		sleep(o.wait)
 	}
 	fmt.Fprintf(out, "second origin %s, parents %s\n", d.Origin(), strings.Join(d.Parents, ", "))
-	suffix, sep := "", ", NOT CHECKED: "
+	var skipped []string
 	for _, f := range fs {
 		fmt.Fprintf(out, "%-10s %s: %s\n", f.v, f.check, f.detail)
 		if f.v == unchecked {
-			suffix, sep = suffix+sep+f.check, ", "
+			skipped = append(skipped, f.check)
 		}
+	}
+	if len(skipped) > 0 {
+		fmt.Fprintln(out, "NOT CHECKED: "+strings.Join(skipped, ", "))
 	}
 	switch status(fs) {
 	case 0:
-		fmt.Fprintln(out, "verified"+suffix)
+		fmt.Fprintln(out, "verified")
 		return nil
 	case 1:
 		return cli.Found("the second origin drifted or is gone")
