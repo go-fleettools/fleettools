@@ -394,13 +394,41 @@ func TestLastGuestLine(t *testing.T) {
 }
 
 func TestGuestQuiet(t *testing.T) {
+	specialize := "OSVM: specialize pass"
 	for _, c := range []struct {
+		name        string
+		lines       []string
 		ticks, last int
 		want        bool
-	}{{9999, 0, false}, {100 + quietTicks - 1, 100, false}, {100 + quietTicks, 100, true}} {
-		if got := guestQuiet(c.ticks, c.last); got != c.want {
-			t.Errorf("guestQuiet(%d, %d) = %t", c.ticks, c.last, got)
+	}{
+		{"no line yet", nil, 9999, 0, false},
+		{"logon, one tick early", []string{specialize, "OSVM: firstlogon pass"}, 100 + quietTicks - 1, 100, false},
+		{"logon, silent", []string{specialize, "OSVM: firstlogon pass"}, 100 + quietTicks, 100, true},
+		{"launcher, silent", []string{specialize, "OSVM: firstlogon scripts copied, launching PowerShell"}, 100 + quietTicks, 100, true},
+		{"script started, logon line lost", []string{specialize, "OSVM: provision start"}, 100 + quietTicks, 100, true},
+		// run 52012320272: OOBE took over 20 minutes and nothing of ours runs in it
+		{"specialize only", []string{specialize}, 100 + quietTicks, 100, false},
+		{"setupcomplete is not the logon", []string{specialize, "OSVM: setupcomplete"}, 100 + quietTicks, 100, false},
+	} {
+		seen := map[string]bool{}
+		for _, l := range c.lines {
+			seen[l] = true
 		}
+		if got := guestQuiet(seen, c.ticks, c.last); got != c.want {
+			t.Errorf("%s: guestQuiet = %t", c.name, got)
+		}
+	}
+	// a guest that dies before its logon is still stopped, by the longer bound
+	if consoleSilence(100+provisionTicks, 100, false) == "" {
+		t.Error("nothing bounds a guest that goes silent before its first logon")
+	}
+}
+
+// The quiet bound is armed by what the answer file prints: a reworded marker
+// would disarm it without a word.
+func TestLogonLineIsWhatTheAnswerFilePrints(t *testing.T) {
+	if !strings.Contains(firstLogonMarker, logonLine) {
+		t.Errorf("firstLogonMarker %q does not contain %q", firstLogonMarker, logonLine)
 	}
 }
 
