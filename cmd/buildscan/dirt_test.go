@@ -77,6 +77,26 @@ func TestASubmoduleNotCheckedOutMustBeEmpty(t *testing.T) {
 }
 
 // An ignored nested repository is named as "dir/": it is walked.
+// Declared before the walk test below: a directory that is listed but cannot be
+// read reaches the callback with an entry and an error, so only the error check
+// keeps it from being taken for an empty one.
+func TestAnUnreadableIgnoredDirectoryIsNotHarmless(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "shut/sub/a.go", "package a\n")
+	sub := filepath.Join(dir, "shut", "sub")
+	if err := os.Chmod(sub, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sub, 0o700) })
+	if _, err := os.ReadDir(sub); err == nil {
+		t.Skip("this user or system reads a directory without permission bits")
+	}
+	in := inputs{dir: dir, embeds: map[string][]string{}}
+	if got := in.first("shut/"); got != "shut/" {
+		t.Errorf("first(%q) = %q, want the directory itself", "shut/", got)
+	}
+}
+
 func TestTheWalkOfAnIgnoredDirectory(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "main.go", "package a\n\nimport \"embed\"\n\n//go:embed all:vcs\nvar F embed.FS\n")
