@@ -181,7 +181,8 @@ type options struct {
 func verifyCmd() *cobra.Command {
 	var o options
 	c := cli.New("verify [flags]", "Check the published second origin against .second-origin.json",
-		"Reads "+DeclFile+" and checks the published second origin against it. Exit 0 verified, 1 drifted or gone, 2 not verified.")
+		"Reads "+DeclFile+" and checks the published second origin against it. Exit 0 verified, 1 drifted or gone, 2 not verified.\n\n"+
+			"UNCHECKED marks a check whose setting the API does not show to this token: never a PASS. Its name is repeated on a \"NOT CHECKED:\" line before the verdict. Exit 0 can come with both: neither changes the exit status.")
 	c.RunE = func(cmd *cobra.Command, args []string) error {
 		if len(args) > 0 {
 			return cli.Unanswerable("verify takes no operand, got %q", args[0])
@@ -507,7 +508,14 @@ func verifyOrgSettings(d Decl, o options, token string) []finding {
 	case null("members_can_create_pages") || null("members_can_create_public_pages"):
 		add(unverified, "org settings", "a switch is null")
 	case s.Pages == nil || s.PublicPages == nil:
-		add(unchecked, "org settings", "not visible without an owner's token (members_can_create_pages, members_can_create_public_pages)")
+		var hidden []string
+		if s.Pages == nil {
+			hidden = append(hidden, "members_can_create_pages")
+		}
+		if s.PublicPages == nil {
+			hidden = append(hidden, "members_can_create_public_pages")
+		}
+		add(unchecked, "org settings", "not visible without an owner's token (%s)", strings.Join(hidden, ", "))
 	default:
 		add(pass, "org settings", "members cannot create Pages sites")
 	}

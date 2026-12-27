@@ -125,9 +125,14 @@ func TestVerifyOrgSettings(t *testing.T) {
 		line, last         string
 	}{
 		{"not an owner", `{"type":"Organization"}`, "", 0,
-			"UNCHECKED  org settings: not visible", "NOT CHECKED: org settings\nverified"},
-		{"only one switch shown", `{"type":"Organization","members_can_create_pages":false}`, "", 0,
-			"UNCHECKED  org settings: not visible", "NOT CHECKED: org settings\nverified"},
+			"UNCHECKED  org settings: not visible without an owner's token (members_can_create_pages, members_can_create_public_pages)\n",
+			"NOT CHECKED: org settings\nverified"},
+		{"only the first switch shown", `{"type":"Organization","members_can_create_pages":false}`, "", 0,
+			"UNCHECKED  org settings: not visible without an owner's token (members_can_create_public_pages)\n",
+			"NOT CHECKED: org settings\nverified"},
+		{"only the second switch shown", `{"type":"Organization","members_can_create_public_pages":false}`, "", 0,
+			"UNCHECKED  org settings: not visible without an owner's token (members_can_create_pages)\n",
+			"NOT CHECKED: org settings\nverified"},
 		{"an owner, both off", owner, "", 0,
 			"PASS       org settings: members cannot create Pages sites", "verified"},
 		{"one switch on, the other hidden", `{"type":"Organization","members_can_create_public_pages":true}`, "", 1,
@@ -165,7 +170,7 @@ func TestVerifyOrgSettings(t *testing.T) {
 				t.Fatalf("code %d, want %d with %q:\n%s", code, tc.code, tc.line, out)
 			}
 			if tc.last != "" && !strings.HasSuffix(out, "\n"+tc.last+"\n") {
-				t.Fatalf("want last line %q:\n%s", tc.last, out)
+				t.Fatalf("want the output to end with %q:\n%s", tc.last, out)
 			}
 			if !strings.HasPrefix(tc.line, "UNCHECKED") && strings.Contains(out, "NOT CHECKED") {
 				t.Fatalf("everything was read, yet:\n%s", out)
@@ -177,6 +182,20 @@ func TestVerifyOrgSettings(t *testing.T) {
 	delete(f.body, "/shell.html")
 	if code, out := verifyRun(t, srv, decl(t, nil)); code != 1 || !strings.Contains(out, "\nNOT CHECKED: org settings\n") {
 		t.Fatalf("code %d:\n%s", code, out)
+	}
+}
+
+// Exit 0 can come with a check that was not made, and `verify --help` says so.
+func TestVerifyHelpNamesUnchecked(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code := run([]string{"verify", "--help"}, &out, &errOut); code != 0 {
+		t.Fatalf("code %d:\n%s", code, errOut.String())
+	}
+	// Help goes to stderr: stdout is the command's answer.
+	for _, want := range []string{"UNCHECKED marks", `"NOT CHECKED:" line`, "Exit 0 can come with both"} {
+		if !strings.Contains(errOut.String(), want) {
+			t.Errorf("no %q in:\n%s", want, errOut.String())
+		}
 	}
 }
 
