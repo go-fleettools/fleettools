@@ -92,12 +92,14 @@ func (g *originGuard) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 // Where a URL's query shows in an error message: a URL net/url could not parse
-// (quoted, and it may hold spaces), the URL of an unexpected status (bracketed),
-// and any other http URL.
+// or a quoted http URL (both may hold spaces and brackets), the URL of an
+// unexpected status (bracketed), a URL followed by the status a plain download
+// answered, and any other http URL, up to the next blank.
 var (
-	queryOfUnparsed = regexp.MustCompile(`(parse "(?:\\.|[^"\\?])*)\?(?:\\.|[^"\\])*`)
+	queryOfUnparsed = regexp.MustCompile(`((?:parse "|(?i:"https?://))(?:\\.|[^"\\?])*)\?(?:\\.|[^"\\])*`)
 	queryOfStatus   = regexp.MustCompile(`(when accessing \[[A-Z]+ [^?\n]*?)\?[^\n]*?(\], but got )`)
-	queryOfURL      = regexp.MustCompile(`(?i)(https?://[^\s"?\]]*)\?[^\s"\]]*`)
+	queryOfAnswered = regexp.MustCompile(`(?i)(https?://[^\s"?]*)\?[^\n]*?( answered \d{3})`)
+	queryOfURL      = regexp.MustCompile(`(?i)(https?://[^\s"?]*)\?\S*`)
 )
 
 // quietMessage takes the queries out of a message about to be printed. It is for
@@ -106,6 +108,7 @@ var (
 func quietMessage(s string) string {
 	s = queryOfUnparsed.ReplaceAllString(s, "$1")
 	s = queryOfStatus.ReplaceAllString(s, "$1$2")
+	s = queryOfAnswered.ReplaceAllString(s, "$1$2")
 	return queryOfURL.ReplaceAllString(s, "$1")
 }
 

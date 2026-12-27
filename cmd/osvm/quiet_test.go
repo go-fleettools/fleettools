@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -27,6 +28,10 @@ func TestQuietMessage(t *testing.T) {
 		"status relative":     status("/v2/images?marker=sekrit"),
 		"wrapped status":      reauth.Error(),
 		"plain URL":           "cannot reach HTTPS://h/v2/images?marker=sekrit: refused",
+		"quoted":              "cannot read: Get \"HTTP://h/v2/images?marker=sek ]\\\"rit\": refused",
+		"bracket in query":    "http://h/v2/images?marker=sek]rit answered 404",
+		"blank in query":      "http://h/v2/images?marker=sek rit answered 404",
+		"IPv6 host":           "http://[::1]/v2/images?marker=sekrit answered 404",
 	} {
 		got := quietMessage(in)
 		if strings.Contains(got, "sek") || strings.Contains(got, "rit") || strings.Contains(got, "more") {
@@ -50,6 +55,16 @@ func TestStatusErrorLosesItsQuery(t *testing.T) {
 	}
 	if !gophercloud.ResponseCodeIs(got, 404) {
 		t.Errorf("the status is no longer readable: %v", got)
+	}
+}
+
+func TestStatusOfAPlainRequestLosesItsQuery(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+	_, err := get(context.Background(), "http://"+host+"/sums?sig=sek]rit")
+	if err == nil || quietMessage(err.Error()) != "http://"+host+"/sums answered 404" {
+		t.Errorf("got %v", err)
 	}
 }
 
