@@ -126,6 +126,9 @@ func TestWholeTreeFlagsOfTheLines(t *testing.T) {
 		{"job condition", []string{"jobs:\n  v:\n    if: false\n    steps:\n      - run: " + off + "\n"}, "map[]"},
 		{"unparsable", []string{step(off), "jobs: [\n"}, "map[]"},
 		{"unknown directory", []string{step(off), "jobs:\n  v:\n    steps:\n      - working-directory: ${{ inputs.d }}\n        run: go vet ./...\n"}, "map[]"},
+		// An unknown directory may be any of them, not only one below the root.
+		{"unknown directory beside another", []string{"jobs:\n  v:\n    steps:\n      - working-directory: a\n        run: " + off + "\n      - working-directory: ${{ inputs.d }}\n        run: go vet ./...\n"}, "map[]"},
+		{"home directory beside another", []string{"jobs:\n  v:\n    steps:\n      - working-directory: a\n        run: " + off + "\n      - working-directory: ~/w\n        run: go vet ./...\n"}, "map[]"},
 		{"absolute directory", []string{step(off), "jobs:\n  v:\n    steps:\n      - working-directory: /w\n        run: go vet ./...\n"}, "map[]"},
 		{"directory outside", []string{step(off), "jobs:\n  v:\n    steps:\n      - working-directory: ../w\n        run: go vet ./...\n"}, "map[]"},
 		{"unknown matrix value in the line", []string{step("go vet ${{ matrix.f }} ./...")}, "map[]"},
