@@ -366,8 +366,10 @@ func (s *scanner) holdsLine(sub string) bool {
 
 // selected is the selector e writes to, if it is the field asked about.
 func (s *scanner) selected(e ast.Expr) (*ast.SelectorExpr, bool) {
-	// Anything else leaves sel nil, which the checker recorded nothing for.
-	sel, _ := ast.Unparen(e).(*ast.SelectorExpr)
+	sel, ok := ast.Unparen(e).(*ast.SelectorExpr)
+	if !ok {
+		return nil, false
+	}
 	found := s.pkg.TypesInfo.Selections[sel]
 	return sel, found != nil && found.Kind() == types.FieldVal && s.isField(found.Obj())
 }
@@ -481,7 +483,7 @@ func (s *scanner) literal(lit *ast.CompositeLit) {
 				continue
 			}
 			paths = append(paths, path)
-			if s.isField(obj) {
+			if s.isField(origin(obj)) {
 				s.add(e.Pos(), "keyed", "<- %s in %s{}", types.ExprString(kv.Value), name)
 			}
 		}
@@ -489,4 +491,11 @@ func (s *scanner) literal(lit *ast.CompositeLit) {
 			s.add(lit.Pos(), "zero", "left zero by %s{}, which omits it", name)
 		}
 	}
+}
+
+func origin(o types.Object) types.Object {
+	if v, ok := o.(*types.Var); ok {
+		return v.Origin()
+	}
+	return o
 }

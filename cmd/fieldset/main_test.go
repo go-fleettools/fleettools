@@ -342,3 +342,38 @@ func TestOnlyExternalTestsWithoutTestsFlag(t *testing.T) {
 		t.Errorf("status %d, out %q, err %q", code, out, errOut)
 	}
 }
+
+// An expression that is no selector is answered before the type information is
+// consulted: the scanner here has none.
+func TestSelectedLeavesOtherExpressionsAlone(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("selected panicked: %v", r)
+		}
+	}()
+	if sel, ok := new(scanner).selected(&ast.Ident{Name: "x"}); sel != nil || ok {
+		t.Error(sel, ok)
+	}
+}
+
+// A field of an instance is the field its generic type declares; anything else
+// is itself.
+func TestOrigin(t *testing.T) {
+	pkg := types.NewPackage("p", "p")
+	param := types.NewTypeParam(types.NewTypeName(0, pkg, "T", nil), types.Universe.Lookup("any").Type())
+	box := types.NewNamed(types.NewTypeName(0, pkg, "box", nil), nil, nil)
+	box.SetTypeParams([]*types.TypeParam{param})
+	generic := types.NewField(0, pkg, "v", param, false)
+	box.SetUnderlying(types.NewStruct([]*types.Var{generic}, nil))
+	inst, err := types.Instantiate(nil, box, []types.Type{types.Typ[types.Int]}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	field := inst.Underlying().(*types.Struct).Field(0)
+	if field == generic || origin(field) != generic {
+		t.Errorf("instance field %v: origin %v", field, origin(field))
+	}
+	if origin(box.Obj()) != box.Obj() {
+		t.Error("an object with no other origin is itself")
+	}
+}
