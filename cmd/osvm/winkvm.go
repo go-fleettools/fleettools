@@ -193,19 +193,25 @@ const (
 	provisionTicks = 360
 	noConsoleTicks = 900
 	provisionLine  = "provision start"
-	// quietTicks (20 min): once the guest has said anything, a console that
+	logonLine      = "OSVM: firstlogon "
+	// quietTicks (20 min): once the first logon has begun, a console that
 	// gets no NEW line for this long fails the build with the last line. Run
 	// 46151100380 printed "provisioning script returned" at 15:02 and then
 	// nothing for 28 minutes until the 100 min job bound; "provision start"
 	// never came, and the 60 min bound above counts from the first line.
+	// Between "specialize pass" and "firstlogon pass" nothing of ours runs, so
+	// silence there is Windows at work (device setup, a reboot, OOBE): 7 to 24
+	// minutes in the runs that got through, and run 52012320272 was killed at 20
+	// with OOBE on its screen and the disk still growing. That stretch is
+	// bounded by provisionTicks alone.
 	quietTicks = 120
 )
 
 // diskStalled reports whether the Windows disk has not been written for
 // stallTicks (lastTick = tick of the last write diskWatch saw). It guards the Setup copy only: once the guest has said anything
 // (firstLine != 0) specialize, OOBE and first logon write little, and
-// guestQuiet watches the console instead (run 46237295757 was killed here at
-// 08:38, 18 min into specialize).
+// consoleSilence, then guestQuiet, watch the console instead (run 46237295757
+// was killed here at 08:38, 18 min into specialize).
 func diskStalled(ticks, lastTick, firstLine int) bool {
 	return firstLine == 0 && ticks-lastTick >= stallTicks
 }
@@ -221,10 +227,22 @@ func lastGuestLine(out string) string {
 	return last
 }
 
-// guestQuiet reports whether the guest has been silent for quietTicks since its
-// last new line (last = tick of that line, 0 = none yet).
-func guestQuiet(ticks, last int) bool {
-	return last != 0 && ticks-last >= quietTicks
+// logonBegun reports whether a line of the first logon, or of the provisioning
+// script it starts, is among the console lines seen.
+func logonBegun(seen map[string]bool) bool {
+	for line := range seen {
+		if strings.Contains(line, logonLine) || strings.Contains(line, provisionLine) {
+			return true
+		}
+	}
+	return false
+}
+
+// guestQuiet reports whether the guest, its first logon begun, has been silent
+// for quietTicks since its last new line (last = tick of that line, 0 = none
+// yet). Before the first logon consoleSilence bounds the wait.
+func guestQuiet(seen map[string]bool, ticks, last int) bool {
+	return last != 0 && ticks-last >= quietTicks && logonBegun(seen)
 }
 
 // consoleSilence returns why the build must fail, or "" while it may go on:
@@ -650,7 +668,7 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 			if len(seen) != lastCount {
 				lastCount, lastNew = len(seen), ticks
 			}
-			if !marker && guestQuiet(ticks, lastNew) {
+			if !marker && guestQuiet(seen, ticks, lastNew) {
 				snapshot(p, 995, w)
 				_ = cmd.Process.Kill()
 				<-done
@@ -662,7 +680,9 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 				snapshot(p, 996, w)
 				_ = cmd.Process.Kill()
 				<-done
-				return errors.New(why)
+				b, _ := os.ReadFile(p.console)
+				sz, _ := diskBytes(p.root)
+				return fmt.Errorf("%s (%d lines seen, last %q, disk %d MiB)", why, len(seen), lastGuestLine(string(b)), sz>>20)
 			}
 		}
 	}
