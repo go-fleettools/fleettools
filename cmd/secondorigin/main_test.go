@@ -27,6 +27,7 @@ type fake struct {
 	body  map[string]string
 	head  map[string]map[string]string
 	hits  map[string]int
+	later map[string]string // body from the second read of a path on; "" answers 500
 }
 
 func newFake(t *testing.T) (*fake, *httptest.Server) {
@@ -58,6 +59,13 @@ func newFake(t *testing.T) (*fake, *httptest.Server) {
 			return
 		}
 		b, ok := f.body[r.URL.Path]
+		if l, set := f.later[r.URL.Path]; set && f.hits[r.URL.Path] > 1 {
+			if l == "" {
+				w.WriteHeader(500)
+				return
+			}
+			b, ok = l, true
+		}
 		if !ok {
 			w.WriteHeader(404)
 			return
@@ -103,6 +111,121 @@ func TestVerifyPasses(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("no %q in:\n%s", want, out)
 		}
+	}
+}
+
+// The organisation's Pages switches are shown to an owner only. Unread is its
+// own verdict: it is printed and named, it is never a PASS, and a token that is
+// not an owner's does not fail the run.
+func TestVerifyOrgSettings(t *testing.T) {
+	const owner = `{"type":"Organization","members_can_create_pages":false,"members_can_create_public_pages":false}`
+	cases := []struct {
+		name, first, later string
+		code               int
+		line, last         string
+	}{
+		{"not an owner", `{"type":"Organization"}`, "", 0,
+			"UNCHECKED  org settings: not visible without an owner's token (members_can_create_pages, members_can_create_public_pages)\n",
+			"NOT CHECKED: org settings\nverified"},
+		{"only the first switch shown", `{"type":"Organization","members_can_create_pages":false}`, "", 0,
+			"UNCHECKED  org settings: not visible without an owner's token (members_can_create_public_pages)\n",
+			"NOT CHECKED: org settings\nverified"},
+		{"only the second switch shown", `{"type":"Organization","members_can_create_public_pages":false}`, "", 0,
+			"UNCHECKED  org settings: not visible without an owner's token (members_can_create_pages)\n",
+			"NOT CHECKED: org settings\nverified"},
+		{"an owner, both off", owner, "", 0,
+			"PASS       org settings: members cannot create Pages sites", "verified"},
+		{"one switch on, the other hidden", `{"type":"Organization","members_can_create_public_pages":true}`, "", 1,
+			"FAIL       org settings: members may create Pages sites", ""},
+		{"the read fails", `{"type":"Organization"}`, "500", 2,
+			"UNVERIFIED org settings: the API answered 500", ""},
+		{"the answer is garbage", `{"type":"Organization"}`, `<html>`, 2,
+			"UNVERIFIED org settings: unreadable answer", ""},
+		{"an empty object", `{"type":"Organization"}`, `{}`, 2,
+			"UNVERIFIED org settings: the answer is not an organisation", ""},
+		{"a null body", `{"type":"Organization"}`, `null`, 2,
+			"UNVERIFIED org settings: the answer is not an organisation", ""},
+		{"an error message", `{"type":"Organization"}`, `{"message":"Server Error"}`, 2,
+			"UNVERIFIED org settings: the answer is not an organisation", ""},
+		{"a user", `{"type":"Organization"}`, `{"type":"User"}`, 2,
+			"UNVERIFIED org settings: the answer is not an organisation", ""},
+		{"a null switch", `{"type":"Organization","members_can_create_pages":null,"members_can_create_public_pages":false}`, "", 2,
+			"UNVERIFIED org settings: a switch is null", ""},
+		{"the other switch null", `{"type":"Organization","members_can_create_public_pages":null}`, "", 2,
+			"UNVERIFIED org settings: a switch is null", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, srv := newFake(t)
+			f.body["/orgs/"+org] = tc.first
+			switch tc.later {
+			case "":
+			case "500":
+				f.later = map[string]string{"/orgs/" + org: ""}
+			default:
+				f.later = map[string]string{"/orgs/" + org: tc.later}
+			}
+			code, out := verifyRun(t, srv, decl(t, nil))
+			if code != tc.code || !strings.Contains(out, tc.line) {
+				t.Fatalf("code %d, want %d with %q:\n%s", code, tc.code, tc.line, out)
+			}
+			if tc.last != "" && !strings.HasSuffix(out, "\n"+tc.last+"\n") {
+				t.Fatalf("want the output to end with %q:\n%s", tc.last, out)
+			}
+			if !strings.HasPrefix(tc.line, "UNCHECKED") && strings.Contains(out, "NOT CHECKED") {
+				t.Fatalf("everything was read, yet:\n%s", out)
+			}
+		})
+	}
+	// A run that fails for another reason still prints what it did not check.
+	f, srv := newFake(t)
+	delete(f.body, "/shell.html")
+	if code, out := verifyRun(t, srv, decl(t, nil)); code != 1 || !strings.Contains(out, "\nNOT CHECKED: org settings\n") {
+		t.Fatalf("code %d:\n%s", code, out)
+	}
+}
+
+// Exit 0 can come with a check that was not made, and `verify --help` says so.
+func TestVerifyHelpNamesUnchecked(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code := run([]string{"verify", "--help"}, &out, &errOut); code != 0 {
+		t.Fatalf("code %d:\n%s", code, errOut.String())
+	}
+	// Help goes to stderr: stdout is the command's answer.
+	for _, want := range []string{"UNCHECKED marks", `"NOT CHECKED:" line`, "Exit 0 can come with both"} {
+		if !strings.Contains(errOut.String(), want) {
+			t.Errorf("no %q in:\n%s", want, errOut.String())
+		}
+	}
+}
+
+// A list without the declared repository, which was just read as public, is
+// partial: it cannot say there is no other site. What it does show still counts,
+// and the settings are read and printed whatever became of the list.
+func TestVerifyOrgRepositoryList(t *testing.T) {
+	const partial = "UNVERIFIED org pages: the repository list does not hold"
+	const settings = "UNCHECKED  org settings: "
+	cases := []struct {
+		name, list string
+		code       int
+		line       string
+	}{
+		{"null", `null`, 2, partial},
+		{"empty", `[]`, 2, partial},
+		{"without the declared repository", `[{"name":"old","has_pages":false,"private":true}]`, 2, partial},
+		{"partial, yet showing another site", `[{"name":"site","has_pages":true,"private":false}]`, 1, "FAIL       org pages: another Pages site"},
+		{"not a list", `{}`, 2, "UNVERIFIED org repositories: unreadable answer"},
+		{"a site of unknown state", `[{"name":"x"}]`, 2, "UNVERIFIED org repositories: the answer does not say"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, srv := newFake(t)
+			f.body["/orgs/"+org+"/repos"] = tc.list
+			code, out := verifyRun(t, srv, decl(t, nil))
+			if code != tc.code || !strings.Contains(out, tc.line) || !strings.Contains(out, settings) {
+				t.Fatalf("code %d, want %d with %q and %q:\n%s", code, tc.code, tc.line, settings, out)
+			}
+		})
 	}
 }
 
