@@ -466,6 +466,32 @@ func qemuArgs(o kvmOpts, p kvmPaths) []string {
 // processLine starts each line of the process list winfirstlogon.cmd sends.
 const processLine = "OSVM: process at "
 
+// maxConsoleBytes bounds the guest console: it is read again on every tick, and
+// each distinct line is kept and printed. A build writes about a hundred lines.
+const maxConsoleBytes = 1 << 20
+
+// readConsole returns the guest console, or an error once it is over
+// maxConsoleBytes. The file is there before the guest starts, so one that cannot
+// be read is a fault of the host, not a silent guest.
+func readConsole(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("guest console: %w", err)
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxConsoleBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("guest console: %w", err)
+	}
+	if len(b) > maxConsoleBytes {
+		return "", fmt.Errorf("the guest wrote more than %d KiB on its console: it is not following the build script", maxConsoleBytes>>10)
+	}
+	return string(b), nil
+}
+
+// guestText makes a text of the guest safe to print: escaped and bounded.
+func guestText(s string) string { return capText(cleanText(s)) }
+
 // consoleProgress prints the "OSVM: " lines of the guest console that are new,
 // and reports the success marker and the first FAILED line.
 func consoleProgress(out string, seen map[string]bool, w io.Writer) (marker bool, failure string) {
@@ -481,13 +507,13 @@ func consoleProgress(out string, seen map[string]bool, w io.Writer) (marker bool
 			marker = true
 		}
 		if verdict && strings.Contains(line, "FAILED:") && failure == "" {
-			failure = line[i:]
+			failure = guestText(line[i:])
 		}
 		if seen[line] {
 			continue
 		}
 		seen[line] = true
-		fmt.Fprintln(w, "guest:", line[i+len("OSVM: "):])
+		fmt.Fprintln(w, "guest:", guestText(line[i+len("OSVM: "):]))
 	}
 	return marker, failure
 }
@@ -633,12 +659,18 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 	seen := map[string]bool{}
 	marker := false
 	lastLine := ""
-	read := func() string {
-		b, _ := os.ReadFile(p.console)
-		lastLine = lastGuestLine(string(b))
-		m, fail := consoleProgress(string(b), seen, w)
+	read := func() error {
+		out, err := readConsole(p.console)
+		if err != nil {
+			return err
+		}
+		lastLine = lastGuestLine(out)
+		m, fail := consoleProgress(out, seen, w)
 		marker = marker || m
-		return fail
+		if fail != "" {
+			return fmt.Errorf("the guest reported a failure: %s", fail)
+		}
+		return nil
 	}
 	ticks, shots := 0, 0
 	var disk diskWatch
@@ -650,8 +682,8 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 		case err := <-done:
 			fail := read()
 			switch {
-			case fail != "":
-				return fmt.Errorf("the guest reported a failure: %s", fail)
+			case fail != nil:
+				return fail
 			case err != nil:
 				return fmt.Errorf("qemu ended: %w", err)
 			case !marker:
@@ -687,11 +719,11 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 					return fmt.Errorf("the Windows disk was not written for %d minutes (%d MiB): Setup is not installing", stallTicks/6, size>>20)
 				}
 			}
-			if fail := read(); fail != "" {
+			if fail := read(); fail != nil {
 				snapshot(p, 998, w)
 				_ = cmd.Process.Kill()
 				<-done
-				return fmt.Errorf("the guest reported a failure: %s", fail)
+				return fail
 			}
 			started := false
 			for line := range seen {
@@ -710,14 +742,14 @@ func runQemu(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {
 				_ = cmd.Process.Kill()
 				<-done
 				sz, _ := diskBytes(p.root)
-				return fmt.Errorf("the guest console has been silent for %d minutes without %s (%d lines seen, last %q, disk %d MiB): the guest is not progressing", bound/6, buildMarker, len(seen), lastLine, sz>>20)
+				return fmt.Errorf("the guest console has been silent for %d minutes without %s (%d lines seen, last %q, disk %d MiB): the guest is not progressing", bound/6, buildMarker, len(seen), capText(lastLine), sz>>20)
 			}
 			if why := consoleSilence(ticks, firstLine, started); why != "" {
 				snapshot(p, 996, w)
 				_ = cmd.Process.Kill()
 				<-done
 				sz, _ := diskBytes(p.root)
-				return fmt.Errorf("%s (%d lines seen, last %q, disk %d MiB)", why, len(seen), lastLine, sz>>20)
+				return fmt.Errorf("%s (%d lines seen, last %q, disk %d MiB)", why, len(seen), capText(lastLine), sz>>20)
 			}
 		}
 	}
