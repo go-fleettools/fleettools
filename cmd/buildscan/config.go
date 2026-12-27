@@ -65,6 +65,9 @@ type config struct {
 	// configuration as the host platform instead. An out-parameter, not part of
 	// the configuration, so not in key().
 	onHost *bool
+	// retagged, when set, receives why vetModule added build tags to this
+	// configuration. An out-parameter like onHost.
+	retagged *string
 }
 
 // vetVerbRE finds a `go vet` command among a step's commands.

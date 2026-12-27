@@ -42,15 +42,16 @@ package main
 // cache: evidence that vanishes on its own is not evidence). The gate asks for
 // the record of the tree it is about to push, so a pass for an older tree does
 // not count -- editing anything changes the tree, which is the whole property.
-// No record is written when the working tree has uncommitted changes: the vet
-// would have compiled bytes that HEAD does not hold. "Uncommitted" is looked at
-// as the vet starts and as it ends, on the same tree; an edit made and reverted
-// in between is not seen (that would take vetting a private checkout of HEAD).
+// No record is written when the vet may have compiled bytes that HEAD does not
+// hold (treeDirt: changed, untracked, ignored build inputs, assume-unchanged,
+// skip-worktree, submodules). It is asked as the vet starts, before the lanes are
+// read, and as it ends, on the same tree; an edit made and reverted in between is
+// not seen (dirt.go says why a private checkout of HEAD was not used).
 //
 // A record's configs are only those that ran as declared. skipped (directory not
-// in the tree, or a step compiling outside the checkout) and substituted (foreign
-// cgo vetted as the host) are listed apart, with why; the gate allows them, since
-// no vet on this host could run them, and says NOT JUDGED.
+// in the tree, a step compiling outside the checkout, or a lane that compiled
+// nothing) and substituted (foreign cgo vetted as the host, or build tags added)
+// are listed apart, with why; the gate allows them and says NOT JUDGED.
 //
 // # WHEN IT CANNOT READ
 //
@@ -234,6 +235,15 @@ func recordVet(stderr io.Writer, dir string, f finding) {
 		fmt.Fprintf(stderr, "buildscan: no record: the working tree has uncommitted changes, so this pass describes bytes HEAD does not hold; commit and vet again\n")
 		return
 	}
+	dirt, err := treeDirt(dir) // what that status leaves out
+	if err != nil {
+		fmt.Fprintf(stderr, "buildscan: no record: %v\n", oneLine(err))
+		return
+	}
+	if dirt != "" {
+		fmt.Fprintf(stderr, "buildscan: no record: %s; commit and vet again\n", dirt)
+		return
+	}
 	tree, err := gitIn(dir, "rev-parse", "HEAD^{tree}")
 	if err != nil {
 		fmt.Fprintf(stderr, "buildscan: no record: %v\n", oneLine(err))
@@ -303,10 +313,13 @@ func laneSummary(skipped, substituted []string) string {
 var headTree = gitIn
 
 // cleanTree is the HEAD tree of the repository at dir when its working tree is
-// clean, else "".
+// clean (treeDirt), else "".
 func cleanTree(dir string) string {
 	st, err := gitIn(dir, "status", "--porcelain")
 	if err != nil || strings.TrimSpace(st) != "" {
+		return ""
+	}
+	if dirt, err := treeDirt(dir); err != nil || dirt != "" {
 		return ""
 	}
 	// Whatever a failed rev-parse printed is not a tree to file a record under.

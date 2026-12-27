@@ -38,7 +38,7 @@ func TestReportSaysInheritedForAConfigurationTheBaseAlreadyFails(t *testing.T) {
 		orphans:      map[string][]string{},
 		unbuilt:      map[string]int{},
 		inherited:    []string{"x"},
-		inheritedCfg: []string{"linux/amd64"},
+		inheritedCfg: []string{config{goos: "linux", goarch: "amd64", dir: "."}.key()},
 	}
 	var out bytes.Buffer
 	report([]finding{f}, false, true, true, true, &out)

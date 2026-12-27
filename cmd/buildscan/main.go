@@ -5,7 +5,8 @@
 //	buildscan                  # the whole fleet, under the GitHub root
 //	buildscan -root DIR        # somewhere else
 //	buildscan -repo o/r        # one repository, verbosely
-//	buildscan -vet             # also COMPILE: go vet under each configuration
+//	buildscan -vet -dir D      # also COMPILE: go vet under each configuration
+//	                           # (-vet needs -dir, -repo or -root)
 //	buildscan -all             # include the repositories that are fine
 //	buildscan -fail            # exit 1 if anything is found
 //
@@ -229,12 +230,18 @@ fleet's layout, so they cannot be combined with it.
 --vet also runs go vet under each configuration, which COMPILES the tree. A pass
 on a clean, committed repository root is RECORDED, keyed by the HEAD tree, under
 the user config directory (BUILDSCAN_RECORDS overrides). A record lists as
-passed only what ran as declared. A lane whose directory is not in the tree, or
-that compiles outside the checkout, is filed as skipped; a foreign cgo lane with
-no C toolchain here, vetted as the host instead, as substituted. The gate allows
-both and says NOT JUDGED for them. No record is written if HEAD or the working
-tree was not the same, and clean, as the vet started and ended; an edit made and
-reverted while the vet ran is not seen.
+passed only what ran as declared. A lane whose directory is not in the tree,
+that compiles outside the checkout, or that compiled nothing, is filed as
+skipped; a foreign cgo lane with no C toolchain here, vetted as the host instead
+(unless Go errors show beside the C ones, which fail it), or a lane vetted with
+build tags added, as substituted. The gate allows both and says NOT JUDGED for
+them; NOT JUDGED lanes do not change the exit code. No record is written if HEAD
+or the working tree was not the same, and clean, as the vet started and ended.
+Clean includes: no untracked file, no ignored file the build can read, nothing
+marked assume-unchanged or skip-worktree, submodules alike. Not seen: an edit
+made and reverted while the vet ran, and bytes outside the repository.
+
+--vet needs --dir, --repo or --root: without one it exits 2.
 
 --hook is the push gate (gate.go): as a PreToolUse hook on Bash it refuses a
 gitpush whose commits add or change platform-specific Go (build constraint,
@@ -298,7 +305,7 @@ func RootCmd() *cobra.Command {
 	f.StringVar(&only, "repo", "", "scan this owner/name only, and say more about it")
 	f.StringVar(&one, "dir", "", "scan this directory, whatever it is called:\n"+
 		"a worktree made for a measurement is not under owner/name")
-	f.BoolVar(&vet, "vet", false, "also run go vet under each configuration, which COMPILES the tree")
+	f.BoolVar(&vet, "vet", false, "also run go vet under each configuration, which COMPILES the tree (needs --dir, --repo or --root)")
 	f.BoolVar(&gorootOK, "goroot-checkout", false, "with --dir and --vet, EXECUTE a GOROOT checkout's own bin/go (built here: untracked and ignored)\n"+
 		"to vet it as its CI does (`go vet std`); never done without this flag")
 	f.BoolVar(&hook, "hook", false, "answer a Claude Code PreToolUse payload on stdin: refuse a gitpush that adds or changes\n"+
@@ -313,9 +320,18 @@ func run(argv []string, stdout, stderr io.Writer) int {
 	return cli.Drive(RootCmd(), argv, stdout, stderr)
 }
 
+// scanTree is scan, apart so a test can move the repository between the start
+// tree and the lanes.
+var scanTree = scan
+
 // scanAll is the command's work. The name avoids `scan`, which this package
 // already uses for one repository.
 func scanAll(stdout, stderr io.Writer, root, only, one string, vet, all, fail, gorootOK bool) int {
+	// ⛔ --vet compiles, and takes long: the whole fleet only when asked by name.
+	if vet && one == "" && only == "" && root == "" {
+		fmt.Fprintln(stderr, "buildscan: --vet needs --dir, --repo or --root: it compiles, so the whole fleet is vetted only when --root names it")
+		return 2
+	}
 	if one != "" && (only != "" || root != "") {
 		fmt.Fprintln(stderr, "buildscan: --dir names one directory; --root and --repo name a place in the fleet's layout")
 		return 2
@@ -357,6 +373,9 @@ func scanAll(stdout, stderr io.Writer, root, only, one string, vet, all, fail, g
 		// checkout.Repos answers in paths RELATIVE to the root, which is what
 		// the report wants to print; the scan needs the directory.
 		path := filepath.Join(dir, r)
+		// Read BEFORE the lanes are: a commit in between would otherwise file the
+		// new tree under the old tree's configurations.
+		var before string
 		// A directory reached through a symlink walks as a single FILE rather
 		// than as a tree: WalkDir lstats what it is given and does not follow
 		// it. That read as "no Go files here" the first time this tool was
@@ -364,7 +383,10 @@ func scanAll(stdout, stderr io.Writer, root, only, one string, vet, all, fail, g
 		if resolved, err := filepath.EvalSymlinks(path); err == nil {
 			path = resolved
 		}
-		f, err := scan(path, r)
+		if vet {
+			before = cleanTree(path)
+		}
+		f, err := scanTree(path, r)
 		if err != nil {
 			fmt.Fprintf(stderr, "buildscan: %s: %v\n", r, err)
 			continue
@@ -374,7 +396,6 @@ func scanAll(stdout, stderr io.Writer, root, only, one string, vet, all, fail, g
 		}
 		if vet {
 			announceGoroot(stderr, path, gorootOK)
-			before := cleanTree(path)
 			f.startTree = &before
 			if gorootOK && isGoroot(path) {
 				f.vetFail, f.unjudged = vetGoroot(f, path, stderr)
@@ -642,8 +663,10 @@ func (f finding) ran() int {
 // each with why.
 func laneNotes(f finding) (skipped, substituted []string) {
 	for _, c := range f.configs {
-		if why, ok := f.skipped[c.vetKey()]; ok {
-			skipped = append(skipped, c.key()+": "+why)
+		for _, k := range []string{c.vetKey(), c.key()} {
+			if why, ok := f.skipped[k]; ok {
+				skipped = append(skipped, c.key()+": "+why)
+			}
 		}
 		if why, ok := f.substituted[c.vetKey()]; ok {
 			substituted = append(substituted, c.key()+": "+why)
@@ -658,13 +681,14 @@ func laneNotes(f finding) (skipped, substituted []string) {
 // inherited or unjudged.
 func (f finding) ranAsDeclared(c config) bool {
 	_, skip := f.skipped[c.vetKey()]
+	_, empty := f.skipped[c.key()]
 	_, sub := f.substituted[c.vetKey()]
 	// ⛔ By vetKey: jobs naming different packages are vetted as ONE merged
 	// configuration, whose key() is none of theirs.
 	inherited := slices.ContainsFunc(f.inheritedCfg, func(k string) bool {
 		return k == c.key() || strings.HasPrefix(k, c.vetKey()+" p=")
 	})
-	return !skip && !sub && !inherited && !slices.Contains(f.unjudged, c.goos+"/"+c.goarch)
+	return !skip && !empty && !sub && !inherited && !slices.Contains(f.unjudged, c.goos+"/"+c.goarch)
 }
 
 // vetLanes compiles each configuration's OWN module, and only that one.
@@ -676,13 +700,13 @@ func (f finding) ranAsDeclared(c config) bool {
 //
 // It files in f.skipped and f.substituted what it did not vet as declared.
 func vetLanes(f *finding, dir string) []vetFailure {
-	mods, err := modules(dir)
+	f.skipped, f.substituted = map[string]string{}, map[string]string{}
+	mods, err := laneModules(f, dir)
 	if err != nil || len(mods) == 0 {
 		return nil
 	}
 	var out []vetFailure
 	done := map[string]bool{}
-	f.skipped, f.substituted = map[string]string{}, map[string]string{}
 	for _, c := range mergeVet(f.configs) {
 		if done[c.key()] {
 			continue
@@ -705,17 +729,14 @@ func vetLanes(f *finding, dir string) []vetFailure {
 			f.skipped[c.vetKey()] = "the step compiles in a directory outside the checkout"
 			continue
 		}
-		onHost := false
-		c.onHost = &onHost
+		onHost, retagged := false, ""
+		c.onHost, c.retagged = &onHost, &retagged
+		built, failed := map[string]bool{}, false
 		for _, m := range modulesOf(c.dir, mods) {
-			var exempt map[string][]string
-			var exclude []*regexp.Regexp
-			if m == "." {
-				exempt = vetExemptions(dir)
-				exclude = vetExclusions(dir)
-			}
+			exempt, exclude := vetRules(dir, m)
 			b, err := vetModule(c, filepath.Join(dir, m), exempt, exclude)
 			if err == nil {
+				markBuilt(built, c, string(b))
 				continue
 			}
 			// ⛔ NoGoError alone is "no file of this package belongs to this
@@ -723,19 +744,77 @@ func vetLanes(f *finding, dir string) []vetFailure {
 			if noGoOnly(string(b)) {
 				// ⛔ go reports package-load errors INSTEAD of vetting the rest, so
 				// the other packages of the list have not been judged: vet each one.
-				b, err = vetEachPackage(c, filepath.Join(dir, m), exempt, exclude)
+				b, err = vetEachPackage(c, filepath.Join(dir, m), exempt, exclude, built)
 				if err == nil {
 					continue
 				}
 			}
+			failed = true
 			out = append(out, vetFailure{cfg: c, module: m, err: firstError(string(b), err), out: string(b)})
 		}
+		var why []string
+		if retagged != "" {
+			why = append(why, retagged)
+		}
 		if onHost {
-			f.substituted[c.vetKey()] = fmt.Sprintf("vetted as %s/%s: no C toolchain here for %s/%s, so its platform-specific files were not compiled",
-				runtime.GOOS, runtime.GOARCH, c.goos, c.goarch)
+			why = append(why, fmt.Sprintf("vetted as %s/%s: no C toolchain here for %s/%s, so its platform-specific files were not compiled",
+				runtime.GOOS, runtime.GOARCH, c.goos, c.goarch))
+		}
+		if len(why) > 0 {
+			f.substituted[c.vetKey()] = strings.Join(why, "; ")
+		}
+		if failed {
+			continue
+		}
+		// ⛔ A lane that compiled nothing did not pass. By key(), not vetKey():
+		// of two jobs merged here, one may have compiled and the other not.
+		for _, d := range f.configs {
+			if d.vetKey() != c.vetKey() {
+				continue
+			}
+			got := built
+			// The merged run was ./..., which does not say what the narrower
+			// packages of d compiled: ask them alone.
+			if slices.Contains(pkgsOf(c), "./...") && !slices.Contains(pkgsOf(d), "./...") {
+				d.onHost, d.retagged, got = c.onHost, c.retagged, map[string]bool{}
+				for _, m := range modulesOf(d.dir, mods) {
+					exempt, exclude := vetRules(dir, m)
+					// Only what compiled matters: the merged run has judged.
+					_, _ = vetEachPackage(d, filepath.Join(dir, m), exempt, exclude, got)
+				}
+			}
+			if got["./..."] || slices.ContainsFunc(pkgsOf(d), func(p string) bool { return got[p] }) {
+				continue
+			}
+			f.skipped[d.key()] = fmt.Sprintf("compiled nothing: no file of the packages it names builds for %s/%s", d.goos, d.goarch)
 		}
 	}
 	return out
+}
+
+// laneModules is modules(dir), filing every lane of f as skipped when there is
+// none to vet them in.
+func laneModules(f *finding, dir string) ([]string, error) {
+	mods, err := modules(dir)
+	if err != nil || len(mods) == 0 {
+		for _, c := range f.configs {
+			f.skipped[c.vetKey()] = "no module was found to vet"
+		}
+	}
+	return mods, err
+}
+
+// retagTags is the tags the lane c is retried with in a module where every file
+// is build-constrained; when there are any, c files why it did not run as
+// written.
+func retagTags(c config, modDir string) []string {
+	tags := constrainedOnlyTags(modDir)
+	// ⛔ Not the step as written, even when a tag names an OS.
+	if len(tags) > 0 && c.retagged != nil {
+		*c.retagged = fmt.Sprintf("vetted with -tags=%s: every file of the module is build-constrained, so the step as written compiles nothing",
+			strings.Join(mergeTags(c.tags, tags), ","))
+	}
+	return tags
 }
 
 // vetModule vets one module for one configuration. Packages the repository's CI
@@ -749,7 +828,7 @@ func vetModule(c config, modDir string, exempt map[string][]string, exclude []*r
 		// ⛔ Only when EVERY file of the module carries a build constraint (a Hugo
 		// site's `//go:build tools` kit.go): the module is real, and a tag the files
 		// themselves name is what compiles it. Any other "no packages" stays a failure.
-		if tags := constrainedOnlyTags(modDir); len(tags) > 0 {
+		if tags := retagTags(c, modDir); len(tags) > 0 {
 			t := c
 			t.tags = mergeTags(c.tags, tags)
 			return vetOnce(t, modDir, exempt, exclude)
@@ -757,6 +836,12 @@ func vetModule(c config, modDir string, exempt map[string][]string, exclude []*r
 	}
 	if err == nil || !cgoCrossBlocked(c, string(b)) {
 		return b, err
+	}
+	// ⛔ The same output can hold a Go error beside the C toolchain's: the host
+	// vet would not see it in a platform file, and it would be lost. Answer it
+	// alone, under its package header.
+	if goErrs := goComplaints(string(b)); goErrs != "" {
+		return []byte(goErrs), err
 	}
 	// ⛔ A cgo build of ANOTHER platform needs that platform's C toolchain, which
 	// this machine does not have: the C compiler's own errors are not a verdict
@@ -769,6 +854,42 @@ func vetModule(c config, modDir string, exempt map[string][]string, exclude []*r
 		*c.onHost = true
 	}
 	return vetOnce(h, modDir, exempt, exclude)
+}
+
+// vetRules is what a checkout exempts and excludes for its module m; only the
+// root module has any.
+func vetRules(dir, m string) (exempt map[string][]string, exclude []*regexp.Regexp) {
+	if m != "." {
+		return nil, nil
+	}
+	return vetExemptions(dir), vetExclusions(dir)
+}
+
+// cDiagnosticRE:what a C compiler says about a line of a .go file (a cgo
+// preamble), and cgo's own complaint when the headers are missing.
+var cDiagnosticRE = regexp.MustCompile(`^(?:fatal )?(?:error|warning|note):|could not determine kind of name for C\.`)
+
+// goComplaints keeps the Go compiler's and vet's own complaints in out, each
+// group under its "# package" header; "" for none.
+func goComplaints(out string) string {
+	var kept []string
+	header := ""
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "# ") {
+			header = line
+			continue
+		}
+		m := complaintRE.FindStringSubmatch(line)
+		if m == nil || cDiagnosticRE.MatchString(m[2]) {
+			continue
+		}
+		if header != "" {
+			kept, header = append(kept, header), ""
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
 }
 
 // cToolchainRE matches the lines a C compiler or the cgo tool print when they
@@ -901,6 +1022,10 @@ func vetOnce(c config, modDir string, exempt map[string][]string, exclude []*reg
 	}
 	var all []byte
 	var firstErr error
+	if len(plain) == 0 && len(exempt) == 0 {
+		// Nothing left to run: say so as go does, or this reads as a pass.
+		return []byte(`go: warning: "./..." matched no packages`), nil
+	}
 	if len(plain) > 0 {
 		b, err := run(append(base, plain...)...)
 		if err != nil {
@@ -1123,7 +1248,7 @@ func report(found []finding, verbose, all, fail, vetted bool, w io.Writer) int {
 			}
 		} else if len(f.inheritedCfg) > 0 {
 			fmt.Fprintf(w, "  go vet judged %d of %d; INHERITED, not judged (the base has the same findings): %s\n",
-				len(f.configs)-len(f.inheritedCfg), len(f.configs), strings.Join(f.inherited, "; "))
+				f.ran(), len(f.configs), strings.Join(f.inherited, "; "))
 		} else if len(f.unjudged) > 0 {
 			fmt.Fprintf(w, "  go vet passed under %d of %d; NOT JUDGED: %s (GOOSPKG)\n", f.ran(), len(f.configs), strings.Join(f.unjudged, ", "))
 		} else if k := f.ran(); vetted && len(f.configs) > 0 {

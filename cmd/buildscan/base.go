@@ -50,15 +50,20 @@ func noGoOnly(out string) bool {
 // vetEachPackage vets the configuration's packages one at a time, after a run
 // that printed nothing but NoGoErrors: go reports package-load errors INSTEAD of
 // vetting the rest. It fails with the output of every package that fails for
-// another reason; a package that is only a NoGoError is skipped.
-func vetEachPackage(c config, modDir string, exempt map[string][]string, exclude []*regexp.Regexp) ([]byte, error) {
+// another reason; a package that is only a NoGoError is skipped. built holds the
+// packages that did compile: a skipped one is not among them.
+func vetEachPackage(c config, modDir string, exempt map[string][]string, exclude []*regexp.Regexp, built map[string]bool) ([]byte, error) {
 	var all []byte
 	var first error
 	for _, p := range c.pkgs {
 		t := c
 		t.pkgs = []string{p}
 		b, err := vetModule(t, modDir, exempt, exclude)
-		if err == nil || noGoOnly(string(b)) {
+		if err == nil {
+			markBuilt(built, t, string(b))
+			continue
+		}
+		if noGoOnly(string(b)) {
 			continue
 		}
 		all = append(all, b...)
@@ -67,6 +72,30 @@ func vetEachPackage(c config, modDir string, exempt map[string][]string, exclude
 		}
 	}
 	return all, first
+}
+
+var unmatchedRE = regexp.MustCompile(`(?m)^go: warning: "(.*)" matched no packages`)
+
+// markBuilt adds to built the packages of c that a successful run compiled:
+// those it did not warn about.
+func markBuilt(built map[string]bool, c config, out string) {
+	empty := map[string]bool{}
+	for _, m := range unmatchedRE.FindAllStringSubmatch(out, -1) {
+		empty[m[1]] = true
+	}
+	for _, p := range pkgsOf(c) {
+		if !empty[p] {
+			built[p] = true
+		}
+	}
+}
+
+// pkgsOf is the packages c names, "./..." when it names none.
+func pkgsOf(c config) []string {
+	if len(c.pkgs) == 0 {
+		return []string{"./..."}
+	}
+	return c.pkgs
 }
 
 // where names a configuration and module.
@@ -80,6 +109,9 @@ func judgeAgainstBase(stderr io.Writer, dir string, f finding) finding {
 		return f
 	}
 	if st, err := gitIn(dir, "status", "--porcelain"); err != nil || strings.TrimSpace(st) != "" {
+		return f // no pass can be recorded for this tree anyway
+	}
+	if dirt, err := treeDirt(dir); err != nil || dirt != "" {
 		return f // no pass can be recorded for this tree anyway
 	}
 	base, err := pushBase(dir)
