@@ -102,7 +102,7 @@ func main() {
 	err := RootCmd().ExecuteContext(ctx)
 	stop()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "osvm:", cleanText(err.Error()))
+		fmt.Fprintln(os.Stderr, "osvm:", cleanText(quietMessage(err.Error())))
 		osExit(exitCodeOf(err))
 	}
 }

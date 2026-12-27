@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -187,13 +188,17 @@ func sortFindings(fs []Finding) {
 	})
 }
 
+// downloading is go's progress on an empty module cache. It says nothing about a
+// failure, and there is enough of it to push the reason out of what is kept.
+var downloading = regexp.MustCompile(`go: downloading \S+ \S+`)
+
 // tail keeps the end of a stderr, where the reason is. govulncheck prints the
-// package-pattern boilerplate after it, so blank lines and that boilerplate are
-// dropped first.
+// package-pattern boilerplate after it, so blank lines, that boilerplate and the
+// download progress are dropped first.
 func tail(b []byte) string {
 	var keep []string
 	for _, l := range strings.Split(string(b), "\n") {
-		l = strings.TrimSpace(l)
+		l = strings.TrimSpace(downloading.ReplaceAllString(l, ""))
 		if l == "" || strings.HasPrefix(l, "For details on package patterns") {
 			continue
 		}

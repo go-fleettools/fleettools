@@ -664,9 +664,11 @@ func shortModule(m string) string {
 	return strings.TrimPrefix(m, "golang.org/")
 }
 
+// firstLine bounds a reason to one readable line. It cuts the MIDDLE: the start
+// names the module and the end says why.
 func firstLine(s string) string {
-	if len(s) > 300 {
-		s = s[:300] + "..."
+	if len(s) > 600 {
+		s = strings.ToValidUTF8(s[:150]+" ... "+s[len(s)-445:], "")
 	}
 	return s
 }
