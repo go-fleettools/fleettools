@@ -154,9 +154,12 @@ const (
 	pass verdict = iota
 	fail
 	unverified
+	// unchecked: the answer was read and does not show the setting to this
+	// token. Never a PASS, always printed and named; it does not fail the run.
+	unchecked
 )
 
-func (v verdict) String() string { return [...]string{"PASS", "FAIL", "UNVERIFIED"}[v] }
+func (v verdict) String() string { return [...]string{"PASS", "FAIL", "UNVERIFIED", "UNCHECKED"}[v] }
 
 type finding struct {
 	v      verdict
@@ -225,13 +228,29 @@ func runVerify(out, errOut io.Writer, o options) error {
 		sleep(o.wait)
 	}
 	fmt.Fprintf(out, "second origin %s, parents %s\n", d.Origin(), strings.Join(d.Parents, ", "))
+	var skipped []string
 	for _, f := range fs {
 		fmt.Fprintf(out, "%-10s %s: %s\n", f.v, f.check, f.detail)
+		if f.v == unchecked {
+			skipped = append(skipped, f.check)
+		}
 	}
-	switch status(fs) {
-	case 0:
-		fmt.Fprintln(out, "verified")
+	not := ""
+	if len(skipped) > 0 {
+		not = "NOT CHECKED: " + strings.Join(skipped, ", ")
+	}
+	code := status(fs)
+	if code == 0 {
+		if not != "" {
+			not = ", " + not
+		}
+		fmt.Fprintln(out, "verified"+not)
 		return nil
+	}
+	if not != "" {
+		fmt.Fprintln(out, not)
+	}
+	switch code {
 	case 1:
 		return cli.Found("the second origin drifted or is gone")
 	}
@@ -399,8 +418,9 @@ var behaviour = runBehaviour
 // origin as the frame: its script can read the frame's localStorage, where a
 // remembered forge token is kept. A second PUBLIC repository is one settings
 // click from being that. The organisation's own switches
-// (members_can_create_pages, members_can_create_public_pages) are reported when
-// the API shows them, which it does to an owner only.
+// (members_can_create_pages, members_can_create_public_pages) are judged when
+// the API shows them, which it does to an owner only; otherwise the finding is
+// UNCHECKED. A read that fails is UNVERIFIED, like any other.
 func verifyOrg(d Decl, o options, token string) []finding {
 	var fs []finding
 	add := func(v verdict, check, format string, a ...any) {
@@ -461,15 +481,19 @@ func verifyOrg(d Decl, o options, token string) []finding {
 		Pages       *bool `json:"members_can_create_pages"`
 		PublicPages *bool `json:"members_can_create_public_pages"`
 	}
-	if r.err == nil && r.code == 200 && json.Unmarshal(r.body, &s) == nil {
-		switch {
-		case (s.Pages != nil && *s.Pages) || (s.PublicPages != nil && *s.PublicPages):
-			add(fail, "org settings", "members may create Pages sites (members_can_create_pages, members_can_create_public_pages): any new repository would share the frame's origin")
-		case s.Pages == nil && s.PublicPages == nil:
-			add(pass, "org settings", "not visible without an owner's token (members_can_create_pages not checked)")
-		default:
-			add(pass, "org settings", "members cannot create Pages sites")
-		}
+	switch {
+	case r.err != nil:
+		add(unverified, "org settings", "%v", r.err)
+	case r.code != 200:
+		add(unverified, "org settings", "the API answered %d", r.code)
+	case json.Unmarshal(r.body, &s) != nil:
+		add(unverified, "org settings", "unreadable answer")
+	case (s.Pages != nil && *s.Pages) || (s.PublicPages != nil && *s.PublicPages):
+		add(fail, "org settings", "members may create Pages sites (members_can_create_pages, members_can_create_public_pages): any new repository would share the frame's origin")
+	case s.Pages == nil || s.PublicPages == nil:
+		add(unchecked, "org settings", "not visible without an owner's token (members_can_create_pages, members_can_create_public_pages)")
+	default:
+		add(pass, "org settings", "members cannot create Pages sites")
 	}
 	return fs
 }

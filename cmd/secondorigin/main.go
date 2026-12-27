@@ -25,7 +25,9 @@
 // ⛔ THE VERDICT HAS THREE VALUES, because a gate that cannot tell "I could not
 // read it" from "it is fine" is the one that reports a disappeared origin as a
 // pass: exit 0 verified, 1 the origin DRIFTED (or is gone), 2 NOT VERIFIED (an
-// unreadable answer, a rate limit, a 5xx, a declaration that is not one).
+// unreadable answer, a rate limit, a 5xx, a declaration that is not one). A
+// setting the API does not show to this token is a fourth, per check only:
+// UNCHECKED, which is named and never a PASS but leaves the exit status alone.
 package main
 
 import (
@@ -54,6 +56,10 @@ no postMessage is sent to "*"; and the scripts read event.origin.
 
 Exit status: 0 verified, 1 drifted or gone, 2 not verified (unreadable answer,
 rate limit, bad declaration). Not verified is never a pass.
+
+The organisation's members_can_create_pages switches are shown to an owner's
+token only. Without one the check is UNCHECKED: never a PASS, named on the last
+line, and it does not change the exit status.
 
 init never creates an organisation. When it is missing, init prints what a
 human must create and stops.`
