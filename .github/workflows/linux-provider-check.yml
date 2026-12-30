@@ -1,0 +1,17 @@
+# Temporary branch, never merged: one short job on the OpenStack Linux runners.
+# It uses up the idle runner, so GARM has to create its replacement with the
+# provider binary that has just been installed.
+name: linux-provider-check
+
+on:
+  push:
+    branches: [linux-provider-check]
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: go-fleettools-bigdisk
+    timeout-minutes: 5
+    steps:
+      - run: uname -srm && uptime

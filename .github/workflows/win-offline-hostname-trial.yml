@@ -80,7 +80,7 @@ jobs:
             'NV Hostname'        = @($t.'NV Hostname', $want)
             'ComputerName'       = @((Get-ItemProperty "$c\Control\ComputerName\ComputerName").ComputerName, $nb)
             'ActiveComputerName' = @((Get-ItemProperty "$c\Control\ComputerName\ActiveComputerName").ComputerName, $nb)
-            'COMPUTERNAME'       = @($env:COMPUTERNAME, $nb)
+            'env:COMPUTERNAME'   = @($env:COMPUTERNAME, $nb)
           }
           "runner name : $want"
           $bad = 0
