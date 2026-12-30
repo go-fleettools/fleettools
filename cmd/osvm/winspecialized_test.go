@@ -214,14 +214,19 @@ func TestSpecializedCloudbaseInitFreesCOM1(t *testing.T) {
 		"StartType -ne 'Automatic'",
 		"Say 'OSVM-IMAGE-BUILD-OK'",
 	)
-	// the clock script is only WRITTEN by the build; it runs on the clone
+	// the clock script, which the verify phase runs, starts w32time only
 	clock := strings.TrimRight(clockSyncScript, "\r\n")
 	tail := provisionTail(s)
-	if strings.Count(tail, clock) != 1 || strings.Count(clock, "Start-Service") != strings.Count(clock, "Start-Service -Name w32time\n") {
+	if strings.Count(tail, clock) != 1 || strings.Count(clock, "Get-Service") != 1 || !strings.Contains(clock, "$time = Get-Service -Name w32time\n") {
 		t.Fatal("the clock script must be embedded once and start w32time only")
 	}
-	if strings.Contains(v, "Start-Service") || strings.Contains(strings.Replace(tail, clock, "", 1), "Start-Service") {
-		t.Fatal("nothing may start cloudbase-init during the build")
+	for name, part := range map[string]string{"verify": v, "provision": strings.Replace(tail, clock, "", 1)} {
+		if strings.Contains(part, "Start-Service") || strings.Contains(part, ".Start()") {
+			t.Fatalf("%s: nothing may start cloudbase-init during the build", name)
+		}
+	}
+	if strings.Contains(clock, "Start-Service") {
+		t.Fatal("Start-Service waits without a limit")
 	}
 	if strings.Contains(v, "StartupType Manual") {
 		t.Fatal("the verify phase must not set cloudbase-init back to Manual")
@@ -324,9 +329,9 @@ func TestComposeSpecializedRefusals(t *testing.T) {
 	}
 }
 
-// A clone boots in the host's local time (Nova, os_type=windows) and its runner
-// is refused until the clock is right: the script that corrects it must be
-// written, configured, checked, and run before the userdata.
+// A clone boots in the host's local time (Nova, os_type=windows): the script
+// that corrects it must be written, configured, run once by the build, and run
+// on the clone before the userdata.
 func TestSpecializedClockSync(t *testing.T) {
 	s := mustSpecialized(t)
 	ordered(t, "script", s,
@@ -338,12 +343,28 @@ func TestSpecializedClockSync(t *testing.T) {
 		"local_scripts_path= was not written",
 		"Restart-Computer",
 	)
-	ordered(t, "verify", specializedVerifyScript, "want osvm-clock-sync.ps1 alone", "Say 'OSVM-IMAGE-BUILD-OK'")
+	if !strings.Contains(s, "New-Item -ItemType Directory -Force -Path $scripts, \"$cb\\log\"") {
+		t.Error("the log directory is not created: the clock script would lose its log in silence")
+	}
+	ordered(t, "verify", specializedVerifyScript,
+		"want osvm-clock-sync.ps1 alone",
+		"-File \"$scripts\\osvm-clock-sync.ps1\"",
+		"$code = $LASTEXITCODE",
+		"-replace 'FAILED:', 'not measured:'", // the host ends the build on that word
+		"-notmatch 'clock sync started$'",
+		"$code -ne 0 -and $code -ne 1",
+		"Remove-Item -Force $clockLog",
+		"Say 'OSVM-IMAGE-BUILD-OK'",
+	)
+	if !strings.Contains(clockSyncScript, "Note 'clock sync started'\n") || !strings.Contains(clockSyncScript, "Note \"FAILED: $_\"") {
+		t.Error("the verify phase looks for words the clock script does not log")
+	}
 	ordered(t, "plugins", strings.Join(specializedPlugins, ","), "NTPClientPlugin", "NetworkConfigPlugin", "LocalScriptsPlugin", "UserDataPlugin")
 	ordered(t, "clock script", clockSyncScript,
 		"[Diagnostics.Stopwatch]::StartNew()",
 		"WaitForExit(20000)",
 		"/stripchart /computer:$server /dataonly /samples:1",
+		"WaitForStatus('Running', [TimeSpan]::FromSeconds(30))",
 		"while ($watch.Elapsed.TotalSeconds -lt $budget)",
 		"-le $limit",
 		"exit 0",

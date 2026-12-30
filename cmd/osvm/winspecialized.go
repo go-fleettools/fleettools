@@ -20,7 +20,7 @@ import (
 // Duplication Myth" (2009).
 
 // specializedHelp is the --specialized flag's help text.
-const specializedHelp = "build a SPECIALIZED image: no sysprep and no SetupComplete.cmd (cloudbase-init Automatic in the image but Manual during the build, so its COM1 log cannot hold the port the marker needs, with an explicit plugins list without SetHostNamePlugin and debug=false), a LocalScripts script that corrects the clone's clock over NTP before its userdata runs (Nova starts a Windows guest in the host's local time) and logs the measured offset, a 15-character ComputerName and 63-character Hostname placeholder in every ControlSet verified after one reboot, Fast Startup and hibernation off, NetBIOS over TCP/IP off (NetBT Start=4), the SYSTEM\\Setup keys asserted 0, the build account disabled, AutoLogon and its plaintext password removed and the build logs deleted (each asserted before the marker), then power-off; Windows automatic updates stay OFF in the image (NoAutoUpdate=1 persists, so patch by building a new image); for a pool that renames the clone offline. Every clone shares the machine SID (ephemeral, never domain-joined runners; Russinovich, The Machine SID Duplication Myth, 2009)"
+const specializedHelp = "build a SPECIALIZED image: no sysprep and no SetupComplete.cmd (cloudbase-init Automatic in the image but Manual during the build, so its COM1 log cannot hold the port the marker needs, with an explicit plugins list without SetHostNamePlugin and debug=false), a LocalScripts script that asks NTP to correct the clone's clock before its userdata runs (Nova starts a Windows guest in the host's local time; best effort, at most about six minutes, the userdata runs either way) and logs the measured offset, run once during the build, a 15-character ComputerName and 63-character Hostname placeholder in every ControlSet verified after one reboot, Fast Startup and hibernation off, NetBIOS over TCP/IP off (NetBT Start=4), the SYSTEM\\Setup keys asserted 0, the build account disabled, AutoLogon and its plaintext password removed and the build logs deleted (each asserted before the marker), then power-off; Windows automatic updates stay OFF in the image (NoAutoUpdate=1 persists, so patch by building a new image); for a pool that renames the clone offline. Every clone shares the machine SID (ephemeral, never domain-joined runners; Russinovich, The Machine SID Duplication Myth, 2009)"
 
 //go:embed winprovision_specialized.ps1
 var specializedProvisionScript string
@@ -32,7 +32,8 @@ var specializedVerifyScript string
 // an os_type=windows guest a hardware clock in the host's local time, while the
 // image is in UTC (Launchpad bug 1231254), and Windows outside a domain polls
 // NTP every 604800 s ("Windows Time service tools and settings", Microsoft
-// Learn): the first clone stayed one hour fast and its runner offline.
+// Learn): the first clone stayed one hour fast, which is probably why its runner
+// stayed offline (the runner's own log was not read).
 //
 //go:embed winclocksync.ps1
 var clockSyncScript string

@@ -32,12 +32,26 @@ try {
     }
     Say 'HKLM SYSTEM Setup keys are 0'
 
-    # A clone boots with the host's local time: without this script its runner
-    # stays offline. The directory must hold it alone, since every file runs.
-    $scripts = 'C:\Program Files\Cloudbase Solutions\Cloudbase-Init\LocalScripts'
+    # A clone boots with the host's local time and this script corrects it.
+    # The directory must hold it alone, since every file runs.
+    $cb = 'C:\Program Files\Cloudbase Solutions\Cloudbase-Init'
+    $scripts = "$cb\LocalScripts"
     $found = @(Get-ChildItem -Path $scripts -Force | ForEach-Object { $_.Name })
     if ($found.Count -ne 1 -or $found[0] -ne 'osvm-clock-sync.ps1') { throw "$scripts holds '$($found -join ', ')', want osvm-clock-sync.ps1 alone" }
-    Say 'clock sync script in place'
+    # Run it here, once: a script that Windows cannot run must not ship. Its
+    # verdict is only reported, since the build network may block NTP. The host
+    # ends the build on the word its log uses for a failure: reword that.
+    $clockLog = "$cb\log\osvm-clock-sync.log"
+    Remove-Item -Force -ErrorAction SilentlyContinue $clockLog
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$scripts\osvm-clock-sync.ps1" | Out-Null
+    $code = $LASTEXITCODE
+    $lines = @(Get-Content -Path $clockLog -ErrorAction SilentlyContinue)
+    foreach ($l in $lines) { Say "clock: $($l -replace 'FAILED:', 'not measured:')" }
+    if ($lines.Count -lt 2 -or $lines[0] -notmatch 'clock sync started$') { throw "the clock sync script did not run (exit $code, $($lines.Count) log lines)" }
+    if ($code -ne 0 -and $code -ne 1) { throw "the clock sync script exited $code, want 0 or 1" }
+    # every clone starts its own log
+    Remove-Item -Force $clockLog
+    Say "clock sync script in place, ran with exit $code (0 = clock measured OK, 1 = not measured OK on the build network)"
 
     # No generalize pass runs, so nothing else disarms the build login: disable the
     # build account and remove the AutoLogon the answer file armed (the

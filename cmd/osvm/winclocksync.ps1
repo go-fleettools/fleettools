@@ -1,10 +1,11 @@
 # Run on every clone by cloudbase-init's LocalScriptsPlugin, just before the
 # userdata (the runner). OpenStack Nova gives an os_type=windows guest a hardware
 # clock in the HOST's local time while this image is in UTC, so a clone boots
-# hours off; a machine outside a domain asks NTP only once a week. GitHub refuses
-# a runner whose clock is more than five minutes off. So: ask now, then MEASURE.
-# Exit 0 = measured within the limit, 1 = not (cloudbase-init logs the code and
-# goes on). Every wait is bounded, on a Stopwatch: the clock itself jumps here.
+# hours off; a machine outside a domain asks NTP only once a week. The Actions
+# runner gives up when its clock is minutes off. So: ask now, then MEASURE.
+# Exit 0 = measured within the limit of the configured NTP server, 1 = not
+# (cloudbase-init logs the code and goes on). The build runs it once too.
+# Every wait is bounded, on a Stopwatch: the clock itself jumps here.
 $ErrorActionPreference = 'Stop'
 $limit = 5.0
 $budget = 300
@@ -42,7 +43,10 @@ function Get-Offset($server) {
 }
 try {
     Note 'clock sync started'
-    Start-Service -Name w32time
+    # not the cmdlet: it waits for the running state without a limit
+    $time = Get-Service -Name w32time
+    if ($time.Status -eq 'Stopped') { $time.Start() }
+    $time.WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
     $peers = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Parameters' -Name NtpServer).NtpServer
     $server = (($peers -split '\s+')[0] -split ',')[0]
     if ($server -notmatch '^[A-Za-z0-9.:-]+$') { throw "unusable NTP server '$server'" }

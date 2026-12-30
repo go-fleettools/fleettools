@@ -129,7 +129,7 @@ try {
     # LocalScriptsPlugin runs every file of this directory, and none when the
     # option is unset (its default): the clock script goes there, alone.
     $scripts = "$cb\LocalScripts"
-    New-Item -ItemType Directory -Force -Path $scripts | Out-Null
+    New-Item -ItemType Directory -Force -Path $scripts, "$cb\log" | Out-Null
     $clock = @'
 @@CLOCKSYNC@@
 '@
