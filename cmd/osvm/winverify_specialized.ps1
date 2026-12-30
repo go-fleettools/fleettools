@@ -32,6 +32,13 @@ try {
     }
     Say 'HKLM SYSTEM Setup keys are 0'
 
+    # A clone boots with the host's local time: without this script its runner
+    # stays offline. The directory must hold it alone, since every file runs.
+    $scripts = 'C:\Program Files\Cloudbase Solutions\Cloudbase-Init\LocalScripts'
+    $found = @(Get-ChildItem -Path $scripts -Force | ForEach-Object { $_.Name })
+    if ($found.Count -ne 1 -or $found[0] -ne 'osvm-clock-sync.ps1') { throw "$scripts holds '$($found -join ', ')', want osvm-clock-sync.ps1 alone" }
+    Say 'clock sync script in place'
+
     # No generalize pass runs, so nothing else disarms the build login: disable the
     # build account and remove the AutoLogon the answer file armed (the
     # plaintext DefaultPassword is the Administrator password). Each step is

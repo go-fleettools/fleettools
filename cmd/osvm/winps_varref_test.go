@@ -214,6 +214,7 @@ func windowsScripts(t *testing.T) map[string]string {
 		"winfirstlogon.ps1":            firstLogonScript,
 		"winprovision_specialized.ps1": specializedProvisionScript,
 		"winverify_specialized.ps1":    specializedVerifyScript,
+		"winclocksync.ps1":             clockSyncScript,
 	}
 	for name, s := range scripts {
 		if s == "" {

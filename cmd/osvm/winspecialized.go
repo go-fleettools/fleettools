@@ -20,13 +20,22 @@ import (
 // Duplication Myth" (2009).
 
 // specializedHelp is the --specialized flag's help text.
-const specializedHelp = "build a SPECIALIZED image: no sysprep and no SetupComplete.cmd (cloudbase-init Automatic in the image but Manual during the build, so its COM1 log cannot hold the port the marker needs, with an explicit plugins list without SetHostNamePlugin and debug=false), a 15-character ComputerName and 63-character Hostname placeholder in every ControlSet verified after one reboot, Fast Startup and hibernation off, NetBIOS over TCP/IP off (NetBT Start=4), the SYSTEM\\Setup keys asserted 0, the build account disabled, AutoLogon and its plaintext password removed and the build logs deleted (each asserted before the marker), then power-off; Windows automatic updates stay OFF in the image (NoAutoUpdate=1 persists, so patch by building a new image); for a pool that renames the clone offline. Every clone shares the machine SID (ephemeral, never domain-joined runners; Russinovich, The Machine SID Duplication Myth, 2009)"
+const specializedHelp = "build a SPECIALIZED image: no sysprep and no SetupComplete.cmd (cloudbase-init Automatic in the image but Manual during the build, so its COM1 log cannot hold the port the marker needs, with an explicit plugins list without SetHostNamePlugin and debug=false), a LocalScripts script that corrects the clone's clock over NTP before its userdata runs (Nova starts a Windows guest in the host's local time) and logs the measured offset, a 15-character ComputerName and 63-character Hostname placeholder in every ControlSet verified after one reboot, Fast Startup and hibernation off, NetBIOS over TCP/IP off (NetBT Start=4), the SYSTEM\\Setup keys asserted 0, the build account disabled, AutoLogon and its plaintext password removed and the build logs deleted (each asserted before the marker), then power-off; Windows automatic updates stay OFF in the image (NoAutoUpdate=1 persists, so patch by building a new image); for a pool that renames the clone offline. Every clone shares the machine SID (ephemeral, never domain-joined runners; Russinovich, The Machine SID Duplication Myth, 2009)"
 
 //go:embed winprovision_specialized.ps1
 var specializedProvisionScript string
 
 //go:embed winverify_specialized.ps1
 var specializedVerifyScript string
+
+// clockSyncScript corrects a clone's clock before its runner starts. Nova gives
+// an os_type=windows guest a hardware clock in the host's local time, while the
+// image is in UTC (Launchpad bug 1231254), and Windows outside a domain polls
+// NTP every 604800 s ("Windows Time service tools and settings", Microsoft
+// Learn): the first clone stayed one hour fast and its runner offline.
+//
+//go:embed winclocksync.ps1
+var clockSyncScript string
 
 const (
 	// specializedComputerName is the ComputerName placeholder: 15 characters,
@@ -82,7 +91,23 @@ func validatePlaceholders(cn, hn string) error {
 // specializedProvision returns the provisioning script of a specialized build:
 // phase one with the verification phase embedded.
 func specializedProvision() (string, error) {
-	return composeSpecialized(specializedProvisionScript, specializedVerifyScript, specializedComputerName, specializedHostname, specializedPlugins)
+	provision, err := embedClockSync(specializedProvisionScript, clockSyncScript)
+	if err != nil {
+		return "", err
+	}
+	return composeSpecialized(provision, specializedVerifyScript, specializedComputerName, specializedHostname, specializedPlugins)
+}
+
+// embedClockSync puts the clock script in the here-string of the provisioning
+// script that writes it into the image.
+func embedClockSync(provision, clock string) (string, error) {
+	if n := strings.Count(provision, "@@CLOCKSYNC@@"); n != 1 {
+		return "", fmt.Errorf("the provisioning script has %d @@CLOCKSYNC@@ tokens, want 1", n)
+	}
+	if strings.Contains("\n"+clock, "\n'@") {
+		return "", fmt.Errorf("the clock script would end its here-string early")
+	}
+	return strings.Replace(provision, "@@CLOCKSYNC@@", strings.TrimRight(clock, "\r\n"), 1), nil
 }
 
 func composeSpecialized(provision, verify, cn, hn string, plugins []string) (string, error) {

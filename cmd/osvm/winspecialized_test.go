@@ -214,7 +214,13 @@ func TestSpecializedCloudbaseInitFreesCOM1(t *testing.T) {
 		"StartType -ne 'Automatic'",
 		"Say 'OSVM-IMAGE-BUILD-OK'",
 	)
-	if strings.Contains(v, "Start-Service") || strings.Contains(provisionTail(s), "Start-Service") {
+	// the clock script is only WRITTEN by the build; it runs on the clone
+	clock := strings.TrimRight(clockSyncScript, "\r\n")
+	tail := provisionTail(s)
+	if strings.Count(tail, clock) != 1 || strings.Count(clock, "Start-Service") != strings.Count(clock, "Start-Service -Name w32time\n") {
+		t.Fatal("the clock script must be embedded once and start w32time only")
+	}
+	if strings.Contains(v, "Start-Service") || strings.Contains(strings.Replace(tail, clock, "", 1), "Start-Service") {
 		t.Fatal("nothing may start cloudbase-init during the build")
 	}
 	if strings.Contains(v, "StartupType Manual") {
@@ -315,6 +321,65 @@ func TestComposeSpecializedRefusals(t *testing.T) {
 		if _, err := composeSpecialized(c.prov, c.ver, c.cn, c.hn, c.pl); err == nil {
 			t.Errorf("%s: no refusal", name)
 		}
+	}
+}
+
+// A clone boots in the host's local time (Nova, os_type=windows) and its runner
+// is refused until the clock is right: the script that corrects it must be
+// written, configured, checked, and run before the userdata.
+func TestSpecializedClockSync(t *testing.T) {
+	s := mustSpecialized(t)
+	ordered(t, "script", s,
+		"$scripts = \"$cb\\LocalScripts\"",
+		"$clock = @'\n"+strings.TrimRight(clockSyncScript, "\r\n")+"\n'@\n",
+		"Set-Content -Path \"$scripts\\osvm-clock-sync.ps1\" -Value $clock",
+		"(plugins|debug|local_scripts_path)",
+		"plugins=$plugins`r`nlocal_scripts_path=$scripts`r`n",
+		"local_scripts_path= was not written",
+		"Restart-Computer",
+	)
+	ordered(t, "verify", specializedVerifyScript, "want osvm-clock-sync.ps1 alone", "Say 'OSVM-IMAGE-BUILD-OK'")
+	ordered(t, "plugins", strings.Join(specializedPlugins, ","), "NTPClientPlugin", "NetworkConfigPlugin", "LocalScriptsPlugin", "UserDataPlugin")
+	ordered(t, "clock script", clockSyncScript,
+		"[Diagnostics.Stopwatch]::StartNew()",
+		"WaitForExit(20000)",
+		"/stripchart /computer:$server /dataonly /samples:1",
+		"while ($watch.Elapsed.TotalSeconds -lt $budget)",
+		"-le $limit",
+		"exit 0",
+		"/resync /rediscover /nowait",
+		"exit 1",
+	)
+	// the clock jumps while the script runs: a deadline read from it is wrong
+	if strings.Contains(clockSyncScript, "Get-Date") {
+		t.Error("the clock script reads the clock it is correcting")
+	}
+	for i, r := range clockSyncScript {
+		if r > 126 {
+			t.Fatalf("byte %d: %q would be lost by -Encoding Ascii", i, r)
+		}
+	}
+}
+
+func TestEmbedClockSyncRefusals(t *testing.T) {
+	if got, err := embedClockSync("a\n@@CLOCKSYNC@@\nb", "x\r\n"); err != nil || got != "a\nx\nb" {
+		t.Fatalf("good embed: %q, %v", got, err)
+	}
+	for name, c := range map[string][2]string{
+		"no token":         {"a", "x"},
+		"two tokens":       {"@@CLOCKSYNC@@ @@CLOCKSYNC@@", "x"},
+		"terminator":       {"@@CLOCKSYNC@@", "x\n'@\n"},
+		"first terminator": {"@@CLOCKSYNC@@", "'@\n"},
+	} {
+		if _, err := embedClockSync(c[0], c[1]); err == nil {
+			t.Errorf("%s: no refusal", name)
+		}
+	}
+	saved := clockSyncScript
+	defer func() { clockSyncScript = saved }()
+	clockSyncScript = "'@"
+	if _, err := specializedProvision(); err == nil {
+		t.Error("specializedProvision accepted a clock script that ends its here-string")
 	}
 }
 
