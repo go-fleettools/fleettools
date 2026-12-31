@@ -214,11 +214,11 @@ func TestSpecializedCloudbaseInitFreesCOM1(t *testing.T) {
 		"StartType -ne 'Automatic'",
 		"Say 'OSVM-IMAGE-BUILD-OK'",
 	)
-	// the clock script, which the verify phase runs, starts w32time only
+	// the clock script, which the verify phase runs, stops and starts w32time only
 	clock := strings.TrimRight(clockSyncScript, "\r\n")
 	tail := provisionTail(s)
-	if strings.Count(tail, clock) != 1 || strings.Count(clock, "Get-Service") != 1 || !strings.Contains(clock, "$time = Get-Service -Name w32time\n") {
-		t.Fatal("the clock script must be embedded once and start w32time only")
+	if strings.Count(tail, clock) != 1 || strings.Count(clock, "Get-Service") != 2 || strings.Count(clock, "$s = Get-Service -Name w32time\n") != 2 {
+		t.Fatal("the clock script must be embedded once and stop and start w32time only")
 	}
 	for name, part := range map[string]string{"verify": v, "provision": strings.Replace(tail, clock, "", 1)} {
 		if strings.Contains(part, "Start-Service") || strings.Contains(part, ".Start()") {
@@ -350,7 +350,8 @@ func TestSpecializedClockSync(t *testing.T) {
 		"want osvm-clock-sync.ps1 alone",
 		"-File \"$scripts\\osvm-clock-sync.ps1\"",
 		"$code = $LASTEXITCODE",
-		"-replace 'FAILED:', 'not measured:'", // the host ends the build on that word
+		// the host ends the build on either word
+		"-replace 'FAILED:', 'not measured:' -replace 'OSVM-IMAGE-BUILD', 'build marker'",
 		"-notmatch 'clock sync started$'",
 		"$code -ne 0 -and $code -ne 1",
 		"Remove-Item -Force $clockLog",
@@ -364,13 +365,23 @@ func TestSpecializedClockSync(t *testing.T) {
 		"[Diagnostics.Stopwatch]::StartNew()",
 		"WaitForExit(20000)",
 		"/stripchart /computer:$server /dataonly /samples:1",
+		"WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))",
 		"WaitForStatus('Running', [TimeSpan]::FromSeconds(30))",
+		"$code = 1",
+		"\n    Stop-TimeService\n", // a sample taken before the jump must not be applied after it
 		"while ($watch.Elapsed.TotalSeconds -lt $budget)",
 		"-le $limit",
-		"exit 0",
-		"/resync /rediscover /nowait",
-		"exit 1",
+		"$code = 0",
+		"-gt $largest",
+		"[Math]::Abs($offset - $last) -le 1", // one wrong answer must not set the clock
+		"Set-Date -Adjust ([TimeSpan]::FromSeconds($offset))",
+		"\ncatch {",
+		"\nStart-TimeService\nexit $code",
 	)
+	// w32time took four minutes to apply a one-hour offset it was asked for
+	if strings.Contains(clockSyncScript, "/resync") {
+		t.Error("the clock script waits for w32time to set the clock")
+	}
 	// the clock jumps while the script runs: a deadline read from it is wrong
 	if strings.Contains(clockSyncScript, "Get-Date") {
 		t.Error("the clock script reads the clock it is correcting")
