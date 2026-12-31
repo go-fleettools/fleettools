@@ -53,6 +53,16 @@ jobs:
               ForEach-Object { $l = $_.Line; $l.Substring(0, [Math]::Min(160, $l.Length)) }
           } else { "no cloudbase-init log at the usual place" }
 
+      - name: clock script log
+        if: always()
+        run: |
+          $log = 'C:\Program Files\Cloudbase Solutions\Cloudbase-Init\log\osvm-clock-sync.log'
+          if (Test-Path $log) { Get-Content -Path $log } else { "no clock script log at the usual place" }
+          "--- w32time now"
+          w32tm /query /status
+          w32tm /query /configuration
+          $global:LASTEXITCODE = 0
+
       - name: directory index sizes, against the 8 MiB read cap
         if: always()
         run: |
