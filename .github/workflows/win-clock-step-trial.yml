@@ -1,0 +1,85 @@
+# Temporary branch, never merged: moves the clock of a throwaway Windows machine
+# by one hour, runs osvm's clock script as cloudbase-init would, then checks the
+# time it took and that the clock stays right once w32time runs again.
+name: win-clock-step-trial
+
+on:
+  push:
+    branches: [win-clock-step-trial]
+
+permissions:
+  contents: read
+
+jobs:
+  step:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - where: hosted
+            on: windows-latest
+          - where: pool
+            on: [self-hosted, windows, openstack]
+    name: clock step (${{ matrix.where }})
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: machine
+        run: |
+          $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+          "administrator : " + ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          "powershell    : " + $PSVersionTable.PSVersion
+          "w32time       : " + (Get-Service w32time).Status
+          w32tm /query /configuration
+          $global:LASTEXITCODE = 0
+
+      - name: move the clock, run the script, watch the clock
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'cb'
+          New-Item -ItemType Directory -Force "$root\LocalScripts", "$root\log" | Out-Null
+          Copy-Item cmd\osvm\winclocksync.ps1 "$root\LocalScripts\osvm-clock-sync.ps1"
+          $log = "$root\log\osvm-clock-sync.log"
+          function Offset {
+            $out = (w32tm /stripchart /computer:time.windows.com /dataonly /samples:1) -join ' '
+            $m = [regex]::Match($out, ',\s*([+-]\d+[.,]\d+)s')
+            if (-not $m.Success) { return $null }
+            [double]::Parse($m.Groups[1].Value.Replace(',', '.'), [Globalization.CultureInfo]::InvariantCulture)
+          }
+          $bad = 0
+          foreach ($shift in 3600, -3600, 0) {
+            "=== clock moved by $shift s"
+            if ((Get-Service w32time).Status -ne 'Running') { Start-Service w32time }
+            w32tm /resync /rediscover /nowait | Out-Null
+            Start-Sleep -Seconds 15
+            Remove-Item -Force -ErrorAction SilentlyContinue $log
+            if ($shift -ne 0) { Set-Date -Adjust ([TimeSpan]::FromSeconds($shift)) | Out-Null }
+            "offset before : $(Offset)"
+            $w = [Diagnostics.Stopwatch]::StartNew()
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$root\LocalScripts\osvm-clock-sync.ps1"
+            $code = $LASTEXITCODE
+            $took = [int]$w.Elapsed.TotalSeconds
+            Get-Content $log
+            "exit $code after $took s, w32time $((Get-Service w32time).Status)"
+            if ($code -ne 0 -or $took -gt 90) { "WRONG: want exit 0 within 90 s"; $bad++ }
+            if ((Get-Service w32time).Status -ne 'Running') { "WRONG: w32time is not running"; $bad++ }
+            $read = 0
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            while ($watch.Elapsed.TotalSeconds -lt 300) {
+              $o = Offset
+              if ($null -ne $o) {
+                $read++
+                "  +$([int]$watch.Elapsed.TotalSeconds) s: offset $o"
+                if ([Math]::Abs($o) -gt 5) { "WRONG: the clock moved again"; $bad++ }
+              }
+              Start-Sleep -Seconds 20
+            }
+            if ($read -lt 5) { "WRONG: only $read offsets read afterwards"; $bad++ }
+          }
+          if ($bad -gt 0) { "$bad check(s) failed"; exit 1 }
+          exit 0
