@@ -126,6 +126,15 @@ try {
     # plus the COM1 log would print the multipart userdata (a runner registration
     # token) on the Nova console log.
     $plugins = '@@PLUGINS@@'
+    # LocalScriptsPlugin runs every file of this directory, and none when the
+    # option is unset (its default): the clock script goes there, alone.
+    $scripts = "$cb\LocalScripts"
+    New-Item -ItemType Directory -Force -Path $scripts, "$cb\log" | Out-Null
+    $clock = @'
+@@CLOCKSYNC@@
+'@
+    Set-Content -Path "$scripts\osvm-clock-sync.ps1" -Value $clock -Encoding Ascii
+    Say 'clock sync script written'
     foreach ($name in 'cloudbase-init.conf', 'cloudbase-init-unattend.conf') {
         $conf = "$cb\conf\$name"
         if (-not (Test-Path $conf)) {
@@ -133,13 +142,14 @@ try {
             continue
         }
         $text = [IO.File]::ReadAllText($conf)
-        $text = [regex]::Replace($text, '(?m)^[ \t]*(plugins|debug)[ \t]*=.*\r?\n?', '')
+        $text = [regex]::Replace($text, '(?m)^[ \t]*(plugins|debug|local_scripts_path)[ \t]*=.*\r?\n?', '')
         if ($text -notmatch '(?m)^\[DEFAULT\][ \t]*\r?$') { throw "$name has no [DEFAULT] section" }
-        $text = [regex]::Replace($text, '(?m)^\[DEFAULT\][ \t]*\r?\n?', "[DEFAULT]`r`ndebug=false`r`nplugins=$plugins`r`n")
+        $text = [regex]::Replace($text, '(?m)^\[DEFAULT\][ \t]*\r?\n?', "[DEFAULT]`r`ndebug=false`r`nplugins=$plugins`r`nlocal_scripts_path=$scripts`r`n")
         [IO.File]::WriteAllText($conf, $text)
         $back = [IO.File]::ReadAllText($conf)
         if ($back -notmatch '(?m)^debug=false\s*$') { throw "${name}: debug=false was not written" }
         if ($back -notmatch '(?m)^plugins=') { throw "${name}: plugins= was not written" }
+        if ($back -notmatch "(?m)^local_scripts_path=$([regex]::Escape($scripts))\s*$") { throw "${name}: local_scripts_path= was not written" }
         if ($back -match '(?i)SetHostNamePlugin') { throw "$name still names SetHostNamePlugin" }
         Say "${name}: plugins list set, debug off"
     }
