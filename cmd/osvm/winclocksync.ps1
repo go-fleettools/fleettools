@@ -4,7 +4,7 @@
 # hours off; a machine outside a domain asks NTP only once a week. The Actions
 # runner gives up when its clock is minutes off. So: MEASURE, set, measure again.
 # The script sets the clock itself: asked to resync, w32time answered "completed
-# successfully" 21 times and took four minutes to move a clock one hour off.
+# successfully" 20 times and took four minutes to move a clock one hour off.
 # Exit 0 = measured within the limit of the configured NTP server, 1 = not
 # (cloudbase-init logs the code and goes on). The build runs it once too.
 # Every wait is bounded, on a Stopwatch: the clock itself jumps here.
@@ -73,6 +73,7 @@ try {
     if ($server -notmatch '^[A-Za-z0-9.:-]+$') { throw "unusable NTP server '$server'" }
     Stop-TimeService
     $last = $null
+    $moved = 0.0
     while ($watch.Elapsed.TotalSeconds -lt $budget) {
         $offset = Get-Offset $server
         if ($null -ne $offset) {
@@ -82,10 +83,13 @@ try {
                 $code = 0
                 break
             }
-            if ([Math]::Abs($offset) -gt $largest) { throw "the clock is $offset s off, more than the $largest s this script corrects" }
-            # one answer may be wrong: set the clock on two that agree
+            # one answer may be wrong: judge the clock on two that agree
             if ($null -ne $last -and [Math]::Abs($offset - $last) -le 1) {
+                # the limit is on the SUM: a server that asks again after each
+                # correction must not walk the clock away step by step
+                if ([Math]::Abs($moved + $offset) -gt $largest) { throw "the clock is $offset s off after moving $moved s, more than the $largest s this script corrects" }
                 Set-Date -Adjust ([TimeSpan]::FromSeconds($offset)) | Out-Null
+                $moved += $offset
                 Note "clock set by $offset s"
                 $last = $null
             } else { $last = $offset }

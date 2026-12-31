@@ -372,9 +372,10 @@ func TestSpecializedClockSync(t *testing.T) {
 		"while ($watch.Elapsed.TotalSeconds -lt $budget)",
 		"-le $limit",
 		"$code = 0",
-		"-gt $largest",
-		"[Math]::Abs($offset - $last) -le 1", // one wrong answer must not set the clock
+		"[Math]::Abs($offset - $last) -le 1", // one wrong answer must neither set the clock nor end the script
+		"[Math]::Abs($moved + $offset) -gt $largest", // the limit is on the sum of the corrections
 		"Set-Date -Adjust ([TimeSpan]::FromSeconds($offset))",
+		"$moved += $offset",
 		"\ncatch {",
 		"\nStart-TimeService\nexit $code",
 	)
