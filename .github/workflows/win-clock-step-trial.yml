@@ -81,5 +81,22 @@ jobs:
             }
             if ($read -lt 5) { "WRONG: only $read offsets read afterwards"; $bad++ }
           }
+          "=== clock moved by 57600 s: above the limit, the script must refuse"
+          Remove-Item -Force -ErrorAction SilentlyContinue $log
+          Set-Date -Adjust ([TimeSpan]::FromSeconds(57600)) | Out-Null
+          $w = [Diagnostics.Stopwatch]::StartNew()
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$root\LocalScripts\osvm-clock-sync.ps1"
+          $code = $LASTEXITCODE
+          $took = [int]$w.Elapsed.TotalSeconds
+          $after = Offset
+          Set-Date -Adjust ([TimeSpan]::FromSeconds(-57600)) | Out-Null
+          $lines = Get-Content $log
+          $lines
+          "exit $code after $took s, offset left $after, w32time $((Get-Service w32time).Status)"
+          if ($code -ne 1 -or $took -gt 90) { "WRONG: want exit 1 within 90 s"; $bad++ }
+          if (-not ($lines -match 'FAILED: the clock is .* more than the 54000 s')) { "WRONG: no refusal in the log"; $bad++ }
+          if ($lines -match 'clock set by') { "WRONG: the script set the clock"; $bad++ }
+          if ((Get-Service w32time).Status -ne 'Running') { "WRONG: w32time is not running"; $bad++ }
+          "offset once restored : $(Offset)"
           if ($bad -gt 0) { "$bad check(s) failed"; exit 1 }
           exit 0
