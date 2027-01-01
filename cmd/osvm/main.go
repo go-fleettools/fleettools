@@ -300,6 +300,7 @@ func RootCmd() *cobra.Command {
 	f.StringVar(&o.UserDataFile, "user-data-file", "", "send this file as user_data instead of the default cloud-config (security updates); never put a secret in it")
 	f.BoolVar(&o.ConfigDrive, "config-drive", false, "ask Nova for a config drive")
 	f.StringArrayVar(&o.ExtraNetworks, "extra-network", nil, "also plug a NIC on this network, after --network (repeatable)")
+	f.StringVar(&o.SecurityGroup, "security-group", "", "boot with this existing group, creating and changing none (instead of --ssh-from); refused if it is world-open")
 	serverVerbs = append(serverVerbs, create, hostKeysCmd(&cloud), consoleCmd(&cloud), resizeCmd(&cloud), deleteCmd(&cloud),
 		rebootCmd(&cloud), shelveCmd(&cloud), unshelveCmd(&cloud), backupCmd(&cloud), restoreCmd(&cloud),
 		serverVolumesCmd(&cloud), resourceGroup("screen", "a server's console screen: capture", screenTimelineCmd(&cloud)),
@@ -334,6 +335,7 @@ type createOpts struct {
 	UserDataFile                                                    string
 	ConfigDrive                                                     bool
 	ExtraNetworks                                                   []string
+	SecurityGroup                                                   string
 }
 
 // maxUserData is what fits Nova's 65535-byte limit once base64-encoded.
@@ -376,6 +378,12 @@ func (o createOpts) validate() error {
 	}
 	if o.VolumeGB < 0 || o.VolumeGB > 16000 {
 		return fmt.Errorf("--volume-gb %d out of range", o.VolumeGB)
+	}
+	if o.SecurityGroup != "" {
+		if o.SSHFrom != "" || o.SGName != "" {
+			return errors.New("--security-group creates no group: drop --ssh-from and --sg-name")
+		}
+		return nil
 	}
 	return checkCIDR(o.SSHFrom)
 }
@@ -1303,6 +1311,16 @@ func create(ctx context.Context, cloud string, o createOpts, w io.Writer) error 
 	if err != nil {
 		return err
 	}
+	if o.SecurityGroup != "" {
+		g, err := oneGroup(ctx, c, o.SecurityGroup)
+		if err != nil {
+			return err
+		}
+		if worldOpen(g) {
+			return fmt.Errorf("--security-group %s: refusing a group with a world-open ingress rule", g.Name)
+		}
+		fmt.Fprintf(w, "plan: security-group=%s id=%s (existing, unchanged)\n", g.Name, g.ID)
+	}
 	fmt.Fprintf(w, "plan: flavor=%s image=%s network=%s ssh-from=%s\n", flavor.Name, image.Name, ns[0].Name, o.SSHFrom)
 	if len(o.ExtraNetworks) > 0 {
 		fmt.Fprintf(w, "plan: extra-networks=%s\n", strings.Join(o.ExtraNetworks, ","))
@@ -1330,23 +1348,27 @@ func create(ctx context.Context, cloud string, o createOpts, w io.Writer) error 
 		fmt.Fprintln(w, "keypair created:", key)
 	}
 
-	g, err := groups.Create(ctx, c.network, groups.CreateOpts{Name: o.sgName(), Description: "SSH only, from " + o.SSHFrom}).Extract()
-	if err != nil {
-		return fmt.Errorf("secgroup: %w", err)
+	group := o.SecurityGroup
+	if group == "" {
+		g, err := groups.Create(ctx, c.network, groups.CreateOpts{Name: o.sgName(), Description: "SSH only, from " + o.SSHFrom}).Extract()
+		if err != nil {
+			return fmt.Errorf("secgroup: %w", err)
+		}
+		// A new group carries default egress rules; only ingress 22 is added.
+		if _, err := rules.Create(ctx, c.network, rules.CreateOpts{
+			SecGroupID: g.ID, Direction: rules.DirIngress, EtherType: rules.EtherType4,
+			Protocol: rules.ProtocolTCP, PortRangeMin: 22, PortRangeMax: 22, RemoteIPPrefix: o.SSHFrom,
+		}).Extract(); err != nil {
+			return fmt.Errorf("secgroup rule: %w", err)
+		}
+		fmt.Fprintln(w, "secgroup created:", g.Name, g.ID)
+		group = g.Name
 	}
-	// A new group carries default egress rules; only ingress 22 is added.
-	if _, err := rules.Create(ctx, c.network, rules.CreateOpts{
-		SecGroupID: g.ID, Direction: rules.DirIngress, EtherType: rules.EtherType4,
-		Protocol: rules.ProtocolTCP, PortRangeMin: 22, PortRangeMax: 22, RemoteIPPrefix: o.SSHFrom,
-	}).Extract(); err != nil {
-		return fmt.Errorf("secgroup rule: %w", err)
-	}
-	fmt.Fprintln(w, "secgroup created:", g.Name, g.ID)
 
 	copts := servers.CreateOpts{
 		Name: o.Name, FlavorRef: flavor.ID, ImageRef: image.ID,
 		Networks:       nics,
-		SecurityGroups: []string{g.Name},
+		SecurityGroups: []string{group},
 		UserData:       data,
 	}
 	if o.ConfigDrive {
