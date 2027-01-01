@@ -1237,7 +1237,98 @@ func hitLines(b []byte, dir, self string) []hit {
 			}
 		}
 	}
-	return hits
+	if !isIndex(b) {
+		return hits
+	}
+	var own []hit
+	for _, h := range hits {
+		if !deferred(h.text, dir, self) {
+			own = append(own, h)
+		}
+	}
+	return own
+}
+
+// minIndexRows is the fewest index rows that can make a file an index. Without
+// a floor, a one-line lesson about its sibling ("- [[x]]: récidive ×3 ici")
+// would be 100 % rows, and silent.
+const minIndexRows = 20
+
+// linkPat is one link to a memory, "[t](x.md)" or "[[x]]". A title may hold one
+// level of brackets ("[on:[push] alone](x.md)"), which hub rows do.
+const linkPat = `(?:\[(?:[^\[\]]|\[[^\[\]]*\])*\]\(([^)\s]+)\)|\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\])`
+
+var (
+	linkRe = regexp.MustCompile(linkPat)
+	rowRe  = regexp.MustCompile(`^(?:[-*+>]\s+)?` + linkPat + `\s*[:;]`)
+)
+
+// isIndex reports whether a file IS an index: at least minIndexRows rows, and
+// at least two thirds of its non-blank lines. ⛔ It is read off the SHAPE, never
+// off a declaration: a lesson that merely calls itself an index must not fall
+// silent. Measured on the real corpus (2027-01-01): the hub is 82 % rows, and
+// the only other memory with a counted row is 1 line in 582.
+func isIndex(b []byte) bool {
+	lines, rows := 0, 0
+	for _, l := range strings.Split(string(b), "\n") {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		lines++
+		if rowRe.MatchString(l) {
+			rows++
+		}
+	}
+	return rows >= minIndexRows && rows*3 >= lines*2
+}
+
+// deferred reports whether an INDEX row leaves its recurrence to the memories it
+// points at: every link in the row names another memory that records one itself.
+// A fold summarises its child instead of quoting it, so pointer's equality never
+// held for it, and each fold refused every publish (#303).
+//
+// ⚠ What it costs: a NEW occurrence written only into a hub row is not seen. An
+// occurrence belongs in its lesson's own memory, where it does fire.
+func deferred(row, dir, self string) bool {
+	if !rowRe.MatchString(row) {
+		return false
+	}
+	for _, m := range linkRe.FindAllStringSubmatch(row, -1) {
+		target := m[1]
+		if target == "" {
+			target = m[2] + ".md"
+		}
+		target, _, _ = strings.Cut(target, "#")
+		if !recordsItsOwn(target, dir, self) {
+			return false
+		}
+	}
+	return true
+}
+
+// recordsItsOwn reports whether target is another memory that scan judges under
+// its own name, on a line that is not itself a row: two indexes pointing at each
+// other must not both fall silent.
+func recordsItsOwn(target, dir, self string) bool {
+	if target != filepath.Base(target) || !strings.HasSuffix(target, ".md") {
+		return false
+	}
+	if target == self || target == ledgerName || target == "MEMORY.md" {
+		return false
+	}
+	// An unreadable target leaves b nil, which records nothing.
+	b, _ := os.ReadFile(filepath.Join(dir, target))
+	for _, l := range strings.Split(string(b), "\n") {
+		if rowRe.MatchString(l) {
+			continue
+		}
+		for _, re := range markers {
+			if re.MatchString(l) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func markOf(hits []hit) string {
