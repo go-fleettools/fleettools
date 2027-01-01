@@ -57,9 +57,14 @@ func TestFillValueOpenedFileIsJudged(t *testing.T) {
 	}
 	refused(writeTemp(t, secretValue, 0o600), "the opened file is not")
 
-	// A failure that carries no path is still a failure.
+	// A failure that wraps nothing is still a failure, and says neither the
+	// path nor what the error said.
 	openFill = func(string) (*os.File, error) { return nil, errors.New(secretValue) }
-	refused(good, "cannot read the value file")
+	out, err := fillUserData([]byte("@A@"), []string{"A=" + good})
+	if out != nil || err == nil || !strings.Contains(err.Error(), "cannot read the value file") ||
+		strings.Contains(err.Error(), good) || strings.Contains(err.Error(), secretValue) {
+		t.Errorf("%q %v", out, err)
+	}
 
 	// A descriptor that cannot be looked at.
 	openFill = func(p string) (*os.File, error) {

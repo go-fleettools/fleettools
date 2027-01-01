@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"regexp"
 	"slices"
@@ -87,6 +86,10 @@ func fillUserData(data []byte, fills []string) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("--user-data-fill %s: %w", m.name, err)
 		}
+		// A value is never empty: this is a failure that carried no cause.
+		if value == nil {
+			return nil, fmt.Errorf("--user-data-fill %s: cannot read the value file", m.name)
+		}
 		out = append(append(out, between[i]...), value...)
 	}
 	data = append(out, between[len(marks)]...)
@@ -98,23 +101,25 @@ func fillUserData(data []byte, fills []string) ([]byte, error) {
 
 // fillValue reads one value from a private regular file of this user, without
 // its last newline. The file is judged again once open: the name may have been
-// given to another one since.
+// given to another one since. Path errors are unwrapped: the path is an
+// argument, and could be the value itself, passed by mistake. An error that
+// wraps nothing unwraps to nil, so the caller refuses a nil value too.
 func fillValue(path string) ([]byte, error) {
 	st, err := os.Lstat(path)
 	if err != nil {
-		return nil, withoutPath(err)
+		return nil, errors.Unwrap(err)
 	}
 	if !st.Mode().IsRegular() || st.Mode().Perm()&0o077 != 0 {
 		return nil, errors.New("want a regular file, not a symlink, that group and others cannot access")
 	}
 	f, err := openFill(path)
 	if err != nil {
-		return nil, withoutPath(err)
+		return nil, errors.Unwrap(err)
 	}
 	defer func() { _ = f.Close() }()
 	opened, err := f.Stat()
 	if err != nil {
-		return nil, withoutPath(err)
+		return nil, errors.Unwrap(err)
 	}
 	if !os.SameFile(st, opened) {
 		return nil, errors.New("the file changed while it was being opened")
@@ -131,23 +136,13 @@ func fillValue(path string) ([]byte, error) {
 	// The file can grow after Stat: the total check refuses what is over.
 	b, err := io.ReadAll(io.LimitReader(f, maxUserData+1))
 	if err != nil {
-		return nil, withoutPath(err)
+		return nil, errors.Unwrap(err)
 	}
 	b = bytes.TrimSuffix(b, []byte("\n"))
 	if !fillBytes.Match(b) {
 		return nil, errors.New("want a non-empty value of base64 characters only (A-Z a-z 0-9 + / = - _)")
 	}
 	return b, nil
-}
-
-// withoutPath is the cause of a file error: the path is an argument, and could
-// be the value itself, passed by mistake. It is never nil.
-func withoutPath(err error) error {
-	var pe *fs.PathError
-	if errors.As(err, &pe) {
-		return pe.Err
-	}
-	return errors.New("cannot read the value file")
 }
 
 // withheld replaces the error of a create request that carried a filled value:
