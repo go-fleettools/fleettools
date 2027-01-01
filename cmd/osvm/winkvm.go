@@ -96,7 +96,7 @@ func imageBuildWindowsKVMCmd(cloud *string) *cobra.Command {
 	f.StringVar(&o.Name, "name", "", "name of the Glance image with --upload (default garm-runner-windows-<UTC date-time>, garm-specialized-windows-<UTC date-time> with --specialized)")
 	f.StringVar(&o.ISO, "iso", "", "local Windows 11 x64 installer ISO (a licence you hold; the system stays unactivated)")
 	f.StringVar(&o.ISOSHA, "iso-sha256", "", "expected SHA-256 of --iso (refuse to build from a different file)")
-	f.StringVar(&o.VirtioISO, "virtio-iso", "", "virtio-win driver ISO attached as a CD; its Windows 11 amd64 drivers are staged in the driver store (optional)")
+	f.StringVar(&o.VirtioISO, "virtio-iso", "", "virtio-win driver ISO attached as a CD; its Windows 11 amd64 drivers are staged in the driver store (optional). With --specialized the finished disk must then boot on a virtio disk and network before an image is taken, and --upload marks the image to run on them")
 	f.StringVar(&o.SevenZip, "seven-zip", "7zz", "7-Zip binary that reads the ISO's UDF file system")
 	f.StringVar(&o.WorkDir, "work-dir", "", "directory for the boot disk, the root disk and the console log (default <user config dir>/osvm/windows-build)")
 	f.StringVar(&o.ScreenDir, "screenshot-dir", "", "directory that receives a PNG of the guest display every 5 minutes and when the build ends (to see where an install hangs)")
@@ -118,7 +118,10 @@ func imageBuildWindowsKVMCmd(cloud *string) *cobra.Command {
 }
 
 // kvmPaths are the files one build uses.
-type kvmPaths struct{ root, answer, vars, code, console, iso, virtio, monitor, screens string }
+type kvmPaths struct {
+	root, answer, vars, code, console, iso, virtio, monitor, screens string
+	probe, netdump                                                   string // see winvirtioboot.go
+}
 
 // monitorCommand sends one command to the QEMU monitor on sock and gives QEMU
 // settle to run it before the connection closes.
@@ -425,8 +428,32 @@ func snapshot(p kvmPaths, n int, w io.Writer) {
 // nothing here has shown a need for these three.
 const hvFlags = "hv-relaxed,hv-vapic,hv-spinlocks=0x1fff,hv-vpindex,hv-runtime,hv-synic,hv-time,hv-stimer,hv-frequencies,hv-tlbflush,hv-ipi"
 
-// qemuArgs is the whole QEMU command line. The Windows disk is the ONLY fixed
-// disk (so Setup's DiskID 0 is it) and the first boot device; it is blank, so
+// machineArgs are the machine, console and firmware of every boot.
+func machineArgs(o kvmOpts, p kvmPaths) []string {
+	accel := "kvm"
+	cpu := "host,-vmx," + hvFlags
+	if o.NoKVM {
+		accel, cpu = "tcg", "qemu64"
+	}
+	return []string{
+		"-machine", "q35,accel=" + accel, "-cpu", cpu,
+		"-smp", fmt.Sprint(o.CPUs), "-m", fmt.Sprint(o.MemoryMB),
+		"-display", "none", "-serial", "file:" + p.console,
+		"-drive", "if=pflash,format=raw,readonly=on,file=" + p.code,
+		"-drive", "if=pflash,format=raw,file=" + p.vars,
+	}
+}
+
+func monitorArgs(p kvmPaths) []string {
+	if p.monitor == "" {
+		return []string{"-monitor", "none"}
+	}
+	return []string{"-monitor", "unix:" + p.monitor + ",server,nowait"}
+}
+
+// qemuArgs is the whole QEMU command line of the install. The Windows disk is
+// the ONLY fixed disk Setup has a driver for (so Setup's DiskID 0 is it; see
+// probeArgs for the other) and the first boot device; it is blank, so
 // the firmware falls through to the Windows installer ISO attached as a CD (the
 // second boot device, the standard way to install Windows under QEMU), and
 // after the install it boots the disk. The answer ISO and the driver ISO are
@@ -435,34 +462,23 @@ const hvFlags = "hv-relaxed,hv-vapic,hv-spinlocks=0x1fff,hv-vpindex,hv-runtime,h
 // goes to a file the host reads. -vmx hides VMX from the guest so Windows does
 // not try to turn on VBS/Hyper-V on top of the runner's nested KVM.
 func qemuArgs(o kvmOpts, p kvmPaths) []string {
-	accel := "kvm"
-	cpu := "host,-vmx," + hvFlags
-	if o.NoKVM {
-		accel, cpu = "tcg", "qemu64"
-	}
-	a := []string{
-		"-machine", "q35,accel=" + accel, "-cpu", cpu,
-		"-smp", fmt.Sprint(o.CPUs), "-m", fmt.Sprint(o.MemoryMB),
-		"-display", "none", "-serial", "file:" + p.console,
-		"-drive", "if=pflash,format=raw,readonly=on,file=" + p.code,
-		"-drive", "if=pflash,format=raw,file=" + p.vars,
+	a := append(machineArgs(o, p),
 		"-device", "ich9-ahci,id=ahci",
 		// writeback is QEMU's default; said here because the stall check reads
 		// the file's modification time (see stallTicks)
-		"-drive", "if=none,id=root,format=qcow2,cache=writeback,file=" + p.root,
+		"-drive", "if=none,id=root,format=qcow2,cache=writeback,file="+p.root,
 		"-device", "ide-hd,drive=root,bus=ahci.0,bootindex=1",
-		"-drive", "if=none,id=iso,format=raw,media=cdrom,readonly=on,file=" + p.iso,
+		"-drive", "if=none,id=iso,format=raw,media=cdrom,readonly=on,file="+p.iso,
 		"-device", "ide-cd,drive=iso,bus=ahci.1,bootindex=2",
-		"-drive", "if=none,id=answer,format=raw,media=cdrom,readonly=on,file=" + p.answer,
+		"-drive", "if=none,id=answer,format=raw,media=cdrom,readonly=on,file="+p.answer,
 		"-device", "ide-cd,drive=answer,bus=ahci.2",
-	}
-	if p.monitor != "" {
-		a = append(a, "-monitor", "unix:"+p.monitor+",server,nowait")
-	} else {
-		a = append(a, "-monitor", "none")
-	}
+	)
+	a = append(a, monitorArgs(p)...)
 	if p.virtio != "" {
 		a = append(a, "-drive", "if=none,id=virtio,format=raw,media=cdrom,readonly=on,file="+p.virtio, "-device", "ide-cd,drive=virtio,bus=ahci.3")
+	}
+	if p.probe != "" {
+		a = append(a, probeArgs(p)...)
 	}
 	return append(a,
 		"-netdev", "user,id=n0", "-device", "e1000e,netdev=n0",
@@ -532,11 +548,16 @@ func consoleProgress(out string, seen map[string]bool, w io.Writer) (marker bool
 
 func imageBuildWindowsKVM(ctx context.Context, cloud string, o kvmOpts, w io.Writer) error {
 	if o.DryRun && o.Upload {
-		fmt.Fprintf(w, "would upload as: %s (%s=%s)\n", o.Name, imageKindProp, finishedImageProps(o.Specialized)[imageKindProp])
+		fmt.Fprintf(w, "would upload as: %s (%s=%s)\n", o.Name, imageKindProp, finishedImageProps(o.Specialized, o.virtioBoot())[imageKindProp])
 	}
 	if o.DryRun && o.Specialized {
+		p := dryRunPaths(o)
 		fmt.Fprint(w, specializedDryRunAnswer(o.Edition, o.script))
-		fmt.Fprintln(w, o.Qemu, strings.Join(qemuArgs(o, dryRunPaths(o)), " "))
+		fmt.Fprintln(w, o.Qemu, strings.Join(qemuArgs(o, p), " "))
+		if o.virtioBoot() {
+			p.root, p.netdump = "OVERLAY.qcow2", "NET.pcap"
+			fmt.Fprintln(w, o.Qemu, strings.Join(virtioBootArgs(o, p), " "))
+		}
 		return nil
 	}
 	if o.DryRun {
@@ -621,11 +642,22 @@ func imageBuildWindowsKVM(ctx context.Context, cloud string, o kvmOpts, w io.Wri
 	if out, err := exec.CommandContext(bctx, o.QemuImg, "create", "-f", "qcow2", p.root, fmt.Sprintf("%dG", o.DiskGB)).CombinedOutput(); err != nil {
 		return fmt.Errorf("qemu-img create: %v: %s", err, out)
 	}
+	if o.virtioBoot() {
+		p.probe = filepath.Join(dir, "probe.qcow2")
+		if out, err := exec.CommandContext(bctx, o.QemuImg, "create", "-f", "qcow2", p.probe, "64M").CombinedOutput(); err != nil {
+			return fmt.Errorf("qemu-img create (virtio probe): %v: %s", err, out)
+		}
+	}
 	if err := os.WriteFile(p.console, nil, 0o600); err != nil {
 		return err
 	}
 	if err := runQemu(bctx, o, p, w); err != nil {
 		return err
+	}
+	if o.virtioBoot() {
+		if err := checkVirtioBoot(bctx, o, p, vars, w); err != nil {
+			return err
+		}
 	}
 	fmt.Fprintln(w, "compacting", p.root, "into", o.Out)
 	if out, err := exec.CommandContext(bctx, o.QemuImg, "convert", "-O", "qcow2", p.root, o.Out).CombinedOutput(); err != nil {
@@ -641,7 +673,7 @@ func imageBuildWindowsKVM(ctx context.Context, cloud string, o kvmOpts, w io.Wri
 		return err
 	}
 	fmt.Fprintln(w, "project:", projectName(c.provider))
-	id, err := ensureSourceImage(bctx, c, sourceImage{Name: o.Name, Path: o.Out, Format: "qcow2", Props: finishedImageProps(o.Specialized), MinDisk: o.DiskGB, MinRAM: kvmMinRAMMB}, "", w)
+	id, err := ensureSourceImage(bctx, c, sourceImage{Name: o.Name, Path: o.Out, Format: "qcow2", Props: finishedImageProps(o.Specialized, o.virtioBoot()), MinDisk: o.DiskGB, MinRAM: kvmMinRAMMB}, "", w)
 	if err != nil {
 		return err
 	}

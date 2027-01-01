@@ -21,7 +21,7 @@ import (
 
 // windowsImageProps make Nova boot a Windows 11 guest: UEFI on a q35 machine,
 // SATA disks and CD and an e1000e NIC so Setup and the first boot need no
-// driver that is not inbox (virtio drivers are a later optimisation).
+// driver that is not inbox (finishedImageProps moves a proven image to virtio).
 //
 // hw_cpu_max_sockets is there because Nova's default topology is one socket
 // per vCPU (https://docs.openstack.org/nova/latest/admin/cpu-topologies.html)
@@ -57,11 +57,16 @@ func defaultWindowsImageName(specialized bool, t time.Time) string {
 
 // finishedImageProps are the Glance properties of a finished runner image:
 // windowsImageProps plus imageKindProp = "specialized" or "generalized".
-// windowsImageProps itself is never modified.
-func finishedImageProps(specialized bool) map[string]string {
+// virtio is for a disk that has been seen to boot on virtio (checkVirtioBoot):
+// on any other, Windows stops at INACCESSIBLE_BOOT_DEVICE. The CD stays SATA,
+// virtio has none. windowsImageProps itself is never modified.
+func finishedImageProps(specialized, virtio bool) map[string]string {
 	m := make(map[string]string, len(windowsImageProps)+1)
 	for k, v := range windowsImageProps {
 		m[k] = v
+	}
+	if virtio {
+		m["hw_disk_bus"], m["hw_vif_model"] = "virtio", "virtio"
 	}
 	m[imageKindProp] = imageKind(specialized)
 	return m
@@ -440,7 +445,7 @@ func finishBuild(ctx context.Context, c *clients, serverID, name string, special
 		return err
 	}
 	id, err := servers.CreateImage(ctx, c.compute, serverID, servers.CreateImageOpts{
-		Name: name, Metadata: finishedImageProps(specialized),
+		Name: name, Metadata: finishedImageProps(specialized, false),
 	}).ExtractImageID()
 	if err != nil {
 		return fmt.Errorf("snapshot: %w", err)
