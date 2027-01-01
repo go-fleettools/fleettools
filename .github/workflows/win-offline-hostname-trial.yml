@@ -63,6 +63,36 @@ jobs:
           w32tm /query /configuration
           $global:LASTEXITCODE = 0
 
+      # Where the minutes before cloudbase-init go. Names and times only, never a
+      # command line: one can carry a token. Ordered by record, not by time: the
+      # clock steps back one hour during the boot.
+      - name: boot profile
+        if: always()
+        run: |
+          $boot = Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-General'; Id=12} -MaxEvents 1
+          "boot record $($boot.RecordId) at $($boot.TimeCreated.ToUniversalTime().ToString('HH:mm:ss.fff'))"
+          "--- System log since that boot"
+          Get-WinEvent -FilterHashtable @{LogName='System'} -MaxEvents 1500 |
+            Where-Object { $_.RecordId -ge $boot.RecordId } | Sort-Object RecordId | Select-Object -First 300 |
+            ForEach-Object {
+              $m = ("" + $_.Message).Split("`n")[0].Trim()
+              "{0} {1} {2} {3}" -f $_.TimeCreated.ToUniversalTime().ToString('HH:mm:ss.fff'), $_.Id, $_.ProviderName, $m.Substring(0, [Math]::Min(110, $m.Length))
+            }
+          "--- processes still running, by start"
+          Get-CimInstance Win32_Process | Sort-Object CreationDate |
+            ForEach-Object { if ($_.CreationDate) { "{0} {1} cpu {2:n1}s" -f $_.CreationDate.ToUniversalTime().ToString('HH:mm:ss.fff'), $_.Name, (($_.KernelModeTime + $_.UserModeTime) / 1e7) } }
+          "--- automatic services, state and start type"
+          Get-CimInstance Win32_Service -Filter "StartMode='Auto'" |
+            ForEach-Object { "{0} {1} delayed={2}" -f $_.Name, $_.State, $_.DelayedAutoStart }
+
+      - name: network MTU, disk size and runner directory
+        if: always()
+        run: |
+          Get-NetIPInterface | ForEach-Object { "{0} {1} mtu {2} dhcp {3}" -f $_.InterfaceAlias, $_.AddressFamily, $_.NlMtu, $_.Dhcp }
+          Get-Partition -DriveLetter C | ForEach-Object { "C: partition {0} bytes, disk {1} bytes" -f $_.Size, (Get-Disk -Number $_.DiskNumber).Size }
+          "runner directory created (UTC) " + (Get-Item C:\actions-runner).CreationTimeUtc.ToString('s')
+          "runner files " + @(Get-ChildItem C:\actions-runner -Recurse -Force -File -ErrorAction SilentlyContinue).Count
+
       - name: directory index sizes, against the 8 MiB read cap
         if: always()
         run: |
