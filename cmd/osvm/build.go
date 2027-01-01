@@ -17,7 +17,7 @@ import (
 )
 
 // buildMarker is printed on the builder's console by the last cloud-init step,
-// after every package and the udev rule were verified; the snapshot is taken
+// after every package, the udev rule and the runner were verified; the snapshot is taken
 // only when the console shows it, so a build whose apt failed is never published.
 const buildMarker = "OSVM-IMAGE-BUILD-OK"
 
@@ -56,21 +56,69 @@ func (o buildOpts) validate() error {
 	return nil
 }
 
+// The GitHub Actions runner preinstalled in the image. GARM's install script
+// downloads and unpacks it, then installs its dependencies, on every boot unless
+// linuxRunnerHome exists. The hash is the digest GitHub publishes for the asset.
+// GitHub stops assigning jobs to a runner that is not updated within 63 days of
+// a newer release, and at once after a critical security update, so the image
+// must be rebuilt with a newer pin before that.
+const (
+	linuxRunnerVersion = "2.339.1"
+	linuxRunnerSHA256  = "54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f"
+	linuxRunnerHome    = "/home/runner/actions-runner"
+)
+
+// runnerAccount is the account GARM's own cloud-config declares. It is created
+// by cloud-init at build time with the same groups, because cloud-init leaves
+// the groups of an account that already exists alone when a runner boots.
+const runnerAccount = `users: [default]
+system_info:
+  default_user:
+    name: runner
+    home: /home/runner
+    shell: /bin/bash
+    groups: [sudo, adm, cdrom, dialout, dip, video, plugdev, netdev, docker, lxd]
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+`
+
+// installRunner is the shell that puts the runner in the image. It sits inside a
+// double-quoted YAML scalar run by sh -ec: no double quote and no backslash.
+func installRunner() string {
+	const archive = "/root/actions-runner.tar.gz"
+	return strings.Join([]string{
+		"test ! -e " + linuxRunnerHome,
+		"curl --retry 5 --retry-delay 5 --retry-connrefused --fail -sSL -o " + archive +
+			" https://github.com/actions/runner/releases/download/v" + linuxRunnerVersion +
+			"/actions-runner-linux-x64-" + linuxRunnerVersion + ".tar.gz",
+		"echo '" + linuxRunnerSHA256 + "  " + archive + "' | sha256sum -c -",
+		"mkdir " + linuxRunnerHome,
+		"tar xzf " + archive + " -C " + linuxRunnerHome,
+		"rm " + archive,
+		"chown -R runner:runner " + linuxRunnerHome,
+		"(cd " + linuxRunnerHome + " && ./bin/installdependencies.sh)",
+		"test x$(su -l -c '" + linuxRunnerHome + "/bin/Runner.Listener --version' runner) = x" + linuxRunnerVersion,
+		"rm -rf " + linuxRunnerHome + "/_diag",
+	}, "; ") + "; "
+}
+
 // buildUserData is the builder's cloud-config: install, make /dev/kvm usable
 // by every user at boot (a udev rule, so a later package install cannot reset
-// it the way a one-off chmod is reset), verify, print the marker, power off.
+// it the way a one-off chmod is reset), verify, preinstall the GitHub Actions
+// runner, print the marker, power off. One sh -ec runs it all: cloud-init goes
+// on to the next runcmd entry when one fails, and would print the marker.
 func buildUserData(pkgs []string) string {
 	var b strings.Builder
 	b.WriteString("#cloud-config\npackage_update: true\npackage_upgrade: true\npackages:\n")
 	for _, p := range pkgs {
 		fmt.Fprintf(&b, "  - %s\n", p)
 	}
+	b.WriteString(runnerAccount)
 	b.WriteString("write_files:\n  - path: /etc/udev/rules.d/99-kvm-open.rules\n    content: |\n      KERNEL==\"kvm\", GROUP=\"kvm\", MODE=\"0666\"\n")
 	b.WriteString("runcmd:\n  - [sh, -ec, \"")
 	for _, p := range pkgs {
 		fmt.Fprintf(&b, "dpkg -s %s >/dev/null; ", p)
 	}
-	b.WriteString("test -f /etc/udev/rules.d/99-kvm-open.rules; apt-get clean; echo " + buildMarker + " >/dev/console\"]\n")
+	b.WriteString("test -f /etc/udev/rules.d/99-kvm-open.rules; " + installRunner() + "apt-get clean; echo " + buildMarker + " >/dev/console\"]\n")
 	b.WriteString("power_state:\n  mode: poweroff\n  message: osvm image build done\n  delay: \"+1\"\n  timeout: 30\n  condition: true\n")
 	return b.String()
 }
@@ -79,7 +127,7 @@ func imageBuildCmd(cloud *string) *cobra.Command {
 	o := buildOpts{Packages: defaultPackages}
 	c := &cobra.Command{
 		Use:   "build",
-		Short: "boot a builder VM from a base image, install the runner packages by cloud-init, snapshot it to a private image, delete the builder",
+		Short: "boot a builder VM from a base image, install the runner packages and the GitHub Actions runner " + linuxRunnerVersion + " by cloud-init, snapshot it to a private image, delete the builder",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if *cloud == "" {
@@ -181,10 +229,11 @@ func imageBuild(ctx context.Context, cloud string, o buildOpts, w io.Writer) err
 	// have a console available", measured on ccdps-ci), so the marker is read
 	// while the builder still runs; power_state delays the poweroff to leave
 	// time for it.
+	fmt.Fprintln(w, "waiting for "+buildMarker+": the builder prints it only once the packages, the udev rule and the actions runner "+linuxRunnerVersion+" are all in place")
 	if err := waitMarker(bctx, c, srv.ID); err != nil {
 		return fmt.Errorf("builder never finished: %w", err)
 	}
-	fmt.Fprintln(w, "builder verified: every package installed, udev rule present")
+	fmt.Fprintln(w, "builder verified: every package installed, udev rule present, actions runner "+linuxRunnerVersion+" in "+linuxRunnerHome)
 	if err := waitPoweredOff(bctx, c, srv.ID); err != nil {
 		return fmt.Errorf("builder never powered off: %w", err)
 	}

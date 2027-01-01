@@ -227,9 +227,12 @@ func TestImageBuildSnapshotsAVerifiedBuilderAndDeletesIt(t *testing.T) {
 func TestImageBuildWithoutTheMarkerTakesNoImage(t *testing.T) {
 	f := builtFake(t)
 	f.console = "boot...\npowering off\n"
-	_, err := run(append(buildArgs, "--timeout=3s")...)
+	out, err := run(append(buildArgs, "--timeout=3s")...)
 	if err == nil || !strings.Contains(err.Error(), buildMarker) {
 		t.Fatalf("err = %v", err)
+	}
+	if !strings.Contains(out, "the actions runner "+linuxRunnerVersion+" are all in place") {
+		t.Errorf("the output does not say what the marker stands for:\n%s", out)
 	}
 	if has(f, "POST /compute/v2.1/servers/s1/action ") != "" {
 		t.Error("an image was taken from an unverified builder")
