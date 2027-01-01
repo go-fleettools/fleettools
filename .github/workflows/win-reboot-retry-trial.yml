@@ -1,0 +1,73 @@
+# Temporary branch, never merged: runs the reboot loop and the catch block of
+# osvm's specialized scripts, cut from the files themselves, under Windows
+# PowerShell on a throwaway machine.
+name: win-reboot-retry-trial
+
+on:
+  push:
+    branches: [win-reboot-retry-trial]
+
+permissions:
+  contents: read
+
+jobs:
+  trial:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: run the blocks
+        run: |
+          $ErrorActionPreference = 'Stop'
+          "powershell " + $PSVersionTable.PSVersion
+          $bad = 0
+          $src = Get-Content -Raw cmd\osvm\winprovision_specialized.ps1
+          $ver = Get-Content -Raw cmd\osvm\winverify_specialized.ps1
+          foreach ($t in $src, $ver) {
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseInput($t, [ref]$null, [ref]$errs) | Out-Null
+            "parse errors: $($errs.Count)"
+            if ($errs.Count -ne 0) { $errs; $bad++ }
+          }
+          $a = $src.IndexOf('    for ($try = 1')
+          $b = $src.IndexOf('    Start-Sleep 600', $a)
+          if ($a -lt 0 -or $b -lt 0) { throw 'the loop was not found' }
+          $loop = $src.Substring($a, $b - $a)
+          $catchP = $src.Substring($src.LastIndexOf('catch {'))
+          $catchV = $ver.Substring($ver.LastIndexOf('catch {'))
+
+          function Run($name, $body, $catch, $codes, $want, $calls) {
+            $global:said = @(); $global:codes = $codes; $global:n = 0
+            $pre = @'
+          $ErrorActionPreference = 'Stop'
+          function Say($m) { $global:said += $m }
+          function Start-Sleep($s) { }
+          '@
+            if ($null -ne $codes) { $pre += "`nfunction shutdown.exe { cmd.exe /c `"exit `$(`$global:codes[`$global:n])`"; `$global:n++ }" }
+            & ([scriptblock]::Create("$pre`ntry {`n$body`nSay 'DONE'`n}`n$catch"))
+            "=== $name : $($global:n) call(s)"
+            $global:said
+            $last = $global:said[-1]
+            if ($last -notmatch $want) { "WRONG: want the last line to match $want"; $script:bad++ }
+            if ($null -ne $codes -and $global:n -ne $calls) { "WRONG: want $calls call(s)"; $script:bad++ }
+          }
+          Run 'granted at once' $loop $catchP @(0) '^DONE$' 1
+          Run 'already in progress' $loop $catchP @(1115) '^DONE$' 1
+          Run 'granted at the third try' $loop $catchP @(5, 21, 0) '^DONE$' 3
+          Run 'never granted' $loop $catchP @(5, 5, 5, 5, 5, 5) '^FAILED: shutdown /r exited 5 on each of 6 tries \(line \d+\); ' 6
+          $agg = "throw (New-Object System.AggregateException('One or more errors occurred.', (New-Object System.InvalidOperationException 'the inner cause')))"
+          foreach ($c in $catchP, $catchV) {
+            Run 'aggregate' $agg $c $null '^FAILED: One or more errors occurred\..*\(line \d+\); System\.AggregateException: .*; System\.InvalidOperationException: the inner cause$' 0
+            Run 'plain throw' "throw 'plain'" $c $null '^FAILED: plain \(line \d+\); ' 0
+          }
+          "=== the real shutdown.exe, ten minutes ahead, then aborted"
+          Run 'real' $loop.Replace('/t 0', '/t 600') $catchP $null '^DONE$' 0
+          shutdown.exe /a
+          "abort exited $LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { "WRONG: no shutdown was pending"; $bad++ }
+          if ($bad -gt 0) { "$bad check(s) failed"; exit 1 }
+          exit 0
