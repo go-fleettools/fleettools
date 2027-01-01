@@ -37,6 +37,11 @@ func TestFinishedImageProps(t *testing.T) {
 				t.Errorf("specialized=%v: %s=%q, want %q", c.specialized, k, m[k], v)
 			}
 		}
+		// Written out, not read from the map: Windows 11 Pro uses two sockets
+		// at most, and without this cap Nova makes every vCPU a socket.
+		if got := m["hw_cpu_max_sockets"]; got != "2" {
+			t.Errorf("specialized=%v: hw_cpu_max_sockets=%q, want \"2\"", c.specialized, got)
+		}
 		if len(m) != before+1 {
 			t.Errorf("specialized=%v: %d props, want %d", c.specialized, len(m), before+1)
 		}
@@ -81,9 +86,9 @@ func TestResumeReadsTheBuilderKind(t *testing.T) {
 		want       []string // in the createImage body; nil = refused
 		err        string
 	}{
-		{`{"osvm_windows_image":"specialized"}`, "", []string{`"name":"garm-specialized-windows-`, `"metadata":{"osvm_windows_image":"specialized"}`}, ""},
-		{`{"osvm_windows_image":"generalized"}`, "", []string{`"name":"garm-runner-windows-`, `"metadata":{"osvm_windows_image":"generalized"}`}, ""},
-		{`{"osvm_windows_image":"specialized"}`, "pick", []string{`"name":"pick"`, `"metadata":{"osvm_windows_image":"specialized"}`}, ""},
+		{`{"osvm_windows_image":"specialized"}`, "", []string{`"name":"garm-specialized-windows-`, `"osvm_windows_image":"specialized"`, `"hw_cpu_max_sockets":"2"`}, ""},
+		{`{"osvm_windows_image":"generalized"}`, "", []string{`"name":"garm-runner-windows-`, `"osvm_windows_image":"generalized"`, `"hw_cpu_max_sockets":"2"`}, ""},
+		{`{"osvm_windows_image":"specialized"}`, "pick", []string{`"name":"pick"`, `"osvm_windows_image":"specialized"`, `"hw_cpu_max_sockets":"2"`}, ""},
 		{`{"osvm_windows_image":"specialized"}`, "garm-runner-windows-x", nil, "the prefix of a"},
 		{`{"osvm_windows_image":"generalized"}`, "garm-specialized-windows-x", nil, "the prefix of a"},
 		{"", "", nil, "not specialized or generalized"},
