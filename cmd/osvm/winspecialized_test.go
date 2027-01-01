@@ -338,7 +338,7 @@ func TestSpecializedRebootIsRetriedAndFailuresNameTheirCause(t *testing.T) {
 		t.Error("the script reboots with Restart-Computer again")
 	}
 	ordered(t, "reboot", s[strings.Index(s, "Say 'rebooting once"):],
-		"shutdown.exe /r /f /t 0",
+		"$out = cmd.exe /c 'shutdown.exe /r /f /t 0 2>&1'",
 		"$code = $LASTEXITCODE",
 		"$code -eq 0 -or $code -eq 1115",
 		"$try -ge 6",
@@ -348,7 +348,7 @@ func TestSpecializedRebootIsRetriedAndFailuresNameTheirCause(t *testing.T) {
 		"throw 'the machine did not restart'",
 	)
 	for name, script := range map[string]string{"provision": s[strings.LastIndex(s, "catch {"):], "verify": specializedVerifyScript[strings.LastIndex(specializedVerifyScript, "catch {"):]} {
-		ordered(t, name, script, "$_.InvocationInfo.ScriptLineNumber", "$e = $e.InnerException", "$e.GetType().FullName", "Say \"FAILED: $why\"")
+		ordered(t, name, script, "$_.InvocationInfo.ScriptLineNumber", "$i -lt 10", "$e.GetType().FullName", "$all += @($e.InnerExceptions)", "$all += $e.InnerException", "$why.Substring(0, 2000)", "Say \"FAILED: $why\"")
 	}
 }
 

@@ -249,12 +249,15 @@ try {
     # Not the PowerShell cmdlet: the reboot of run 53065503845 ended in "One or more
     # errors occurred." on an image whose every other step had passed.
     # 1115: a shutdown is already in progress, so the request is granted.
+    # Through cmd, so that a refusal written on stderr is text here, never an error
+    # record that could end the script before the next try.
     for ($try = 1; $true; $try++) {
-        shutdown.exe /r /f /t 0
+        $out = cmd.exe /c 'shutdown.exe /r /f /t 0 2>&1'
         $code = $LASTEXITCODE
         if ($code -eq 0 -or $code -eq 1115) { break }
-        if ($try -ge 6) { throw "shutdown /r exited $code on each of $try tries" }
-        Say "shutdown /r exited $code on try $try; trying again in 10 s"
+        if ($try -ge 6) { throw "shutdown /r exited $code on each of $try tries: $out" }
+        # the host keeps its longer bound for a reboot on the first words of this line
+        Say "shutdown /r exited $code on try $try; trying again in 10 s: $out"
         Start-Sleep 10
     }
     Start-Sleep 600
@@ -262,8 +265,16 @@ try {
 }
 catch {
     # The host stops reading at this line, so the causes go on it: an aggregate
-    # exception's own message names none of them.
+    # exception's own message names none of them. Bounded: cmd drops a command
+    # line over 8191 characters, and this line with it.
     $why = "$_ (line $($_.InvocationInfo.ScriptLineNumber))"
-    for ($e = $_.Exception; $null -ne $e; $e = $e.InnerException) { $why += "; $($e.GetType().FullName): $($e.Message)" }
+    $all = @($_.Exception)
+    for ($i = 0; $i -lt $all.Count -and $i -lt 10; $i++) {
+        $e = $all[$i]
+        $why += "; $($e.GetType().FullName): $($e.Message)"
+        if ($e -is [AggregateException]) { $all += @($e.InnerExceptions) }
+        elseif ($null -ne $e.InnerException) { $all += $e.InnerException }
+    }
+    if ($why.Length -gt 2000) { $why = $why.Substring(0, 2000) }
     Say "FAILED: $why"
 }

@@ -631,6 +631,13 @@ func TestQuietBoundDuringTheReboot(t *testing.T) {
 	if !guestQuiet(seen, 100+rebootTicks, 100, bound) {
 		t.Error("nothing bounds a guest that never comes back from its reboot")
 	}
+	retried := console + "OSVM: " + rebootRetryPrefix + "5 on try 1; trying again in 10 s: Access is denied.(5)\r\n"
+	if got := quietBound(lastGuestLine(retried)); got != rebootTicks {
+		t.Errorf("after a refused request the bound is %d ticks, want %d: the next one may be granted", got, rebootTicks)
+	}
+	if got := quietBound(lastGuestLine(retried + "OSVM: verify start (after the reboot)\r\n")); got != quietTicks {
+		t.Errorf("after a retried reboot the bound is %d ticks, want %d", got, quietTicks)
+	}
 	if got := quietBound(lastGuestLine(console + "OSVM: verify start (after the reboot)\r\n")); got != quietTicks {
 		t.Errorf("after the reboot the bound is %d ticks, want %d", got, quietTicks)
 	}
@@ -722,8 +729,12 @@ func TestRunQemuKeepsTheRebootBoundOnARepeatedLine(t *testing.T) {
 	}
 }
 
-// The longer bound is chosen by the exact line the script prints last.
+// The longer bound is chosen by the exact line the script prints last, or by
+// the first words of the line it prints after a refused request.
 func TestRebootLineIsWhatTheScriptPrints(t *testing.T) {
+	if n := strings.Count(specializedProvisionScript, "Say \""+rebootRetryPrefix); n != 1 {
+		t.Errorf("winprovision_specialized.ps1 says %q %d times, want once", rebootRetryPrefix, n)
+	}
 	if n := strings.Count(specializedProvisionScript, "Say '"+rebootLine+"'"); n != 1 {
 		t.Errorf("winprovision_specialized.ps1 says %q %d times, want once", rebootLine, n)
 	}
