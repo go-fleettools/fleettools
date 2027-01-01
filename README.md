@@ -702,6 +702,23 @@ metadata mark are unchanged. `volume create` is the attach path without
 (`UNREAD:`) means the answer could not be read in full, and an empty project
 prints `0 volumes`, so a failure never looks like an empty answer.
 
+## `osvm snapshot`: list, show and delete Cinder snapshots
+
+`osvm volume delete` refuses a volume that still has snapshots; these commands
+find and delete them. Creating one stays `osvm volume snapshot`.
+
+| command | what it does |
+|---|---|
+| `osvm snapshot list [--json]` | every snapshot of the project, read-only |
+| `osvm snapshot show ID [--json]` | one snapshot, read-only |
+| `osvm snapshot delete --id ID --name N [--confirm]` | deletes the snapshot whose id AND name both match |
+
+`snapshot delete` is a dry run unless `--confirm` is given. It refuses a
+snapshot that is not `available` or `error`, never touches the source volume,
+and waits until the snapshot is gone. Exit 3 means the snapshot does not exist;
+for `list` and `show`, exit 4 (`UNREAD:`) means the answer could not be read in
+full, and an empty project prints `0 snapshots`.
+
 ## `osvm`: every other hyphenated command moved under its noun
 
 Removed with no deprecated alias (a breaking change below v1, so a MINOR bump;

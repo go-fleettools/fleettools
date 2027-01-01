@@ -313,6 +313,7 @@ func RootCmd() *cobra.Command {
 		resourceGroup("image", "Glance images: list, build, upload, download, delete", imageListCmd(&cloud), build, imageCmd(&cloud), imageDownloadCmd(&cloud), imageDeleteCmd(&cloud)),
 		floatingGroupCmd(&cloud),
 		volumeGroupCmd(&cloud),
+		snapshotGroupCmd(&cloud),
 		quotaCmd(&cloud),
 		bucketGroupCmd(&cloud),
 		objectGroupCmd(&cloud),

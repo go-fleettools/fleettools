@@ -106,7 +106,7 @@ func TestCommandTreeIsNounVerb(t *testing.T) {
 			t.Errorf("flat command %q still registered at the top level", old)
 		}
 	}
-	for _, want := range []string{"inventory", "clouds", "quota", "server", "secgroup", "image", "floating", "volume"} {
+	for _, want := range []string{"inventory", "clouds", "quota", "server", "secgroup", "image", "floating", "volume", "snapshot"} {
 		if !tops[want] {
 			t.Errorf("top-level %q missing", want)
 		}
