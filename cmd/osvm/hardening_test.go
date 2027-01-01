@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -211,8 +213,10 @@ func TestImageUploadFileMustBeANonEmptyRegularFile(t *testing.T) {
 		}
 	}
 	if os.Getuid() > 0 {
-		if _, err := run(cloudArg, "image", "upload", "--file="+writeTemp(t, "x", 0), "--name=n"); err == nil {
-			t.Error("an unreadable file was accepted")
+		// the open error itself, not what reading a file that never opened says
+		_, err := run(cloudArg, "image", "upload", "--file="+writeTemp(t, "x", 0), "--name=n")
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Errorf("unreadable file: %v", err)
 		}
 	}
 	if f.callCount("POST /v3/auth/tokens") != 0 {
