@@ -268,9 +268,26 @@ func TestFillUserDataOnePass(t *testing.T) {
 		{"@A@B@", []string{"A=" + a, "B=" + b}},
 		{"@A@", []string{"A=" + a, "A=" + a}},
 	} {
-		if _, err := fillUserData([]byte(c.template), c.fills); err == nil || !strings.Contains(err.Error(), "overlaps") {
-			t.Errorf("%s %v: %v", c.template, c.fills, err)
-		}
+		func() {
+			// Two marks on the same bytes are refused, not sliced.
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("%s %v: panic instead of a refusal: %v", c.template, c.fills, r)
+				}
+			}()
+			if _, err := fillUserData([]byte(c.template), c.fills); err == nil || !strings.Contains(err.Error(), "overlaps") {
+				t.Errorf("%s %v: %v", c.template, c.fills, err)
+			}
+		}()
+	}
+}
+
+// Without --user-data-fill the user data is sent as it is: what looks like a
+// placeholder in it is nobody's business.
+func TestFillUserDataWithoutFillsKeepsPlaceholders(t *testing.T) {
+	const template = "mail=someone@example@ x=@A@"
+	if got, err := fillUserData([]byte(template), nil); err != nil || string(got) != template {
+		t.Errorf("%q %v", got, err)
 	}
 }
 
