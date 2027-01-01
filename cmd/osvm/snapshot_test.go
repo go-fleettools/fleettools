@@ -77,9 +77,23 @@ func inProject(body, project string) string {
 	return strings.Replace(body, `{"id":`, fmt.Sprintf(`{"os-extended-snapshot-attributes:project_id":%q,"id":`, project), 1)
 }
 
+// runFor is run with a time limit: a deletion that never sees the snapshot gone
+// fails its test instead of waiting for snapshotDeleteTimeout.
+func runFor(d time.Duration, args ...string) (string, error) {
+	cmd := RootCmd()
+	var out strings.Builder
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs(args)
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
+	err := cmd.ExecuteContext(ctx)
+	return out.String(), err
+}
+
 func TestSnapshotDeleteInOurProject(t *testing.T) {
 	_, s := withSnap(t, inProject(oneSnap("sn1", "golden", "available"), "p1"))
-	out, err := run(cloudArg, "snapshot", "delete", "--id=sn1", "--name=golden", "--confirm")
+	out, err := runFor(20*time.Second, cloudArg, "snapshot", "delete", "--id=sn1", "--name=golden", "--confirm")
 	if err != nil || !s.gone || !strings.Contains(out, "snapshot deleted: ") {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -113,7 +127,7 @@ func TestSnapshotDeleteDryRunThenConfirm(t *testing.T) {
 			!strings.Contains(out, "id=sn1") || !strings.Contains(out, "size=80GiB status="+status) {
 			t.Fatalf("dry run: %v %v\n%s", err, s.deletes, out)
 		}
-		out, err = run(append(args, "--confirm")...)
+		out, err = runFor(20*time.Second, append(args, "--confirm")...)
 		if err != nil || strings.Join(s.deletes, "|") != snapPath+"/sn1" || !s.gone || !strings.Contains(out, "snapshot deleted: ") {
 			t.Fatalf("confirm: %v %v\n%s", err, s.deletes, out)
 		}
@@ -179,17 +193,7 @@ func TestSnapshotDeleteFailures(t *testing.T) {
 
 	// bounded, so that a wait which should not happen fails here and not at
 	// the timeout of the whole suite
-	bounded := func() (string, error) {
-		cmd := RootCmd()
-		var out strings.Builder
-		cmd.SetOut(&out)
-		cmd.SetErr(&out)
-		cmd.SetArgs(args)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		err := cmd.ExecuteContext(ctx)
-		return out.String(), err
-	}
+	bounded := func() (string, error) { return runFor(2*time.Second, args...) }
 
 	_, s = withSnap(t, oneSnap("sn1", "golden", "available"))
 	s.refuse = http.StatusBadRequest
