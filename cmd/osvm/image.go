@@ -241,8 +241,12 @@ func localSum(file string, w io.Writer) (string, error) {
 }
 
 func imageUpload(ctx context.Context, cloud string, o imageOpts, w io.Writer) error {
+	// Parsed first: a bad property is refused before the file is read or downloaded.
+	props, err := o.properties()
+	if err != nil {
+		return err
+	}
 	var dst string
-	var err error
 	if o.File != "" {
 		dst, err = localSum(o.File, w)
 	} else {
@@ -265,10 +269,6 @@ func imageUpload(ctx context.Context, cloud string, o imageOpts, w io.Writer) er
 	}
 	if len(have) != 0 {
 		return fmt.Errorf("an image named %q already exists (id=%s)", o.Name, have[0].ID)
-	}
-	props, err := o.properties()
-	if err != nil {
-		return err
 	}
 	im, err := images.Create(ctx, c.image, images.CreateOpts{
 		Name: o.Name, Visibility: &privateVisibility, DiskFormat: o.DiskFormat, ContainerFormat: "bare",

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"net/http"
 	"os"
@@ -138,6 +139,19 @@ func TestImageUploadProperties(t *testing.T) {
 		if !strings.Contains(all, want) {
 			t.Errorf("requests lack %q:\n%s", want, all)
 		}
+	}
+}
+
+// A caller that skips validate must still be refused, before the file is read.
+func TestImageUploadRefusesABadPropertyBeforeReadingTheFile(t *testing.T) {
+	var out strings.Builder
+	o := imageOpts{File: "/no/file", Name: "mine", Properties: []string{"visibility=public"}}
+	err := imageUpload(context.Background(), "nocloud", o, &out)
+	if err == nil || !strings.Contains(err.Error(), "--property") {
+		t.Errorf("err = %v", err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("printed: %s", out.String())
 	}
 }
 
