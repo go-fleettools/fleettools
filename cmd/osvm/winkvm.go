@@ -550,10 +550,12 @@ func imageBuildWindowsKVM(ctx context.Context, cloud string, o kvmOpts, w io.Wri
 	if o.DryRun && o.Upload {
 		fmt.Fprintf(w, "would upload as: %s (%s=%s)\n", o.Name, imageKindProp, finishedImageProps(o.Specialized, o.virtioBoot())[imageKindProp])
 	}
+	if o.DryRun {
+		defer printVirtioBoot(o, w) // last: this boot follows the install
+	}
 	if o.DryRun && o.Specialized {
 		fmt.Fprint(w, specializedDryRunAnswer(o.Edition, o.script))
 		fmt.Fprintln(w, o.Qemu, strings.Join(qemuArgs(o, dryRunPaths(o)), " "))
-		printVirtioBoot(o, w)
 		return nil
 	}
 	if o.DryRun {
