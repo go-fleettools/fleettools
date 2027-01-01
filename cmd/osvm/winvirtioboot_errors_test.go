@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,5 +71,9 @@ func TestDumpHasReportsAFailedRead(t *testing.T) {
 	// a directory opens, and cannot be read
 	if _, err := dumpHas(t.TempDir(), windowsDHCP); err == nil || !strings.Contains(err.Error(), "network dump: ") {
 		t.Errorf("err = %v, want a failed read", err)
+	}
+	// a missing dump is reported as missing, not as a read that failed
+	if _, err := dumpHas(filepath.Join(t.TempDir(), "gone"), windowsDHCP); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("err = %v, want %v", err, os.ErrNotExist)
 	}
 }
