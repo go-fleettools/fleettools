@@ -8,9 +8,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +40,26 @@ type fake struct {
 	routes map[string][]answer
 	// remaining is the x-ratelimit-remaining of a route's answers, if set.
 	remaining map[string]string
+	// registry is what the runner list is served from, filtered by name and cut
+	// into pages as GitHub does, unless routes has an answer for it.
+	registry []map[string]any
+	// on runs when a route is asked, before it is answered.
+	on map[string]func()
+}
+
+// listed serves the registry as the query asks for it.
+func (f *fake) listed(q url.Values) string {
+	var match []map[string]any
+	for _, r := range f.registry {
+		if n := q.Get("name"); n == "" || r["name"] == n {
+			match = append(match, r)
+		}
+	}
+	size, _ := strconv.Atoi(q.Get("per_page"))
+	page, _ := strconv.Atoi(q.Get("page"))
+	from := min(max(page-1, 0)*size, len(match))
+	b, _ := json.Marshal(map[string]any{"total_count": len(match), "runners": match[from:min(from+size, len(match))]})
+	return string(b)
 }
 
 const (
@@ -50,10 +72,11 @@ const (
 
 func newFake(t *testing.T) *fake {
 	t.Helper()
-	f := &fake{remaining: map[string]string{}, routes: map[string][]answer{
+	f := &fake{remaining: map[string]string{}, on: map[string]func(){}, registry: []map[string]any{{
+		"id": 7, "name": "n", "os": "openbsd", "status": "offline", "labels": []map[string]string{{"name": "a"}, {"name": "b"}},
+	}}, routes: map[string][]answer{
 		kRepo: {{200, `{"private":true,"visibility":"private"}`}},
 		kPost: {{201, `{"runner":{"id":7,"name":"n"},"encoded_jit_config":"` + secret + `"}`}},
-		kList: {{200, `{"total_count":1,"runners":[{"id":7,"name":"n","os":"openbsd","status":"offline","labels":[{"name":"a"},{"name":"b"}]}]}`}},
 		kOne:  {{200, `{"id":7,"name":"n"}`}},
 		kDel:  {{204, ""}},
 	}}
@@ -70,7 +93,13 @@ func newFake(t *testing.T) *fake {
 		b, _ := io.ReadAll(r.Body)
 		f.reqs = append(f.reqs, k)
 		f.bodies = append(f.bodies, string(b))
+		if hook := f.on[k]; hook != nil {
+			hook()
+		}
 		a := f.routes[k]
+		if len(a) == 0 && k == kList {
+			a = []answer{{200, f.listed(r.URL.Query())}}
+		}
 		if len(a) == 0 {
 			w.WriteHeader(404)
 			_, _ = io.WriteString(w, `{"message":"Not Found"}`)
@@ -102,8 +131,15 @@ func newFake(t *testing.T) *fake {
 	return f
 }
 
-// run returns everything the command said, error included.
-func run(f *fake, args ...string) (string, error) {
+// run returns everything the command said, error included. A panic is returned
+// as a success that said only so: every assertion on a refusal or on an output
+// then fails by name.
+func run(f *fake, args ...string) (said string, failed error) {
+	defer func() {
+		if p := recover(); p != nil {
+			said, failed = fmt.Sprintf("PANIC: %v", p), nil
+		}
+	}()
 	cmd := RootCmd()
 	var out bytes.Buffer
 	cmd.SetOut(&out)
@@ -226,12 +262,12 @@ func TestCreateDestination(t *testing.T) {
 	}
 	// A file where a directory is wanted: ".git" under it is unreadable, not absent.
 	for name, c := range map[string]struct{ path, want string }{
-		"tree":     {filepath.Join(tree, "sub", "jit"), "git work tree"},
-		"link":     {filepath.Join(link, "jit"), "git work tree"},
+		"tree":     {filepath.Join(tree, "sub", "jit"), "inside the git work tree"},
+		"link":     {filepath.Join(link, "jit"), "inside the git work tree"},
 		"exists":   {existing, "never overwritten"},
 		"dangling": {dangling, "never overwritten"},
 		"nodir":    {filepath.Join(tmpOut(t), "jit"), "no such file"},
-		"notadir":  {filepath.Join(existing, "jit"), "not a directory"},
+		"notadir":  {filepath.Join(existing, "jit"), "cannot tell whether"},
 		"longname": {tmpOut(t) + strings.Repeat("x", 300), "too long"},
 	} {
 		f := newFake(t)
@@ -272,7 +308,14 @@ func TestCreateFailures(t *testing.T) {
 		"409":       {[]answer{{409, `{"message":"Already exists"}`}}, "Already exists", false},
 		"422 long":  {[]answer{{422, `{"message":"` + strings.Repeat("m", 400) + `"}`}}, "HTTP 422", false},
 		"302":       {[]answer{{302, secret}}, "not registered", false},
-		"403":       {[]answer{{403, `{"message":"no rights"}`}}, "no rights", false},
+		"401":       {[]answer{{401, secret}}, "not registered: HTTP 401", false},
+		"401 json":  {[]answer{{401, `{"message":"` + secret + `"}`}}, "not registered: HTTP 401", false},
+		"403":       {[]answer{{403, leaky}}, "not registered: HTTP 403", false},
+		"403 limit": {[]answer{{403, "secondary rate limit " + secret}}, "not registered: rate limited, HTTP 403", false},
+		"429":       {[]answer{{429, secret}}, "not registered: rate limited, HTTP 429", false},
+		"200 proxy": {[]answer{{200, "<html>proxy</html>"}}, "MAY be registered", false},
+		"202 empty": {[]answer{{202, `{}`}}, "MAY be registered", false},
+		"201 proxy": {[]answer{{201, "<html>proxy</html>"}}, "runner 7 was deleted", true},
 		"500":       {[]answer{{500, secret}}, "MAY be registered", false},
 		"dropped":   {[]answer{{0, ""}}, "MAY be registered", false},
 		"truncated": {[]answer{{201, leaky}}, "runner 7 was deleted", true},
@@ -463,6 +506,7 @@ func TestRefusedBeforeAnyRequest(t *testing.T) {
 		{"delete", "o/r", "x"},
 		{"delete", "o/r", "0"},
 		createArgs(ok, "--name", " "),
+		createArgs(ok, "--jitconfig-out", ""),
 		createArgs(ok, "--runner-group-id", "0"),
 		createArgs(ok, "--work-folder", ""),
 		createArgs(""),
@@ -477,8 +521,22 @@ func TestRefusedBeforeAnyRequest(t *testing.T) {
 			t.Errorf("%v asked %v", args, f.reqs)
 		}
 	}
+	for want, args := range map[string][]string{
+		"--max-pages 0: want 1 or more": {"list", "o/r", "--max-pages", "0"},
+		"--jitconfig-out is required":   createArgs(""),
+		"usage: ghjit delete":           {"delete", "o/r"},
+	} {
+		if s, _ := run(newFake(t), args...); !strings.Contains(s, want) {
+			t.Errorf("%v: %q", args, s)
+		}
+	}
+	// A refused base is refused before the token is even read.
 	f := newFake(t)
 	f.url = "http://example.com"
+	readToken = func(string) (string, error) {
+		t.Error("the token was read for a refused base")
+		return "", errors.New("read")
+	}
 	if s, err := run(f, "list", "o/r"); err == nil || !strings.Contains(s, "https only") {
 		t.Fatal(s)
 	}
@@ -486,5 +544,91 @@ func TestRefusedBeforeAnyRequest(t *testing.T) {
 	readToken = func(string) (string, error) { return "", errors.New("no token") }
 	if s, err := run(f, "list", "o/r"); err == nil || !strings.Contains(s, "no token") {
 		t.Fatal(s)
+	}
+}
+
+// The list is asked page by page: a page asked twice shows as a wrong count.
+func TestListPages(t *testing.T) {
+	f := newFake(t)
+	f.registry = nil
+	for i := 1; i <= perPage+1; i++ {
+		f.registry = append(f.registry, map[string]any{"id": i, "name": fmt.Sprintf("r%d", i)})
+	}
+	s, err := run(f, "list", "o/r")
+	if err != nil || !strings.Contains(s, "101\t\"r101\"") || !strings.Contains(s, "101 runner(s)") {
+		t.Fatalf("%q %v", s, err)
+	}
+}
+
+// --name reaches GitHub, escaped.
+func TestListByName(t *testing.T) {
+	f := newFake(t)
+	f.registry = append(f.registry, map[string]any{"id": 8, "name": "m &x"})
+	s, err := run(f, "list", "o/r", "--name", "m &x")
+	if err != nil || !strings.Contains(s, "8\t\"m &x\"") || strings.Contains(s, "7\t") || !strings.Contains(s, "1 runner(s)") {
+		t.Fatalf("%q %v", s, err)
+	}
+}
+
+// A file that appears after the destination was checked is not overwritten.
+func TestCreateExclusive(t *testing.T) {
+	f := newFake(t)
+	out := tmpOut(t)
+	f.on[kRepo] = func() {
+		if err := os.WriteFile(out, []byte("keep"), 0o600); err != nil {
+			t.Error(err)
+		}
+	}
+	s, err := run(f, createArgs(out)...)
+	if err == nil || !strings.Contains(s, "file exists") || slices.Contains(f.reqs, kPost) {
+		t.Errorf("%q %v", s, f.reqs)
+	}
+	if b, err := os.ReadFile(out); err != nil || string(b) != "keep" {
+		t.Errorf("%q %v", b, err)
+	}
+}
+
+func TestCreateChmodFails(t *testing.T) {
+	old := chmod
+	defer func() { chmod = old }()
+	chmod = func(*os.File, os.FileMode) error { return errors.New("chmod refused") }
+	f := newFake(t)
+	out := tmpOut(t)
+	s, err := run(f, createArgs(out)...)
+	if err == nil || !strings.Contains(s, "chmod refused") || slices.Contains(f.reqs, kPost) {
+		t.Errorf("%q %v", s, f.reqs)
+	}
+	gone(t, out)
+}
+
+// A write that fails is reported even when the sync after it would succeed, as
+// it does on a file open for reading.
+func TestWriteSecretReadOnly(t *testing.T) {
+	path := tmpOut(t)
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if writeSecret(f, "x") == nil {
+		t.Error("want an error")
+	}
+}
+
+func TestDestinationNoWorkingDirectory(t *testing.T) {
+	d := t.TempDir()
+	t.Chdir(d)
+	if err := os.Remove(d); err != nil {
+		t.Skip(err)
+	}
+	_, werr := os.Getwd()
+	if werr == nil {
+		t.Skip("this system still names a removed working directory")
+	}
+	if got, err := destination("jit"); err == nil || err.Error() != werr.Error() {
+		t.Errorf("%q %v", got, err)
 	}
 }

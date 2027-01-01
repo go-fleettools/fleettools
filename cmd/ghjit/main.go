@@ -59,6 +59,8 @@ anything is asked of GitHub to register, and is refused inside a git work tree.
 If it cannot be filled after the runner was registered, the runner is deleted.
 A public repository is refused unless --allow-public: a fork's pull request
 could reach the runner. A repository's default runner group is usually id 1.
+An interrupted create can leave FILE behind, empty, which blocks a retry until
+it is removed, and can leave the runner registered: check ghjit list.
 
 --dry-run sends only reads and creates no file.
 
@@ -75,6 +77,8 @@ var (
 		}
 		return f.Sync()
 	}
+	// chmod is a variable so that a test can make it fail.
+	chmod = (*os.File).Chmod
 )
 
 func main() {
@@ -401,7 +405,7 @@ func (s *session) create(_ []string) (err error) {
 		}
 	}()
 	// The umask can only have narrowed the mode; make it exactly 0600.
-	if err := f.Chmod(0o600); err != nil {
+	if err := chmod(f, 0o600); err != nil {
 		return fmt.Errorf("--jitconfig-out: %w", err)
 	}
 
@@ -423,6 +427,11 @@ func (s *session) create(_ []string) (err error) {
 	}
 	// The decoder's error is dropped on purpose: it may quote the body.
 	if json.Unmarshal(resp.Body, &r) != nil || resp.Status != http.StatusCreated || r.Runner.ID <= 0 || r.Config == "" {
+		// Without an id, only a 201 says that a runner of this name is ours. Any
+		// other 2xx (a proxy's page) must not lead to deleting one by name.
+		if r.Runner.ID <= 0 && resp.Status != http.StatusCreated {
+			return s.maybeRegistered(fmt.Sprintf("HTTP %d", resp.Status))
+		}
 		return s.undo(r.Runner.ID, fmt.Errorf("the runner was registered but the answer (HTTP %d) is unusable", resp.Status))
 	}
 	if err := writeSecret(f, r.Config); err != nil {
@@ -437,12 +446,19 @@ func (s *session) create(_ []string) (err error) {
 }
 
 // postFailed reports a POST that got no answer to read. The client's own
-// refusals say nothing was registered. Any other error is not quoted: a
+// refusals say nothing was registered. The access and rate limit ones quote the
+// body, so only their status is said. Any other error is not quoted at all: a
 // transport error can carry bytes of the answer.
 func (s *session) postFailed(err error) error {
 	var access *ghclient.AccessError
 	var limit *ghclient.RateLimitError
 	if errors.Is(err, ghclient.ErrReserve) || errors.As(err, &access) || errors.As(err, &limit) {
+		switch {
+		case access != nil:
+			err = fmt.Errorf("HTTP %d", access.Status)
+		case limit != nil:
+			err = fmt.Errorf("rate limited, HTTP %d", limit.Status)
+		}
 		return fmt.Errorf("runner not registered: %w", err)
 	}
 	return s.maybeRegistered("no readable answer")
@@ -453,7 +469,8 @@ func (s *session) maybeRegistered(why string) error {
 }
 
 // undo deletes the runner just registered, whose configuration is lost. Without
-// an id it is found by name: a 201 means the name was free, so it is ours.
+// an id it is found by name, which only a 201 may ask for: it means the name was
+// free, so the runner of that name is ours.
 func (s *session) undo(id int64, cause error) error {
 	s.c.Reserve = 0 // the clean-up is not what the reserve is kept from
 	if id <= 0 {
