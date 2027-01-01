@@ -155,6 +155,13 @@ func TestImageUploadRefusesABadPropertyBeforeReadingTheFile(t *testing.T) {
 	}
 }
 
+func TestImageOptsValidateRefusesABadProperty(t *testing.T) {
+	o := imageOpts{File: "disk", Name: "mine", DiskFormat: "qcow2", Properties: []string{"visibility=public"}}
+	if err := o.validate(); err == nil || !strings.Contains(err.Error(), "--property") {
+		t.Errorf("err = %v", err)
+	}
+}
+
 func TestImageUploadPropertyRefusals(t *testing.T) {
 	for _, args := range [][]string{
 		{"--property=visibility=public"},
