@@ -709,6 +709,8 @@ find and delete them. Creating one stays `osvm volume snapshot`.
 
 | command | what it does |
 |---|---|
+| `osvm flavor list [--json]` | every flavor the project can use, read-only |
+| `osvm flavor show ID [--json]` | one flavor and its extra specs, which can limit the CPU topology an image asks for, read-only |
 | `osvm snapshot list [--json]` | every snapshot of the project, read-only |
 | `osvm snapshot show ID [--json]` | one snapshot, read-only |
 | `osvm snapshot delete --id ID --name N [--confirm]` | deletes the snapshot whose id AND name both match |
