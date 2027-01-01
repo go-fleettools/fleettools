@@ -86,9 +86,9 @@ func TestResumeReadsTheBuilderKind(t *testing.T) {
 		want       []string // in the createImage body; nil = refused
 		err        string
 	}{
-		{`{"osvm_windows_image":"specialized"}`, "", []string{`"name":"garm-specialized-windows-`, `"metadata":{"osvm_windows_image":"specialized"}`}, ""},
-		{`{"osvm_windows_image":"generalized"}`, "", []string{`"name":"garm-runner-windows-`, `"metadata":{"osvm_windows_image":"generalized"}`}, ""},
-		{`{"osvm_windows_image":"specialized"}`, "pick", []string{`"name":"pick"`, `"metadata":{"osvm_windows_image":"specialized"}`}, ""},
+		{`{"osvm_windows_image":"specialized"}`, "", []string{`"name":"garm-specialized-windows-`, `"osvm_windows_image":"specialized"`, `"hw_cpu_max_sockets":"2"`}, ""},
+		{`{"osvm_windows_image":"generalized"}`, "", []string{`"name":"garm-runner-windows-`, `"osvm_windows_image":"generalized"`, `"hw_cpu_max_sockets":"2"`}, ""},
+		{`{"osvm_windows_image":"specialized"}`, "pick", []string{`"name":"pick"`, `"osvm_windows_image":"specialized"`, `"hw_cpu_max_sockets":"2"`}, ""},
 		{`{"osvm_windows_image":"specialized"}`, "garm-runner-windows-x", nil, "the prefix of a"},
 		{`{"osvm_windows_image":"generalized"}`, "garm-specialized-windows-x", nil, "the prefix of a"},
 		{"", "", nil, "not specialized or generalized"},

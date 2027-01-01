@@ -24,11 +24,11 @@ import (
 // driver that is not inbox (virtio drivers are a later optimisation).
 //
 // hw_cpu_max_sockets is there because Nova's default topology is one socket
-// per vCPU and Windows 11 Pro uses two sockets at most: an 8 vCPU guest ran on
-// 2 processors (measured 2027-01-01). Capped at 2, Nova gives 8 vCPUs as 2
-// sockets of 4 cores, and adapts to any other flavor, which a fixed
+// per vCPU (https://docs.openstack.org/nova/latest/admin/cpu-topologies.html)
+// and our Windows 11 Pro guest used only two of its sockets: 8 vCPUs, 2
+// processors in use (measured 2027-01-01). Capped at 2, Nova gives 8 vCPUs as
+// 2 sockets of 4 cores, and adapts to other flavor sizes, which a fixed
 // hw_cpu_sockets / hw_cpu_cores pair would not.
-// https://docs.openstack.org/nova/latest/admin/cpu-topologies.html
 var windowsImageProps = map[string]string{
 	"os_type": "windows", "os_distro": "windows", "hw_firmware_type": "uefi", "hw_machine_type": "q35",
 	"hw_disk_bus": "sata", "hw_cdrom_bus": "sata", "hw_vif_model": "e1000e",
@@ -432,13 +432,15 @@ func followNewBuilder(ctx, bctx context.Context, c *clients, id string, o winOpt
 // finishBuild follows a running builder to its power-off, snapshots it to the
 // image name and deletes it. --resume-builder enters here for a builder whose
 // watching client died (a keystone token lapsed, a laptop slept). The
-// snapshot carries imageKindProp, as the KVM upload does.
+// snapshot names every finishedImageProps value, as the KVM upload does: what
+// Nova copies from the root volume's image is what that image had when it was
+// created, and a blank root of an older osvm is reused as it is.
 func finishBuild(ctx context.Context, c *clients, serverID, name string, specialized bool, w io.Writer) error {
 	if err := watchWindowsBuild(ctx, c, serverID, w); err != nil {
 		return err
 	}
 	id, err := servers.CreateImage(ctx, c.compute, serverID, servers.CreateImageOpts{
-		Name: name, Metadata: map[string]string{imageKindProp: imageKind(specialized)},
+		Name: name, Metadata: finishedImageProps(specialized),
 	}).ExtractImageID()
 	if err != nil {
 		return fmt.Errorf("snapshot: %w", err)
