@@ -525,6 +525,39 @@ func TestGitInstallerIsPinnedInBothScripts(t *testing.T) {
 	}
 }
 
+// GARM's install script uses C:\actions-runner without checking it, so the
+// build pins, checks and runs the runner before it ships one.
+func TestSpecializedShipsAPinnedActionsRunner(t *testing.T) {
+	curT = t
+	ordered(t, "provision", specializedProvisionScript,
+		"Install-Msi \"$work\\cloudbase-init.msi\"",
+		"$runnerVersion = '2.339.1'",
+		"$runnerSha = 'f9db00513c1fd98332b2a58c3a4ddc9598074e90f729f465c71a3057048ec54d'",
+		"$runner = 'C:\\actions-runner'",
+		"releases/download/v$runnerVersion/actions-runner-win-x64-$runnerVersion.zip\" \"$work\\runner.zip\"",
+		"(Get-FileHash -Algorithm SHA256 \"$work\\runner.zip\")",
+		"if ($got -ne $runnerSha) { throw",
+		"if (Test-Path $runner) { throw",
+		"ExtractToDirectory(\"$work\\runner.zip\", $runner)",
+		"Runner.Listener.exe\" --version",
+		"if ($LASTEXITCODE -ne 0) { throw",
+		"if ($got -ne $runnerVersion) { throw",
+		"Remove-Item -Recurse -Force \"$runner\\_diag\"",
+		"Remove-Item -Recurse -Force $work",
+	)
+	ordered(t, "verify", specializedVerifyScript,
+		"$runner = 'C:\\actions-runner'",
+		"'config.cmd', 'run.cmd', 'bin\\Runner.Listener.exe', 'bin\\Runner.Worker.exe', 'bin\\RunnerService.exe', 'externals'",
+		"if (-not (Test-Path \"$runner\\$f\")) { throw",
+		"'.runner', '.credentials', '.credentials_rsaparams', '.service', '_diag', '_work'",
+		"if (Test-Path \"$runner\\$f\") { throw",
+		"Say 'OSVM-IMAGE-BUILD-OK'",
+	)
+	if !strings.Contains(specializedHelp, "C:\\actions-runner") || !strings.Contains(specializedHelp, "63 days") {
+		t.Fatal("the help does not say the image ships a runner that ages")
+	}
+}
+
 func TestSpecializedRefusesBadPlaceholdersEverywhere(t *testing.T) {
 	curT = t
 	// the Go side refuses bad placeholders before any script is produced

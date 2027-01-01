@@ -54,6 +54,17 @@ try {
     Remove-Item -Force $clockLog
     Say "clock sync script in place, ran with exit $code (0 = clock measured OK, 1 = not measured OK on the build network)"
 
+    # GARM takes this directory as it is: it must be complete, and hold no
+    # registration or log of a runner that already ran.
+    $runner = 'C:\actions-runner'
+    foreach ($f in 'config.cmd', 'run.cmd', 'bin\Runner.Listener.exe', 'bin\Runner.Worker.exe', 'bin\RunnerService.exe', 'externals') {
+        if (-not (Test-Path "$runner\$f")) { throw "$runner\$f is missing" }
+    }
+    foreach ($f in '.runner', '.credentials', '.credentials_rsaparams', '.service', '_diag', '_work') {
+        if (Test-Path "$runner\$f") { throw "$runner\$f is present: the image must hold an unregistered runner" }
+    }
+    Say 'actions runner complete and unregistered'
+
     # No generalize pass runs, so nothing else disarms the build login: disable the
     # build account and remove the AutoLogon the answer file armed (the
     # plaintext DefaultPassword is the Administrator password). Each step is
