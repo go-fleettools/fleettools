@@ -50,7 +50,7 @@ var virtioBootLimit = 30 * time.Minute
 func probeArgs(p kvmPaths) []string {
 	return []string{
 		"-device", "pcie-root-port,id=rp1,chassis=1,slot=1",
-		"-drive", "if=none,id=probe,format=qcow2,file=" + p.probe,
+		"-drive", "if=none,id=probe,format=qcow2,file=" + optPath(p.probe),
 		"-device", "virtio-blk-pci,drive=probe,bus=rp1",
 	}
 }
@@ -64,13 +64,13 @@ func virtioBootArgs(o kvmOpts, p kvmPaths) []string {
 	a := append(machineArgs(o, p),
 		"-device", "pcie-root-port,id=rp1,chassis=1,slot=1",
 		"-device", "pcie-root-port,id=rp2,chassis=2,slot=2",
-		"-drive", "if=none,id=root,format=qcow2,file="+p.root,
+		"-drive", "if=none,id=root,format=qcow2,file="+optPath(p.root),
 		"-device", "virtio-blk-pci,drive=root,bus=rp1,bootindex=1",
 	)
 	a = append(a, monitorArgs(p)...)
 	return append(a,
 		"-netdev", "user,id=n0,restrict=on", "-device", "virtio-net-pci,netdev=n0,bus=rp2",
-		"-object", "filter-dump,id=d0,netdev=n0,file="+p.netdump,
+		"-object", "filter-dump,id=d0,netdev=n0,file="+optPath(p.netdump),
 		"-rtc", "base=utc")
 }
 
@@ -110,9 +110,24 @@ func checkVirtioBoot(ctx context.Context, o kvmOpts, built kvmPaths, vars []byte
 	}
 	fmt.Fprintln(w, "virtio: booting a copy of the finished disk on virtio disk and network")
 	if err := watchVirtioBoot(ctx, o, p, w); err != nil {
+		printConsoleEnd(p.console, w)
 		return fmt.Errorf("the finished disk does not run on virtio, no image taken: %w", err)
 	}
 	return nil
+}
+
+// consoleEndLines is how much of its console a failed trial boot leaves in the
+// log: the files of the build are removed with it.
+const consoleEndLines = 20
+
+// printConsoleEnd prints the last lines of a guest console. One that cannot be
+// read prints nothing: the error of the boot is what gets reported.
+func printConsoleEnd(path string, w io.Writer) {
+	out, _ := readConsole(path)
+	lines := strings.FieldsFunc(out, func(r rune) bool { return r == '\n' || r == '\r' })
+	for _, line := range lines[max(0, len(lines)-consoleEndLines):] {
+		fmt.Fprintln(w, "virtio: console:", guestText(line))
+	}
 }
 
 func watchVirtioBoot(ctx context.Context, o kvmOpts, p kvmPaths, w io.Writer) error {

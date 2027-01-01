@@ -212,6 +212,9 @@ func TestKVMDryRunNamesTheImageKind(t *testing.T) {
 		{[]string{"--specialized"}, "would upload as: garm-specialized-windows-"},
 		{[]string{"--specialized"}, "(osvm_windows_image=specialized)"},
 		{[]string{"--specialized", "--name=pick"}, "would upload as: pick (osvm_windows_image=specialized)"},
+		{[]string{"--specialized"}, "its VMs get: hw_disk_bus=sata hw_vif_model=e1000e\n"},
+		{[]string{"--virtio-iso=v.iso"}, "its VMs get: hw_disk_bus=sata hw_vif_model=e1000e\n"},
+		{[]string{"--specialized", "--virtio-iso=v.iso"}, "its VMs get: hw_disk_bus=virtio hw_vif_model=virtio\n"},
 	} {
 		args := append([]string{"--cloud=test", "image", "build", "windows", "kvm", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--upload"}, c.args...)
 		out, err := run(args...)

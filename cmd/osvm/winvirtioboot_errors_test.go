@@ -63,6 +63,9 @@ func TestCheckVirtioBootReportsWhatBroke(t *testing.T) {
 			if got := strings.Contains(err.Error(), boot); got != c.booted {
 				t.Errorf("blames the disk: %v, want %v: %v", got, c.booted, err)
 			}
+			if c.booted && !c.noQemu {
+				qemuIsGone(t, dir)
+			}
 		})
 	}
 }

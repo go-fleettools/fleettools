@@ -439,16 +439,21 @@ func machineArgs(o kvmOpts, p kvmPaths) []string {
 		"-machine", "q35,accel=" + accel, "-cpu", cpu,
 		"-smp", fmt.Sprint(o.CPUs), "-m", fmt.Sprint(o.MemoryMB),
 		"-display", "none", "-serial", "file:" + p.console,
-		"-drive", "if=pflash,format=raw,readonly=on,file=" + p.code,
-		"-drive", "if=pflash,format=raw,file=" + p.vars,
+		"-drive", "if=pflash,format=raw,readonly=on,file=" + optPath(p.code),
+		"-drive", "if=pflash,format=raw,file=" + optPath(p.vars),
 	}
 }
+
+// optPath writes a path as the value of a QEMU option, where a comma starts the
+// next option unless it is doubled. "-serial file:" is not such a list: it takes
+// the rest of the argument as it is.
+func optPath(path string) string { return strings.ReplaceAll(path, ",", ",,") }
 
 func monitorArgs(p kvmPaths) []string {
 	if p.monitor == "" {
 		return []string{"-monitor", "none"}
 	}
-	return []string{"-monitor", "unix:" + p.monitor + ",server,nowait"}
+	return []string{"-monitor", "unix:" + optPath(p.monitor) + ",server,nowait"}
 }
 
 // qemuArgs is the whole QEMU command line of the install. The Windows disk is
@@ -466,16 +471,16 @@ func qemuArgs(o kvmOpts, p kvmPaths) []string {
 		"-device", "ich9-ahci,id=ahci",
 		// writeback is QEMU's default; said here because the stall check reads
 		// the file's modification time (see stallTicks)
-		"-drive", "if=none,id=root,format=qcow2,cache=writeback,file="+p.root,
+		"-drive", "if=none,id=root,format=qcow2,cache=writeback,file="+optPath(p.root),
 		"-device", "ide-hd,drive=root,bus=ahci.0,bootindex=1",
-		"-drive", "if=none,id=iso,format=raw,media=cdrom,readonly=on,file="+p.iso,
+		"-drive", "if=none,id=iso,format=raw,media=cdrom,readonly=on,file="+optPath(p.iso),
 		"-device", "ide-cd,drive=iso,bus=ahci.1,bootindex=2",
-		"-drive", "if=none,id=answer,format=raw,media=cdrom,readonly=on,file="+p.answer,
+		"-drive", "if=none,id=answer,format=raw,media=cdrom,readonly=on,file="+optPath(p.answer),
 		"-device", "ide-cd,drive=answer,bus=ahci.2",
 	)
 	a = append(a, monitorArgs(p)...)
 	if p.virtio != "" {
-		a = append(a, "-drive", "if=none,id=virtio,format=raw,media=cdrom,readonly=on,file="+p.virtio, "-device", "ide-cd,drive=virtio,bus=ahci.3")
+		a = append(a, "-drive", "if=none,id=virtio,format=raw,media=cdrom,readonly=on,file="+optPath(p.virtio), "-device", "ide-cd,drive=virtio,bus=ahci.3")
 	}
 	if p.probe != "" {
 		a = append(a, probeArgs(p)...)
@@ -546,9 +551,16 @@ func consoleProgress(out string, seen map[string]bool, w io.Writer) (marker bool
 	return marker, failure
 }
 
+// finishedSource is the image a finished build uploads.
+func finishedSource(o kvmOpts) sourceImage {
+	return sourceImage{Name: o.Name, Path: o.Out, Format: "qcow2", Props: finishedImageProps(o.Specialized, o.virtioBoot()), MinDisk: o.DiskGB, MinRAM: kvmMinRAMMB}
+}
+
 func imageBuildWindowsKVM(ctx context.Context, cloud string, o kvmOpts, w io.Writer) error {
 	if o.DryRun && o.Upload {
 		fmt.Fprintf(w, "would upload as: %s (%s=%s)\n", o.Name, imageKindProp, finishedImageProps(o.Specialized, o.virtioBoot())[imageKindProp])
+		props := finishedSource(o).Props
+		fmt.Fprintf(w, "its VMs get: hw_disk_bus=%s hw_vif_model=%s\n", props["hw_disk_bus"], props["hw_vif_model"])
 	}
 	if o.DryRun {
 		defer printVirtioBoot(o, w) // last: this boot follows the install
@@ -671,7 +683,7 @@ func imageBuildWindowsKVM(ctx context.Context, cloud string, o kvmOpts, w io.Wri
 		return err
 	}
 	fmt.Fprintln(w, "project:", projectName(c.provider))
-	id, err := ensureSourceImage(bctx, c, sourceImage{Name: o.Name, Path: o.Out, Format: "qcow2", Props: finishedImageProps(o.Specialized, o.virtioBoot()), MinDisk: o.DiskGB, MinRAM: kvmMinRAMMB}, "", w)
+	id, err := ensureSourceImage(bctx, c, finishedSource(o), "", w)
 	if err != nil {
 		return err
 	}

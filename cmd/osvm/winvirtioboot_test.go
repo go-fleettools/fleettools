@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -68,6 +70,97 @@ func TestVirtioBootArgs(t *testing.T) {
 	}
 }
 
+// TestPathsWithACommaStayOnePath: QEMU reads "w,snapshot=on" as a path and one
+// more option, unless the comma is doubled.
+func TestPathsWithACommaStayOnePath(t *testing.T) {
+	o := virtioKVM()
+	p := kvmPaths{
+		root: "r,1", vars: "v,1", answer: "a,1", code: "c,1", console: "s,1", iso: "i,1",
+		virtio: "d,1", probe: "p,1", monitor: "m,1", netdump: "n,1",
+	}
+	for name, c := range map[string]struct {
+		args  []string
+		paths string
+	}{
+		"install":     {qemuArgs(o, p), "rvacidpm"},
+		"virtio boot": {virtioBootArgs(o, p), "rvcmn"},
+	} {
+		got := strings.Join(c.args, " ")
+		for _, path := range strings.Split(c.paths, "") {
+			if !strings.Contains(got, path+",,1") || strings.Contains(got, path+",1") {
+				t.Errorf("%s: the comma of %s,1 is not doubled:\n%s", name, path, got)
+			}
+		}
+		// the one path that is not in an option list
+		if !strings.Contains(got, "-serial file:s,1 ") {
+			t.Errorf("%s: the console path changed:\n%s", name, got)
+		}
+	}
+}
+
+// TestFinishedSourceSaysHowToRunIt: the image asks for virtio only when this
+// build proved it.
+func TestFinishedSourceSaysHowToRunIt(t *testing.T) {
+	for _, c := range []struct {
+		specialized bool
+		iso         string
+		disk, net   string
+	}{{true, "v.iso", "virtio", "virtio"}, {true, "", "sata", "e1000e"}, {false, "v.iso", "sata", "e1000e"}} {
+		o := virtioKVM()
+		o.Specialized, o.VirtioISO, o.Name, o.Out = c.specialized, c.iso, "pick", "o.qcow2"
+		s := finishedSource(o)
+		if s.Props["hw_disk_bus"] != c.disk || s.Props["hw_vif_model"] != c.net {
+			t.Errorf("specialized=%v iso=%q: %v, want disk %s, network %s", c.specialized, c.iso, s.Props, c.disk, c.net)
+		}
+		if s.Name != "pick" || s.Path != "o.qcow2" || s.Format != "qcow2" || s.MinDisk != o.DiskGB || s.MinRAM != kvmMinRAMMB {
+			t.Errorf("image %+v", s)
+		}
+	}
+}
+
+func TestPrintConsoleEnd(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "console.log")
+	var w bytes.Buffer
+	printConsoleEnd(p, &w)
+	if w.Len() != 0 {
+		t.Errorf("a missing console printed %q", w.String())
+	}
+	text := "first\r\n" + strings.Repeat("line\r\n\r\n", consoleEndLines-1) + "x ##[error]last\x1b[2J"
+	if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	printConsoleEnd(p, &w)
+	got := w.String()
+	if n := strings.Count(got, "\n"); n != consoleEndLines || strings.Contains(got, "first") {
+		t.Errorf("%d lines, want the last %d:\n%s", n, consoleEndLines, got)
+	}
+	// the log of the build is read by a terminal and by the Actions runner
+	if !strings.Contains(got, "last") || strings.Contains(got, "##[") || strings.Contains(got, "\x1b") {
+		t.Errorf("the guest's text is not disarmed: %q", got)
+	}
+}
+
+// qemuIsGone fails the test if the stand-in for QEMU outlived the check.
+func qemuIsGone(t *testing.T, dir string) {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, "pid"))
+	if err != nil {
+		t.Fatalf("the stand-in for qemu did not start: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return
+	}
+	if err := proc.Signal(syscall.Signal(0)); err == nil {
+		_ = proc.Kill()
+		t.Errorf("qemu (pid %d) still runs after the check", pid)
+	}
+}
+
 func TestVirtioDryRunPrintsBothBoots(t *testing.T) {
 	out, err := run("image", "build", "windows", "kvm", "--specialized", "--iso=w.iso", "--out=o.qcow2", "--dry-run", "--virtio-iso=v.iso")
 	if err != nil {
@@ -87,6 +180,7 @@ func fakeBoot(t *testing.T, console, network, end string) string {
 	}
 	p := filepath.Join(t.TempDir(), "qemu")
 	body := `#!/bin/sh
+if [ -n "$BOOT_DIR" ]; then echo $$ > "$BOOT_DIR/pid"; fi
 while [ $# -gt 0 ]; do
   case "$1" in
     file:*) printf '%s' "$BOOT_CONSOLE" >> "${1#file:}";;
@@ -113,9 +207,9 @@ func TestCheckVirtioBoot(t *testing.T) {
 		want                  []string // nil = success
 	}{
 		"disk and network": {up, "..MSFT 5.0..", "exec sleep 60", 30 * time.Second, nil},
-		"never boots":      {"", "", "exec sleep 60", 500 * time.Millisecond, []string{"no image taken", "cloudbase-init started: false, network used: false", "deadline"}},
-		"no network":       {up, "..PXEClient..", "exec sleep 60", time.Second, []string{"no image taken", "network used: false", "deadline"}},
-		"network only":     {"", "..MSFT 5.0..", "exec sleep 60", time.Second, []string{"cloudbase-init started: false", "deadline"}},
+		"never boots":      {"", "", "exec sleep 60", 2 * time.Second, []string{"no image taken", "cloudbase-init started: false, network used: false", "deadline"}},
+		"no network":       {up, "..PXEClient..", "exec sleep 60", 2 * time.Second, []string{"no image taken", "network used: false", "deadline"}},
+		"network only":     {"", "..MSFT 5.0..", "exec sleep 60", 2 * time.Second, []string{"cloudbase-init started: false", "deadline"}},
 		"powers off":       {"", "", "exit 0", 30 * time.Second, []string{"no image taken", "the guest powered off"}},
 		"qemu fails":       {"", "", "exit 3", 30 * time.Second, []string{"no image taken", "exit status 3"}},
 	} {
@@ -124,6 +218,7 @@ func TestCheckVirtioBoot(t *testing.T) {
 			o := virtioKVM()
 			o.Qemu = fakeBoot(t, c.console, c.network, c.end)
 			dir := t.TempDir()
+			t.Setenv("BOOT_DIR", dir)
 			log := filepath.Join(dir, "qemu-img.log")
 			o.QemuImg = filepath.Join(t.TempDir(), "qemu-img")
 			if err := os.WriteFile(o.QemuImg, []byte("#!/bin/sh\necho \"$@\" > '"+log+"'\nfor a; do :; done\n: > \"$a\"\n"), 0o700); err != nil {
@@ -142,6 +237,11 @@ func TestCheckVirtioBoot(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), want) {
 					t.Errorf("err = %v, want %q", err, want)
 				}
+			}
+			qemuIsGone(t, dir)
+			// a failure leaves the end of the console in the log, a success does not
+			if got := strings.Contains(w.String(), "virtio: console: 2027 INFO"); got != (c.want != nil && c.console != "") {
+				t.Errorf("console in the log: %v\n%s", got, w.String())
 			}
 			overlay := filepath.Join(dir, "virtio-boot.qcow2")
 			if b, _ := os.ReadFile(log); strings.TrimSpace(string(b)) != "create -f qcow2 -b root.qcow2 -F qcow2 "+overlay {
