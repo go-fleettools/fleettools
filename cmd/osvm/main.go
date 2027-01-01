@@ -293,13 +293,15 @@ func RootCmd() *cobra.Command {
 	f.StringVar(&o.Flavor, "flavor", "", "flavor name (default: smallest that fits)")
 	f.StringVar(&o.PubKeyFile, "pubkey-file", "", "public key file to register as a keypair")
 	f.StringVar(&o.Keypair, "keypair", "", "existing keypair name (instead of --pubkey-file)")
+	f.BoolVar(&o.NoKey, "no-key", false, "boot with no keypair at all (instead of --pubkey-file or --keypair)")
 	f.StringVar(&o.SSHFrom, "ssh-from", "", "CIDR allowed to reach TCP 22 (required, never 0.0.0.0/0)")
 	f.IntVar(&o.MinDisk, "min-disk", 8, "smallest root disk, GB")
 	f.IntVar(&o.MinRAM, "min-ram", 1024, "smallest RAM, MB")
 	f.StringVar(&o.SGName, "sg-name", "", "name of the dedicated security group to create (default <name>-ssh)")
 	f.IntVar(&o.VolumeGB, "volume-gb", 0, "create and attach a data volume of this many GB (0: none)")
 	f.BoolVar(&o.DryRun, "dry-run", false, "resolve everything, create nothing")
-	f.StringVar(&o.UserDataFile, "user-data-file", "", "send this file as user_data instead of the default cloud-config (security updates); never put a secret in it")
+	f.StringVar(&o.UserDataFile, "user-data-file", "", "send this file as user_data instead of the default cloud-config (security updates); never put a secret in it, but see --user-data-fill")
+	f.StringArrayVar(&o.UserDataFill, "user-data-fill", nil, "NAME=FILE: replace @NAME@, found exactly once in --user-data-file, by FILE's base64 characters (a private regular file; repeatable). No other @NAME@ may be left unfilled. The value stays readable in the server's user_data until the server is deleted: single-use, short-lived credentials only")
 	f.BoolVar(&o.ConfigDrive, "config-drive", false, "ask Nova for a config drive")
 	f.StringArrayVar(&o.ExtraNetworks, "extra-network", nil, "also plug a NIC on this network, after --network (repeatable)")
 	f.StringVar(&o.SecurityGroup, "security-group", "", "boot with this existing group, creating and changing none (instead of --ssh-from); refused if it is world-open")
@@ -339,6 +341,8 @@ type createOpts struct {
 	ConfigDrive                                                     bool
 	ExtraNetworks                                                   []string
 	SecurityGroup                                                   string
+	NoKey                                                           bool
+	UserDataFill                                                    []string
 }
 
 // maxUserData is what fits Nova's 65535-byte limit once base64-encoded.
@@ -376,8 +380,19 @@ func (o createOpts) validate() error {
 	if o.Name == "" || o.Network == "" {
 		return errors.New("--name and --network are required")
 	}
-	if (o.PubKeyFile == "") == (o.Keypair == "") {
+	const oneKey = "exactly one of --pubkey-file, --keypair and --no-key is required"
+	if !o.NoKey && o.PubKeyFile == "" && o.Keypair == "" {
+		return errors.New(oneKey)
+	}
+	if o.NoKey {
+		if o.PubKeyFile != "" || o.Keypair != "" {
+			return errors.New(oneKey)
+		}
+	} else if (o.PubKeyFile == "") == (o.Keypair == "") {
 		return errors.New("exactly one of --pubkey-file and --keypair is required")
+	}
+	if len(o.UserDataFill) > 0 && o.UserDataFile == "" {
+		return errors.New("--user-data-fill needs --user-data-file")
 	}
 	if o.VolumeGB < 0 || o.VolumeGB > 16000 {
 		return fmt.Errorf("--volume-gb %d out of range", o.VolumeGB)
@@ -1272,6 +1287,15 @@ func attachVolume(ctx context.Context, c *clients, serverID, name string, gb int
 }
 
 func create(ctx context.Context, cloud string, o createOpts, w io.Writer) error {
+	// Read before any cloud call: a bad file must leave nothing behind.
+	template, err := userDataFor(o.UserDataFile)
+	if err != nil {
+		return err
+	}
+	data, err := fillUserData(template, o.UserDataFill)
+	if err != nil {
+		return err
+	}
 	c, err := connect(ctx, cloud)
 	if err != nil {
 		return err
@@ -1309,11 +1333,6 @@ func create(ctx context.Context, cloud string, o createOpts, w io.Writer) error 
 		}
 		nics = append(nics, servers.Network{UUID: more[0].ID})
 	}
-	// Read before the first write: a bad file must leave nothing behind.
-	data, err := userDataFor(o.UserDataFile)
-	if err != nil {
-		return err
-	}
 	if o.SecurityGroup != "" {
 		g, err := oneGroup(ctx, c, o.SecurityGroup)
 		if err != nil {
@@ -1334,7 +1353,15 @@ func create(ctx context.Context, cloud string, o createOpts, w io.Writer) error 
 		fmt.Fprintf(w, "plan: extra-networks=%s\n", strings.Join(o.ExtraNetworks, ","))
 	}
 	if o.UserDataFile != "" {
-		fmt.Fprintf(w, "plan: user-data=%s bytes=%d sha256=%x\n", o.UserDataFile, len(data), sha256.Sum256(data))
+		// Of the template: a filled value's length and hash are not printed.
+		fmt.Fprintf(w, "plan: user-data=%s bytes=%d sha256=%x\n", o.UserDataFile, len(template), sha256.Sum256(template))
+	}
+	for _, spec := range o.UserDataFill {
+		name, _, _ := strings.Cut(spec, "=")
+		fmt.Fprintf(w, "plan: user-data-fill=%s\n", name)
+	}
+	if o.NoKey {
+		fmt.Fprintln(w, "plan: keypair=none")
 	}
 	if o.ConfigDrive {
 		fmt.Fprintln(w, "plan: config-drive=true")
@@ -1389,6 +1416,9 @@ func create(ctx context.Context, cloud string, o createOpts, w io.Writer) error 
 	}
 	srv, err := servers.Create(ctx, c.compute, keypairs.CreateOptsExt{CreateOptsBuilder: copts, KeyName: key}, nil).Extract()
 	if err != nil {
+		if len(o.UserDataFill) > 0 {
+			return withheld(err)
+		}
 		return fmt.Errorf("server: %w", err)
 	}
 	fmt.Fprintln(w, "server created:", srv.ID)
