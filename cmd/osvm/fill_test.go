@@ -291,6 +291,17 @@ func TestFillUserDataWithoutFillsKeepsPlaceholders(t *testing.T) {
 	}
 }
 
+// A padded value typed in place of NAME=FILE reads as a NAME with no FILE: it
+// is refused before the mark, which would repeat it, is looked for.
+func TestFillUserDataPaddedValueIsNotEchoed(t *testing.T) {
+	for _, spec := range []string{"QUJD=", "QUJD=="} {
+		out, err := fillUserData([]byte("no mark"), []string{spec})
+		if out != nil || err == nil || !strings.Contains(err.Error(), "want NAME=FILE") || strings.Contains(err.Error(), "QUJD") {
+			t.Errorf("%s: %q %v", spec, out, err)
+		}
+	}
+}
+
 // The limit is on what is sent: exactly the limit passes, one more does not.
 func TestFillUserDataSizeBoundary(t *testing.T) {
 	posixModes(t)

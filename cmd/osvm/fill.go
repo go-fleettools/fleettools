@@ -55,6 +55,10 @@ func fillUserData(data []byte, fills []string) ([]byte, error) {
 		if !ok || !fillName.MatchString(name) {
 			return nil, errors.New("--user-data-fill: want NAME=FILE, NAME made of letters, digits and _")
 		}
+		// A padded base64 value cuts at its first = into a NAME and no FILE.
+		if strings.Trim(path, "=") == "" {
+			return nil, errors.New("--user-data-fill: want NAME=FILE, NAME made of letters, digits and _")
+		}
 		mark := []byte("@" + name + "@")
 		if n := bytes.Count(data, mark); n != 1 {
 			return nil, fmt.Errorf("--user-data-fill %s: the user data must hold %s exactly once, not %d times", name, mark, n)
