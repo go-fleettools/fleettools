@@ -103,5 +103,16 @@ try {
     throw 'the machine did not shut down'
 }
 catch {
-    Say "FAILED: $_"
+    # The host stops reading at this line, so the causes go on it. Bounded: cmd
+    # drops a command line over 8191 characters, and this line with it.
+    $why = "$_ (line $($_.InvocationInfo.ScriptLineNumber))"
+    $all = @($_.Exception)
+    for ($i = 0; $i -lt $all.Count -and $i -lt 10; $i++) {
+        $e = $all[$i]
+        $why += "; $($e.GetType().FullName): $($e.Message)"
+        if ($e -is [AggregateException]) { $all += @($e.InnerExceptions) }
+        elseif ($null -ne $e.InnerException) { $all += $e.InnerException }
+    }
+    if ($why.Length -gt 2000) { $why = $why.Substring(0, 2000) }
+    Say "FAILED: $why"
 }
