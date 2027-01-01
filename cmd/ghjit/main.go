@@ -421,17 +421,17 @@ func (s *session) create(_ []string) (err error) {
 	case resp.Status >= 300:
 		return refused("runner not registered", resp)
 	}
+	// Without an id, only a 201 says that a runner of this name is ours. Any
+	// other 2xx (a proxy's page) must not lead to deleting one by name.
+	if resp.Status != http.StatusCreated && runnerID(resp.Body) <= 0 {
+		return s.maybeRegistered(fmt.Sprintf("HTTP %d", resp.Status))
+	}
 	var r struct {
 		Runner runner `json:"runner"`
 		Config string `json:"encoded_jit_config"`
 	}
 	// The decoder's error is dropped on purpose: it may quote the body.
 	if json.Unmarshal(resp.Body, &r) != nil || resp.Status != http.StatusCreated || r.Runner.ID <= 0 || r.Config == "" {
-		// Without an id, only a 201 says that a runner of this name is ours. Any
-		// other 2xx (a proxy's page) must not lead to deleting one by name.
-		if r.Runner.ID <= 0 && resp.Status != http.StatusCreated {
-			return s.maybeRegistered(fmt.Sprintf("HTTP %d", resp.Status))
-		}
 		return s.undo(r.Runner.ID, fmt.Errorf("the runner was registered but the answer (HTTP %d) is unusable", resp.Status))
 	}
 	if err := writeSecret(f, r.Config); err != nil {
@@ -445,20 +445,29 @@ func (s *session) create(_ []string) (err error) {
 	return nil
 }
 
+// runnerID is the id of the runner an answer names, 0 when it names none.
+func runnerID(body []byte) int64 {
+	var r struct {
+		Runner runner `json:"runner"`
+	}
+	_ = json.Unmarshal(body, &r) // unreadable is no id
+	return r.Runner.ID
+}
+
 // postFailed reports a POST that got no answer to read. The client's own
 // refusals say nothing was registered. The access and rate limit ones quote the
-// body, so only their status is said. Any other error is not quoted at all: a
+// body, so their message is emptied and only the status is left. Any other error is not quoted at all: a
 // transport error can carry bytes of the answer.
 func (s *session) postFailed(err error) error {
 	var access *ghclient.AccessError
 	var limit *ghclient.RateLimitError
+	if errors.As(err, &access) {
+		access.Message = ""
+	}
+	if errors.As(err, &limit) {
+		limit.Message = ""
+	}
 	if errors.Is(err, ghclient.ErrReserve) || errors.As(err, &access) || errors.As(err, &limit) {
-		switch {
-		case access != nil:
-			err = fmt.Errorf("HTTP %d", access.Status)
-		case limit != nil:
-			err = fmt.Errorf("rate limited, HTTP %d", limit.Status)
-		}
 		return fmt.Errorf("runner not registered: %w", err)
 	}
 	return s.maybeRegistered("no readable answer")
