@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,6 +35,9 @@ const low = "5"
 // fake answers "METHOD /path" from routes; a route given several answers gives
 // them in turn and repeats the last.
 type fake struct {
+	// mu is held while a request is served. run takes it once the command is
+	// over: a dropped connection orders nothing between the handler and the test.
+	mu     sync.Mutex
 	url    string
 	reqs   []string
 	bodies []string
@@ -91,6 +95,8 @@ func newFake(t *testing.T) *fake {
 		}
 		k := r.Method + " " + r.URL.Path
 		b, _ := io.ReadAll(r.Body)
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		f.reqs = append(f.reqs, k)
 		f.bodies = append(f.bodies, string(b))
 		if hook := f.on[k]; hook != nil {
@@ -146,6 +152,8 @@ func run(f *fake, args ...string) (said string, failed error) {
 	cmd.SetErr(&out)
 	cmd.SetArgs(append(args, "--base", f.url))
 	err := cmd.Execute()
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	s := out.String()
 	if err != nil {
 		s += err.Error()
