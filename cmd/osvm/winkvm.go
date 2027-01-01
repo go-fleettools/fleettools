@@ -213,6 +213,9 @@ const (
 	// its power-off (the end of sysprep and the shutdown) and then succeeded.
 	rebootLine  = "rebooting once to verify the placeholders"
 	rebootTicks = 720
+	// rebootRetryPrefix begins the line that follows a refused reboot request:
+	// the next request may be granted, and is then as silent as the first.
+	rebootRetryPrefix = "shutdown /r exited "
 )
 
 // diskStalled reports whether the Windows disk has not been written for
@@ -250,6 +253,9 @@ func logonBegun(seen map[string]bool) bool {
 // one: rebootTicks while it reboots, quietTicks otherwise.
 func quietBound(line string) int {
 	if line == rebootLine {
+		return rebootTicks
+	}
+	if strings.HasPrefix(line, rebootRetryPrefix) {
 		return rebootTicks
 	}
 	return quietTicks
