@@ -112,6 +112,11 @@ const (
 
 func newFake(t *testing.T) *fakeCloud {
 	t.Helper()
+	// A wait that never ends must fail a test in seconds, not in the
+	// production quarter of an hour.
+	pe, at := pollEvery, activeTimeout
+	pollEvery, activeTimeout = time.Millisecond, 5*time.Second
+	t.Cleanup(func() { pollEvery, activeTimeout = pe, at })
 	f := &fakeCloud{
 		fail: map[string]int{}, calls: map[string]int{}, garbled: map[string]string{}, failNth: map[string]int{},
 		services: []string{"compute", "network", "image", "identity", "volumev3"},

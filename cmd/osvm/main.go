@@ -26,7 +26,8 @@
 //
 // delete removes one server designated by its id AND its exact name (a mismatch,
 // a wildcard or an absent flag is refused); without --confirm it prints the plan
-// and deletes nothing.
+// and deletes nothing. --with-group deletes only the security group create made
+// for that server (recorded in its metadata); any other group is kept.
 //
 // allow refuses a group that more than one server carries unless --allow-shared
 // is given: a rule there opens every one of them.
@@ -58,6 +59,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -296,7 +299,11 @@ func RootCmd() *cobra.Command {
 	f.StringVar(&o.SGName, "sg-name", "", "name of the dedicated security group to create (default <name>-ssh)")
 	f.IntVar(&o.VolumeGB, "volume-gb", 0, "create and attach a data volume of this many GB (0: none)")
 	f.BoolVar(&o.DryRun, "dry-run", false, "resolve everything, create nothing")
-	serverVerbs = append(serverVerbs, create, hostKeysCmd(&cloud), resizeCmd(&cloud), deleteCmd(&cloud),
+	f.StringVar(&o.UserDataFile, "user-data-file", "", "send this file as user_data instead of the default cloud-config (security updates); never put a secret in it")
+	f.BoolVar(&o.ConfigDrive, "config-drive", false, "ask Nova for a config drive")
+	f.StringArrayVar(&o.ExtraNetworks, "extra-network", nil, "also plug a NIC on this network, after --network (repeatable)")
+	f.StringVar(&o.SecurityGroup, "security-group", "", "boot with this existing group, creating and changing none (instead of --ssh-from); refused if it is world-open")
+	serverVerbs = append(serverVerbs, create, hostKeysCmd(&cloud), consoleCmd(&cloud), resizeCmd(&cloud), deleteCmd(&cloud),
 		rebootCmd(&cloud), shelveCmd(&cloud), unshelveCmd(&cloud), backupCmd(&cloud), restoreCmd(&cloud),
 		serverVolumesCmd(&cloud), resourceGroup("screen", "a server's console screen: capture", screenTimelineCmd(&cloud)),
 		serverListCmd(&cloud), serverTagCmd(&cloud))
@@ -308,7 +315,7 @@ func RootCmd() *cobra.Command {
 	build.AddCommand(buildWindows)
 
 	root.AddCommand(
-		resourceGroup("server", "Nova servers: list, tag, create, delete, reboot, resize, shelve, unshelve, backup, restore, hostkeys, volumes, screen capture", serverVerbs...),
+		resourceGroup("server", "Nova servers: list, tag, create, delete, reboot, resize, shelve, unshelve, backup, restore, hostkeys, console, volumes, screen capture", serverVerbs...),
 		resourceGroup("secgroup", "Neutron security groups: create, allow, revoke, rules, attach", secgroupVerbs...),
 		resourceGroup("image", "Glance images: list, build, upload, download, delete", imageListCmd(&cloud), build, imageCmd(&cloud), imageDownloadCmd(&cloud), imageDeleteCmd(&cloud)),
 		floatingGroupCmd(&cloud),
@@ -327,6 +334,34 @@ type createOpts struct {
 	SGName                                                          string
 	MinDisk, MinRAM, VolumeGB                                       int
 	DryRun                                                          bool
+	UserDataFile                                                    string
+	ConfigDrive                                                     bool
+	ExtraNetworks                                                   []string
+	SecurityGroup                                                   string
+}
+
+// maxUserData is what fits Nova's 65535-byte limit once base64-encoded.
+const maxUserData = 49149
+
+// userDataFor returns the user_data to send: the file when one is named, else
+// the default cloud-config.
+func userDataFor(file string) ([]byte, error) {
+	if file == "" {
+		return []byte(userData), nil
+	}
+	// A pipe or a device would block or never end: a regular file only.
+	st, err := os.Stat(file)
+	if err != nil {
+		return nil, fmt.Errorf("--user-data-file: %w", err)
+	}
+	if !st.Mode().IsRegular() || st.Size() == 0 || st.Size() > maxUserData {
+		return nil, fmt.Errorf("--user-data-file %s: want a regular file of 1 to %d bytes", file, maxUserData)
+	}
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return nil, fmt.Errorf("--user-data-file: %w", err)
+	}
+	return b, nil
 }
 
 func (o createOpts) sgName() string {
@@ -345,6 +380,12 @@ func (o createOpts) validate() error {
 	}
 	if o.VolumeGB < 0 || o.VolumeGB > 16000 {
 		return fmt.Errorf("--volume-gb %d out of range", o.VolumeGB)
+	}
+	if o.SecurityGroup != "" {
+		if o.SSHFrom != "" || o.SGName != "" {
+			return errors.New("--security-group creates no group: drop --ssh-from and --sg-name")
+		}
+		return nil
 	}
 	return checkCIDR(o.SSHFrom)
 }
@@ -1259,7 +1300,44 @@ func create(ctx context.Context, cloud string, o createOpts, w io.Writer) error 
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(w, "plan: flavor=%s image=%s network=%s ssh-from=%s\n", flavor.Name, image.Name, ns[0].Name, o.SSHFrom)
+	nics := []servers.Network{{UUID: ns[0].ID}}
+	for _, name := range o.ExtraNetworks {
+		more, err := collect(ctx, networks.List(c.network, networks.ListOpts{Name: name}), networks.ExtractNetworks)
+		if err != nil || len(more) != 1 {
+			return fmt.Errorf("network %q: want exactly one, got %d (%v)", name, len(more), err)
+		}
+		nics = append(nics, servers.Network{UUID: more[0].ID})
+	}
+	// Read before the first write: a bad file must leave nothing behind.
+	data, err := userDataFor(o.UserDataFile)
+	if err != nil {
+		return err
+	}
+	if o.SecurityGroup != "" {
+		g, err := oneGroup(ctx, c, o.SecurityGroup)
+		if err != nil {
+			return err
+		}
+		if worldOpen(g) {
+			return fmt.Errorf("--security-group %s: refusing a group with a world-open ingress rule", g.Name)
+		}
+		fmt.Fprintf(w, "plan: security-group=%s id=%s (existing, unchanged)\n", g.Name, g.ID)
+	}
+	// With --security-group there is no source address: the group has its own.
+	sshFrom := ""
+	if o.SSHFrom != "" {
+		sshFrom = " ssh-from=" + o.SSHFrom
+	}
+	fmt.Fprintf(w, "plan: flavor=%s image=%s network=%s%s\n", flavor.Name, image.Name, ns[0].Name, sshFrom)
+	if len(o.ExtraNetworks) > 0 {
+		fmt.Fprintf(w, "plan: extra-networks=%s\n", strings.Join(o.ExtraNetworks, ","))
+	}
+	if o.UserDataFile != "" {
+		fmt.Fprintf(w, "plan: user-data=%s bytes=%d sha256=%x\n", o.UserDataFile, len(data), sha256.Sum256(data))
+	}
+	if o.ConfigDrive {
+		fmt.Fprintln(w, "plan: config-drive=true")
+	}
 	if o.DryRun {
 		return nil
 	}
@@ -1277,24 +1355,36 @@ func create(ctx context.Context, cloud string, o createOpts, w io.Writer) error 
 		fmt.Fprintln(w, "keypair created:", key)
 	}
 
-	g, err := groups.Create(ctx, c.network, groups.CreateOpts{Name: o.sgName(), Description: "SSH only, from " + o.SSHFrom}).Extract()
-	if err != nil {
-		return fmt.Errorf("secgroup: %w", err)
+	group := o.SecurityGroup
+	var meta map[string]string // names the group this run makes, for delete --with-group
+	if group == "" {
+		g, err := groups.Create(ctx, c.network, groups.CreateOpts{Name: o.sgName(), Description: "SSH only, from " + o.SSHFrom}).Extract()
+		if err != nil {
+			return fmt.Errorf("secgroup: %w", err)
+		}
+		// A new group carries default egress rules; only ingress 22 is added.
+		if _, err := rules.Create(ctx, c.network, rules.CreateOpts{
+			SecGroupID: g.ID, Direction: rules.DirIngress, EtherType: rules.EtherType4,
+			Protocol: rules.ProtocolTCP, PortRangeMin: 22, PortRangeMax: 22, RemoteIPPrefix: o.SSHFrom,
+		}).Extract(); err != nil {
+			return fmt.Errorf("secgroup rule: %w", err)
+		}
+		fmt.Fprintln(w, "secgroup created:", g.Name, g.ID)
+		group = g.Name
+		meta = map[string]string{sgMetaKey: g.ID}
 	}
-	// A new group carries default egress rules; only ingress 22 is added.
-	if _, err := rules.Create(ctx, c.network, rules.CreateOpts{
-		SecGroupID: g.ID, Direction: rules.DirIngress, EtherType: rules.EtherType4,
-		Protocol: rules.ProtocolTCP, PortRangeMin: 22, PortRangeMax: 22, RemoteIPPrefix: o.SSHFrom,
-	}).Extract(); err != nil {
-		return fmt.Errorf("secgroup rule: %w", err)
-	}
-	fmt.Fprintln(w, "secgroup created:", g.Name, g.ID)
 
 	copts := servers.CreateOpts{
 		Name: o.Name, FlavorRef: flavor.ID, ImageRef: image.ID,
-		Networks:       []servers.Network{{UUID: ns[0].ID}},
-		SecurityGroups: []string{g.Name},
-		UserData:       []byte(userData),
+		Networks:       nics,
+		SecurityGroups: []string{group},
+		Metadata:       meta,
+		// Encoded here: gophercloud sends bytes that already read as base64
+		// unchanged, and the guest must get the file itself.
+		UserData: []byte(base64.StdEncoding.EncodeToString(data)),
+	}
+	if o.ConfigDrive {
+		copts.ConfigDrive = &o.ConfigDrive
 	}
 	srv, err := servers.Create(ctx, c.compute, keypairs.CreateOptsExt{CreateOptsBuilder: copts, KeyName: key}, nil).Extract()
 	if err != nil {

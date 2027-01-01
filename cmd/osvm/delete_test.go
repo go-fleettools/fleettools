@@ -8,10 +8,11 @@ import (
 )
 
 const (
+	// In both, s1 records g1 (sg-a) as the group osvm made for it.
 	twoServers = `{"servers":[` +
-		`{"id":"s1","name":"vm","status":"ACTIVE","security_groups":[{"name":"default"},{"name":"sg-a"}]},` +
+		`{"id":"s1","name":"vm","status":"ACTIVE","metadata":{"osvm_security_group":"g1"},"security_groups":[{"name":"default"},{"name":"sg-a"}]},` +
 		`{"id":"s2","name":"other","status":"ACTIVE","security_groups":[{"name":"sg-a"}]}]}`
-	ownGroups = `{"servers":[{"id":"s1","name":"vm","status":"ACTIVE","security_groups":[{"name":"default"},{"name":"sg-a"},{"name":"sg-b"}]}]}`
+	ownGroups = `{"servers":[{"id":"s1","name":"vm","status":"ACTIVE","metadata":{"osvm_security_group":"g1"},"security_groups":[{"name":"default"},{"name":"sg-a"},{"name":"sg-b"}]}]}`
 	oneVolume = `{"volumeAttachments":[{"id":"v1","volumeId":"v1","serverId":"s1"}]}`
 	twoVols   = `{"volumeAttachments":[{"id":"v1","volumeId":"v1","serverId":"s1"},{"id":"v2","volumeId":"v2","serverId":"s1"}]}`
 	oneFIP    = `{"floatingips":[{"id":"fip1","floating_ip_address":"203.0.113.9"}]}`
@@ -56,7 +57,8 @@ func TestDeleteDryRunDeletesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"plan: delete server vm id=s1", "plan: delete volume vm-data id=v1 size=200GB",
-		"plan: delete floating IP 203.0.113.9 id=fip1", "plan: delete security group sg-a id=g1", "plan: delete security group sg-b id=g2",
+		"plan: delete floating IP 203.0.113.9 id=fip1", "plan: delete security group sg-a id=g1",
+		"plan: keep security group sg-b (not recorded as made by osvm for this server)",
 		"dry run: nothing deleted"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
@@ -144,12 +146,12 @@ func TestDeleteConfirmRemovesEverythingInOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"DELETE /network/v2.0/floatingips/fip1", "DELETE /compute/v2.1/servers/s1", "DELETE /volume/v3/p1/volumes/v1",
-		"DELETE /network/v2.0/security-groups/g1", "DELETE /network/v2.0/security-groups/g2"}
+		"DELETE /network/v2.0/security-groups/g1"}
 	got := f.deletes()
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("deletes = %v\nwant %v", got, want)
 	}
-	for _, s := range []string{"server deleted: vm id=s1", "volume deleted: vm-data", "security group deleted: sg-b", "floating IP deleted: 203.0.113.9"} {
+	for _, s := range []string{"server deleted: vm id=s1", "volume deleted: vm-data", "security group deleted: sg-a", "floating IP deleted: 203.0.113.9"} {
 		if !strings.Contains(out, s) {
 			t.Errorf("missing %q in:\n%s", s, out)
 		}
