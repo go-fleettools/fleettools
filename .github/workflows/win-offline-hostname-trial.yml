@@ -85,6 +85,20 @@ jobs:
           Get-CimInstance Win32_Service -Filter "StartMode='Auto'" |
             ForEach-Object { "{0} {1} delayed={2}" -f $_.Name, $_.State, $_.DelayedAutoStart }
 
+      # Nova shows N vCPUs as N sockets of one core unless told otherwise; a
+      # client Windows may use fewer sockets than it is given.
+      - name: processor topology, as Windows uses it
+        if: always()
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          "edition $($os.Caption) build $($os.BuildNumber)"
+          $cs = Get-CimInstance Win32_ComputerSystem
+          "in use: sockets $($cs.NumberOfProcessors) logical $($cs.NumberOfLogicalProcessors)"
+          Get-CimInstance Win32_Processor |
+            ForEach-Object { "{0} socket {1} cores {2} logical {3} status {4}" -f $_.DeviceID, $_.SocketDesignation, $_.NumberOfCores, $_.NumberOfLogicalProcessors, $_.CpuStatus }
+          "processor devices seen by PnP: " + @(Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Processor'").Count
+          "NUMBER_OF_PROCESSORS $env:NUMBER_OF_PROCESSORS"
+
       - name: network MTU, disk size and runner directory
         if: always()
         run: |
