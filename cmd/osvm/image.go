@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -34,9 +35,35 @@ type imageOpts struct {
 	URL, SumsURL, Name, Dir, DiskFormat, File string
 	MinDisk                                   int
 	DryRun                                    bool
+	Properties                                []string
+}
+
+// propertyKey bounds what --property may set. Glance's create body is flat and
+// a property overwrites a field of the same name, so "visibility=public" would
+// publish the image: only the hardware, operating-system and image metadata
+// namespaces Nova reads are accepted.
+var propertyKey = regexp.MustCompile(`^(hw|os|img)_[a-z0-9_]{1,60}$`)
+
+// properties parses the repeated key=value --property flags.
+func (o imageOpts) properties() (map[string]string, error) {
+	m := map[string]string{}
+	for _, p := range o.Properties {
+		k, v, ok := strings.Cut(p, "=")
+		if !ok || v == "" || !propertyKey.MatchString(k) {
+			return nil, fmt.Errorf("--property %q: want hw_*, os_* or img_* key=value", p)
+		}
+		if _, dup := m[k]; dup {
+			return nil, fmt.Errorf("--property %s given twice", k)
+		}
+		m[k] = v
+	}
+	return m, nil
 }
 
 func (o imageOpts) validate() error {
+	if _, err := o.properties(); err != nil {
+		return err
+	}
 	if o.File != "" {
 		// A file built locally (an installer run, a converted disk) has no
 		// publisher checksum: its SHA-512 is printed instead.
@@ -90,6 +117,7 @@ func imageCmd(cloud *string) *cobra.Command {
 	f.StringVar(&o.DiskFormat, "disk-format", "qcow2", "qcow2 or raw")
 	f.IntVar(&o.MinDisk, "min-disk", 0, "smallest root disk the image boots on, GB")
 	f.BoolVar(&o.DryRun, "dry-run", false, "download and verify, upload nothing")
+	f.StringArrayVar(&o.Properties, "property", nil, "image property key=value, e.g. hw_disk_bus=scsi (hw_*, os_*, img_*; repeatable)")
 	return c
 }
 
@@ -238,9 +266,13 @@ func imageUpload(ctx context.Context, cloud string, o imageOpts, w io.Writer) er
 	if len(have) != 0 {
 		return fmt.Errorf("an image named %q already exists (id=%s)", o.Name, have[0].ID)
 	}
+	props, err := o.properties()
+	if err != nil {
+		return err
+	}
 	im, err := images.Create(ctx, c.image, images.CreateOpts{
 		Name: o.Name, Visibility: &privateVisibility, DiskFormat: o.DiskFormat, ContainerFormat: "bare",
-		MinDisk: o.MinDisk, Tags: []string{"osvm-image-upload"},
+		MinDisk: o.MinDisk, Tags: []string{"osvm-image-upload"}, Properties: props,
 	}).Extract()
 	if err != nil {
 		return fmt.Errorf("image: %w", err)

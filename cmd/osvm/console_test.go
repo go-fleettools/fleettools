@@ -8,7 +8,7 @@ import (
 func TestConsoleCommand(t *testing.T) {
 	f := newFake(t)
 	f.console = "line one\r\nline two\n\n\n"
-	out, err := run(cloudArg, "console", "--server=vm", "--lines=5")
+	out, err := run(cloudArg, "server", "console", "--server=vm", "--lines=5")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,7 +26,7 @@ func TestConsoleCommandCloudFailures(t *testing.T) {
 		f := newFake(t)
 		f.console = "boot"
 		f.fail[key] = 0
-		out, err := run(cloudArg, "console", "--server=vm")
+		out, err := run(cloudArg, "server", "console", "--server=vm")
 		if err == nil || out != "" {
 			t.Errorf("%s: err = %v, out = %q, want a refusal and no output", name, err, out)
 			continue
@@ -46,12 +46,12 @@ func TestConsoleCommandRefusals(t *testing.T) {
 		args []string
 		want string
 	}{
-		"no cloud":    {[]string{"console", "--server=vm"}, "--cloud is required"},
-		"no server":   {[]string{cloudArg, "console"}, "--server is required"},
-		"zero lines":  {[]string{cloudArg, "console", "--server=vm", "--lines=0"}, "--lines must be 1..10000"},
-		"huge lines":  {[]string{cloudArg, "console", "--server=vm", "--lines=10001"}, "--lines must be 1..10000"},
-		"unknown vm":  {[]string{cloudArg, "console", "--server=nope"}, "want exactly one, got 0"},
-		"extra  args": {[]string{cloudArg, "console", "--server=vm", "x"}, "unknown command"},
+		"no cloud":    {[]string{"server", "console", "--server=vm"}, "--cloud is required"},
+		"no server":   {[]string{cloudArg, "server", "console"}, "--server is required"},
+		"zero lines":  {[]string{cloudArg, "server", "console", "--server=vm", "--lines=0"}, "--lines must be 1..10000"},
+		"huge lines":  {[]string{cloudArg, "server", "console", "--server=vm", "--lines=10001"}, "--lines must be 1..10000"},
+		"unknown vm":  {[]string{cloudArg, "server", "console", "--server=nope"}, "want exactly one, got 0"},
+		"extra  args": {[]string{cloudArg, "server", "console", "--server=vm", "x"}, "unknown command"},
 	} {
 		_, err := run(c.args...)
 		if err == nil || !strings.Contains(err.Error(), c.want) {

@@ -308,7 +308,7 @@ func TestImageUploadFromALocalFile(t *testing.T) {
 	if err := os.WriteFile(file, []byte(imgBody), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	out, err := run(cloudArg, "image-upload", "--file="+file, "--name=obsd-test", "--min-disk=20")
+	out, err := run(cloudArg, "image", "upload", "--file="+file, "--name=obsd-test", "--min-disk=20")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,10 +328,10 @@ func TestImageUploadFileRefusals(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{cloudArg, "image-upload", "--file=f", "--url=https://h/i"}, "excludes"},
-		{[]string{cloudArg, "image-upload", "--file=f", "--dir=d"}, "excludes"},
-		{[]string{cloudArg, "image-upload", "--file=f"}, "needs --name"},
-		{[]string{cloudArg, "image-upload", "--file=" + filepath.Join(t.TempDir(), "absent"), "--name=n"}, "no such file"},
+		{[]string{cloudArg, "image", "upload", "--file=f", "--url=https://h/i"}, "excludes"},
+		{[]string{cloudArg, "image", "upload", "--file=f", "--dir=d"}, "excludes"},
+		{[]string{cloudArg, "image", "upload", "--file=f"}, "needs --name"},
+		{[]string{cloudArg, "image", "upload", "--file=" + filepath.Join(t.TempDir(), "absent"), "--name=n"}, "no such file"},
 	}
 	for _, c := range cases {
 		if _, err := run(c.args...); err == nil || !strings.Contains(err.Error(), c.want) {
@@ -346,7 +346,7 @@ func TestImageUploadLocalFileUnreadableOrOversized(t *testing.T) {
 	pollEvery, activeTimeout = time.Millisecond, 5*time.Second
 	t.Cleanup(func() { pollEvery, activeTimeout = pe, at })
 	// a directory opens but cannot be read: refused before any image is created
-	if _, err := run(cloudArg, "image-upload", "--file="+t.TempDir(), "--name=n"); err == nil {
+	if _, err := run(cloudArg, "image", "upload", "--file="+t.TempDir(), "--name=n"); err == nil {
 		t.Error("a directory was accepted as an image")
 	}
 	if len(f.created) != 0 {
@@ -359,11 +359,11 @@ func TestImageUploadLocalFileUnreadableOrOversized(t *testing.T) {
 	old := maxImageBytes
 	maxImageBytes = int64(len(imgBody)) - 1
 	t.Cleanup(func() { maxImageBytes = old })
-	if _, err := run(cloudArg, "image-upload", "--file="+file, "--name=n"); err == nil || !strings.Contains(err.Error(), "larger than") {
+	if _, err := run(cloudArg, "image", "upload", "--file="+file, "--name=n"); err == nil || !strings.Contains(err.Error(), "larger than") {
 		t.Errorf("oversized: %v", err)
 	}
 	maxImageBytes = int64(len(imgBody)) // exactly the limit is allowed
-	if _, err := run(cloudArg, "image-upload", "--file="+file, "--name=n"); err != nil {
+	if _, err := run(cloudArg, "image", "upload", "--file="+file, "--name=n"); err != nil {
 		t.Errorf("at the limit: %v", err)
 	}
 }
