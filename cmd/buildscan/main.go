@@ -379,6 +379,7 @@ func scanAll(stdout, stderr io.Writer, root, only, one string, vet, all, fail, g
 			if gorootOK && isGoroot(path) {
 				f.vetFail, f.unjudged = vetGoroot(f, path, stderr)
 			} else {
+				announceWholeTreeFlags(stderr, path)
 				vetTreeFn(&f, path)
 				f = judgeAgainstBase(stderr, path, f)
 			}
@@ -683,6 +684,7 @@ func vetLanes(f *finding, dir string) []vetFailure {
 	var out []vetFailure
 	done := map[string]bool{}
 	f.skipped, f.substituted = map[string]string{}, map[string]string{}
+	whole, _ := wholeTreeFlags(dir)
 	for _, c := range mergeVet(f.configs) {
 		if done[c.key()] {
 			continue
@@ -714,6 +716,7 @@ func vetLanes(f *finding, dir string) []vetFailure {
 				exempt = vetExemptions(dir)
 				exclude = vetExclusions(dir)
 			}
+			c.off = whole[filepath.ToSlash(m)]
 			b, err := vetModule(c, filepath.Join(dir, m), exempt, exclude)
 			if err == nil {
 				continue
@@ -845,6 +848,11 @@ func vetOnce(c config, modDir string, exempt map[string][]string, exclude []*reg
 	}
 	if c.testOnly && base[0] == "vet" {
 		base = append(base, testVetFlags()...)
+	}
+	// Not for a build, and not for a `go test` lane: its checks are go test's,
+	// whatever a `go vet` line turns off.
+	if base[0] == "vet" && !c.testOnly {
+		base = append(base, c.off...)
 	}
 	run := func(args ...string) ([]byte, error) {
 		prog := "go"
