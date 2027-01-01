@@ -137,24 +137,31 @@ func TestSnapshotDeleteFailures(t *testing.T) {
 		t.Errorf("unreadable: %v", err)
 	}
 
+	// bounded, so that a wait which should not happen fails here and not at
+	// the timeout of the whole suite
+	bounded := func() (string, error) {
+		cmd := RootCmd()
+		var out strings.Builder
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(args)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		err := cmd.ExecuteContext(ctx)
+		return out.String(), err
+	}
+
 	_, s = withSnap(t, oneSnap("sn1", "golden", "available"))
 	s.refuse = true
-	if out, err := run(args...); err == nil || !strings.Contains(err.Error(), "delete snapshot sn1") || strings.Contains(out, "snapshot deleted") {
+	if out, err := bounded(); err == nil || !strings.Contains(err.Error(), "delete snapshot sn1") || strings.Contains(out, "snapshot deleted") {
 		t.Errorf("refused: %v\n%s", err, out)
 	}
 
 	// accepted but never gone: the cancelled wait must not read as a success
 	_, s = withSnap(t, oneSnap("sn1", "golden", "available"))
 	s.stuck = true
-	cmd := RootCmd()
-	var out strings.Builder
-	cmd.SetOut(&out)
-	cmd.SetErr(&out)
-	cmd.SetArgs(args)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := cmd.ExecuteContext(ctx); err == nil || len(s.deletes) != 1 || strings.Contains(out.String(), "snapshot deleted") {
-		t.Errorf("stuck: %v %v\n%s", err, s.deletes, out.String())
+	if out, err := bounded(); err == nil || len(s.deletes) != 1 || strings.Contains(out, "snapshot deleted") {
+		t.Errorf("stuck: %v %v\n%s", err, s.deletes, out)
 	}
 }
 
@@ -175,12 +182,16 @@ func TestSnapshotShow(t *testing.T) {
 	if _, err := run(cloudArg, "snapshot", "show", "sn2"); exitCodeOf(err) != exitNotFound {
 		t.Errorf("absent: %v", err)
 	}
-	for _, body := range []string{oneSnap("sn9", "x", "available"), oneSnap("", "x", "available")} {
+	for _, c := range []struct{ body, want string }{
+		{oneSnap("sn9", "x", "available"), `the answer is for snapshot "sn9"`},
+		{oneSnap("", "x", "available"), "a snapshot without an id in the answer"},
+	} {
 		f.mu.Lock()
-		s.body = body
+		s.body = c.body
 		f.mu.Unlock()
-		if out, err := run(cloudArg, "snapshot", "show", "sn1"); err == nil || exitCodeOf(err) != exitUnread || strings.Contains(out, "snapshot=") {
-			t.Errorf("%s: %v\n%s", body, err, out)
+		if out, err := run(cloudArg, "snapshot", "show", "sn1"); err == nil || exitCodeOf(err) != exitUnread ||
+			!strings.Contains(err.Error(), c.want) || strings.Contains(out, "snapshot=") {
+			t.Errorf("%s: %v\n%s", c.body, err, out)
 		}
 	}
 	f.fail["GET "+snapPath+"/sn1"] = 0
