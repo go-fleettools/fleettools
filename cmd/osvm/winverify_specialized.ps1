@@ -103,5 +103,8 @@ try {
     throw 'the machine did not shut down'
 }
 catch {
-    Say "FAILED: $_"
+    # The host stops reading at this line, so the causes go on it.
+    $why = "$_ (line $($_.InvocationInfo.ScriptLineNumber))"
+    for ($e = $_.Exception; $null -ne $e; $e = $e.InnerException) { $why += "; $($e.GetType().FullName): $($e.Message)" }
+    Say "FAILED: $why"
 }

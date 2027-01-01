@@ -246,10 +246,24 @@ try {
     New-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name osvmverify -PropertyType String -Value 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\osvm-verify.ps1' -Force | Out-Null
     Say 'rebooting once to verify the placeholders'
     Start-Sleep 5
-    Restart-Computer -Force
+    # Not the PowerShell cmdlet: the reboot of run 53065503845 ended in "One or more
+    # errors occurred." on an image whose every other step had passed.
+    # 1115: a shutdown is already in progress, so the request is granted.
+    for ($try = 1; $true; $try++) {
+        shutdown.exe /r /f /t 0
+        $code = $LASTEXITCODE
+        if ($code -eq 0 -or $code -eq 1115) { break }
+        if ($try -ge 6) { throw "shutdown /r exited $code on each of $try tries" }
+        Say "shutdown /r exited $code on try $try; trying again in 10 s"
+        Start-Sleep 10
+    }
     Start-Sleep 600
     throw 'the machine did not restart'
 }
 catch {
-    Say "FAILED: $_"
+    # The host stops reading at this line, so the causes go on it: an aggregate
+    # exception's own message names none of them.
+    $why = "$_ (line $($_.InvocationInfo.ScriptLineNumber))"
+    for ($e = $_.Exception; $null -ne $e; $e = $e.InnerException) { $why += "; $($e.GetType().FullName): $($e.Message)" }
+    Say "FAILED: $why"
 }

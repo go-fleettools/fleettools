@@ -147,7 +147,7 @@ func TestSpecializedScriptSteps(t *testing.T) {
 		specializedHostname,
 		"NV Hostname",
 		"RunOnce",
-		"Restart-Computer",
+		"shutdown.exe /r /f /t 0",
 	)
 	// the verification part, embedded in the script and run after the reboot
 	ordered(t, "verify", s[strings.Index(s, "Get-ItemProperty"):],
@@ -199,7 +199,7 @@ func TestSpecializedCloudbaseInitFreesCOM1(t *testing.T) {
 	if !strings.Contains(s, "LOGGINGSERIALPORTNAME=COM1") {
 		t.Fatal("premise changed: cloudbase-init no longer logs to COM1; revisit this order")
 	}
-	reboot := strings.Index(s, "Restart-Computer -Force")
+	reboot := strings.Index(s, "shutdown.exe /r /f /t 0")
 	manual := strings.Index(s, "Set-Service -Name cloudbase-init -StartupType Manual")
 	if reboot < 0 || manual < 0 || manual > reboot {
 		t.Fatalf("phase one must set cloudbase-init Manual before the reboot (manual at %d, reboot at %d)", manual, reboot)
@@ -329,6 +329,29 @@ func TestComposeSpecializedRefusals(t *testing.T) {
 	}
 }
 
+// Run 53065503845 lost a finished image to one failed reboot request, and its
+// only trace was "One or more errors occurred.": the request is retried, and a
+// failure line carries the exceptions under the first.
+func TestSpecializedRebootIsRetriedAndFailuresNameTheirCause(t *testing.T) {
+	s := mustSpecialized(t)
+	if strings.Contains(s, "Restart-Computer") {
+		t.Error("the script reboots with Restart-Computer again")
+	}
+	ordered(t, "reboot", s[strings.Index(s, "Say 'rebooting once"):],
+		"shutdown.exe /r /f /t 0",
+		"$code = $LASTEXITCODE",
+		"$code -eq 0 -or $code -eq 1115",
+		"$try -ge 6",
+		"throw \"shutdown /r exited",
+		"Start-Sleep 10",
+		"Start-Sleep 600",
+		"throw 'the machine did not restart'",
+	)
+	for name, script := range map[string]string{"provision": s[strings.LastIndex(s, "catch {"):], "verify": specializedVerifyScript[strings.LastIndex(specializedVerifyScript, "catch {"):]} {
+		ordered(t, name, script, "$_.InvocationInfo.ScriptLineNumber", "$e = $e.InnerException", "$e.GetType().FullName", "Say \"FAILED: $why\"")
+	}
+}
+
 // A clone boots in the host's local time (Nova, os_type=windows): the script
 // that corrects it must be written, configured, run once by the build, and run
 // on the clone before the userdata.
@@ -341,7 +364,7 @@ func TestSpecializedClockSync(t *testing.T) {
 		"(plugins|debug|local_scripts_path)",
 		"plugins=$plugins`r`nlocal_scripts_path=$scripts`r`n",
 		"local_scripts_path= was not written",
-		"Restart-Computer",
+		"shutdown.exe /r /f /t 0",
 	)
 	if !strings.Contains(s, "New-Item -ItemType Directory -Force -Path $scripts, \"$cb\\log\"") {
 		t.Error("the log directory is not created: the clock script would lose its log in silence")
