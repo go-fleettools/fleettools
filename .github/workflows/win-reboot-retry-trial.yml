@@ -47,7 +47,14 @@ jobs:
           function Say($m) { $global:said += $m }
           function Start-Sleep($s) { }
           '@
-            if ($null -ne $codes) { $pre += "`nfunction shutdown.exe { cmd.exe /c `"exit `$(`$global:codes[`$global:n])`"; `$global:n++ }" }
+            if ($null -ne $codes) { $pre += @'
+
+          function cmd.exe {
+            if ($args.Count -ne 2 -or $args[0] -ne '/c' -or $args[1] -ne 'shutdown.exe /r /f /t 0 2>&1') { throw "unexpected command: $args" }
+            $c = $global:codes[$global:n]; $global:n++
+            & $env:ComSpec /c "echo refused-$c& exit $c"
+          }
+          '@ }
             & ([scriptblock]::Create("$pre`ntry {`n$body`nSay 'DONE'`n}`n$catch"))
             "=== $name : $($global:n) call(s)"
             $global:said
@@ -58,12 +65,33 @@ jobs:
           Run 'granted at once' $loop $catchP @(0) '^DONE$' 1
           Run 'already in progress' $loop $catchP @(1115) '^DONE$' 1
           Run 'granted at the third try' $loop $catchP @(5, 21, 0) '^DONE$' 3
-          Run 'never granted' $loop $catchP @(5, 5, 5, 5, 5, 5) '^FAILED: shutdown /r exited 5 on each of 6 tries \(line \d+\); ' 6
+          Run 'never granted' $loop $catchP @(5, 5, 5, 5, 5, 5) '^FAILED: shutdown /r exited 5 on each of 6 tries: refused-5 \(line \d+\); ' 6
           $agg = "throw (New-Object System.AggregateException('One or more errors occurred.', (New-Object System.InvalidOperationException 'the inner cause')))"
           foreach ($c in $catchP, $catchV) {
             Run 'aggregate' $agg $c $null '^FAILED: One or more errors occurred\..*\(line \d+\); System\.AggregateException: .*; System\.InvalidOperationException: the inner cause$' 0
             Run 'plain throw' "throw 'plain'" $c $null '^FAILED: plain \(line \d+\); ' 0
+            $two = "throw (New-Object System.AggregateException -ArgumentList 'several', ([Exception[]]@((New-Object System.InvalidOperationException 'first cause'), (New-Object System.ArgumentException 'second cause'))))"
+            Run 'two causes' $two $c $null '; System\.InvalidOperationException: first cause; System\.ArgumentException: second cause$' 0
+            Run 'a long message' "throw ('x' * 9000)" $c $null '^FAILED: x+$' 0
+            $len = $global:said[-1].Length
+            "length $len"
+            if ($len -ne 2008) { "WRONG: want 2008 characters"; $bad++ }
           }
+          "=== a real refusal, run as osvm's wrapper runs the script"
+          $real = $loop.Replace('/r /f /t 0', '/r /f /t 0 /m \\no-such-host-osvm')
+          if ($real -eq $loop) { throw 'the command was not found in the loop' }
+          $child = Join-Path $env:RUNNER_TEMP 'refused.ps1'
+          $head = @'
+          $ErrorActionPreference = 'Stop'
+          function Say($m) { Write-Output "OSVM: $m" }
+          function Start-Sleep($s) { }
+          '@
+          Set-Content -Path $child -Value "$head`ntry {`n$real`nSay 'DONE'`n}`n$catchP"
+          $text = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $child 2>&1 | Out-String
+          $text
+          $again = [regex]::Matches($text, 'OSVM: shutdown /r exited \d+ on try \d; trying again in 10 s: \S').Count
+          if ($again -ne 5) { "WRONG: want 5 retry lines with the refusal's text, got $again"; $bad++ }
+          if ($text -notmatch 'OSVM: FAILED: shutdown /r exited \d+ on each of 6 tries: \S') { "WRONG: no FAILED line with the refusal's text"; $bad++ }
           "=== the real shutdown.exe, ten minutes ahead, then aborted"
           Run 'real' $loop.Replace('/t 0', '/t 600') $catchP $null '^DONE$' 0
           shutdown.exe /a
