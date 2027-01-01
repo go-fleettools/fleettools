@@ -26,7 +26,8 @@
 //
 // delete removes one server designated by its id AND its exact name (a mismatch,
 // a wildcard or an absent flag is refused); without --confirm it prints the plan
-// and deletes nothing.
+// and deletes nothing. --with-group deletes only the security group create made
+// for that server (recorded in its metadata); any other group is kept.
 //
 // allow refuses a group that more than one server carries unless --allow-shared
 // is given: a rule there opens every one of them.
@@ -59,6 +60,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1321,7 +1323,12 @@ func create(ctx context.Context, cloud string, o createOpts, w io.Writer) error 
 		}
 		fmt.Fprintf(w, "plan: security-group=%s id=%s (existing, unchanged)\n", g.Name, g.ID)
 	}
-	fmt.Fprintf(w, "plan: flavor=%s image=%s network=%s ssh-from=%s\n", flavor.Name, image.Name, ns[0].Name, o.SSHFrom)
+	// With --security-group there is no source address: the group has its own.
+	sshFrom := ""
+	if o.SSHFrom != "" {
+		sshFrom = " ssh-from=" + o.SSHFrom
+	}
+	fmt.Fprintf(w, "plan: flavor=%s image=%s network=%s%s\n", flavor.Name, image.Name, ns[0].Name, sshFrom)
 	if len(o.ExtraNetworks) > 0 {
 		fmt.Fprintf(w, "plan: extra-networks=%s\n", strings.Join(o.ExtraNetworks, ","))
 	}
@@ -1349,6 +1356,7 @@ func create(ctx context.Context, cloud string, o createOpts, w io.Writer) error 
 	}
 
 	group := o.SecurityGroup
+	var meta map[string]string // names the group this run makes, for delete --with-group
 	if group == "" {
 		g, err := groups.Create(ctx, c.network, groups.CreateOpts{Name: o.sgName(), Description: "SSH only, from " + o.SSHFrom}).Extract()
 		if err != nil {
@@ -1363,13 +1371,17 @@ func create(ctx context.Context, cloud string, o createOpts, w io.Writer) error 
 		}
 		fmt.Fprintln(w, "secgroup created:", g.Name, g.ID)
 		group = g.Name
+		meta = map[string]string{sgMetaKey: g.ID}
 	}
 
 	copts := servers.CreateOpts{
 		Name: o.Name, FlavorRef: flavor.ID, ImageRef: image.ID,
 		Networks:       nics,
 		SecurityGroups: []string{group},
-		UserData:       data,
+		Metadata:       meta,
+		// Encoded here: gophercloud sends bytes that already read as base64
+		// unchanged, and the guest must get the file itself.
+		UserData: []byte(base64.StdEncoding.EncodeToString(data)),
 	}
 	if o.ConfigDrive {
 		copts.ConfigDrive = &o.ConfigDrive

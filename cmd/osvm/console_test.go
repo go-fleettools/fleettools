@@ -12,7 +12,7 @@ func TestConsoleCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "line one\r\nline two\n"; out != want {
+	if want := "line one\nline two\n"; out != want {
 		t.Fatalf("out = %q, want %q (trailing blank lines trimmed to one newline)", out, want)
 	}
 }

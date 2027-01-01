@@ -264,13 +264,16 @@ func TestImageUploadAndQuotaRefusedAuth(t *testing.T) {
 }
 
 func TestImageUploadLosesTheVerifiedFile(t *testing.T) {
-	newFake(t)
+	f := newFake(t)
 	base := publisher(t, sha(imgBody)+"  img.qcow2\n", 200)
 	old := openImage
 	openImage = func(string) (*os.File, error) { return nil, os.ErrNotExist }
 	t.Cleanup(func() { openImage = old })
 	if _, err := run(imgArgs(base, t.TempDir())...); err == nil || !strings.Contains(err.Error(), "does not exist") {
 		t.Fatalf("err=%v", err)
+	}
+	if len(f.created) != 0 {
+		t.Errorf("an image was created with nothing to fill it: %v", f.created)
 	}
 }
 

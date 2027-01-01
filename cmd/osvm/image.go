@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gophercloud/gophercloud/v2/openstack/blockstorage/v3/quotasets"
@@ -169,37 +171,37 @@ func get(ctx context.Context, u string) (*http.Response, error) {
 	return resp, nil
 }
 
-// fetchVerified downloads the image into dir and returns its path once its
-// SHA-512 equals the published one; a mismatching file is deleted.
-func fetchVerified(ctx context.Context, o imageOpts, w io.Writer) (string, error) {
+// fetchVerified downloads the image into dir and returns its path and SHA-512
+// once that equals the published one; a mismatching file is deleted.
+func fetchVerified(ctx context.Context, o imageOpts, w io.Writer) (string, string, error) {
 	pu, err := url.Parse(o.URL)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	file := path.Base(pu.Path)
 	sresp, err := get(ctx, o.SumsURL)
 	if err != nil {
-		return "", fmt.Errorf("sums: %w", err)
+		return "", "", fmt.Errorf("sums: %w", err)
 	}
 	want, err := sumFor(io.LimitReader(sresp.Body, 1<<20), file)
 	sresp.Body.Close()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	fmt.Fprintf(w, "published sha512 of %s: %s\n", file, want)
 
 	if err := os.MkdirAll(o.Dir, 0o750); err != nil {
-		return "", err
+		return "", "", err
 	}
 	dst := filepath.Join(o.Dir, file)
 	resp, err := get(ctx, o.URL)
 	if err != nil {
-		return "", fmt.Errorf("image: %w", err)
+		return "", "", fmt.Errorf("image: %w", err)
 	}
 	defer resp.Body.Close()
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o640)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	h := sha512.New()
 	n, err := io.Copy(io.MultiWriter(out, h), io.LimitReader(resp.Body, maxImageBytes+1))
@@ -211,33 +213,91 @@ func fetchVerified(ctx context.Context, o imageOpts, w io.Writer) (string, error
 	}
 	if err != nil {
 		os.Remove(dst)
-		return "", fmt.Errorf("image: %w", err)
+		return "", "", fmt.Errorf("image: %w", err)
 	}
 	if got := hex.EncodeToString(h.Sum(nil)); got != want {
 		os.Remove(dst)
-		return "", fmt.Errorf("sha512 mismatch for %s: downloaded %s, published %s (file deleted)", file, got, want)
+		return "", "", fmt.Errorf("sha512 mismatch for %s: downloaded %s, published %s (file deleted)", file, got, want)
 	}
 	fmt.Fprintf(w, "verified: %s %d bytes\n", dst, n)
-	return dst, nil
+	return dst, want, nil
 }
 
-// localSum prints the SHA-512 and size of a local image file and returns its path.
-func localSum(file string, w io.Writer) (string, error) {
+// localSum prints the SHA-512 and size of a local image file and returns it
+// open, rewound: what is uploaded is what was hashed, whatever the path names
+// by then.
+func localSum(file string, w io.Writer) (*os.File, string, error) {
+	// Stat before Open: opening a FIFO would wait for a writer.
+	fi, err := os.Stat(file)
+	if err != nil {
+		return nil, "", err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() == 0 {
+		return nil, "", fmt.Errorf("--file %s is not a non-empty regular file", file)
+	}
 	f, err := os.Open(file)
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
-	defer f.Close()
 	h := sha512.New()
 	n, err := io.Copy(h, io.LimitReader(f, maxImageBytes+1))
+	if err == nil && n > maxImageBytes {
+		err = fmt.Errorf("image larger than %d bytes", maxImageBytes)
+	}
+	if err == nil {
+		_, err = f.Seek(0, io.SeekStart)
+	}
 	if err != nil {
-		return "", err
+		f.Close()
+		return nil, "", err
 	}
-	if n > maxImageBytes {
-		return "", fmt.Errorf("image larger than %d bytes", maxImageBytes)
+	sum := hex.EncodeToString(h.Sum(nil))
+	fmt.Fprintf(w, "local file: %s %d bytes sha512 %s\n", file, n, sum)
+	return f, sum, nil
+}
+
+// hashedFile hashes what the upload reads from f. Rewinding it, as gophercloud
+// does to send the body again with a new token, starts the hash over. It is no
+// io.Closer: the transport must not close a file it may be asked to reread.
+type hashedFile struct {
+	f  io.ReadSeeker
+	mu sync.Mutex // the transport reads from its own goroutine
+	h  hash.Hash
+}
+
+func (r *hashedFile) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n, err := r.f.Read(p)
+	r.h.Write(p[:n])
+	return n, err
+}
+
+func (r *hashedFile) Seek(offset int64, whence int) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n, err := r.f.Seek(offset, whence)
+	if err == nil && n == 0 {
+		r.h.Reset()
 	}
-	fmt.Fprintf(w, "local file: %s %d bytes sha512 %s\n", file, n, hex.EncodeToString(h.Sum(nil)))
-	return file, nil
+	return n, err
+}
+
+func (r *hashedFile) sum() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return hex.EncodeToString(r.h.Sum(nil))
+}
+
+// dropImage deletes the image this run created and could not fill, whose name
+// would otherwise refuse the retry. It outlives a cancelled ctx.
+func dropImage(ctx context.Context, c *clients, id string, cause error) error {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+	if err := images.Delete(dctx, c.image, id).ExtractErr(); err != nil {
+		return fmt.Errorf("%w; image %s, created by this run, was not deleted: %v", cause, id, err)
+	}
+	return fmt.Errorf("%w; image %s, created by this run, was deleted", cause, id)
 }
 
 func imageUpload(ctx context.Context, cloud string, o imageOpts, w io.Writer) error {
@@ -246,15 +306,21 @@ func imageUpload(ctx context.Context, cloud string, o imageOpts, w io.Writer) er
 	if err != nil {
 		return err
 	}
-	var dst string
+	// The image is open and its hash known before anything is created.
+	var src *os.File
+	var want string
 	if o.File != "" {
-		dst, err = localSum(o.File, w)
+		src, want, err = localSum(o.File, w)
 	} else {
-		dst, err = fetchVerified(ctx, o, w)
+		var dst string
+		if dst, want, err = fetchVerified(ctx, o, w); err == nil {
+			src, err = openImage(dst)
+		}
 	}
 	if err != nil {
 		return err
 	}
+	defer src.Close()
 	if o.DryRun {
 		return nil
 	}
@@ -278,13 +344,12 @@ func imageUpload(ctx context.Context, cloud string, o imageOpts, w io.Writer) er
 		return fmt.Errorf("image: %w", err)
 	}
 	fmt.Fprintf(w, "image created: %s id=%s\n", o.Name, im.ID)
-	f, err := openImage(dst)
-	if err != nil {
-		return err
+	body := &hashedFile{f: src, h: sha512.New()}
+	if err := imagedata.Upload(ctx, c.image, im.ID, body).ExtractErr(); err != nil {
+		return dropImage(ctx, c, im.ID, fmt.Errorf("upload: %w", err))
 	}
-	defer f.Close()
-	if err := imagedata.Upload(ctx, c.image, im.ID, f).ExtractErr(); err != nil {
-		return fmt.Errorf("upload: %w", err)
+	if got := body.sum(); got != want {
+		return dropImage(ctx, c, im.ID, fmt.Errorf("the file changed after it was hashed: sent sha512 %s, expected %s", got, want))
 	}
 	dctx, cancel := context.WithTimeout(ctx, activeTimeout)
 	defer cancel()
@@ -298,7 +363,11 @@ func imageUpload(ctx context.Context, cloud string, o imageOpts, w io.Writer) er
 			return nil
 		}
 		if got.Status == images.ImageStatusKilled || got.Status == images.ImageStatusDeleted {
-			return fmt.Errorf("image %s ended %s", im.ID, got.Status)
+			err := fmt.Errorf("image %s ended %s", im.ID, got.Status)
+			if got.Status == images.ImageStatusKilled {
+				return dropImage(ctx, c, im.ID, err)
+			}
+			return err
 		}
 		select {
 		case <-dctx.Done():
@@ -308,7 +377,7 @@ func imageUpload(ctx context.Context, cloud string, o imageOpts, w io.Writer) er
 	}
 }
 
-// openImage reopens the verified file for upload; tests replace it.
+// openImage reopens the verified download for upload; tests replace it.
 var openImage = os.Open
 
 var (

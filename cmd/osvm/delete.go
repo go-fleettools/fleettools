@@ -47,7 +47,7 @@ func deleteCmd(cloud *string) *cobra.Command {
 	var o deleteOpts
 	c := &cobra.Command{
 		Use:   "delete",
-		Short: "delete one server by id and name (dry run unless --confirm); optionally its data volumes and its own security groups",
+		Short: "delete one server by id and name (dry run unless --confirm); optionally its data volumes and the security group create made for it",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if *cloud == "" {
@@ -63,7 +63,7 @@ func deleteCmd(cloud *string) *cobra.Command {
 	f.StringVar(&o.ID, "id", "", "server id (exact, required)")
 	f.StringVar(&o.Name, "name", "", "server name (exact, required, must match the id's server)")
 	f.BoolVar(&o.WithVolumes, "with-volumes", false, "also delete the volumes attached to it that are named <name>-data (the one create --volume-gb makes); any other attached volume is kept")
-	f.BoolVar(&o.WithGroup, "with-group", false, "also delete the security groups it carries except \"default\"; refused when another server carries one of them")
+	f.BoolVar(&o.WithGroup, "with-group", false, "also delete the security group create made for this server (recorded in its metadata); any other group is kept; refused when another server carries it")
 	f.BoolVar(&o.Confirm, "confirm", false, "act; without it the plan is printed and nothing is deleted")
 	f.DurationVar(&o.Timeout, "timeout", 10*time.Minute, "bound of each wait for a resource to be gone")
 	return c
@@ -206,13 +206,30 @@ func planVolumes(ctx context.Context, c *clients, o deleteOpts, p *deletePlan) e
 	return nil
 }
 
-// planGroups selects the groups the server carries, except "default", and
-// refuses when any other server carries one: deleting it would fail there, and
-// a group two servers share is not this server's own.
+// sgMetaKey is the server metadata in which create records the id of the
+// security group it made for that server.
+const sgMetaKey = "osvm_security_group"
+
+// planGroups selects the group create made for this server, known by the id it
+// recorded on it; every other group the server carries is kept, for a name or a
+// lack of other users does not say who made it. It refuses when another server
+// carries the selected group: deleting it would fail there.
 func planGroups(ctx context.Context, c *clients, all []servers.Server, p *deletePlan) error {
+	made := p.srv.Metadata[sgMetaKey]
 	for _, sg := range p.srv.SecurityGroups {
 		name, _ := sg["name"].(string)
 		if name == "" || name == "default" {
+			continue
+		}
+		var g groups.SecGroup
+		if made != "" {
+			var err error
+			if g, err = oneGroup(ctx, c, name); err != nil {
+				return err
+			}
+		}
+		if made == "" || g.ID != made {
+			p.kept = append(p.kept, fmt.Sprintf("security group %s (not recorded as made by osvm for this server)", cleanText(name)))
 			continue
 		}
 		for _, other := range all {
@@ -224,10 +241,6 @@ func planGroups(ctx context.Context, c *clients, all []servers.Server, p *delete
 					return fmt.Errorf("--with-group: security group %q is also carried by server %s (%s): refusing", name, other.Name, other.ID)
 				}
 			}
-		}
-		g, err := oneGroup(ctx, c, name)
-		if err != nil {
-			return err
 		}
 		p.groups = append(p.groups, g)
 	}

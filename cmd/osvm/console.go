@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode"
 
 	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/servers"
 	"github.com/spf13/cobra"
@@ -61,6 +62,22 @@ func consoleLog(ctx context.Context, cloud, server string, lines int, w io.Write
 	if err != nil {
 		return fmt.Errorf("console log of %s: %w", server, err)
 	}
-	fmt.Fprint(w, strings.TrimRight(out, "\n")+"\n")
+	fmt.Fprint(w, consoleText(out))
 	return nil
+}
+
+// consoleText escapes what the guest wrote, line by line: guestText takes the
+// control characters and "##[", and leaves to its caller a leading "::", the
+// other spelling of a runner command, which loses its first colon here.
+func consoleText(out string) string {
+	lines := strings.Split(strings.TrimRight(out, "\r\n"), "\n")
+	for i, l := range lines {
+		l = guestText(strings.TrimRight(l, "\r"))
+		// The runner trims leading white space before it looks for "::".
+		if rest := strings.TrimLeftFunc(l, unicode.IsSpace); strings.HasPrefix(rest, "::") {
+			l = l[:len(l)-len(rest)] + `\u003a` + rest[1:]
+		}
+		lines[i] = l
+	}
+	return strings.Join(lines, "\n") + "\n"
 }
