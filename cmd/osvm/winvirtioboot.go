@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -71,6 +72,16 @@ func virtioBootArgs(o kvmOpts, p kvmPaths) []string {
 		"-netdev", "user,id=n0,restrict=on", "-device", "virtio-net-pci,netdev=n0,bus=rp2",
 		"-object", "filter-dump,id=d0,netdev=n0,file="+p.netdump,
 		"-rtc", "base=utc")
+}
+
+// printVirtioBoot is the dry run of the trial boot, if this build has one.
+func printVirtioBoot(o kvmOpts, w io.Writer) {
+	if !o.virtioBoot() {
+		return
+	}
+	p := dryRunPaths(o)
+	p.root, p.netdump = "OVERLAY.qcow2", "NET.pcap"
+	fmt.Fprintln(w, o.Qemu, strings.Join(virtioBootArgs(o, p), " "))
 }
 
 // checkVirtioBoot boots an overlay of built.root on virtio with a blank

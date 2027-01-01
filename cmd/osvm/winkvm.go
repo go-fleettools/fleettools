@@ -551,13 +551,9 @@ func imageBuildWindowsKVM(ctx context.Context, cloud string, o kvmOpts, w io.Wri
 		fmt.Fprintf(w, "would upload as: %s (%s=%s)\n", o.Name, imageKindProp, finishedImageProps(o.Specialized, o.virtioBoot())[imageKindProp])
 	}
 	if o.DryRun && o.Specialized {
-		p := dryRunPaths(o)
 		fmt.Fprint(w, specializedDryRunAnswer(o.Edition, o.script))
-		fmt.Fprintln(w, o.Qemu, strings.Join(qemuArgs(o, p), " "))
-		if o.virtioBoot() {
-			p.root, p.netdump = "OVERLAY.qcow2", "NET.pcap"
-			fmt.Fprintln(w, o.Qemu, strings.Join(virtioBootArgs(o, p), " "))
-		}
+		fmt.Fprintln(w, o.Qemu, strings.Join(qemuArgs(o, dryRunPaths(o)), " "))
+		printVirtioBoot(o, w)
 		return nil
 	}
 	if o.DryRun {
