@@ -365,7 +365,7 @@ func imageUpload(ctx context.Context, cloud string, o imageOpts, w io.Writer) er
 		}
 		if got.Status == images.ImageStatusKilled || got.Status == images.ImageStatusDeleted {
 			if got.Status == images.ImageStatusKilled {
-				fmt.Fprintln(w, dropImage(ctx, c, im.ID, errors.New("image killed")))
+				return dropImage(ctx, c, im.ID, fmt.Errorf("image %s ended %s", im.ID, got.Status))
 			}
 			return fmt.Errorf("image %s ended %s", im.ID, got.Status)
 		}
