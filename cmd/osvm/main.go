@@ -293,7 +293,7 @@ func RootCmd() *cobra.Command {
 	f.StringVar(&o.Flavor, "flavor", "", "flavor name (default: smallest that fits)")
 	f.StringVar(&o.PubKeyFile, "pubkey-file", "", "public key file to register as a keypair")
 	f.StringVar(&o.Keypair, "keypair", "", "existing keypair name (instead of --pubkey-file)")
-	f.BoolVar(&o.NoKey, "no-key", false, "boot with no keypair at all (instead of --pubkey-file or --keypair)")
+	f.BoolVar(&o.NoKey, "no-key", false, "boot with no keypair at all (instead of --pubkey-file or --keypair); without --security-group the command still opens tcp/22 from --ssh-from")
 	f.StringVar(&o.SSHFrom, "ssh-from", "", "CIDR allowed to reach TCP 22 (required, never 0.0.0.0/0)")
 	f.IntVar(&o.MinDisk, "min-disk", 8, "smallest root disk, GB")
 	f.IntVar(&o.MinRAM, "min-ram", 1024, "smallest RAM, MB")

@@ -209,6 +209,71 @@ func TestCreateUserDataFillRefusals(t *testing.T) {
 	}
 }
 
+// A template whose @ signs touch a placeholder used to have the value matched
+// as a left-over placeholder, and printed. The template holds no placeholder
+// but @JIT@ itself, so each is filled, and no stream and no error holds the
+// value.
+func TestFillNeverPrintsTheValueBesideAtSigns(t *testing.T) {
+	posixModes(t)
+	// Letters, digits and _ only: what the placeholder pattern would match.
+	const value = "TOPsecret_Value_0123456789"
+	val := writeTemp(t, value, 0o600)
+	for _, template := range []string{"@@JIT@@", "@@JIT@tail@", "@head_@JIT@@"} {
+		f := newFake(t)
+		tmpl := writeTemp(t, template, 0o600)
+		for _, extra := range [][]string{{"--dry-run"}, nil} {
+			args := noKeyArgs(append([]string{"--no-key", "--user-data-file=" + tmpl, "--user-data-fill=JIT=" + val}, extra...)...)
+			cmd := RootCmd()
+			var stdout, stderr bytes.Buffer
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&stderr)
+			cmd.SetArgs(args)
+			err := cmd.Execute()
+			said := stdout.String() + stderr.String()
+			if err != nil {
+				said += err.Error()
+			}
+			if strings.Contains(said, value[:8]) {
+				t.Errorf("%s %v: value disclosed:\n%s", template, extra, said)
+			}
+			if err != nil {
+				t.Errorf("%s %v: %v", template, extra, err)
+			}
+		}
+		sent := base64.StdEncoding.EncodeToString([]byte(strings.Replace(template, "@JIT@", value, 1)))
+		if req := serverRequest(t, f); !strings.Contains(req, `"`+sent+`"`) {
+			t.Errorf("%s: not filled: %s", template, req)
+		}
+	}
+}
+
+// Every mark is replaced in one pass over the template, in its order there,
+// whatever the order of the flags.
+func TestFillUserDataOnePass(t *testing.T) {
+	posixModes(t)
+	a := writeTemp(t, "B_B", 0o600)
+	b := writeTemp(t, "bbb", 0o600)
+	got, err := fillUserData([]byte("x @A@ y @B@ z"), []string{"B=" + b, "A=" + a})
+	if err != nil || string(got) != "x B_B y bbb z" {
+		t.Errorf("%q %v", got, err)
+	}
+	// Filled, "@@A@@" spells @B_B@: no name is searched for in what a value made.
+	if got, err := fillUserData([]byte("@@A@@"), []string{"A=" + a}); err != nil || string(got) != "@B_B@" {
+		t.Errorf("%q %v", got, err)
+	}
+	for _, c := range []struct {
+		template string
+		fills    []string
+	}{
+		{"@A@B@", []string{"A=" + a, "B=" + b}},
+		{"@A@", []string{"A=" + a, "A=" + a}},
+	} {
+		if _, err := fillUserData([]byte(c.template), c.fills); err == nil || !strings.Contains(err.Error(), "overlaps") {
+			t.Errorf("%s %v: %v", c.template, c.fills, err)
+		}
+	}
+}
+
 // The limit is on what is sent: exactly the limit passes, one more does not.
 func TestFillUserDataSizeBoundary(t *testing.T) {
 	posixModes(t)

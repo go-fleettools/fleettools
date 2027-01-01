@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/gophercloud/gophercloud/v2"
@@ -14,7 +16,8 @@ import (
 
 // --user-data-fill puts a credential into the user_data in memory, so it never
 // sits in a file with the template. Nothing here may print the value, or
-// anything derived from it: errors name the placeholder and the limit only.
+// anything derived from it: errors name the placeholder and the limit only,
+// and no message is built from the filled bytes.
 //
 // https://docs.openstack.org/api-ref/compute/#create-server: user_data "Must be
 // Base64 encoded. Restricted to 65535 bytes."
@@ -26,13 +29,27 @@ var (
 	// fillBytes is base64, standard or URL alphabet: nothing that can close a
 	// quoted string, start a new line or spell another placeholder.
 	fillBytes = regexp.MustCompile(`^[A-Za-z0-9+/=_-]+$`)
-	// openFill is os.Open, replaced by the tests.
-	openFill = os.Open
+	// openFill opens a value file, fillUID is the user it must belong to; both
+	// are replaced by the tests.
+	openFill = func(path string) (*os.File, error) { return os.OpenFile(path, os.O_RDONLY|fillOpenFlags, 0) }
+	fillUID  = os.Geteuid
 )
 
+// fill is one --user-data-fill: its mark, and where the template holds it.
+type fill struct {
+	name, path string
+	mark       []byte
+	at         int
+}
+
 // fillUserData returns data with every @NAME@ of fills replaced by the content
-// of its file. data itself is left as it was.
+// of its file. data itself is left as it was. The template alone is searched,
+// and it is checked whole before any value is read.
 func fillUserData(data []byte, fills []string) ([]byte, error) {
+	if len(fills) == 0 {
+		return data, nil
+	}
+	var marks []fill
 	for _, spec := range fills {
 		name, path, ok := strings.Cut(spec, "=")
 		// The argument is not echoed: a value typed in place of the file is one.
@@ -43,54 +60,94 @@ func fillUserData(data []byte, fills []string) ([]byte, error) {
 		if n := bytes.Count(data, mark); n != 1 {
 			return nil, fmt.Errorf("--user-data-fill %s: the user data must hold %s exactly once, not %d times", name, mark, n)
 		}
-		value, err := fillValue(path)
-		if err != nil {
-			return nil, fmt.Errorf("--user-data-fill %s: %w", name, err)
-		}
-		data = bytes.Replace(data, mark, value, 1)
+		marks = append(marks, fill{name: name, path: path, mark: mark, at: bytes.Index(data, mark)})
 	}
-	// A value holds no @, so what is left comes from the template: a fill was
-	// forgotten, and the server would boot with the placeholder.
-	if len(fills) > 0 {
-		if left := placeholder.Find(data); left != nil {
+	slices.SortFunc(marks, func(a, b fill) int { return a.at - b.at })
+
+	// between[i] is the template before marks[i], and the last one its end.
+	var between [][]byte
+	end := 0
+	for _, m := range marks {
+		if m.at < end {
+			return nil, fmt.Errorf("--user-data-fill %s: its placeholder overlaps another one, or is given twice", m.name)
+		}
+		between = append(between, data[end:m.at])
+		end = m.at + len(m.mark)
+	}
+	between = append(between, data[end:])
+	for _, part := range between {
+		if left := placeholder.Find(part); left != nil {
 			return nil, fmt.Errorf("--user-data-fill: %s is left unfilled in the user data", left)
 		}
 	}
+
+	var out []byte
+	for i, m := range marks {
+		value, err := fillValue(m.path)
+		if err != nil {
+			return nil, fmt.Errorf("--user-data-fill %s: %w", m.name, err)
+		}
+		out = append(append(out, between[i]...), value...)
+	}
+	data = append(out, between[len(marks)]...)
 	if len(data) > maxUserData {
 		return nil, fmt.Errorf("--user-data-fill: the filled user data exceeds %d bytes", maxUserData)
 	}
 	return data, nil
 }
 
-// fillValue reads one value from a private regular file, without its last
-// newline. Path errors are unwrapped: the path is an argument, and could be the
-// value itself, passed by mistake.
+// fillValue reads one value from a private regular file of this user, without
+// its last newline. The file is judged again once open: the name may have been
+// given to another one since.
 func fillValue(path string) ([]byte, error) {
 	st, err := os.Lstat(path)
 	if err != nil {
-		return nil, errors.Unwrap(err)
+		return nil, withoutPath(err)
 	}
 	if !st.Mode().IsRegular() || st.Mode().Perm()&0o077 != 0 {
 		return nil, errors.New("want a regular file, not a symlink, that group and others cannot access")
 	}
 	f, err := openFill(path)
 	if err != nil {
-		return nil, errors.Unwrap(err)
+		return nil, withoutPath(err)
 	}
 	defer func() { _ = f.Close() }()
-	if opened, _ := f.Stat(); !os.SameFile(st, opened) {
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, withoutPath(err)
+	}
+	if !os.SameFile(st, opened) {
 		return nil, errors.New("the file changed while it was being opened")
 	}
-	// One byte over the limit is enough for the total check to refuse.
+	if !opened.Mode().IsRegular() || opened.Mode().Perm()&0o077 != 0 {
+		return nil, errors.New("the opened file is not a regular file that group and others cannot access")
+	}
+	if !ownedBy(opened, fillUID()) {
+		return nil, errors.New("the file belongs to another user")
+	}
+	if opened.Size() > maxUserData+1 {
+		return nil, fmt.Errorf("the file exceeds %d bytes", maxUserData)
+	}
+	// The file can grow after Stat: the total check refuses what is over.
 	b, err := io.ReadAll(io.LimitReader(f, maxUserData+1))
 	if err != nil {
-		return nil, errors.Unwrap(err)
+		return nil, withoutPath(err)
 	}
 	b = bytes.TrimSuffix(b, []byte("\n"))
 	if !fillBytes.Match(b) {
 		return nil, errors.New("want a non-empty value of base64 characters only (A-Z a-z 0-9 + / = - _)")
 	}
 	return b, nil
+}
+
+// withoutPath is the cause of a file error: the path is an argument, and could
+// be the value itself, passed by mistake. It is never nil.
+func withoutPath(err error) error {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return pe.Err
+	}
+	return errors.New("cannot read the value file")
 }
 
 // withheld replaces the error of a create request that carried a filled value:
