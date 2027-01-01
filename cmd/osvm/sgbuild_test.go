@@ -182,7 +182,9 @@ func has(f *fakeCloud, prefix string) string {
 
 func TestImageBuildSnapshotsAVerifiedBuilderAndDeletesIt(t *testing.T) {
 	f := builtFake(t)
-	out, err := run(buildArgs...)
+	// Bounded, so that a power-off or an active image nobody notices fails here
+	// and not at the end of the default 25 minutes.
+	out, err := run(append(buildArgs, "--timeout=30s")...)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -255,6 +257,7 @@ func TestImageBuildFailuresDeleteTheBuilder(t *testing.T) {
 		"status lost at poweroff": {func(f *fakeCloud) { f.fail["GET /compute/v2.1/servers/s1"] = 1 }, "builder status"},
 		"builder in error":        {func(f *fakeCloud) { f.srvStatus = "ERROR"; f.console = "booting\n" }, "ended in status ERROR"},
 		"off without marker":      {func(f *fakeCloud) { f.console = "booting\n" }, "powered off without " + buildMarker},
+		"error after the marker":  {func(f *fakeCloud) { f.statusSeq = []string{"ACTIVE", "ERROR"} }, "never powered off: builder ended in status ERROR"},
 	} {
 		f := builtFake(t)
 		tc.prep(f)
@@ -301,7 +304,7 @@ func TestImageBuildReadsTheMarkerWhileTheBuilderStillRuns(t *testing.T) {
 func TestImageBuildReportsADeletionThatFails(t *testing.T) {
 	f := builtFake(t)
 	f.fail["DELETE /compute/v2.1/servers/s1"] = 0
-	_, err := run(buildArgs...)
+	_, err := run(append(buildArgs, "--timeout=30s")...)
 	if err == nil || !strings.Contains(err.Error(), "delete builder s1") {
 		t.Errorf("a failed deletion after the snapshot: %v", err)
 	}

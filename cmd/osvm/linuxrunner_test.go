@@ -1,7 +1,6 @@
 package main
 
 import (
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -53,39 +52,45 @@ func TestLinuxImageCreatesTheAccountGARMUses(t *testing.T) {
 }
 
 // Every step runs in one sh -ec, in this order, and the marker comes last: a
-// failed step then leaves no marker, and no image is taken.
+// failed step then leaves no marker, and no image is taken. The whole command is
+// compared, version and digest included, so that a step added, dropped or
+// neutralised ("set +e", "true ||") is seen, and so is a version moved without
+// its digest.
 func TestLinuxImageInstallsAPinnedRunnerBeforeTheMarker(t *testing.T) {
-	if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(linuxRunnerSHA256) {
-		t.Errorf("not a SHA-256: %q", linuxRunnerSHA256)
+	want := []string{
+		"dpkg -s qemu-system-x86 >/dev/null",
+		"dpkg -s qemu-utils >/dev/null",
+		"dpkg -s xz-utils >/dev/null",
+		"dpkg -s tesseract-ocr >/dev/null",
+		"dpkg -s imagemagick >/dev/null",
+		"dpkg -s curl >/dev/null",
+		"dpkg -s ca-certificates >/dev/null",
+		"dpkg -s git >/dev/null",
+		"dpkg -s jq >/dev/null",
+		"dpkg -s sudo >/dev/null",
+		"dpkg -s tar >/dev/null",
+		"dpkg -s unzip >/dev/null",
+		"test -f /etc/udev/rules.d/99-kvm-open.rules",
+		"test ! -e /home/runner/actions-runner",
+		"curl --proto =https --proto-redir =https --retry 5 --retry-delay 5 --retry-connrefused --fail -sSL -o /root/actions-runner.tar.gz" +
+			" https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-linux-x64-2.339.1.tar.gz",
+		"echo '54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f  /root/actions-runner.tar.gz' | sha256sum -c -",
+		"mkdir /home/runner/actions-runner",
+		"tar xzf /root/actions-runner.tar.gz -C /home/runner/actions-runner",
+		"rm /root/actions-runner.tar.gz",
+		"chown -R runner:runner /home/runner/actions-runner",
+		"(cd /home/runner/actions-runner && ./bin/installdependencies.sh)",
+		"v=$(su -l -c '/home/runner/actions-runner/bin/Runner.Listener --version' runner)",
+		"test x$v = x2.339.1",
+		"rm -rf /home/runner/actions-runner/_diag",
+		"apt-get clean",
+		"echo " + buildMarker + " >/dev/console",
 	}
 	c := parseBuilder(t)
 	if len(c.RunCmd) != 1 || len(c.RunCmd[0]) != 3 || c.RunCmd[0][0] != "sh" || c.RunCmd[0][1] != "-ec" {
 		t.Fatalf("runcmd = %q, want one sh -ec", c.RunCmd)
 	}
-	rest := c.RunCmd[0][2]
-	for _, step := range []string{
-		"test -f /etc/udev/rules.d/99-kvm-open.rules; ",
-		"test ! -e /home/runner/actions-runner; ",
-		"--fail -sSL -o /root/actions-runner.tar.gz https://github.com/actions/runner/releases/download/v" +
-			linuxRunnerVersion + "/actions-runner-linux-x64-" + linuxRunnerVersion + ".tar.gz; ",
-		"echo '" + linuxRunnerSHA256 + "  /root/actions-runner.tar.gz' | sha256sum -c -; ",
-		"mkdir /home/runner/actions-runner; ",
-		"tar xzf /root/actions-runner.tar.gz -C /home/runner/actions-runner; ",
-		"rm /root/actions-runner.tar.gz; ",
-		"chown -R runner:runner /home/runner/actions-runner; ",
-		"(cd /home/runner/actions-runner && ./bin/installdependencies.sh); ",
-		"test x$(su -l -c '/home/runner/actions-runner/bin/Runner.Listener --version' runner) = x" + linuxRunnerVersion + "; ",
-		"rm -rf /home/runner/actions-runner/_diag; ",
-		"apt-get clean; ",
-		"echo " + buildMarker + " >/dev/console",
-	} {
-		_, after, ok := strings.Cut(rest, step)
-		if !ok {
-			t.Fatalf("step missing or out of order: %q\nin: %s", step, c.RunCmd[0][2])
-		}
-		rest = after
-	}
-	if rest != "" {
-		t.Errorf("steps after the marker: %q", rest)
+	if got := strings.Split(c.RunCmd[0][2], "; "); !slices.Equal(got, want) {
+		t.Errorf("steps:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }

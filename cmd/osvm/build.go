@@ -60,8 +60,10 @@ func (o buildOpts) validate() error {
 // downloads and unpacks it, then installs its dependencies, on every boot unless
 // linuxRunnerHome exists. The hash is the digest GitHub publishes for the asset.
 // GitHub stops assigning jobs to a runner that is not updated within 63 days of
-// a newer release, and at once after a critical security update, so the image
-// must be rebuilt with a newer pin before that.
+// a newer release, and at once after a critical security update. Unless the pool
+// disables updates, a runner from an outdated image updates itself on every boot
+// instead, which loses the time the image saves. Either way the image must be
+// rebuilt with a newer pin.
 const (
 	linuxRunnerVersion = "2.339.1"
 	linuxRunnerSHA256  = "54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f"
@@ -87,7 +89,7 @@ func installRunner() string {
 	const archive = "/root/actions-runner.tar.gz"
 	return strings.Join([]string{
 		"test ! -e " + linuxRunnerHome,
-		"curl --retry 5 --retry-delay 5 --retry-connrefused --fail -sSL -o " + archive +
+		"curl --proto =https --proto-redir =https --retry 5 --retry-delay 5 --retry-connrefused --fail -sSL -o " + archive +
 			" https://github.com/actions/runner/releases/download/v" + linuxRunnerVersion +
 			"/actions-runner-linux-x64-" + linuxRunnerVersion + ".tar.gz",
 		"echo '" + linuxRunnerSHA256 + "  " + archive + "' | sha256sum -c -",
@@ -96,7 +98,10 @@ func installRunner() string {
 		"rm " + archive,
 		"chown -R runner:runner " + linuxRunnerHome,
 		"(cd " + linuxRunnerHome + " && ./bin/installdependencies.sh)",
-		"test x$(su -l -c '" + linuxRunnerHome + "/bin/Runner.Listener --version' runner) = x" + linuxRunnerVersion,
+		// Assigned first: sh -e sees the exit status of an assignment, not that
+		// of a substitution inside the arguments of test.
+		"v=$(su -l -c '" + linuxRunnerHome + "/bin/Runner.Listener --version' runner)",
+		"test x$v = x" + linuxRunnerVersion,
 		"rm -rf " + linuxRunnerHome + "/_diag",
 	}, "; ") + "; "
 }
