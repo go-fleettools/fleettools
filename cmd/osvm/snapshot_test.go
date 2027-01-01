@@ -21,7 +21,8 @@ type fakeSnap struct {
 	body    string
 	gone    bool
 	stuck   bool
-	refuse  bool
+	refuse  int    // the status a DELETE is refused with
+	after   string // the body once a DELETE was accepted (default: body)
 	deletes []string
 }
 
@@ -45,11 +46,14 @@ func withSnap(t *testing.T, body string) (*fakeCloud, *fakeSnap) {
 			w.WriteHeader(http.StatusNotFound)
 		case r.Method == http.MethodDelete:
 			s.deletes = append(s.deletes, r.URL.Path)
-			if s.refuse {
-				w.WriteHeader(http.StatusBadRequest)
+			if s.refuse != 0 {
+				w.WriteHeader(s.refuse)
 				return true
 			}
 			s.gone = !s.stuck
+			if s.after != "" {
+				s.body = s.after
+			}
 			w.WriteHeader(http.StatusAccepted)
 		default:
 			w.Header().Set("Content-Type", "application/json")
@@ -66,6 +70,38 @@ func snapJSON(id, name, status string) string {
 
 func oneSnap(id, name, status string) string {
 	return `{"snapshot":` + snapJSON(id, name, status) + `}`
+}
+
+// inProject names the project a oneSnap answer belongs to.
+func inProject(body, project string) string {
+	return strings.Replace(body, `{"id":`, fmt.Sprintf(`{"os-extended-snapshot-attributes:project_id":%q,"id":`, project), 1)
+}
+
+func TestSnapshotDeleteInOurProject(t *testing.T) {
+	_, s := withSnap(t, inProject(oneSnap("sn1", "golden", "available"), "p1"))
+	out, err := run(cloudArg, "snapshot", "delete", "--id=sn1", "--name=golden", "--confirm")
+	if err != nil || !s.gone || !strings.Contains(out, "snapshot deleted: ") {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+// A project name cannot forge an output line.
+func TestSnapshotDeleteCleansTheProjectName(t *testing.T) {
+	f, s := withSnap(t, oneSnap("sn1", "golden", "available"))
+	inner := f.override
+	f.override = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == "POST" && r.URL.Path == "/v3/auth/tokens" {
+			w.Header().Set("X-Subject-Token", "tok")
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, strings.Replace(f.token(), `"name":"demo"`, `"name":"demo\nsnapshot deleted: \u001b[2J"`, 1))
+			return true
+		}
+		return inner(w, r)
+	}
+	out, err := run(cloudArg, "snapshot", "delete", "--id=sn1", "--name=golden")
+	if err != nil || !strings.Contains(out, "project: demo") || strings.Contains(out, "\nsnapshot deleted") || strings.Contains(out, "\x1b") || len(s.deletes) != 0 {
+		t.Fatalf("%v\n%q", err, out)
+	}
 }
 
 func TestSnapshotDeleteDryRunThenConfirm(t *testing.T) {
@@ -98,6 +134,10 @@ func TestSnapshotDeleteRefusals(t *testing.T) {
 		{"wrong name", ok, `is named "golden", not "other"`, 1, []string{cloudArg, "snapshot", "delete", "--id=sn1", "--name=other"}},
 		{"absent", ok, "not found", exitNotFound, []string{cloudArg, "snapshot", "delete", "--id=sn2", "--name=golden"}},
 		{"other id answered", oneSnap("sn9", "golden", "available"), `the answer is for snapshot "sn9"`, 1, []string{cloudArg, "snapshot", "delete", "--id=sn1", "--name=golden"}},
+		{"empty answer", `{}`, "the answer holds no snapshot: nothing is deleted", 1, []string{cloudArg, "snapshot", "delete", "--id=sn1", "--name=golden"}},
+		{"null snapshot", `{"snapshot":null}`, "the answer holds no snapshot: nothing is deleted", 1, []string{cloudArg, "snapshot", "delete", "--id=sn1", "--name=golden"}},
+		{"a listing", `{"snapshots":[` + snapJSON("sn1", "golden", "available") + `]}`, "the answer holds no snapshot: nothing is deleted", 1, []string{cloudArg, "snapshot", "delete", "--id=sn1", "--name=golden"}},
+		{"other project", inProject(ok, "p9"), `belongs to project "p9", not "p1"`, 1, []string{cloudArg, "snapshot", "delete", "--id=sn1", "--name=golden"}},
 		{"busy", oneSnap("sn1", "golden", "creating"), `is in status "creating"`, 1, []string{cloudArg, "snapshot", "delete", "--id=sn1", "--name=golden"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -152,15 +192,36 @@ func TestSnapshotDeleteFailures(t *testing.T) {
 	}
 
 	_, s = withSnap(t, oneSnap("sn1", "golden", "available"))
-	s.refuse = true
-	if out, err := bounded(); err == nil || !strings.Contains(err.Error(), "delete snapshot sn1") || strings.Contains(out, "snapshot deleted") {
+	s.refuse = http.StatusBadRequest
+	if out, err := bounded(); err == nil || !strings.Contains(err.Error(), "delete snapshot sn1") || exitCodeOf(err) != 1 || strings.Contains(out, "snapshot deleted") {
 		t.Errorf("refused: %v\n%s", err, out)
+	}
+
+	// gone between the read and the DELETE: not there, and not deleted by us
+	_, s = withSnap(t, oneSnap("sn1", "golden", "available"))
+	s.refuse = http.StatusNotFound
+	if out, err := bounded(); err == nil || !strings.Contains(err.Error(), "disappeared before it was deleted") || exitCodeOf(err) != exitNotFound || strings.Contains(out, "snapshot deleted") {
+		t.Errorf("disappeared: %v\n%s", err, out)
+	}
+
+	// Cinder fails the deletion: said at once, not waited on
+	_, s = withSnap(t, oneSnap("sn1", "golden", "available"))
+	s.stuck, s.after = true, oneSnap("sn1", "golden", "error_deleting")
+	if out, err := bounded(); err == nil || !strings.Contains(err.Error(), "the DELETE was accepted, but") || !strings.Contains(err.Error(), "error_deleting") || strings.Contains(out, "snapshot deleted") {
+		t.Errorf("error_deleting: %v\n%s", err, out)
+	}
+
+	// an answer without a snapshot is neither gone nor a crash
+	_, s = withSnap(t, oneSnap("sn1", "golden", "available"))
+	s.stuck, s.after = true, `{}`
+	if out, err := bounded(); err == nil || !strings.Contains(err.Error(), "still there") || strings.Contains(out, "snapshot deleted") {
+		t.Errorf("empty answer while waiting: %v\n%s", err, out)
 	}
 
 	// accepted but never gone: the cancelled wait must not read as a success
 	_, s = withSnap(t, oneSnap("sn1", "golden", "available"))
 	s.stuck = true
-	if out, err := bounded(); err == nil || len(s.deletes) != 1 || strings.Contains(out, "snapshot deleted") {
+	if out, err := bounded(); err == nil || !strings.Contains(err.Error(), "the DELETE was accepted, but") || len(s.deletes) != 1 || strings.Contains(out, "snapshot deleted") {
 		t.Errorf("stuck: %v %v\n%s", err, s.deletes, out)
 	}
 }
@@ -185,6 +246,9 @@ func TestSnapshotShow(t *testing.T) {
 	for _, c := range []struct{ body, want string }{
 		{oneSnap("sn9", "x", "available"), `the answer is for snapshot "sn9"`},
 		{oneSnap("", "x", "available"), "a snapshot without an id in the answer"},
+		{`{}`, "the answer holds no snapshot"},
+		{`{"snapshot":null}`, "the answer holds no snapshot"},
+		{`{"snapshots":[]}`, "the answer holds no snapshot"},
 	} {
 		f.mu.Lock()
 		s.body = c.body

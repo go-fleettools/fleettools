@@ -150,6 +150,11 @@ func showSnapshot(ctx context.Context, cloud, id string, asJSON bool, w io.Write
 		}
 		return unread("snapshot %s could not be read: %w", id, err)
 	}
+	// Extract gives nil and no error for a 200 answer without a "snapshot" key
+	// (the id "detail" reaches the listing).
+	if s == nil {
+		return unread("snapshot %s: the answer holds no snapshot", id)
+	}
 	r, err := snapshotRowOf(*s)
 	if err != nil {
 		return unread("snapshot %s: %w", id, err)
@@ -171,6 +176,7 @@ func snapshotDeleteCmd(cloud *string) *cobra.Command {
 		Short: "delete one Cinder snapshot by id and name (dry run unless --confirm)",
 		Long: "Deletes the snapshot whose id AND name both match exactly, then waits until it is gone.\n" +
 			"Only a snapshot in status available or error is deleted. Its source volume is not touched.\n" +
+			"A snapshot without a name, or with one of *?[] in its name, is refused.\n" +
 			"Exit status 3 means the snapshot does not exist.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -198,7 +204,7 @@ func snapshotDelete(ctx context.Context, cloud string, o idName, w io.Writer) er
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(w, "project:", projectName(c.provider))
+	fmt.Fprintln(w, "project:", cleanText(projectName(c.provider)))
 	s, err := snapshots.Get(ctx, c.volume, o.ID).Extract()
 	if err != nil {
 		if gophercloud.ResponseCodeIs(err, 404) {
@@ -206,8 +212,15 @@ func snapshotDelete(ctx context.Context, cloud string, o idName, w io.Writer) er
 		}
 		return fmt.Errorf("read snapshot %s: %w", o.ID, err)
 	}
+	if s == nil {
+		return fmt.Errorf("snapshot %s: the answer holds no snapshot: nothing is deleted", o.ID)
+	}
 	if s.ID != o.ID {
 		return fmt.Errorf("snapshot %s: the answer is for snapshot %q: nothing is deleted", o.ID, s.ID)
+	}
+	// Cinder may leave the project out; when it names one, it must be ours.
+	if pid := projectID(c.provider); s.ProjectID != "" && s.ProjectID != pid {
+		return fmt.Errorf("snapshot %s belongs to project %q, not %q: nothing is deleted", o.ID, s.ProjectID, pid)
 	}
 	if s.Name != o.Name {
 		return fmt.Errorf("snapshot %s is named %q, not %q: nothing is deleted", o.ID, s.Name, o.Name)
@@ -221,12 +234,22 @@ func snapshotDelete(ctx context.Context, cloud string, o idName, w io.Writer) er
 		return nil
 	}
 	if err := snapshots.Delete(ctx, c.volume, o.ID).ExtractErr(); err != nil {
+		if gophercloud.ResponseCodeIs(err, 404) {
+			return &exitError{exitNotFound, fmt.Errorf("snapshot %s disappeared before it was deleted: %w", o.ID, err)}
+		}
 		return fmt.Errorf("delete snapshot %s: %w", o.ID, err)
 	}
 	if err := waitGone(ctx, snapshotDeleteTimeout, "snapshot "+o.ID, func(ctx context.Context) error {
-		return snapshots.Get(ctx, c.volume, o.ID).Err
+		now, err := snapshots.Get(ctx, c.volume, o.ID).Extract()
+		if err != nil {
+			return err
+		}
+		if now != nil && now.Status == "error_deleting" {
+			return errors.New("its status is error_deleting: Cinder failed to delete it")
+		}
+		return nil
 	}); err != nil {
-		return err
+		return fmt.Errorf("the DELETE was accepted, but %w", err)
 	}
 	fmt.Fprintf(w, "snapshot deleted: %s id=%s\n", q(s.Name), s.ID)
 	return nil

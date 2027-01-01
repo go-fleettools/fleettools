@@ -714,8 +714,11 @@ find and delete them. Creating one stays `osvm volume snapshot`.
 | `osvm snapshot delete --id ID --name N [--confirm]` | deletes the snapshot whose id AND name both match |
 
 `snapshot delete` is a dry run unless `--confirm` is given. It refuses a
-snapshot that is not `available` or `error`, never touches the source volume,
-and waits until the snapshot is gone. Exit 3 means the snapshot does not exist;
+snapshot that is not `available` or `error`, one that another project owns, and
+one without a name or with one of `*?[]` in it. It never touches the source
+volume, and waits until the snapshot is gone; an error that starts with `the
+DELETE was accepted, but` means Cinder took the request and the end was not
+seen. Exit 3 means the snapshot does not exist;
 for `list` and `show`, exit 4 (`UNREAD:`) means the answer could not be read in
 full, and an empty project prints `0 snapshots`.
 
