@@ -207,6 +207,30 @@ try {
     if (-not (Test-Path "$cb\conf\Unattend.xml")) { throw 'cloudbase-init Unattend.xml is missing' }
     if (-not (Get-Service cloudbase-init -ErrorAction SilentlyContinue)) { throw 'cloudbase-init service is missing' }
 
+    Say 'actions runner'
+    # GARM's install script skips its download and extraction when this directory
+    # exists, and checks nothing in it: an incomplete one would break every clone,
+    # so the content is asserted here and again by the verify phase.
+    # pinned: SHA-256 from the release's asset digest
+    # (github.com/actions/runner/releases/tag/v2.339.1). GitHub stops giving jobs
+    # to a runner not updated within 63 days of a newer release: adopt the new
+    # version and hash here and rebuild the image before that.
+    $runnerVersion = '2.339.1'
+    $runnerSha = 'f9db00513c1fd98332b2a58c3a4ddc9598074e90f729f465c71a3057048ec54d'
+    $runner = 'C:\actions-runner'
+    Fetch "https://github.com/actions/runner/releases/download/v$runnerVersion/actions-runner-win-x64-$runnerVersion.zip" "$work\runner.zip"
+    $got = (Get-FileHash -Algorithm SHA256 "$work\runner.zip").Hash.ToLower()
+    if ($got -ne $runnerSha) { throw "actions runner sha256 $got is not the pinned $runnerSha" }
+    if (Test-Path $runner) { throw "$runner exists before the runner is installed" }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory("$work\runner.zip", $runner)
+    $got = ((& "$runner\bin\Runner.Listener.exe" --version) -join ' ').Trim()
+    if ($LASTEXITCODE -ne 0) { throw "Runner.Listener.exe --version exited $LASTEXITCODE" }
+    if ($got -ne $runnerVersion) { throw "the actions runner says version '$got', want $runnerVersion" }
+    # that run wrote a diagnostic log, which must not ship in every clone
+    Remove-Item -Recurse -Force "$runner\_diag" -ErrorAction SilentlyContinue
+    Say "actions runner $got in $runner"
+
     # No Windows Setup runs on a clone, so SetupComplete.cmd would never fire:
     # the image ships the service AUTOMATIC (set by the verify phase) and cloudbase-init re-runs its plugins when it
     # sees a new instance id. The machine name is set offline, so the list below
@@ -487,6 +511,17 @@ try {
     # every clone starts its own log
     Remove-Item -Force $clockLog
     Say "clock sync script in place, ran with exit $code (0 = clock measured OK, 1 = not measured OK on the build network)"
+
+    # GARM takes this directory as it is: it must be complete, and hold no
+    # registration or log of a runner that already ran.
+    $runner = 'C:\actions-runner'
+    foreach ($f in 'config.cmd', 'run.cmd', 'bin\Runner.Listener.exe', 'bin\Runner.Worker.exe', 'bin\RunnerService.exe', 'externals') {
+        if (-not (Test-Path "$runner\$f")) { throw "$runner\$f is missing" }
+    }
+    foreach ($f in '.runner', '.credentials', '.credentials_rsaparams', '.service', '_diag', '_work') {
+        if (Test-Path "$runner\$f") { throw "$runner\$f is present: the image must hold an unregistered runner" }
+    }
+    Say 'actions runner complete and unregistered'
 
     # No generalize pass runs, so nothing else disarms the build login: disable the
     # build account and remove the AutoLogon the answer file armed (the
