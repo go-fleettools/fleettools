@@ -235,7 +235,7 @@ func localSum(file string, w io.Writer) (*os.File, string, error) {
 	if !fi.Mode().IsRegular() || fi.Size() == 0 {
 		return nil, "", fmt.Errorf("--file %s is not a non-empty regular file", file)
 	}
-	f, err := os.Open(file)
+	f, err := openImage(file)
 	if err != nil {
 		return nil, "", err
 	}
@@ -252,7 +252,7 @@ func localSum(file string, w io.Writer) (*os.File, string, error) {
 		f.Close()
 		return nil, "", fmt.Errorf("image larger than %d bytes", maxImageBytes)
 	}
-	sum :=hex.EncodeToString(h.Sum(nil))
+	sum := hex.EncodeToString(h.Sum(nil))
 	fmt.Fprintf(w, "local file: %s %d bytes sha512 %s\n", file, n, sum)
 	return f, sum, nil
 }
@@ -377,7 +377,8 @@ func imageUpload(ctx context.Context, cloud string, o imageOpts, w io.Writer) er
 	}
 }
 
-// openImage reopens the verified download for upload; tests replace it.
+// openImage opens an image file, local or downloaded and verified; tests replace
+// it.
 var openImage = os.Open
 
 var (

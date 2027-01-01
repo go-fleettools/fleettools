@@ -3,7 +3,9 @@ package main
 import (
 	"crypto/sha512"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -368,6 +370,28 @@ func TestImageUploadLocalFileUnreadableOrOversized(t *testing.T) {
 	maxImageBytes = int64(len(imgBody)) // exactly the limit is allowed
 	if _, err := run(cloudArg, "image", "upload", "--file="+file, "--name=n"); err != nil {
 		t.Errorf("at the limit: %v", err)
+	}
+}
+
+// A file that opens but then fails to read is refused with that error: the hash
+// of what was read so far must not stand for the file.
+func TestImageUploadLocalFileReadError(t *testing.T) {
+	f := newFake(t)
+	file := filepath.Join(t.TempDir(), "unread.qcow2")
+	if err := os.WriteFile(file, []byte(imgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := openImage
+	// A write-only descriptor fails at the first read on every platform.
+	openImage = func(name string) (*os.File, error) { return os.OpenFile(name, os.O_WRONLY, 0) }
+	t.Cleanup(func() { openImage = old })
+	out, err := run(cloudArg, "image", "upload", "--file="+file, "--name=n")
+	var pe *fs.PathError
+	if !errors.As(err, &pe) || pe.Op != "read" {
+		t.Errorf("err=%v, want the read error\n%s", err, out)
+	}
+	if strings.Contains(out, "sha512") || len(f.created) != 0 {
+		t.Errorf("went on after a failed read:\n%s\n%v", out, f.created)
 	}
 }
 
