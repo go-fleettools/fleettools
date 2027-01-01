@@ -167,7 +167,11 @@ func specializedDryRunAnswer(edition, script string) string {
 // dryRunPaths are the placeholder paths a KVM dry-run prints in the QEMU
 // command line instead of real files.
 func dryRunPaths(o kvmOpts) kvmPaths {
-	return kvmPaths{root: "ROOT.qcow2", answer: "ANSWER.iso", vars: "VARS.fd", code: "CODE.fd", console: "CONSOLE.log", iso: o.ISO, virtio: o.VirtioISO}
+	p := kvmPaths{root: "ROOT.qcow2", answer: "ANSWER.iso", vars: "VARS.fd", code: "CODE.fd", console: "CONSOLE.log", iso: o.ISO, virtio: o.VirtioISO}
+	if o.virtioBoot() {
+		p.probe = "PROBE.qcow2"
+	}
+	return p
 }
 
 // composeScript composes the specialized script once, before any
