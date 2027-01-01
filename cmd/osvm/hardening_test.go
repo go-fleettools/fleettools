@@ -290,9 +290,9 @@ func TestImageUploadRemovesOnlyAnImageThatCannotBeUsed(t *testing.T) {
 			if c.state != "" {
 				f.imgStates = []string{c.state}
 			}
-			_, err := run(cloudArg, "image", "upload", "--file="+writeTemp(t, imgBody, 0o600), "--name=n")
-			if err == nil || !strings.Contains(err.Error(), c.want) {
-				t.Fatalf("err = %v, want %q", err, c.want)
+			out, err := run(cloudArg, "image", "upload", "--file="+writeTemp(t, imgBody, 0o600), "--name=n")
+			if err == nil || !strings.Contains(out+err.Error(), c.want) {
+				t.Fatalf("err = %v, want %q\n%s", err, c.want, out)
 			}
 			if d := f.deletes(); len(d) != c.deletes {
 				t.Errorf("deletes = %v", d)

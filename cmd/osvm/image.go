@@ -241,9 +241,6 @@ func localSum(file string, w io.Writer) (*os.File, string, error) {
 	}
 	h := sha512.New()
 	n, err := io.Copy(h, io.LimitReader(f, maxImageBytes+1))
-	if err == nil && n > maxImageBytes {
-		err = fmt.Errorf("image larger than %d bytes", maxImageBytes)
-	}
 	if err == nil {
 		_, err = f.Seek(0, io.SeekStart)
 	}
@@ -251,7 +248,11 @@ func localSum(file string, w io.Writer) (*os.File, string, error) {
 		f.Close()
 		return nil, "", err
 	}
-	sum := hex.EncodeToString(h.Sum(nil))
+	if n > maxImageBytes {
+		f.Close()
+		return nil, "", fmt.Errorf("image larger than %d bytes", maxImageBytes)
+	}
+	sum :=hex.EncodeToString(h.Sum(nil))
 	fmt.Fprintf(w, "local file: %s %d bytes sha512 %s\n", file, n, sum)
 	return f, sum, nil
 }
@@ -363,11 +364,10 @@ func imageUpload(ctx context.Context, cloud string, o imageOpts, w io.Writer) er
 			return nil
 		}
 		if got.Status == images.ImageStatusKilled || got.Status == images.ImageStatusDeleted {
-			err := fmt.Errorf("image %s ended %s", im.ID, got.Status)
 			if got.Status == images.ImageStatusKilled {
-				return dropImage(ctx, c, im.ID, err)
+				fmt.Fprintln(w, dropImage(ctx, c, im.ID, errors.New("image killed")))
 			}
-			return err
+			return fmt.Errorf("image %s ended %s", im.ID, got.Status)
 		}
 		select {
 		case <-dctx.Done():
