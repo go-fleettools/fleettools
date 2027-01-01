@@ -421,9 +421,9 @@ func (s *session) create(_ []string) (err error) {
 	case resp.Status >= 300:
 		return refused("runner not registered", resp)
 	}
-	// Without an id, only a 201 says that a runner of this name is ours. Any
-	// other 2xx (a proxy's page) must not lead to deleting one by name.
-	if resp.Status != http.StatusCreated && runnerID(resp.Body) <= 0 {
+	// Only a 201 says that this request created a runner. Any other 2xx (a
+	// proxy's page), whatever it names, must not lead to deleting one.
+	if resp.Status != http.StatusCreated {
 		return s.maybeRegistered(fmt.Sprintf("HTTP %d", resp.Status))
 	}
 	var r struct {
@@ -431,27 +431,18 @@ func (s *session) create(_ []string) (err error) {
 		Config string `json:"encoded_jit_config"`
 	}
 	// The decoder's error is dropped on purpose: it may quote the body.
-	if json.Unmarshal(resp.Body, &r) != nil || resp.Status != http.StatusCreated || r.Runner.ID <= 0 || r.Config == "" {
-		return s.undo(r.Runner.ID, fmt.Errorf("the runner was registered but the answer (HTTP %d) is unusable", resp.Status))
+	if json.Unmarshal(resp.Body, &r) != nil || r.Runner.ID <= 0 || r.Config == "" {
+		return s.undo(r.Runner, fmt.Errorf("the runner was registered but the answer (HTTP %d) is unusable", resp.Status))
 	}
 	if err := writeSecret(f, r.Config); err != nil {
-		return s.undo(r.Runner.ID, fmt.Errorf("writing %s: %w", dest, err))
+		return s.undo(r.Runner, fmt.Errorf("writing %s: %w", dest, err))
 	}
 	if err := f.Close(); err != nil {
-		return s.undo(r.Runner.ID, fmt.Errorf("closing %s: %w", dest, err))
+		return s.undo(r.Runner, fmt.Errorf("closing %s: %w", dest, err))
 	}
 	done = true
 	fmt.Fprintf(s.w, "registered runner %d %q in %s; configuration written to %s\n", r.Runner.ID, r.Runner.Name, s.repo, dest)
 	return nil
-}
-
-// runnerID is the id of the runner an answer names, 0 when it names none.
-func runnerID(body []byte) int64 {
-	var r struct {
-		Runner runner `json:"runner"`
-	}
-	_ = json.Unmarshal(body, &r) // unreadable is no id
-	return r.Runner.ID
 }
 
 // postFailed reports a POST that got no answer to read. The client's own
@@ -477,11 +468,20 @@ func (s *session) maybeRegistered(why string) error {
 	return fmt.Errorf("the registration of runner %q failed (%s): it MAY be registered; check `ghjit list %s --name %q` and delete it", s.name, why, s.repo, s.name)
 }
 
-// undo deletes the runner just registered, whose configuration is lost. Without
-// an id it is found by name, which only a 201 may ask for: it means the name was
-// free, so the runner of that name is ours.
-func (s *session) undo(id int64, cause error) error {
+// undo deletes the runner just registered, whose configuration is lost. Only a
+// 201 may ask for it: the name was free, so the runner of that name is ours. The
+// answer's id is used when the answer also gives that name; an answer giving
+// another name deletes nothing; otherwise the runner is found by name.
+func (s *session) undo(got runner, cause error) error {
 	s.c.Reserve = 0 // the clean-up is not what the reserve is kept from
+	// The other name is not quoted: it is a byte string of the answer.
+	if got.Name != "" && got.Name != s.name {
+		return fmt.Errorf("%w; NOTHING was deleted: the answer gives runner %d another name than %q; check `ghjit list %s`", cause, got.ID, s.name, s.repo)
+	}
+	var id int64
+	if got.Name == s.name {
+		id = got.ID
+	}
 	if id <= 0 {
 		all, _, _, err := s.runners(s.name, 1)
 		if err != nil {

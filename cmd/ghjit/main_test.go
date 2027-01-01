@@ -323,7 +323,13 @@ func TestCreateFailures(t *testing.T) {
 		"bad type":  {[]answer{{201, `{"runner":{"id":7},"encoded_jit_config":12345}`}}, "runner 7 was deleted", true},
 		"no config": {[]answer{{201, `{"runner":{"id":7}}`}}, "runner 7 was deleted", true},
 		"no id":     {[]answer{{201, `{"encoded_jit_config":"` + secret + `"}`}}, "runner 7 was deleted", true},
-		"200":       {[]answer{{200, leaky + "}"}}, "runner 7 was deleted", true},
+		"200":       {[]answer{{200, leaky + "}"}}, "MAY be registered", false},
+		"200 other": {[]answer{{200, `{"runner":{"id":9,"name":"someone-else"}}`}}, "MAY be registered", false},
+		"202 other": {[]answer{{202, `{"runner":{"id":9,"name":"someone-else"},"encoded_jit_config":"` + secret + `"}`}}, "MAY be registered", false},
+		"201 other": {[]answer{{201, `{"runner":{"id":9,"name":"` + secret + `"}}`}}, "NOTHING was deleted", false},
+		"201 named": {[]answer{{201, `{"runner":{"id":7,"name":"n"}}`}}, "runner 7 was deleted", true},
+		// An id without a name is not trusted: the runner named n is 7.
+		"201 id only": {[]answer{{201, `{"runner":{"id":9}}`}}, "runner 7 was deleted", true},
 	} {
 		f := newFake(t)
 		f.routes[kPost] = c.post
@@ -333,7 +339,8 @@ func TestCreateFailures(t *testing.T) {
 		if !strings.Contains(s, c.want) || strings.Contains(s, secret) || strings.Contains(s, "12345") {
 			t.Errorf("%s: %q", name, s)
 		}
-		if slices.Contains(f.reqs, kDel) != c.deletes {
+		anyDel := slices.ContainsFunc(f.reqs, func(r string) bool { return strings.HasPrefix(r, "DELETE ") })
+		if anyDel != c.deletes || slices.Contains(f.reqs, kDel) != c.deletes {
 			t.Errorf("%s: %v", name, f.reqs)
 		}
 		gone(t, out)
