@@ -321,6 +321,7 @@ func RootCmd() *cobra.Command {
 		floatingGroupCmd(&cloud),
 		volumeGroupCmd(&cloud),
 		snapshotGroupCmd(&cloud),
+		flavorGroupCmd(&cloud),
 		quotaCmd(&cloud),
 		bucketGroupCmd(&cloud),
 		objectGroupCmd(&cloud),
