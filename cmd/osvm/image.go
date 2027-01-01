@@ -75,7 +75,7 @@ func (o imageOpts) validate() error {
 		}
 	} else {
 		if o.URL == "" || o.SumsURL == "" || o.Name == "" || o.Dir == "" {
-			return errors.New("--url, --sums-url, --name and --dir are required (or --file and --name)")
+			return errors.New("--url, --sums-url, --name and --dir are required")
 		}
 		for _, u := range []string{o.URL, o.SumsURL} {
 			if !strings.HasPrefix(u, "https://") {
