@@ -22,9 +22,17 @@ import (
 // windowsImageProps make Nova boot a Windows 11 guest: UEFI on a q35 machine,
 // SATA disks and CD and an e1000e NIC so Setup and the first boot need no
 // driver that is not inbox (virtio drivers are a later optimisation).
+//
+// hw_cpu_max_sockets is there because Nova's default topology is one socket
+// per vCPU and Windows 11 Pro uses two sockets at most: an 8 vCPU guest ran on
+// 2 processors (measured 2027-01-01). Capped at 2, Nova gives 8 vCPUs as 2
+// sockets of 4 cores, and adapts to any other flavor, which a fixed
+// hw_cpu_sockets / hw_cpu_cores pair would not.
+// https://docs.openstack.org/nova/latest/admin/cpu-topologies.html
 var windowsImageProps = map[string]string{
 	"os_type": "windows", "os_distro": "windows", "hw_firmware_type": "uefi", "hw_machine_type": "q35",
 	"hw_disk_bus": "sata", "hw_cdrom_bus": "sata", "hw_vif_model": "e1000e",
+	"hw_cpu_max_sockets": "2",
 }
 
 // A specialized image (no sysprep) must never be mistaken for a generalized

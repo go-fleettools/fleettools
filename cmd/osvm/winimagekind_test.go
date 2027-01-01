@@ -37,6 +37,11 @@ func TestFinishedImageProps(t *testing.T) {
 				t.Errorf("specialized=%v: %s=%q, want %q", c.specialized, k, m[k], v)
 			}
 		}
+		// Written out, not read from the map: Windows 11 Pro uses two sockets
+		// at most, and without this cap Nova makes every vCPU a socket.
+		if got := m["hw_cpu_max_sockets"]; got != "2" {
+			t.Errorf("specialized=%v: hw_cpu_max_sockets=%q, want \"2\"", c.specialized, got)
+		}
 		if len(m) != before+1 {
 			t.Errorf("specialized=%v: %d props, want %d", c.specialized, len(m), before+1)
 		}
